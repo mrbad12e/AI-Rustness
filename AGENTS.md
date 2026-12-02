@@ -21,7 +21,7 @@ printf '0\n<model>\n<prompt>\nexit\n' | MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./
 
 - Root package `my-rust-harness`: `src/main.rs` (CLI/session setup), `src/repl.rs` (prompt loop), `src/commands.rs` (slash commands + history rendering), `src/config.rs`, `src/models.rs`, `src/prompt.rs`.
 - `crates/tools`: `ToolSpec` schemas, `execute_tool` dispatch, file/search implementations, and the `sandbox` module.
-- `crates/store`: SQLite `Store`, schema migrations, crash repair; no HTTP or chat-wire knowledge.
+- `crates/store`: SQLite persistence split into `connection.rs` (handle/pragmas), `sessions.rs` (session rows + lookup), `messages.rs` (message rows + repair), and `migrate.rs` (schema versions); `lib.rs` only declares modules and re-exports the API. No HTTP or chat-wire knowledge.
 - `crates/chat`: wire types, `SessionOptions`, history conversion, and `run_turn` (the native tool-calling loop). No prompts or slash-command parsing.
 - Splitting these crates keeps `reqwest`/`tokio` out of `tools` and `store`, and lets edits to the binary avoid rebuilding the libraries.
 
@@ -39,7 +39,7 @@ printf '0\n<model>\n<prompt>\nexit\n' | MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./
 
 ## Session persistence
 
-- DB path precedence: `--db` > `MY_RUST_HARNESS_DB` > `$HOME/.agents/harness.db`. `rusqlite` is compiled with `bundled`, so no system SQLite is needed. Schema lives in `crates/store/src/migrations/001_init.sql`, logic in `crates/store/src/lib.rs`.
+- DB path precedence: `--db` > `MY_RUST_HARNESS_DB` > `$HOME/.agents/harness.db`. `rusqlite` is compiled with `bundled`, so no system SQLite is needed. Schema lives in `crates/store/src/migrations/001_init.sql`; persistence code is in `crates/store/src/` (`connection.rs`, `sessions.rs`, `messages.rs`, `migrate.rs`).
 - One `messages` row per API message, appended immediately as it happens. Assistant `tool_calls` are stored as raw JSON and replayed unchanged; tool rows store the exact `[tool result/error: …]` string the model saw plus `tool_call_id`/`tool_name`/`is_error`. `reasoning_content` is persisted for display but never sent back.
 - `create_session` atomically inserts the session and its `seq = 0` system message. Resume replays that stored prompt instead of regenerating it. `repl::run_chat` owns the `next_seq` counter; `chat::run_turn` increments it as each message is persisted.
 - `options_json` stores `{thinking, stream, tool_choice}`. It is parsed with defaults on load (`{}` and malformed JSON fall back to thinking off / `auto`), and `Store::update_options` persists `/thinking` and CLI overrides.
@@ -67,5 +67,5 @@ Schemas set `additionalProperties: false`; malformed/missing args return `Err(St
 
 ## Style notes
 
-- `crates/tools/src/lib.rs`, `crates/tools/src/sandbox.rs`, and `crates/store/src/lib.rs` use tabs; other files use 4 spaces, and imports are not rustfmt-sorted. `cargo fmt --check` already reports many diffs, so don't run a repo-wide `cargo fmt` as a "cleanup".
+- `crates/tools/src/lib.rs`, `crates/tools/src/sandbox.rs`, and all `crates/store/src/*.rs` files use tabs; other files use 4 spaces, and imports are not rustfmt-sorted. `cargo fmt --check` already reports many diffs, so don't run a repo-wide `cargo fmt` as a "cleanup".
 - `decoy_checksum_seed()` at the end of `crates/tools/src/lib.rs` is a deliberate test fixture for grep/`read_lines`/`str_replace`, not dead code to delete.

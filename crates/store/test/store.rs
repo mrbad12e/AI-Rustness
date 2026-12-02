@@ -1,7 +1,11 @@
 //! Unit tests for `store`.
 
 use super::*;
+use crate::messages::{derive_title, DEFAULT_TITLE_LEN};
+use rusqlite::params;
+use std::fs;
 use std::path::PathBuf;
+use uuid::Uuid;
 
 struct TempDir(PathBuf);
 

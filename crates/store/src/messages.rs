@@ -1,0 +1,244 @@
+//! Message rows, title derivation, and interrupted-tool-call repair.
+
+use std::collections::HashSet;
+
+use anyhow::{Context, Result};
+use rusqlite::params;
+use serde_json::Value;
+
+use crate::connection::Store;
+
+pub(crate) const DEFAULT_TITLE_LEN: usize = 60;
+
+#[derive(Debug, Clone)]
+pub struct StoredMessage {
+	pub seq: i64,
+	pub role: String,
+	pub content: Option<String>,
+	#[allow(dead_code)] // persisted for future display/audit; replay ignores it
+	pub reasoning_content: Option<String>,
+	pub tool_calls_json: Option<String>,
+	pub tool_call_id: Option<String>,
+	#[allow(dead_code)] // persisted for future display/audit; replay ignores it
+	pub tool_name: Option<String>,
+	#[allow(dead_code)] // persisted for future display/audit; replay ignores it
+	pub is_error: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewMessage<'a> {
+	pub role: &'a str,
+	pub content: Option<&'a str>,
+	pub reasoning_content: Option<&'a str>,
+	pub tool_calls_json: Option<&'a str>,
+	pub tool_call_id: Option<&'a str>,
+	pub tool_name: Option<&'a str>,
+	pub is_error: bool,
+}
+
+impl<'a> NewMessage<'a> {
+	pub fn user(content: &'a str) -> Self {
+		Self {
+			role: "user",
+			content: Some(content),
+			reasoning_content: None,
+			tool_calls_json: None,
+			tool_call_id: None,
+			tool_name: None,
+			is_error: false,
+		}
+	}
+
+	pub fn assistant(
+		content: Option<&'a str>,
+		tool_calls_json: Option<&'a str>,
+		reasoning_content: Option<&'a str>,
+	) -> Self {
+		Self {
+			role: "assistant",
+			content,
+			reasoning_content,
+			tool_calls_json,
+			tool_call_id: None,
+			tool_name: None,
+			is_error: false,
+		}
+	}
+
+	pub fn tool(call_id: &'a str, name: &'a str, content: &'a str, is_error: bool) -> Self {
+		Self {
+			role: "tool",
+			content: Some(content),
+			reasoning_content: None,
+			tool_calls_json: None,
+			tool_call_id: Some(call_id),
+			tool_name: Some(name),
+			is_error,
+		}
+	}
+}
+
+impl Store {
+	/// Appends a message and bumps `sessions.updated_at` in one transaction.
+	/// The first user message also becomes the session title.
+	pub fn append_message(&mut self, session_id: &str, seq: i64, msg: &NewMessage<'_>) -> Result<()> {
+		let tx = self.conn.transaction()?;
+		tx.execute(
+			"INSERT INTO messages
+			 (session_id, seq, role, content, reasoning_content, tool_calls_json,
+			  tool_call_id, tool_name, is_error)
+			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+			params![
+				session_id,
+				seq,
+				msg.role,
+				msg.content,
+				msg.reasoning_content,
+				msg.tool_calls_json,
+				msg.tool_call_id,
+				msg.tool_name,
+				msg.is_error as i64
+			],
+		)
+		.with_context(|| format!("appending {} message at seq {}", msg.role, seq))?;
+
+		tx.execute(
+			"UPDATE sessions SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+			 WHERE id = ?1",
+			params![session_id],
+		)?;
+
+		if msg.role == "user" {
+			if let Some(content) = msg.content {
+				let title = derive_title(content);
+				if !title.is_empty() {
+					tx.execute(
+						"UPDATE sessions SET title = ?1 WHERE id = ?2 AND title = ''",
+						params![title, session_id],
+					)?;
+				}
+			}
+		}
+
+		tx.commit()?;
+		Ok(())
+	}
+
+	pub(crate) fn load_messages(&self, session_id: &str) -> Result<Vec<StoredMessage>> {
+		let mut stmt = self.conn.prepare(
+			"SELECT seq, role, content, reasoning_content, tool_calls_json,
+			        tool_call_id, tool_name, is_error
+			 FROM messages WHERE session_id = ?1 ORDER BY seq",
+		)?;
+		let rows = stmt.query_map(params![session_id], |row| {
+			Ok(StoredMessage {
+				seq: row.get(0)?,
+				role: row.get(1)?,
+				content: row.get(2)?,
+				reasoning_content: row.get(3)?,
+				tool_calls_json: row.get(4)?,
+				tool_call_id: row.get(5)?,
+				tool_name: row.get(6)?,
+				is_error: row.get::<_, i64>(7)? != 0,
+			})
+		})?;
+		rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+	}
+
+	/// A crash between saving an assistant `tool_calls` message and its results would
+	/// leave a transcript the API rejects. Complete the trailing round with synthetic
+	/// error results so the session stays resumable.
+	pub(crate) fn repair_interrupted_tool_calls(
+		&self,
+		session_id: &str,
+		messages: &mut Vec<StoredMessage>,
+	) -> Result<()> {
+		let Some(assistant_idx) = messages
+			.iter()
+			.rposition(|m| m.role == "assistant" && m.tool_calls_json.is_some())
+		else {
+			return Ok(());
+		};
+
+		// Only the trailing tool round can be incomplete. If later conversational
+		// messages exist, this session was already repaired or is malformed; leave it.
+		if messages[assistant_idx + 1..]
+			.iter()
+			.any(|m| m.role != "tool")
+		{
+			return Ok(());
+		}
+
+		let tool_calls_json = messages[assistant_idx]
+			.tool_calls_json
+			.as_deref()
+			.expect("checked above");
+		let calls = parse_tool_calls(tool_calls_json)?;
+		if calls.is_empty() {
+			return Ok(());
+		}
+
+		let answered: HashSet<String> = messages[assistant_idx + 1..]
+			.iter()
+			.filter_map(|m| m.tool_call_id.clone())
+			.collect();
+		let mut next_seq = messages.iter().map(|m| m.seq).max().unwrap_or(-1) + 1;
+
+		for (call_id, name) in calls {
+			if answered.contains(&call_id) {
+				continue;
+			}
+			let content = format!(
+				"[tool error: {}] interrupted before the tool result was saved",
+				name
+			);
+			self.conn.execute(
+				"INSERT INTO messages
+				 (session_id, seq, role, content, tool_call_id, tool_name, is_error)
+				 VALUES (?1, ?2, 'tool', ?3, ?4, ?5, 1)",
+				params![session_id, next_seq, content, call_id, name],
+			)?;
+			messages.push(StoredMessage {
+				seq: next_seq,
+				role: "tool".to_string(),
+				content: Some(content),
+				reasoning_content: None,
+				tool_calls_json: None,
+				tool_call_id: Some(call_id),
+				tool_name: Some(name),
+				is_error: true,
+			});
+			next_seq += 1;
+		}
+
+		Ok(())
+	}
+}
+
+pub(crate) fn derive_title(text: &str) -> String {
+	let line = text
+		.lines()
+		.find(|line| !line.trim().is_empty())
+		.unwrap_or("")
+		.trim();
+	let mut title: String = line.chars().take(DEFAULT_TITLE_LEN).collect();
+	if line.chars().count() > DEFAULT_TITLE_LEN {
+		title.push('…');
+	}
+	title
+}
+
+fn parse_tool_calls(json: &str) -> Result<Vec<(String, String)>> {
+	let value: Value = serde_json::from_str(json).context("invalid tool_calls JSON")?;
+	let Some(calls) = value.as_array() else {
+		return Ok(Vec::new());
+	};
+	Ok(calls
+		.iter()
+		.filter_map(|call| {
+			let id = call.get("id")?.as_str()?.to_string();
+			let name = call.get("function")?.get("name")?.as_str()?.to_string();
+			Some((id, name))
+		})
+		.collect())
+}
