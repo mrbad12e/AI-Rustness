@@ -1,4 +1,5 @@
 mod config;
+mod mentions;
 mod models;
 mod prompt;
 mod repl;

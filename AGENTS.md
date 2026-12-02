@@ -6,21 +6,21 @@ Single-binary Rust workspace that talks to an OpenAI-compatible chat API with **
 
 ```bash
 cargo build                  # compile check (whole workspace)
-cargo test                   # 13 offline tests across all crates
+cargo test                   # 21 offline tests across all crates
 cargo test -p store          # one crate only
 cargo run                    # new session: last-used model from ~/.agents/active.json
-MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./target/debug/my-rust-harness --prompt "explain src/main.rs"
+MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./target/debug/my-rust-harness --prompt "explain @src/main.rs"
 printf '0\n0\n<prompt>\nexit\n' | MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./target/debug/my-rust-harness --choose
 ```
 
 - `cargo test` needs no network or API key. `default-members` includes every crate, so plain `cargo test` runs the whole suite. `cargo run` still resolves to the root binary. There is still no lint/CI/formatter config.
-- Unit tests live outside the source files: `crates/chat/test/chat.rs`, `crates/store/test/store.rs`, `crates/commands/test/commands.rs`, and `test/active.rs`. Each is wired with `#[cfg(test)] #[path = "../test/<name>.rs"] mod tests;`, which keeps access to private items while shortening the source files.
+- Unit tests live outside the source files: `crates/chat/test/chat.rs`, `crates/store/test/store.rs`, `crates/commands/test/commands.rs`, and the root package's `test/active.rs` / `test/mentions.rs`. Each is wired with `#[cfg(test)] #[path = "../test/<name>.rs"] mod tests;`, which keeps access to private items while shortening the source files.
 - Always set `MY_RUST_HARNESS_DB` for scripted runs: the default DB is the real `$HOME/.agents/harness.db` and sessions are written immediately.
 - The workspace builds without warnings; don't reintroduce the old unused `toml` dep.
 
 ## Workspace layout
 
-- Root package `my-rust-harness`: `src/main.rs` (CLI/session setup), `src/repl.rs` (prompt loop + one-shot `run_once`), `src/config.rs`, `src/models.rs`, `src/prompt.rs`.
+- Root package `my-rust-harness`: `src/main.rs` (CLI/session setup), `src/repl.rs` (prompt loop + one-shot `run_once`), `src/mentions.rs` (`@path` expansion), `src/config.rs`, `src/models.rs`, `src/prompt.rs`.
 - `crates/tools`: `ToolSpec` schemas, `execute_tool` dispatch, file/search implementations, and the `sandbox` module.
 - `crates/store`: SQLite persistence split into `connection.rs` (handle/pragmas), `sessions.rs` (session rows + lookup), `messages.rs` (message rows + repair), and `migrate.rs` (schema versions); `lib.rs` only declares modules and re-exports the API. No HTTP or chat-wire knowledge.
 - `crates/chat`: wire types, `SessionOptions`, history conversion, and `run_turn` (the native tool-calling loop). No prompts or slash-command parsing.
@@ -31,6 +31,7 @@ printf '0\n0\n<prompt>\nexit\n' | MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./target
 
 - `main.rs`: parse args -> open the SQLite store -> `--list`/`--rename`/`--delete`/`--resume` actions, otherwise resolve provider/model -> create session -> `repl::run_chat` (or `repl::run_once` for `--prompt`). A new session resolves in this order: `--provider` (provider only), then `~/.agents/active.json`, then the interactive menus. Only adding a provider rewrites `$HOME/.agents/config.json` (plaintext API key, no env-var support); the `/models` request happens only when the model menu is needed.
 - `--prompt <TEXT>` sends exactly one user turn and exits without reading stdin; it works for a new session and with `--resume`, and the turn is persisted normally. It is rejected with `--list`/`--rename`/`--delete`, and empty text is rejected.
+- `@path` mentions are expanded by `repl::run_once` (via `src/mentions.rs`) before the user message is sent and persisted, so resume replays the exact attached content instead of re-reading files. `@file` appends `<file path="…">…</file>`; `@dir` appends a sorted `<directory path="…">` listing. A mention must start the input or follow whitespace/`([{<`, so `dev@example.com` is untouched; `@"path with spaces"` works, and trailing sentence punctuation is ignored when resolving. Attachments are capped at 256 KiB per file and 1 MiB per message, binary files are skipped, and problems print a `warning:` without dropping the raw token. Add future kinds (e.g. `@<agent>`) in `resolve_mention` without changing the tokenizer.
 - `~/.agents/active.json` stores the last-used model as `{"provider", "base_url", "model"}` (pretty JSON, trailing newline). It is written after every new session and on resume, and read only for new sessions. Missing/malformed files or a provider that disappeared from `config.json` fall back to the menus; `--choose` forces the menus anyway.
 - `--resume <id|prefix|latest>` skips the provider/model menus and the `/models` request, uses the session row's stored provider/base_url/model, re-reads the API key by stored provider name, and replays the stored transcript. It warns if the current directory differs from the session's stored `cwd`. `--provider`/`--choose` are rejected with `--resume`; `--prompt` is allowed.
 - `--thinking` / `--no-thinking` set extended thinking for a new session, or override it when resuming (the override is persisted in `options_json`). Inside chat, `/thinking [on|off]` toggles and persists it; `/history` reprints recent turns; `/help` lists commands. `exit` and `/exit` both quit.
