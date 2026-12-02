@@ -16,9 +16,11 @@ pub struct ChatMessage {
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
-    // Tắt thinking cho các model hỗ trợ qua chat_template_kwargs (như DeepSeek / Qwen / NIM)
+    // Disable streaming to receive a single JSON object (easier to handle for simple harness)
+    pub stream: bool,
+    // Disable thinking for models that support it via chat_template_kwargs (like DeepSeek / Qwen / NIM)
     pub chat_template_kwargs: ThinkingKwargs,
-    // Một số endpoint/model dùng cờ enable_thinking ở top-level
+    // Some endpoint/model use top-level enable_thinking flag
     pub enable_thinking: bool,
 }
 
@@ -49,24 +51,28 @@ pub async fn run_chat(
     let mut history: Vec<ChatMessage> = Vec::new();
 
     println!(
-        "Đang chat với model '{}' (thinking: OFF). Gõ 'exit' để thoát.",
+        "Chatting with model '{}' (thinking: OFF, stream: OFF). Type 'exit' to quit.",
         model_id
     );
 
     loop {
         let user_msg = crate::prompt::prompt("\nYou: ")?;
-        if user_msg.eq_ignore_ascii_case("exit") || user_msg.is_empty() {
+        if user_msg.eq_ignore_ascii_case("exit") {
             break;
+        }
+        if user_msg.trim().is_empty() {
+            continue;
         }
 
         history.push(ChatMessage {
             role: "user".to_string(),
-            content: user_msg,
+            content: user_msg.clone(),
         });
 
         let payload = ChatRequest {
             model: model_id.to_string(),
             messages: history.clone(),
+            stream: false,
             chat_template_kwargs: ThinkingKwargs { thinking: false },
             enable_thinking: false,
         };
@@ -76,15 +82,45 @@ pub async fn run_chat(
             chat_req = chat_req.bearer_auth(api_key);
         }
 
-        let chat_res: ChatResponse = chat_req.send().await?.error_for_status()?.json().await?;
+        // Send request; if a message errors, only print error and continue loop
+        // instead of exiting the whole chat session.
+        match chat_req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.text().await?;
 
-        if let Some(choice) = chat_res.choices.first() {
-            let reply = choice.message.content.clone().unwrap_or_default();
-            println!("Assistant: {}", reply);
-            history.push(ChatMessage {
-                role: "assistant".to_string(),
-                content: reply,
-            });
+                if !status.is_success() {
+                    eprintln!("HTTP error {}: {}", status, body);
+                    continue;
+                }
+
+                match serde_json::from_str::<ChatResponse>(&body) {
+                    Ok(chat_res) => {
+                        if let Some(choice) = chat_res.choices.first() {
+                            let reply = choice.message.content.clone().unwrap_or_default();
+                            if reply.is_empty() {
+                                println!("Assistant: (no content)");
+                            } else {
+                                println!("Assistant: {}", reply);
+                            }
+                            history.push(ChatMessage {
+                                role: "assistant".to_string(),
+                                content: reply,
+                            });
+                        } else {
+                            println!("Assistant: (response has no choice)");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to parse JSON response: {}\nRaw body: {}", e, body);
+                        continue;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("Failed to send chat request: {}", e);
+                continue;
+            }
         }
     }
 

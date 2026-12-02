@@ -26,14 +26,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let saved_path = save_provider_config(&provider_name, &base_url, &api_key)?;
-    println!("\nĐã lưu cấu hình vào {}", saved_path.display());
+    println!("\nSaved config to {}", saved_path.display());
 
-    let chosen_idx_str = prompt("\nChọn số thứ tự model để chat (mặc định 0):")?;
+    let chosen_idx_str = prompt("\nChoose model index to chat (default 0):")?;
     let chosen_idx: usize = chosen_idx_str.parse().unwrap_or(0);
     let model_id = models_res
         .data
         .get(chosen_idx)
-        .ok_or("Số thứ tự model không hợp lệ")?
+        .ok_or("Invalid model index")?
         .id
         .clone();
 
