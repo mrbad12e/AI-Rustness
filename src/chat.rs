@@ -1,3 +1,4 @@
+use crate::store::{NewMessage, Session, StoredMessage, Store};
 use crate::tools::{execute_tool, tools, ToolSpec};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -71,21 +72,61 @@ pub struct ChatResponse {
     pub choices: Vec<ChatChoice>,
 }
 
-fn system_prompt() -> String {
+/// Stored on every session so the request shape can be audited. The live request
+/// values in `run_chat` are still hardcoded; keep this string in sync with them.
+pub const OPTIONS_JSON: &str = r#"{"thinking":false,"stream":false,"tool_choice":"auto"}"#;
+
+pub fn system_prompt() -> String {
     String::from(
-        "You are a helpful coding assistant with access to tools for reading, writing,\
-        and editing files and running commands. Use the tools when they help answer\
+        "You are a helpful coding assistant with access to tools for reading, writing, \
+        and editing files and running commands. Use the tools when they help answer \
         the user's request.",
     )
 }
 
+/// Builds the initial history for a brand-new session. The matching system message
+/// is already persisted by `Store::create_session` at `seq = 0`.
+pub fn initial_history(session: &Session) -> Vec<ChatMessage> {
+    vec![ChatMessage {
+        role: "system".to_string(),
+        content: Some(session.system_prompt.clone()),
+        tool_call_id: None,
+        tool_calls: None,
+    }]
+}
+
+/// Converts persisted rows back into the wire-shaped history and returns the next
+/// free `seq`. `reasoning_content` is intentionally dropped: it is display-only and
+/// some providers reject it when sent back.
+pub fn history_from_stored(
+    messages: &[StoredMessage],
+) -> Result<(Vec<ChatMessage>, i64), Box<dyn std::error::Error>> {
+    let mut history = Vec::with_capacity(messages.len());
+    for message in messages {
+        let tool_calls = match &message.tool_calls_json {
+            Some(json) => Some(serde_json::from_str::<Vec<ToolCall>>(json)?),
+            None => None,
+        };
+        history.push(ChatMessage {
+            role: message.role.clone(),
+            content: message.content.clone(),
+            tool_call_id: message.tool_call_id.clone(),
+            tool_calls,
+        });
+    }
+    let next_seq = messages.iter().map(|message| message.seq).max().unwrap_or(-1) + 1;
+    Ok((history, next_seq))
+}
+
 pub async fn run_chat(
     client: &Client,
-    model_id: &str,
-    base_url: &str,
+    session: &Session,
     api_key: &str,
+    store: &mut Store,
+    mut history: Vec<ChatMessage>,
+    mut next_seq: i64,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let clean_base = base_url.trim_end_matches('/');
+    let clean_base = session.base_url.trim_end_matches('/');
     let chat_url = format!("{}/chat/completions", clean_base);
 
     let api_tools: Vec<ApiTool> = tools()
@@ -96,17 +137,9 @@ pub async fn run_chat(
         })
         .collect();
 
-    let mut history: Vec<ChatMessage> = Vec::new();
-    history.push(ChatMessage {
-        role: "system".to_string(),
-        content: Some(system_prompt()),
-        tool_call_id: None,
-        tool_calls: None,
-    });
-
     println!(
-        "Chatting with model '{}' (thinking: OFF, stream: OFF, native tools: ON). Type 'exit' to quit.",
-        model_id
+        "Chatting with model '{}' (session {}, thinking: OFF, stream: OFF, native tools: ON). Type 'exit' to quit.",
+        session.model, session.id
     );
 
     loop {
@@ -124,10 +157,12 @@ pub async fn run_chat(
             tool_call_id: None,
             tool_calls: None,
         });
+        store.append_message(&session.id, next_seq, &NewMessage::user(&user_msg))?;
+        next_seq += 1;
 
         'tool_round: loop {
             let payload = ChatRequest {
-                model: model_id.to_string(),
+                model: session.model.clone(),
                 messages: history.clone(),
                 stream: false,
                 chat_template_kwargs: ThinkingKwargs { thinking: false },
@@ -167,7 +202,12 @@ pub async fn run_chat(
                 break 'tool_round;
             };
 
-            // Store assistant message in history (with tool_calls if any)
+            // Persist the assistant message exactly as it will be replayed.
+            let tool_calls_json = if msg.tool_calls.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&msg.tool_calls)?)
+            };
             history.push(ChatMessage {
                 role: msg.role,
                 content: msg.content.clone(),
@@ -178,6 +218,16 @@ pub async fn run_chat(
                     Some(msg.tool_calls.clone())
                 },
             });
+            store.append_message(
+                &session.id,
+                next_seq,
+                &NewMessage::assistant(
+                    msg.content.as_deref(),
+                    tool_calls_json.as_deref(),
+                    msg.reasoning_content.as_deref(),
+                ),
+            )?;
+            next_seq += 1;
 
             if msg.tool_calls.is_empty() {
                 match &msg.content {
@@ -191,11 +241,19 @@ pub async fn run_chat(
             for call in msg.tool_calls {
                 let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
                 let result = execute_tool(&call.function.name, &args);
+                let is_error = result.is_err();
                 let result_str = match result {
                     Ok(text) => format!("[tool result: {}]\n{}", call.function.name, text),
                     Err(e) => format!("[tool error: {}]\n{}", call.function.name, e),
                 };
                 println!("{}", result_str);
+
+                store.append_message(
+                    &session.id,
+                    next_seq,
+                    &NewMessage::tool(&call.id, &call.function.name, &result_str, is_error),
+                )?;
+                next_seq += 1;
 
                 history.push(ChatMessage {
                     role: "tool".to_string(),
@@ -209,4 +267,55 @@ pub async fn run_chat(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored(seq: i64, role: &str, content: Option<&str>) -> StoredMessage {
+        StoredMessage {
+            seq,
+            role: role.to_string(),
+            content: content.map(str::to_string),
+            reasoning_content: None,
+            tool_calls_json: None,
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+        }
+    }
+
+    #[test]
+    fn stored_history_replays_tool_calls_and_drops_reasoning() {
+        let calls = r#"[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"x\"}"}}]"#;
+
+        let mut assistant = stored(2, "assistant", Some("checking"));
+        assistant.tool_calls_json = Some(calls.to_string());
+        assistant.reasoning_content = Some("hidden chain of thought".to_string());
+
+        let messages = vec![
+            stored(0, "system", Some("sys")),
+            stored(1, "user", Some("hi")),
+            assistant,
+            StoredMessage {
+                seq: 3,
+                role: "tool".to_string(),
+                content: Some("[tool result: read_file]\nok".to_string()),
+                reasoning_content: None,
+                tool_calls_json: None,
+                tool_call_id: Some("c1".to_string()),
+                tool_name: Some("read_file".to_string()),
+                is_error: false,
+            },
+        ];
+
+        let (history, next_seq) = history_from_stored(&messages).unwrap();
+        assert_eq!(next_seq, 4);
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[2].tool_calls.as_ref().unwrap()[0].id, "c1");
+        assert_eq!(history[3].tool_call_id.as_deref(), Some("c1"));
+        // ChatMessage has no reasoning field, so it cannot be replayed.
+        assert_eq!(history[2].content.as_deref(), Some("checking"));
+    }
 }
