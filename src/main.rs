@@ -1,4 +1,3 @@
-mod commands;
 mod config;
 mod models;
 mod prompt;

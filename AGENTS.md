@@ -13,16 +13,17 @@ printf '0\n<model>\n<prompt>\nexit\n' | MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./
 ```
 
 - `cargo test` needs no network or API key. `default-members` includes every crate, so plain `cargo test` runs the whole suite. `cargo run` still resolves to the root binary. There is still no lint/CI/formatter config.
-- Unit tests live outside the source files: `crates/chat/test/chat.rs`, `crates/store/test/store.rs`, and `test/commands.rs`. Each is wired with `#[cfg(test)] #[path = "../test/<name>.rs"] mod tests;`, which keeps access to private items while shortening `lib.rs`/`commands.rs`.
+- Unit tests live outside the source files: `crates/chat/test/chat.rs`, `crates/store/test/store.rs`, and `crates/commands/test/commands.rs`. Each is wired with `#[cfg(test)] #[path = "../test/<name>.rs"] mod tests;`, which keeps access to private items while shortening the source files.
 - Always set `MY_RUST_HARNESS_DB` for scripted runs: the default DB is the real `$HOME/.agents/harness.db` and sessions are written immediately.
 - The workspace builds without warnings; don't reintroduce the old unused `toml` dep.
 
 ## Workspace layout
 
-- Root package `my-rust-harness`: `src/main.rs` (CLI/session setup), `src/repl.rs` (prompt loop), `src/commands.rs` (slash commands + history rendering), `src/config.rs`, `src/models.rs`, `src/prompt.rs`.
+- Root package `my-rust-harness`: `src/main.rs` (CLI/session setup), `src/repl.rs` (prompt loop), `src/config.rs`, `src/models.rs`, `src/prompt.rs`.
 - `crates/tools`: `ToolSpec` schemas, `execute_tool` dispatch, file/search implementations, and the `sandbox` module.
 - `crates/store`: SQLite persistence split into `connection.rs` (handle/pragmas), `sessions.rs` (session rows + lookup), `messages.rs` (message rows + repair), and `migrate.rs` (schema versions); `lib.rs` only declares modules and re-exports the API. No HTTP or chat-wire knowledge.
 - `crates/chat`: wire types, `SessionOptions`, history conversion, and `run_turn` (the native tool-calling loop). No prompts or slash-command parsing.
+- `crates/commands`: slash-command parsing/handling and history rendering. It depends on `chat` (message/options types) and `store` (persisting `/thinking`), but owns no HTTP or prompt input.
 - Splitting these crates keeps `reqwest`/`tokio` out of `tools` and `store`, and lets edits to the binary avoid rebuilding the libraries.
 
 ## Runtime flow and gotchas
@@ -47,7 +48,7 @@ printf '0\n<model>\n<prompt>\nexit\n' | MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./
 - Migrations are append-only: add `002_*.sql`, bump the version, never edit an applied file. A DB with a newer `user_version` is a hard error.
 - `--list` prints 16-char ids: UUIDv7's first 8 hex chars only distinguish sessions ~65 seconds apart. Resume accepts any unique prefix and errors on ambiguity.
 - Store tests use `open_in_memory()` plus temp dirs; `cargo test` is the fast regression suite. Don't point tests at the real DB.
-- Adding a slash command: parse it in `src/commands.rs` (`Command` enum + `handle`), and make sure `is_command`/`is_exit` still gate the REPL correctly.
+- Adding a slash command: parse it in `crates/commands/src/lib.rs` (`Command` enum + `handle`), and make sure `is_command`/`is_exit` still gate the REPL correctly.
 
 ## Adding a tool
 

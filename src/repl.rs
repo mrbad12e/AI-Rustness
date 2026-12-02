@@ -3,10 +3,10 @@
 
 use anyhow::Result;
 use chat::{run_turn, ChatMessage, SessionOptions};
+use commands::{handle, is_command, is_exit, print_history};
 use reqwest::Client;
 use store::{NewMessage, Session, Store};
 
-use crate::commands;
 use crate::prompt::prompt;
 
 pub async fn run_chat(
@@ -18,7 +18,7 @@ pub async fn run_chat(
     mut history: Vec<ChatMessage>,
     mut next_seq: i64,
 ) -> Result<()> {
-    commands::print_history(&history);
+    print_history(&history);
     println!(
         "Chatting with model '{}' (session {}, thinking: {}, stream: {}, native tools: ON). Type 'exit' or /help.",
         session.model,
@@ -29,14 +29,14 @@ pub async fn run_chat(
 
     loop {
         let user_msg = prompt("\nYou: ")?;
-        if commands::is_exit(&user_msg) {
+        if is_exit(&user_msg) {
             break;
         }
         if user_msg.trim().is_empty() {
             continue;
         }
-        if commands::is_command(&user_msg) {
-            commands::handle(&user_msg, &mut options, store, session, &history)?;
+        if is_command(&user_msg) {
+            handle(&user_msg, &mut options, store, session, &history)?;
             continue;
         }
 

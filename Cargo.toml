@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/tools", "crates/store", "crates/chat"]
-default-members = [".", "crates/tools", "crates/store", "crates/chat"]
+members = [".", "crates/tools", "crates/store", "crates/chat", "crates/commands"]
+default-members = [".", "crates/tools", "crates/store", "crates/chat", "crates/commands"]
 resolver = "3"
 
 [workspace.package]
@@ -25,6 +25,7 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 chat = { path = "crates/chat" }
+commands = { path = "crates/commands" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
