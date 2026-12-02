@@ -29,6 +29,7 @@ pub struct Session {
 	pub model: String,
 	pub cwd: String,
 	pub system_prompt: String,
+	pub options_json: String,
 	pub created_at: String,
 	pub updated_at: String,
 }
@@ -261,6 +262,20 @@ impl Store {
 		rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
 	}
 
+	/// Updates the session's persisted request options (e.g. thinking mode).
+	pub fn update_options(&mut self, session_id: &str, options_json: &str) -> Result<()> {
+		let changed = self.conn.execute(
+			"UPDATE sessions
+			 SET options_json = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+			 WHERE id = ?2",
+			params![options_json, session_id],
+		)?;
+		if changed == 0 {
+			bail!("session {} not found", session_id);
+		}
+		Ok(())
+	}
+
 	pub fn rename_session(&mut self, target: &str, title: &str) -> Result<()> {
 		let id = self.resolve_session_id(target)?;
 		self.conn.execute(
@@ -282,7 +297,7 @@ impl Store {
 		self.conn
 			.query_row(
 				"SELECT id, title, provider, base_url, model, cwd, system_prompt,
-				        created_at, updated_at
+				        options_json, created_at, updated_at
 				 FROM sessions WHERE id = ?1",
 				params![id],
 				|row| {
@@ -294,8 +309,9 @@ impl Store {
 						model: row.get(4)?,
 						cwd: row.get(5)?,
 						system_prompt: row.get(6)?,
-						created_at: row.get(7)?,
-						updated_at: row.get(8)?,
+						options_json: row.get(7)?,
+						created_at: row.get(8)?,
+						updated_at: row.get(9)?,
 					})
 				},
 			)
@@ -591,8 +607,12 @@ mod tests {
 			)
 			.unwrap();
 
+		store.update_options(&session.id, r#"{"thinking":true}"#)
+			.unwrap();
+
 		let loaded = store.load_session(&session.id).unwrap();
 		assert_eq!(loaded.session.title, "Fix the parser");
+		assert_eq!(loaded.session.options_json, r#"{"thinking":true}"#);
 		assert_eq!(loaded.messages.len(), 4);
 		assert_eq!(
 			loaded

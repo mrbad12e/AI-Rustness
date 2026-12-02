@@ -72,9 +72,41 @@ pub struct ChatResponse {
     pub choices: Vec<ChatChoice>,
 }
 
-/// Stored on every session so the request shape can be audited. The live request
-/// values in `run_chat` are still hardcoded; keep this string in sync with them.
-pub const OPTIONS_JSON: &str = r#"{"thinking":false,"stream":false,"tool_choice":"auto"}"#;
+/// Persisted per-session request options. Old rows default missing fields.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SessionOptions {
+	#[serde(default)]
+	pub thinking: bool,
+	#[serde(default)]
+	pub stream: bool,
+	#[serde(default = "default_tool_choice")]
+	pub tool_choice: String,
+}
+
+fn default_tool_choice() -> String {
+	"auto".to_string()
+}
+
+impl Default for SessionOptions {
+	fn default() -> Self {
+		Self {
+			thinking: false,
+			stream: false,
+			tool_choice: default_tool_choice(),
+		}
+	}
+}
+
+impl SessionOptions {
+	/// Parses stored options, falling back to defaults for old or malformed rows.
+	pub fn from_json(json: &str) -> Self {
+		serde_json::from_str(json).unwrap_or_default()
+	}
+
+	pub fn to_json(&self) -> String {
+		serde_json::to_string(self).expect("session options are always serializable")
+	}
+}
 
 pub fn system_prompt() -> String {
     String::from(
@@ -118,11 +150,115 @@ pub fn history_from_stored(
     Ok((history, next_seq))
 }
 
+const HISTORY_LIMIT: usize = 20;
+const HISTORY_TEXT_LIMIT: usize = 400;
+
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(max.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// Prints prior turns so a resumed session doesn't start blind. The model always
+/// receives the full transcript; this is only the human-visible summary.
+pub fn print_history(history: &[ChatMessage]) {
+    let visible: Vec<&ChatMessage> = history
+        .iter()
+        .filter(|message| message.role != "system")
+        .collect();
+    if visible.is_empty() {
+        return;
+    }
+
+    println!("\n--- previous messages ---");
+    let start = visible.len().saturating_sub(HISTORY_LIMIT);
+    if start > 0 {
+        println!("... {} earlier messages omitted ...", start);
+    }
+
+    for message in &visible[start..] {
+        match message.role.as_str() {
+            "user" => println!(
+                "You: {}",
+                clip_chars(message.content.as_deref().unwrap_or(""), HISTORY_TEXT_LIMIT)
+            ),
+            "assistant" => {
+                if let Some(calls) = &message.tool_calls {
+                    for call in calls {
+                        println!(
+                            "Assistant -> {}({})",
+                            call.function.name,
+                            clip_chars(&call.function.arguments, 120)
+                        );
+                    }
+                }
+                if let Some(content) = message.content.as_deref().filter(|c| !c.trim().is_empty()) {
+                    println!("Assistant: {}", clip_chars(content, HISTORY_TEXT_LIMIT));
+                }
+            }
+            "tool" => {
+                let content = message.content.as_deref().unwrap_or("");
+                let mut lines = content.lines();
+                let header = lines.next().unwrap_or("");
+                let body = lines.find(|line| !line.trim().is_empty()).unwrap_or("");
+                let body = clip_chars(body.trim(), 200);
+                if body.is_empty() {
+                    println!("  {}", header);
+                } else {
+                    println!("  {} {}", header, body);
+                }
+            }
+            other => println!(
+                "{}: {}",
+                other,
+                clip_chars(message.content.as_deref().unwrap_or(""), HISTORY_TEXT_LIMIT)
+            ),
+        }
+    }
+    println!("--- end of history ---\n");
+}
+
+fn handle_command(
+    input: &str,
+    options: &mut SessionOptions,
+    store: &mut Store,
+    session: &Session,
+    history: &[ChatMessage],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut parts = input.split_whitespace();
+    match parts.next().unwrap_or("") {
+        "/thinking" => {
+            let desired = match parts.next() {
+                None => !options.thinking,
+                Some("on" | "true" | "1") => true,
+                Some("off" | "false" | "0") => false,
+                Some(other) => {
+                    println!("Unknown value '{}'. Usage: /thinking [on|off]", other);
+                    return Ok(());
+                }
+            };
+            options.thinking = desired;
+            store.update_options(&session.id, &options.to_json())?;
+            println!("Thinking mode {}.", if desired { "ON" } else { "OFF" });
+        }
+        "/history" => print_history(history),
+        "/help" => println!(
+            "Commands: /thinking [on|off] (toggle extended thinking), /history (show recent turns), exit"
+        ),
+        other => println!("Unknown command '{}'. Try /help.", other),
+    }
+    Ok(())
+}
+
 pub async fn run_chat(
     client: &Client,
     session: &Session,
     api_key: &str,
     store: &mut Store,
+    mut options: SessionOptions,
     mut history: Vec<ChatMessage>,
     mut next_seq: i64,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -137,17 +273,25 @@ pub async fn run_chat(
         })
         .collect();
 
+    print_history(&history);
     println!(
-        "Chatting with model '{}' (session {}, thinking: OFF, stream: OFF, native tools: ON). Type 'exit' to quit.",
-        session.model, session.id
+        "Chatting with model '{}' (session {}, thinking: {}, stream: {}, native tools: ON). Type 'exit' or /help.",
+        session.model,
+        session.id,
+        if options.thinking { "ON" } else { "OFF" },
+        if options.stream { "ON" } else { "OFF" }
     );
 
     loop {
         let user_msg = crate::prompt::prompt("\nYou: ")?;
-        if user_msg.eq_ignore_ascii_case("exit") {
+        if user_msg.eq_ignore_ascii_case("exit") || user_msg.eq_ignore_ascii_case("/exit") {
             break;
         }
         if user_msg.trim().is_empty() {
+            continue;
+        }
+        if user_msg.starts_with('/') {
+            handle_command(&user_msg, &mut options, store, session, &history)?;
             continue;
         }
 
@@ -164,10 +308,12 @@ pub async fn run_chat(
             let payload = ChatRequest {
                 model: session.model.clone(),
                 messages: history.clone(),
-                stream: false,
-                chat_template_kwargs: ThinkingKwargs { thinking: false },
+                stream: options.stream,
+                chat_template_kwargs: ThinkingKwargs {
+                    thinking: options.thinking,
+                },
                 tools: Some(api_tools.clone()),
-                tool_choice: Some("auto".to_string()),
+                tool_choice: Some(options.tool_choice.clone()),
             };
 
             let mut chat_req = client.post(&chat_url).json(&payload);
@@ -201,6 +347,17 @@ pub async fn run_chat(
                 eprintln!("Assistant: (response has no choice)");
                 break 'tool_round;
             };
+
+            if options.thinking {
+                if let Some(reasoning) = msg
+                    .reasoning_content
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|reasoning| !reasoning.is_empty())
+                {
+                    println!("\n[thinking]\n{}\n[/thinking]", reasoning);
+                }
+            }
 
             // Persist the assistant message exactly as it will be replayed.
             let tool_calls_json = if msg.tool_calls.is_empty() {
@@ -284,6 +441,21 @@ mod tests {
             tool_name: None,
             is_error: false,
         }
+    }
+
+    #[test]
+    fn options_default_and_round_trip() {
+        assert!(!SessionOptions::from_json("{}").thinking);
+        assert!(!SessionOptions::from_json("not json").thinking);
+
+        let enabled = SessionOptions::from_json(r#"{"thinking":true}"#);
+        assert!(enabled.thinking);
+        assert_eq!(enabled.tool_choice, "auto");
+        assert!(!enabled.stream);
+
+        let reparsed = SessionOptions::from_json(&enabled.to_json());
+        assert!(reparsed.thinking);
+        assert_eq!(reparsed.tool_choice, "auto");
     }
 
     #[test]

@@ -24,6 +24,7 @@ struct Cli {
     resume: Option<String>,
     rename: Option<(String, String)>,
     delete: Option<String>,
+    thinking: Option<bool>,
 }
 
 fn usage() -> &'static str {
@@ -34,6 +35,8 @@ Options:
   -r, --resume <ID>           Resume a session by id prefix or 'latest'
       --rename <ID> <TITLE>   Rename a session and exit
       --delete <ID>           Delete a session (and its messages) and exit
+      --thinking              Enable extended thinking for this session
+      --no-thinking           Disable extended thinking for this session
       --db <PATH>             Database path (default: $HOME/.agents/harness.db)
   -h, --help                  Show this help"
 }
@@ -57,6 +60,8 @@ fn parse_args() -> Result<Cli, String> {
                 );
             }
             "--list" | "-l" => cli.list = true,
+            "--thinking" => cli.thinking = Some(true),
+            "--no-thinking" => cli.thinking = Some(false),
             "--rename" => {
                 let target = args
                     .next()
@@ -213,6 +218,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 )
             })?;
 
+        let mut options = chat::SessionOptions::from_json(&loaded.session.options_json);
+        if let Some(thinking) = cli.thinking {
+            if options.thinking != thinking {
+                options.thinking = thinking;
+                store.update_options(&loaded.session.id, &options.to_json())?;
+            }
+        }
+
         let cwd = env::current_dir()?.canonicalize()?;
         if cwd.to_string_lossy() != loaded.session.cwd {
             eprintln!(
@@ -235,7 +248,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
 
         let (history, next_seq) = history_from_stored(&loaded.messages)?;
-        run_chat(&client, &loaded.session, &api_key, &mut store, history, next_seq).await?;
+        run_chat(
+            &client,
+            &loaded.session,
+            &api_key,
+            &mut store,
+            options,
+            history,
+            next_seq,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -282,6 +304,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .clone();
 
     let system_prompt = chat::system_prompt();
+    let options = chat::SessionOptions {
+        thinking: cli.thinking.unwrap_or(false),
+        ..Default::default()
+    };
+    let options_json = options.to_json();
     let cwd = env::current_dir()?.canonicalize()?.display().to_string();
     let session = store.create_session(NewSession {
         provider: &provider_name,
@@ -289,7 +316,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         model: &model_id,
         cwd: &cwd,
         system_prompt: &system_prompt,
-        options_json: chat::OPTIONS_JSON,
+        options_json: &options_json,
     })?;
     let short_id = short_session_id(&session.id);
     println!(
@@ -298,7 +325,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     );
 
     let history = initial_history(&session);
-    run_chat(&client, &session, &api_key, &mut store, history, 1).await?;
+    run_chat(
+        &client,
+        &session,
+        &api_key,
+        &mut store,
+        options,
+        history,
+        1,
+    )
+    .await?;
 
     Ok(())
 }
