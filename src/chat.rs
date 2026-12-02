@@ -20,8 +20,6 @@ pub struct ChatRequest {
     pub stream: bool,
     // Disable thinking for models that support it via chat_template_kwargs (like DeepSeek / Qwen / NIM)
     pub chat_template_kwargs: ThinkingKwargs,
-    // Some endpoint/model use top-level enable_thinking flag
-    pub enable_thinking: bool,
 }
 
 #[derive(Deserialize)]
@@ -74,7 +72,6 @@ pub async fn run_chat(
             messages: history.clone(),
             stream: false,
             chat_template_kwargs: ThinkingKwargs { thinking: false },
-            enable_thinking: false,
         };
 
         let mut chat_req = client.post(&chat_url).json(&payload);

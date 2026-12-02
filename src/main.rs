@@ -6,17 +6,45 @@ mod prompt;
 use std::error::Error;
 
 use crate::chat::run_chat;
-use crate::config::save_provider_config;
+use crate::config::{load_config, save_provider_config};
 use crate::models::fetch_models;
 use crate::prompt::prompt;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn prompt_provider_details() -> Result<(String, String, String), Box<dyn Error>> {
     let provider_name = prompt("Input provider name:")?;
     let base_url = prompt("Input base url:")?;
     let api_key = prompt("Input api key:")?;
+    Ok((provider_name, base_url, api_key))
+}
 
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
     let client = reqwest::Client::new();
+
+    let cfg = load_config()?;
+
+    let (provider_name, base_url, api_key) = if cfg.is_empty() {
+        println!("No saved providers found. Please enter provider details:");
+        prompt_provider_details()?
+    } else {
+        println!("\nAvailable providers:");
+        for (idx, name) in cfg.keys().enumerate() {
+            println!("[{}] {}", idx, name);
+        }
+        println!("[N] Add another provider");
+
+        let choice = prompt("\nChoose an option (index or 'N' for new):")?;
+        if choice.eq_ignore_ascii_case("n") || choice.eq_ignore_ascii_case("new") {
+            prompt_provider_details()?
+        } else {
+            let idx: usize = choice.parse().map_err(|_| "Invalid option")?;
+            let (name, provider) = cfg
+                .into_iter()
+                .nth(idx)
+                .ok_or("Invalid provider index")?;
+            (name, provider.base_url, provider.key)
+        }
+    };
 
     let models_res = fetch_models(&client, &base_url, &api_key).await?;
 

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::error::Error;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -17,6 +18,15 @@ pub type AgentsConfig = HashMap<String, ProviderConfig>;
 pub fn config_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let home = env::var("HOME")?;
     Ok(PathBuf::from(home).join(".agents").join("config.json"))
+}
+
+pub fn load_config() -> Result<AgentsConfig, Box<dyn Error>> {
+    let path = config_path()?;
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+    let existing = fs::read_to_string(&path)?;
+    Ok(serde_json::from_str(&existing).unwrap_or_default())
 }
 
 pub fn save_provider_config(
