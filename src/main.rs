@@ -13,7 +13,7 @@ use crate::config::{
 };
 use crate::models::fetch_models;
 use crate::prompt::prompt;
-use crate::repl::run_chat;
+use crate::repl::{run_chat, run_once};
 use chat::{history_from_stored, initial_history, system_prompt, SessionOptions};
 use reqwest::Client;
 use store::{NewSession, Store};
@@ -27,7 +27,7 @@ struct Cli {
     delete: Option<String>,
     thinking: Option<bool>,
     provider: Option<String>,
-    model: Option<String>,
+    prompt: Option<String>,
     choose: bool,
 }
 
@@ -42,7 +42,7 @@ Options:
       --thinking              Enable extended thinking for this session
       --no-thinking           Disable extended thinking for this session
       --provider <NAME>       Use a saved provider for a new session
-      --model <NAME>          Use this model for a new session
+      --prompt <TEXT>         Send one prompt, save the turn, and exit
       --choose                Show the provider/model menus even if a model is saved
       --db <PATH>             Database path (default: $HOME/.agents/harness.db)
   -h, --help                  Show this help"
@@ -76,10 +76,10 @@ fn parse_args() -> Result<Cli, String> {
                         .ok_or_else(|| "--provider requires a name".to_string())?,
                 );
             }
-            "--model" => {
-                cli.model = Some(
+            "--prompt" => {
+                cli.prompt = Some(
                     args.next()
-                        .ok_or_else(|| "--model requires a name".to_string())?,
+                        .ok_or_else(|| "--prompt requires text".to_string())?,
                 );
             }
             "--rename" => {
@@ -113,8 +113,8 @@ fn parse_args() -> Result<Cli, String> {
             _ if arg.starts_with("--provider=") => {
                 cli.provider = Some(arg["--provider=".len()..].to_string());
             }
-            _ if arg.starts_with("--model=") => {
-                cli.model = Some(arg["--model=".len()..].to_string());
+            _ if arg.starts_with("--prompt=") => {
+                cli.prompt = Some(arg["--prompt=".len()..].to_string());
             }
             other => return Err(format!("unknown argument: {}", other)),
         }
@@ -132,17 +132,19 @@ fn parse_args() -> Result<Cli, String> {
     if actions > 1 {
         return Err("choose only one of --list, --resume, --rename, --delete".to_string());
     }
-    if cli.resume.is_some() && (cli.provider.is_some() || cli.model.is_some() || cli.choose) {
+    if cli.resume.is_some() && (cli.provider.is_some() || cli.choose) {
         return Err(
-            "--provider, --model, and --choose only apply to new sessions, not --resume"
-                .to_string(),
+            "--provider and --choose only apply to new sessions, not --resume".to_string(),
         );
+    }
+    if cli.prompt.is_some() && (cli.list || cli.rename.is_some() || cli.delete.is_some()) {
+        return Err("--prompt cannot be combined with --list, --rename, or --delete".to_string());
     }
     if cli.provider.as_deref().is_some_and(str::is_empty) {
         return Err("--provider must not be empty".to_string());
     }
-    if cli.model.as_deref().is_some_and(str::is_empty) {
-        return Err("--model must not be empty".to_string());
+    if cli.prompt.as_deref().is_some_and(|text| text.trim().is_empty()) {
+        return Err("--prompt must not be empty".to_string());
     }
     Ok(cli)
 }
@@ -322,9 +324,7 @@ async fn choose_new_target(
         (provider, base_url, api_key, None)
     };
 
-    let model = if let Some(model) = &cli.model {
-        model.clone()
-    } else if let Some(model) = active_model.filter(|model| !model.is_empty()) {
+    let model = if let Some(model) = active_model.filter(|model| !model.is_empty()) {
         println!(
             "Using saved model '{}' from provider '{}' (--choose to pick another).",
             model, provider
@@ -435,17 +435,34 @@ async fn main() -> Result<(), Box<dyn Error>> {
             &loaded.session.model,
         );
 
-        let (history, next_seq) = history_from_stored(&loaded.messages)?;
-        run_chat(
-            &client,
-            &loaded.session,
-            &api_key,
-            &mut store,
-            options,
-            history,
-            next_seq,
-        )
-        .await?;
+        let (mut history, mut next_seq) = history_from_stored(&loaded.messages)?;
+        match &cli.prompt {
+            Some(text) => {
+                run_once(
+                    &client,
+                    &loaded.session,
+                    &api_key,
+                    &options,
+                    &mut history,
+                    &mut next_seq,
+                    &mut store,
+                    text,
+                )
+                .await?;
+            }
+            None => {
+                run_chat(
+                    &client,
+                    &loaded.session,
+                    &api_key,
+                    &mut store,
+                    options,
+                    history,
+                    next_seq,
+                )
+                .await?;
+            }
+        }
         return Ok(());
     }
 
@@ -474,17 +491,35 @@ async fn main() -> Result<(), Box<dyn Error>> {
         session.id, short_id
     );
 
-    let history = initial_history(&session);
-    run_chat(
-        &client,
-        &session,
-        &target.api_key,
-        &mut store,
-        options,
-        history,
-        1,
-    )
-    .await?;
+    let mut history = initial_history(&session);
+    let mut next_seq = 1;
+    match &cli.prompt {
+        Some(text) => {
+            run_once(
+                &client,
+                &session,
+                &target.api_key,
+                &options,
+                &mut history,
+                &mut next_seq,
+                &mut store,
+                text,
+            )
+            .await?;
+        }
+        None => {
+            run_chat(
+                &client,
+                &session,
+                &target.api_key,
+                &mut store,
+                options,
+                history,
+                next_seq,
+            )
+            .await?;
+        }
+    }
 
     Ok(())
 }

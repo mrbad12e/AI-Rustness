@@ -9,7 +9,7 @@ cargo build                  # compile check (whole workspace)
 cargo test                   # 13 offline tests across all crates
 cargo test -p store          # one crate only
 cargo run                    # new session: last-used model from ~/.agents/active.json
-printf 'exit\n' | MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./target/debug/my-rust-harness
+MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./target/debug/my-rust-harness --prompt "explain src/main.rs"
 printf '0\n0\n<prompt>\nexit\n' | MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./target/debug/my-rust-harness --choose
 ```
 
@@ -20,7 +20,7 @@ printf '0\n0\n<prompt>\nexit\n' | MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./target
 
 ## Workspace layout
 
-- Root package `my-rust-harness`: `src/main.rs` (CLI/session setup), `src/repl.rs` (prompt loop), `src/config.rs`, `src/models.rs`, `src/prompt.rs`.
+- Root package `my-rust-harness`: `src/main.rs` (CLI/session setup), `src/repl.rs` (prompt loop + one-shot `run_once`), `src/config.rs`, `src/models.rs`, `src/prompt.rs`.
 - `crates/tools`: `ToolSpec` schemas, `execute_tool` dispatch, file/search implementations, and the `sandbox` module.
 - `crates/store`: SQLite persistence split into `connection.rs` (handle/pragmas), `sessions.rs` (session rows + lookup), `messages.rs` (message rows + repair), and `migrate.rs` (schema versions); `lib.rs` only declares modules and re-exports the API. No HTTP or chat-wire knowledge.
 - `crates/chat`: wire types, `SessionOptions`, history conversion, and `run_turn` (the native tool-calling loop). No prompts or slash-command parsing.
@@ -29,13 +29,14 @@ printf '0\n0\n<prompt>\nexit\n' | MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./target
 
 ## Runtime flow and gotchas
 
-- `main.rs`: parse args -> open the SQLite store -> `--list`/`--rename`/`--delete`/`--resume` actions, otherwise resolve provider/model -> create session -> `repl::run_chat`. A new session resolves in this order: `--provider`/`--model` flags, then `~/.agents/active.json`, then the interactive menus. Only adding a provider rewrites `$HOME/.agents/config.json` (plaintext API key, no env-var support); the `/models` request happens only when the model menu is needed.
+- `main.rs`: parse args -> open the SQLite store -> `--list`/`--rename`/`--delete`/`--resume` actions, otherwise resolve provider/model -> create session -> `repl::run_chat` (or `repl::run_once` for `--prompt`). A new session resolves in this order: `--provider` (provider only), then `~/.agents/active.json`, then the interactive menus. Only adding a provider rewrites `$HOME/.agents/config.json` (plaintext API key, no env-var support); the `/models` request happens only when the model menu is needed.
+- `--prompt <TEXT>` sends exactly one user turn and exits without reading stdin; it works for a new session and with `--resume`, and the turn is persisted normally. It is rejected with `--list`/`--rename`/`--delete`, and empty text is rejected.
 - `~/.agents/active.json` stores the last-used model as `{"provider", "base_url", "model"}` (pretty JSON, trailing newline). It is written after every new session and on resume, and read only for new sessions. Missing/malformed files or a provider that disappeared from `config.json` fall back to the menus; `--choose` forces the menus anyway.
-- `--resume <id|prefix|latest>` skips the provider/model menus and the `/models` request, uses the session row's stored provider/base_url/model, re-reads the API key by stored provider name, and replays the stored transcript. It warns if the current directory differs from the session's stored `cwd`. `--provider`/`--model`/`--choose` are rejected with `--resume`.
+- `--resume <id|prefix|latest>` skips the provider/model menus and the `/models` request, uses the session row's stored provider/base_url/model, re-reads the API key by stored provider name, and replays the stored transcript. It warns if the current directory differs from the session's stored `cwd`. `--provider`/`--choose` are rejected with `--resume`; `--prompt` is allowed.
 - `--thinking` / `--no-thinking` set extended thinking for a new session, or override it when resuming (the override is persisted in `options_json`). Inside chat, `/thinking [on|off]` toggles and persists it; `/history` reprints recent turns; `/help` lists commands. `exit` and `/exit` both quit.
 - Chat request uses the stored session options: `stream` (always false in practice), `chat_template_kwargs: {thinking}`, and `tool_choice` (`auto`). With thinking on, the provider's `reasoning_content` is printed in `[thinking]…[/thinking]`, stored, and never replayed to the API.
 - On resume the last 20 non-system messages are printed before the prompt (`/history` reprints them); tool calls show as `Assistant -> name(args)` with truncated result lines. The model still receives the full transcript.
-- Interactive inputs come from stdin in order: provider index (or `N`; skipped when `active.json`/`--provider` decides), model index (default 0; skipped when `active.json`/`--model` decides), then chat lines until `exit`. Piping input is the only non-interactive mode.
+- Interactive inputs come from stdin in order: provider index (or `N`; skipped when `active.json`/`--provider` decides), model index (default 0; skipped when `active.json` decides), then chat lines until `exit`. Piping input is the only non-interactive mode besides `--prompt`, which never reads stdin.
 - Provider indices come from `HashMap` iteration, so their order is not stable across runs/processes once more than one provider is stored. Model indices follow the remote `/models` response order, not a fixed list.
 - The model must support native tool calls; the old custom `<tool_call>` text format is gone.
 - Model-visible tool output is a plain string prefixed `[tool result: name]` / `[tool error: name]`; the tool loop repeats until the model returns no `tool_calls`.
