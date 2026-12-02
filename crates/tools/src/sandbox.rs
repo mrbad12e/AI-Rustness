@@ -1,5 +1,8 @@
 use std::io;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::process::Command;
 
 /// A command configured for sandboxed execution where the platform supports it.

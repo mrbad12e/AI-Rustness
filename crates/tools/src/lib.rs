@@ -1,3 +1,7 @@
+//! Sandboxed file and command tools exposed to the model.
+
+pub mod sandbox;
+
 use crate::sandbox::{run_command, SandboxedCommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

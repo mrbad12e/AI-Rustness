@@ -1,18 +1,35 @@
-[package]
-name = "my-rust-harness"
+[workspace]
+members = [".", "crates/tools", "crates/store", "crates/chat"]
+default-members = [".", "crates/tools", "crates/store", "crates/chat"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[workspace.dependencies]
 anyhow = "1"
 glob = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
-toml = "1.2.3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 uuid = { version = "1.29.3", features = ["v7"] }
+
+[package]
+name = "my-rust-harness"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chat = { path = "crates/chat" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+store = { path = "crates/store" }
+tokio.workspace = true
 
 [profile.release]
 opt-level = 3

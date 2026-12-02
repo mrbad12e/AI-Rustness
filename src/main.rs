@@ -1,21 +1,20 @@
-mod chat;
+mod commands;
 mod config;
 mod models;
 mod prompt;
-mod sandbox;
-mod store;
-mod tools;
+mod repl;
 
 use std::env;
 use std::error::Error;
 use std::path::PathBuf;
 use std::process;
 
-use crate::chat::{history_from_stored, initial_history, run_chat};
 use crate::config::{load_config, save_provider_config};
 use crate::models::fetch_models;
 use crate::prompt::prompt;
-use crate::store::{NewSession, Store};
+use crate::repl::run_chat;
+use chat::{history_from_stored, initial_history, system_prompt, SessionOptions};
+use store::{NewSession, Store};
 
 #[derive(Default)]
 struct Cli {
@@ -218,7 +217,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 )
             })?;
 
-        let mut options = chat::SessionOptions::from_json(&loaded.session.options_json);
+        let mut options = SessionOptions::from_json(&loaded.session.options_json);
         if let Some(thinking) = cli.thinking {
             if options.thinking != thinking {
                 options.thinking = thinking;
@@ -303,8 +302,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .id
         .clone();
 
-    let system_prompt = chat::system_prompt();
-    let options = chat::SessionOptions {
+    let system_prompt = system_prompt();
+    let options = SessionOptions {
         thinking: cli.thinking.unwrap_or(false),
         ..Default::default()
     };
