@@ -54,7 +54,7 @@ impl SandboxedCommand {
 	/// Runs the command, capturing stdout and stderr.
 	/// Returns stdout on success, otherwise an error containing stderr.
 	pub fn run(&mut self) -> io::Result<String> {
-		let output = self.command.output()?;
+		let output = self.run_output()?;
 		let stdout = String::from_utf8_lossy(&output.stdout).to_string();
 		let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
@@ -66,6 +66,12 @@ impl SandboxedCommand {
 				format!("command exited with status {}: {}", output.status, stderr),
 			))
 		}
+	}
+
+	/// Runs the command and returns the raw output without interpreting the exit status.
+	/// Useful for tools like grep where a nonzero status can be a normal result.
+	pub fn run_output(&mut self) -> io::Result<std::process::Output> {
+		self.command.output()
 	}
 
 	pub fn is_sandboxed(&self) -> bool {
