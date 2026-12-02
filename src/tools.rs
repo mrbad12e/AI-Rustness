@@ -1,3 +1,7 @@
+use crate::sandbox::run_command;
+use serde_json::Value;
+use std::fs;
+
 /// Description of a tool that can be registered with a dispatcher.
 #[derive(Debug, Clone, Copy)]
 pub struct ToolSpec {
@@ -36,3 +40,85 @@ pub const TOOLS: &[ToolSpec] = &[
 		parameters: r#"{"type":"object","properties":{"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["program","args"],"additionalProperties":false}"#,
 	},
 ];
+
+/// Execute a registered tool by name with JSON arguments, returning a string result.
+pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
+	match name {
+		"read_file" => {
+			let path = args
+				.get("path")
+				.and_then(Value::as_str)
+				.ok_or("read_file: missing 'path' argument")?;
+			read_file(path)
+		}
+		"str_replace" => {
+			let path = args
+				.get("path")
+				.and_then(Value::as_str)
+				.ok_or("str_replace: missing 'path' argument")?;
+			let old_str = args
+				.get("old_str")
+				.and_then(Value::as_str)
+				.ok_or("str_replace: missing 'old_str' argument")?;
+			let new_str = args
+				.get("new_str")
+				.and_then(Value::as_str)
+				.ok_or("str_replace: missing 'new_str' argument")?;
+			str_replace(path, old_str, new_str)
+		}
+		"write_file" => {
+			let path = args
+				.get("path")
+				.and_then(Value::as_str)
+				.ok_or("write_file: missing 'path' argument")?;
+			let content = args
+				.get("content")
+				.and_then(Value::as_str)
+				.ok_or("write_file: missing 'content' argument")?;
+			write_file(path, content)
+		}
+		"bash" => {
+			let command = args
+				.get("command")
+				.and_then(Value::as_str)
+				.ok_or("bash: missing 'command' argument")?;
+			run_command("bash", &["-c", command]).map_err(|e| e.to_string())
+		}
+		"execute" => {
+			let program = args
+				.get("program")
+				.and_then(Value::as_str)
+				.ok_or("execute: missing 'program' argument")?;
+			let tool_args = args
+				.get("args")
+				.and_then(Value::as_array)
+				.ok_or("execute: missing 'args' array argument")?;
+			let args: Vec<&str> = tool_args.iter().filter_map(|v| v.as_str()).collect();
+			run_command(program, &args).map_err(|e| e.to_string())
+		}
+		_ => Err(format!("unknown tool: {}", name)),
+	}
+}
+
+fn read_file(path: &str) -> Result<String, String> {
+	fs::read_to_string(path).map_err(|e| format!("read_file({}): {}", path, e))
+}
+
+fn str_replace(path: &str, old_str: &str, new_str: &str) -> Result<String, String> {
+	let content = fs::read_to_string(path).map_err(|e| format!("str_replace read({}): {}", path, e))?;
+	let count = content.match_indices(old_str).count();
+	if count != 1 {
+		return Err(format!(
+			"str_replace({}): expected exactly one occurrence of old_str, found {}",
+			path, count
+		));
+	}
+	let replaced = content.replace(old_str, new_str);
+	fs::write(path, &replaced).map_err(|e| format!("str_replace write({}): {}", path, e))?;
+	Ok(format!("Replaced {} occurrence(s) in {}", count, path))
+}
+
+fn write_file(path: &str, content: &str) -> Result<String, String> {
+	fs::write(path, content).map_err(|e| format!("write_file({}): {}", path, e))?;
+	Ok(format!("Wrote {} bytes to {}", content.len(), path))
+}

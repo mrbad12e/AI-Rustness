@@ -51,6 +51,23 @@ impl SandboxedCommand {
 		}
 	}
 
+	/// Runs the command, capturing stdout and stderr.
+	/// Returns stdout on success, otherwise an error containing stderr.
+	pub fn run(&mut self) -> io::Result<String> {
+		let output = self.command.output()?;
+		let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+		let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+		if output.status.success() {
+			Ok(stdout)
+		} else {
+			Err(io::Error::new(
+				io::ErrorKind::Other,
+				format!("command exited with status {}: {}", output.status, stderr),
+			))
+		}
+	}
+
 	pub fn is_sandboxed(&self) -> bool {
 		self.sandboxed
 	}
@@ -62,6 +79,12 @@ impl SandboxedCommand {
 	pub fn into_command(self) -> Command {
 		self.command
 	}
+}
+
+/// Convenience: build and run a sandboxed command, capturing its stdout.
+pub fn run_command(command: impl AsRef<str>, args: &[impl AsRef<str>]) -> io::Result<String> {
+	let mut cmd = SandboxedCommand::new(command, args)?;
+	cmd.run()
 }
 
 #[cfg(target_os = "macos")]

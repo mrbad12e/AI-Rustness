@@ -2,6 +2,8 @@ mod chat;
 mod config;
 mod models;
 mod prompt;
+mod sandbox;
+mod tools;
 
 use std::error::Error;
 
