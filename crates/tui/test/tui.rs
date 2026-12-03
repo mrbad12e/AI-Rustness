@@ -14,6 +14,7 @@ fn ctrl(code: KeyCode) -> KeyEvent {
 /// The transcript as drawn, honoring the current tool-output toggle.
 fn rendered(app: &App) -> String {
     wrapped_lines(app.entries(), 40, app.shows_tool_output())
+        .0
         .iter()
         .map(RenderedLine::text)
         .collect::<Vec<_>>()
@@ -286,24 +287,24 @@ fn updates_are_applied_to_the_transcript() {
 fn wrapping_is_word_aware_and_reflows_on_resize() {
     let entries = vec![Entry::new(Role::Assistant, "hello thinking world")];
     let lines = wrapped_lines(&entries, 12, false);
-    let texts: Vec<String> = lines.iter().map(RenderedLine::text).collect();
+    let texts: Vec<String> = lines.0.iter().map(RenderedLine::text).collect();
     assert_eq!(texts, vec!["hello", "thinking", "world"]);
-    assert!(lines.iter().all(|line| line.width() <= 12));
+    assert!(lines.0.iter().all(|line| line.width() <= 12));
 
     let wide = wrapped_lines(&entries, 40, false);
     let narrow = wrapped_lines(&entries, 8, false);
-    assert!(wide.iter().all(|line| line.width() <= 40));
-    assert!(narrow.iter().all(|line| line.width() <= 8));
+    assert!(wide.0.iter().all(|line| line.width() <= 40));
+    assert!(narrow.0.iter().all(|line| line.width() <= 8));
     assert!(
-        wide.iter().map(RenderedLine::text).collect::<Vec<_>>()
-            != narrow.iter().map(RenderedLine::text).collect::<Vec<_>>()
+        wide.0.iter().map(RenderedLine::text).collect::<Vec<_>>()
+            != narrow.0.iter().map(RenderedLine::text).collect::<Vec<_>>()
     );
 
     // Regression: a word that does not fit is moved whole to the next line
     // instead of being split at the boundary.
     let entries = vec![Entry::new(Role::Assistant, "aa thinking")];
     let lines = wrapped_lines(&entries, 10, false);
-    let texts: Vec<String> = lines.iter().map(RenderedLine::text).collect();
+    let texts: Vec<String> = lines.0.iter().map(RenderedLine::text).collect();
     assert_eq!(texts, vec!["aa", "thinking"]);
 }
 
@@ -311,9 +312,9 @@ fn wrapping_is_word_aware_and_reflows_on_resize() {
 fn long_unbreakable_words_are_split_only_when_needed() {
     let entries = vec![Entry::new(Role::User, "abcdefghijklmnop")];
     let lines = wrapped_lines(&entries, 10, false);
-    assert!(lines.iter().all(|line| line.width() <= 10));
-    assert_eq!(lines[0].text(), "▌ abcdefgh");
-    assert_eq!(lines[1].text(), "  ijklmnop");
+    assert!(lines.0.iter().all(|line| line.width() <= 10));
+    assert_eq!(lines.0[0].text(), "▌ abcdefgh");
+    assert_eq!(lines.0[1].text(), "  ijklmnop");
 }
 
 #[test]
@@ -321,7 +322,7 @@ fn assistant_markdown_is_rendered_without_syntax_markers() {
     let markdown = "# Heading\n\nThis is **bold**, *italic*, and `code`.\n\n| Name | Value |\n|:-----|------:|\n| one  | 1     |\n| two  | 2     |";
     let entries = vec![Entry::new(Role::Assistant, markdown)];
     let lines = wrapped_lines(&entries, 50, false);
-    let text = lines
+    let text = lines.0
         .iter()
         .map(RenderedLine::text)
         .collect::<Vec<_>>()
@@ -336,13 +337,13 @@ fn assistant_markdown_is_rendered_without_syntax_markers() {
     assert!(!text.contains("**"));
     assert!(!text.contains("# Heading"));
     assert!(
-        lines
+        lines.0
             .iter()
             .flat_map(|line| &line.spans)
             .any(|span| span.text.contains("bold") && span.style.bold)
     );
     assert!(
-        lines
+        lines.0
             .iter()
             .flat_map(|line| &line.spans)
             .any(|span| span.text.contains("italic") && span.style.italic)
@@ -354,6 +355,7 @@ fn code_blocks_do_not_apply_inline_markdown() {
     let entries = vec![Entry::new(Role::Assistant, "```text\n**not bold**\n```")];
     let lines = wrapped_lines(&entries, 40, false);
     let text = lines
+        .0
         .iter()
         .map(RenderedLine::text)
         .collect::<Vec<_>>()
@@ -361,6 +363,7 @@ fn code_blocks_do_not_apply_inline_markdown() {
     assert!(text.contains("**not bold**"));
     assert!(
         !lines
+        .0
             .iter()
             .flat_map(|line| &line.spans)
             .any(|span| span.text.contains("not bold") && span.style.bold)
@@ -424,9 +427,9 @@ fn streaming_keeps_a_scrolled_view_anchored() {
     // Height 10 leaves 7 transcript rows (title, status, input).
     let transcript_rows = 7;
     let before_lines = wrapped_lines(app.entries(), 40, false);
-    let before = before_lines.len().saturating_sub(transcript_rows);
-    let visible_before: Vec<String> = before_lines
-        [before_lines.len() - anchored - transcript_rows..before_lines.len() - anchored]
+    let before = before_lines.0.len().saturating_sub(transcript_rows);
+    let visible_before: Vec<String> = before_lines.0
+        [before_lines.0.len() - anchored - transcript_rows..before_lines.0.len() - anchored]
         .iter()
         .map(RenderedLine::text)
         .collect();
@@ -435,14 +438,14 @@ fn streaming_keeps_a_scrolled_view_anchored() {
         "\n\n# Heading\n\nbody text\n\n- one\n- two\n- three\n".to_string(),
     ));
     let after_lines = wrapped_lines(app.entries(), 40, false);
-    let after = after_lines.len().saturating_sub(transcript_rows);
+    let after = after_lines.0.len().saturating_sub(transcript_rows);
     assert!(after > before);
 
     draw(&mut buffer, &mut app, 40, 10).unwrap();
     assert_eq!(app.scroll(), anchored + (after - before));
 
-    let visible_after: Vec<String> = after_lines
-        [after_lines.len() - app.scroll() - transcript_rows..after_lines.len() - app.scroll()]
+    let visible_after: Vec<String> = after_lines.0
+        [after_lines.0.len() - app.scroll() - transcript_rows..after_lines.0.len() - app.scroll()]
         .iter()
         .map(RenderedLine::text)
         .collect();

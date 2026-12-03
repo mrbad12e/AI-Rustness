@@ -11,6 +11,10 @@ use super::RenderedLine;
 
 /// Wraps transcript entries to `width` display cells.
 ///
+/// Returns the wrapped lines plus, for each line, the index of the entry it
+/// came from. This lets the terminal map mouse clicks back to entries so the
+/// user can collapse/expand thinking sections.
+///
 /// Successful tool output (file contents, directory listings, grep hits) would
 /// swamp the transcript, so it stays hidden until `Ctrl-O` expands it. Failures
 /// always show, and the full output is still sent to the model and printed by
@@ -20,12 +24,13 @@ pub fn wrapped_lines(
     entries: &[Entry],
     width: usize,
     show_tool_output: bool,
-) -> Vec<RenderedLine> {
+) -> (Vec<RenderedLine>, Vec<usize>) {
     let width = width.max(1);
     let mut lines = Vec::new();
+    let mut entry_indices = Vec::new();
     let mut previous: Option<Role> = None;
 
-    for entry in entries {
+    for (entry_index, entry) in entries.iter().enumerate() {
         if entry.role == Role::Tool && !show_tool_output {
             continue;
         }
@@ -40,19 +45,27 @@ pub fn wrapped_lines(
                 || (entry.role == Role::ToolCall && previous == Some(Role::Assistant)));
         if gap {
             lines.push(RenderedLine::blank());
+            entry_indices.push(entry_index);
         }
 
         let base = role_style(entry.role);
         if entry.role != Role::ToolCall || !render_str_replace(entry, width, &mut lines) {
             render_blocks(&entry.blocks, entry.role, base, width, &mut lines);
         }
+
+        // Ensure entry_indices stays aligned with lines.
+        while entry_indices.len() < lines.len() {
+            entry_indices.push(entry_index);
+        }
         previous = Some(entry.role);
     }
 
     while lines.last().is_some_and(|line| line.spans.is_empty()) {
         lines.pop();
+        entry_indices.pop();
     }
-    lines
+
+    (lines, entry_indices)
 }
 
 fn render_blocks(

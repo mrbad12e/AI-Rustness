@@ -4,7 +4,9 @@
 //! events and [`Update`]s, then draw it. That keeps most behavior unit-testable
 //! without a terminal.
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+};
 use shells::Shells;
 
 use crate::markdown::{self, Block};
@@ -206,6 +208,8 @@ pub enum Action {
     OpenSessions,
     /// Interrupt an in-progress model turn (ESC while busy).
     Interrupt,
+    /// Toggle collapse of a thinking entry at the given index.
+    ToggleCollapse(usize),
     /// The user chose a session in the picker.
     PickSession(String),
     /// The user chose a message to rewind to, identified by its `seq`.
@@ -248,6 +252,9 @@ pub struct App {
     revision: u64,
     last_revision: u64,
     last_max_scroll: usize,
+    /// Maps rendered screen row -> entry index, populated by the renderer so
+    /// mouse clicks can toggle collapse on thinking entries.
+    pub(crate) row_to_entry: Vec<usize>,
 }
 
 impl App {
@@ -274,6 +281,7 @@ impl App {
             revision: 0,
             last_revision: 0,
             last_max_scroll: 0,
+            row_to_entry: Vec::new(),
         }
     }
 
@@ -827,6 +835,7 @@ impl App {
     pub fn handle_event(&mut self, event: Event) -> Option<Action> {
         match event {
             Event::Key(key) => self.handle_key(key),
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Paste(text) => {
                 let sanitized: String = text
                     .chars()
@@ -837,6 +846,26 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<Action> {
+        // Only left-click on the transcript area (rows 1..status_y) can
+        // toggle collapse on thinking entries. The row-to-entry mapping is
+        // populated by the renderer during draw.
+        if matches!(
+            mouse.kind,
+            crossterm::event::MouseEventKind::Down(MouseButton::Left)
+        ) {
+            let row = mouse.row as usize;
+            // Row 0 is the title; transcript starts at row 1.
+            if row > 0 && row - 1 < self.row_to_entry.len() {
+                let entry_index = self.row_to_entry[row - 1];
+                if self.entries.get(entry_index).is_some_and(|e| e.role == Role::Thinking) {
+                    return Some(Action::ToggleCollapse(entry_index));
+                }
+            }
+        }
+        None
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {

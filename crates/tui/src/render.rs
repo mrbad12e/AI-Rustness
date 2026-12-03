@@ -84,7 +84,8 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
         app.title(),
     )?;
 
-    let lines = wrapped_lines(app.entries(), width, app.shows_tool_output());
+    let (lines, entry_indices) = wrapped_lines(app.entries(), width, app.shows_tool_output());
+    app.row_to_entry = entry_indices;
     let transcript_rows = status_y.saturating_sub(1);
     let max_scroll = lines.len().saturating_sub(transcript_rows);
 

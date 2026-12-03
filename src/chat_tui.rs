@@ -187,6 +187,8 @@ struct Polled {
     open_sessions: bool,
     pick_session: Option<String>,
     rewind: Option<i64>,
+    interrupt: bool,
+    toggle_collapse: Option<usize>,
     quit: bool,
     /// Any key event or chat update changed what should be on screen.
     changed: bool,
@@ -207,6 +209,14 @@ fn poll_ui(events: &Receiver<Event>, updates: &Receiver<Update>, app: &mut App) 
                         break;
                     }
                     Some(Action::ToggleThinking) => polled.toggle_thinking = true,
+                    Some(Action::Interrupt) => {
+                        polled.interrupt = true;
+                        break;
+                    }
+                    Some(Action::ToggleCollapse(index)) => {
+                        polled.toggle_collapse = Some(index);
+                        break;
+                    }
                     Some(Action::OpenSessions) => {
                         polled.open_sessions = true;
                         // Wait for the caller to supply the session list before
@@ -355,6 +365,17 @@ pub async fn run_chat(
             } else {
                 toggle_thinking(&mut options, store, &session, &mut app)?;
             }
+            dirty = true;
+        }
+
+        if polled.interrupt {
+            app.apply(Update::Busy(false));
+            app.apply(Update::Info("Interrupted.".to_string()));
+            dirty = true;
+        }
+
+        if let Some(index) = polled.toggle_collapse {
+            app.toggle_collapse(index);
             dirty = true;
         }
 
@@ -752,9 +773,20 @@ async fn run_ui_turn(
                 loop {
                     match events.try_recv() {
                         Ok(event) => {
-                            if let Some(Action::Quit) = app.handle_event(event) {
-                                app.apply(Update::Busy(false));
-                                return Ok(true);
+                            match app.handle_event(event) {
+                                Some(Action::Quit) => {
+                                    app.apply(Update::Busy(false));
+                                    return Ok(true);
+                                }
+                                Some(Action::Interrupt) => {
+                                    // User pressed ESC while a turn is in flight:
+                                    // stop polling the turn future so it is
+                                    // cancelled, then fall through to cleanup.
+                                    app.apply(Update::Busy(false));
+                                    app.apply(Update::Info("Interrupted.".to_string()));
+                                    return Ok(false);
+                                }
+                                _other => {}
                             }
                         }
                         Err(TryRecvError::Empty) => break,
