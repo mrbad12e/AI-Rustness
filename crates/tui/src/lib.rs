@@ -18,7 +18,7 @@ mod render;
 mod terminal;
 
 pub use app::{
-    Action, App, ContextLevel, ContextUsage, Entry, Picker, Role, SessionChoice, Update,
+    Action, App, ContextLevel, ContextUsage, Entry, Picker, PickerKind, Role, SessionChoice, Update,
 };
 pub use crossterm::event::Event;
 pub use event::EventReader;

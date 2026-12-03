@@ -8,7 +8,7 @@ use store::{Session, Store};
 const HISTORY_LIMIT: usize = 20;
 const HISTORY_TEXT_LIMIT: usize = 400;
 
-pub const HELP: &str = "Commands: /compact (summarize older messages to free context), /stream [on|off] (streamed responses), /history (show recent turns), /sessions (switch sessions in the TUI), /help, /quit";
+pub const HELP: &str = "Commands: /compact (summarize older messages to free context), /rewind (jump back to an earlier turn in the TUI), /stream [on|off] (streamed responses), /history (show recent turns), /sessions (switch sessions in the TUI), /help, /quit";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToggleArg {
@@ -21,6 +21,7 @@ pub enum ToggleArg {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Compact,
+    Rewind,
     Stream(ToggleArg),
     History,
     Sessions,
@@ -46,6 +47,7 @@ impl Command {
         let name = parts.next()?;
         let command = match name {
             "/compact" => Command::Compact,
+            "/rewind" => Command::Rewind,
             "/stream" => Command::Stream(parse_toggle(parts.next())),
             "/history" => Command::History,
             "/sessions" => Command::Sessions,
@@ -164,6 +166,10 @@ pub fn handle(
 ) -> Result<Handled> {
     match Command::parse(input) {
         Some(Command::Compact) => Ok(Handled::Compact),
+        Some(Command::Rewind) => {
+            println!("Rewind is available in the TUI (/rewind).");
+            Ok(Handled::Done)
+        }
         Some(Command::Stream(ToggleArg::Toggle)) => {
             let desired = !options.stream;
             set_stream(desired, options, store, session)?;

@@ -18,7 +18,7 @@ mod migrate;
 mod sessions;
 
 pub use connection::Store;
-pub use messages::{NewMessage, StoredMessage};
+pub use messages::{NewMessage, RewindPoint, StoredMessage};
 pub use sessions::{LoadedSession, NewSession, Session, SessionSummary};
 
 #[cfg(test)]

@@ -2,13 +2,20 @@
 
 use std::collections::HashSet;
 
-use anyhow::{Context, Result};
-use rusqlite::params;
+use anyhow::{bail, Context, Result};
+use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
 use crate::connection::Store;
 
 pub(crate) const DEFAULT_TITLE_LEN: usize = 60;
+
+/// One user turn that `/rewind` can jump back to.
+#[derive(Debug, Clone)]
+pub struct RewindPoint {
+	pub seq: i64,
+	pub preview: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct StoredMessage {
@@ -143,6 +150,90 @@ impl Store {
 			})
 		})?;
 		rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+	}
+
+	/// Every user turn, including turns hidden by a compaction, oldest first.
+	pub fn rewind_points(&self, session_id: &str) -> Result<Vec<RewindPoint>> {
+		let mut stmt = self.conn.prepare(
+			"SELECT seq, content FROM messages
+			 WHERE session_id = ?1 AND role = 'user' ORDER BY seq",
+		)?;
+		let rows = stmt.query_map(params![session_id], |row| {
+			Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+		})?;
+		let mut points = Vec::new();
+		for row in rows {
+			let (seq, content) = row?;
+			points.push(RewindPoint {
+				seq,
+				preview: derive_title(content.as_deref().unwrap_or("")),
+			});
+		}
+		Ok(points)
+	}
+
+	/// Deletes the user message at `seq` and everything after it. Rewinding to
+	/// or before a compaction boundary also drops the now-invalid summary, so
+	/// the restored turns are visible again on the next load.
+	pub fn rewind_session(&mut self, session_id: &str, seq: i64) -> Result<()> {
+		let role: Option<String> = self
+			.conn
+			.query_row(
+				"SELECT role FROM messages WHERE session_id = ?1 AND seq = ?2",
+				params![session_id, seq],
+				|row| row.get(0),
+			)
+			.optional()?;
+		match role.as_deref() {
+			Some("user") => {}
+			Some(_) => bail!("cannot rewind to a non-user message"),
+			None => bail!("message {} not found in session {}", seq, session_id),
+		}
+
+		let tx = self.conn.transaction()?;
+		tx.execute(
+			"DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2",
+			params![session_id, seq],
+		)?;
+
+		let compacted_until: i64 = tx.query_row(
+			"SELECT compacted_until FROM sessions WHERE id = ?1",
+			params![session_id],
+			|row| row.get(0),
+		)?;
+		if seq <= compacted_until {
+			tx.execute(
+				"UPDATE sessions
+				 SET context_summary = '', compacted_until = -1,
+				     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+				 WHERE id = ?1",
+				params![session_id],
+			)?;
+		} else {
+			tx.execute(
+				"UPDATE sessions SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+				 WHERE id = ?1",
+				params![session_id],
+			)?;
+		}
+
+		// The title always comes from the first user message, which may have
+		// just been deleted.
+		let first_user: Option<String> = tx
+			.query_row(
+				"SELECT content FROM messages WHERE session_id = ?1 AND role = 'user'
+				 ORDER BY seq LIMIT 1",
+				params![session_id],
+				|row| row.get(0),
+			)
+			.optional()?;
+		let title = first_user.as_deref().map(derive_title).unwrap_or_default();
+		tx.execute(
+			"UPDATE sessions SET title = ?1 WHERE id = ?2",
+			params![title, session_id],
+		)?;
+		tx.commit()?;
+		Ok(())
 	}
 
 	/// A crash between saving an assistant `tool_calls` message and its results would

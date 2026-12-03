@@ -5,6 +5,7 @@ use super::*;
 #[test]
 fn parses_known_commands_and_toggle_values() {
     assert_eq!(Command::parse("/compact"), Some(Command::Compact));
+    assert_eq!(Command::parse("/rewind"), Some(Command::Rewind));
     assert_eq!(Command::parse("/history"), Some(Command::History));
     assert_eq!(Command::parse("/sessions"), Some(Command::Sessions));
     assert_eq!(Command::parse("/help"), Some(Command::Help));

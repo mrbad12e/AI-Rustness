@@ -86,15 +86,12 @@ fn session_context_window(session: &Session) -> usize {
         .unwrap_or(context::DEFAULT_CONTEXT_WINDOW)
 }
 
-/// Updates the status-line gauge and warns once per severity crossing. Dropping
-/// back to normal (e.g. after a compaction) re-arms the warning for later.
-/// Returns `true` when usage just crossed upward into a warning level.
-fn refresh_context_usage(
+/// Updates only the status-line gauge, without warning or triggering anything.
+fn update_context_gauge(
     app: &mut App,
     history: &[ChatMessage],
-    alert: &mut context::ContextAlert,
     window: usize,
-) -> bool {
+) -> context::ContextUsage {
     let usage = context::ContextUsage::new(context::estimate_tokens(history), window);
     // The UI crate has its own level enum so it stays independent of `context`.
     let level = match usage.level() {
@@ -106,7 +103,19 @@ fn refresh_context_usage(
         text: usage.label(),
         level,
     }));
+    usage
+}
 
+/// Updates the status-line gauge and warns once per severity crossing. Dropping
+/// back to normal (e.g. after a compaction) re-arms the warning for later.
+/// Returns `true` when usage just crossed upward into a warning level.
+fn refresh_context_usage(
+    app: &mut App,
+    history: &[ChatMessage],
+    alert: &mut context::ContextAlert,
+    window: usize,
+) -> bool {
+    let usage = update_context_gauge(app, history, window);
     let crossed = alert.observe(usage.level());
     match crossed {
         Some(context::ContextLevel::Warning) => app.apply(Update::Warning(format!(
@@ -174,6 +183,7 @@ struct Polled {
     toggle_thinking: bool,
     open_sessions: bool,
     pick_session: Option<String>,
+    rewind: Option<i64>,
     quit: bool,
     /// Any key event or chat update changed what should be on screen.
     changed: bool,
@@ -202,6 +212,10 @@ fn poll_ui(events: &Receiver<Event>, updates: &Receiver<Update>, app: &mut App) 
                     }
                     Some(Action::PickSession(id)) => {
                         polled.pick_session = Some(id);
+                        break;
+                    }
+                    Some(Action::PickRewind(seq)) => {
+                        polled.rewind = Some(seq);
                         break;
                     }
                     None => {}
@@ -376,6 +390,46 @@ pub async fn run_chat(
                     }
                     Err(error) => app.apply(Update::Error(format!(
                         "Could not switch session: {:#}",
+                        error
+                    ))),
+                }
+            }
+            dirty = true;
+        }
+
+        if let Some(seq) = polled.rewind {
+            app.close_picker();
+            if app.busy() {
+                app.apply(Update::Warning(
+                    "Wait for the current turn before rewinding.".to_string(),
+                ));
+            } else {
+                match rewind_chat(store, &mut session, seq, &mut history, &mut next_seq) {
+                    Ok(()) => {
+                        // The old transcript no longer matches the history, so
+                        // wipe it and seed the restored messages from scratch.
+                        app.reset(session_title(&session));
+                        seed_history(&mut app, &history);
+                        // Rewinding is not a threshold crossing: update the gauge
+                        // and seed the alert without warning or auto-compacting.
+                        context_alert = context::ContextAlert::default();
+                        let usage = update_context_gauge(
+                            &mut app,
+                            &history,
+                            session_context_window(&session),
+                        );
+                        let _ = context_alert.observe(usage.level());
+                        let remaining = history
+                            .iter()
+                            .filter(|message| message.role != "system")
+                            .count();
+                        app.apply(Update::Info(format!(
+                            "Rewound to the selected turn; {} messages remain.",
+                            remaining
+                        )));
+                    }
+                    Err(error) => app.apply(Update::Error(format!(
+                        "Could not rewind: {:#}",
                         error
                     ))),
                 }
@@ -784,6 +838,7 @@ fn handle_command(
 
     match command {
         Command::Compact => return Ok(true),
+        Command::Rewind => open_rewind(store, &session.id, app),
         Command::History => {
             app.apply(Update::Info(format!(
                 "{} messages in this session. Use ↑/↓, PgUp/PgDn, Shift-↑/↓, or Ctrl-Home/Ctrl-End to scroll. Ctrl-S or /sessions opens the session picker.",
@@ -823,6 +878,52 @@ fn handle_command(
     }
 
     Ok(false)
+}
+
+/// Lists every stored user turn, including ones hidden by a compaction, and
+/// opens the rewind picker. The picker's ids are the messages' `seq` values.
+fn open_rewind(store: &Store, session_id: &str, app: &mut App) {
+    match store.rewind_points(session_id) {
+        Ok(points) if points.is_empty() => {
+            app.apply(Update::Info(
+                "No earlier messages to rewind to.".to_string(),
+            ));
+        }
+        Ok(points) => {
+            let items = points
+                .into_iter()
+                .enumerate()
+                .map(|(index, point)| SessionChoice {
+                    id: point.seq.to_string(),
+                    title: point.preview,
+                    detail: format!("turn {} · seq {}", index + 1, point.seq),
+                })
+                .collect();
+            app.apply(Update::Rewind(items));
+        }
+        Err(error) => app.apply(Update::Error(format!(
+            "Could not list rewind points: {:#}",
+            error
+        ))),
+    }
+}
+
+/// Truncates the stored transcript and reloads the in-memory history from it,
+/// so compaction state and `next_seq` stay consistent after a rewind.
+fn rewind_chat(
+    store: &mut Store,
+    session: &mut Session,
+    seq: i64,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+) -> Result<()> {
+    store.rewind_session(&session.id, seq)?;
+    let loaded = store.load_session(&session.id)?;
+    let (rewound, seq_after) = history_from_session(&loaded.session, &loaded.messages)?;
+    *session = loaded.session;
+    *history = rewound;
+    *next_seq = seq_after;
+    Ok(())
 }
 
 fn seed_history(app: &mut App, history: &[ChatMessage]) {

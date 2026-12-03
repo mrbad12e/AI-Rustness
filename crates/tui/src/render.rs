@@ -14,7 +14,7 @@ use crossterm::style::{
 };
 use crossterm::terminal::{Clear, ClearType};
 
-use crate::app::{App, ContextLevel};
+use crate::app::{App, ContextLevel, PickerKind};
 use crate::markdown::{Span, Style};
 
 mod input;
@@ -176,11 +176,12 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
         fg: Some(Color::DarkGrey),
         ..Style::default()
     };
-    if app.picker().is_some() {
-        return vec![Span::new(
-            clip_to_width("Sessions  ·  ↑/↓ move  ·  Enter open  ·  Esc close", width),
-            base,
-        )];
+    if let Some(picker) = app.picker() {
+        let hint = match picker.kind {
+            PickerKind::Sessions => "Sessions  ·  ↑/↓ move  ·  Enter open  ·  Esc close",
+            PickerKind::Rewind => "Rewind  ·  ↑/↓ move  ·  Enter jump  ·  Esc close",
+        };
+        return vec![Span::new(clip_to_width(hint, width), base)];
     }
     if app.shell_picker().is_some() {
         return vec![Span::new(

@@ -532,6 +532,39 @@ fn session_picker_navigates_and_selects() {
 }
 
 #[test]
+fn rewind_picker_selects_a_message_seq() {
+    let mut app = App::new("t");
+    app.apply(Update::Rewind(vec![
+        SessionChoice {
+            id: "3".to_string(),
+            title: "first question".to_string(),
+            detail: "turn 1".to_string(),
+        },
+        SessionChoice {
+            id: "7".to_string(),
+            title: "second question".to_string(),
+            detail: "turn 2".to_string(),
+        },
+    ]));
+    assert_eq!(app.picker().map(|picker| picker.kind), Some(PickerKind::Rewind));
+    // The newest turn is selected first.
+    assert_eq!(app.picker().map(|picker| picker.selected), Some(1));
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 16).unwrap();
+    assert!(String::from_utf8_lossy(&buffer).contains("Rewind"));
+
+    assert_eq!(app.handle_key(key(KeyCode::Up)), None);
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::PickRewind(3))
+    );
+
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.picker().is_none());
+}
+
+#[test]
 fn scroll_shortcuts_jump_and_render_the_picker() {
     let mut app = App::new("t");
     for index in 0..30 {

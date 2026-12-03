@@ -93,8 +93,8 @@ pub struct ContextUsage {
     pub level: ContextLevel,
 }
 
-/// One row in the session picker. `detail` is preformatted by the binary so the
-/// UI crate does not need to know about the store.
+/// One row in the session or rewind picker. `detail` is preformatted by the
+/// binary so the UI crate does not need to know about the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionChoice {
     pub id: String,
@@ -102,8 +102,18 @@ pub struct SessionChoice {
     pub detail: String,
 }
 
+/// Which list the picker is showing. Rewind reuses `SessionChoice` with the
+/// message `seq` in `id` so the UI crate stays store-agnostic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PickerKind {
+    #[default]
+    Sessions,
+    Rewind,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Picker {
+    pub kind: PickerKind,
     pub items: Vec<SessionChoice>,
     pub selected: usize,
 }
@@ -160,6 +170,8 @@ pub enum Update {
     ContextUsage(ContextUsage),
     /// Replaces the session picker contents.
     Sessions(Vec<SessionChoice>),
+    /// Replaces the rewind picker contents (`id` is the message `seq`).
+    Rewind(Vec<SessionChoice>),
     CloseSessions,
     Busy(bool),
 }
@@ -175,6 +187,8 @@ pub enum Action {
     OpenSessions,
     /// The user chose a session in the picker.
     PickSession(String),
+    /// The user chose a message to rewind to, identified by its `seq`.
+    PickRewind(i64),
 }
 
 /// Keep memory bounded for very long sessions; the scrollback is best-effort.
@@ -425,7 +439,23 @@ impl App {
 
     pub fn open_sessions(&mut self, items: Vec<SessionChoice>) {
         self.shells_panel = None;
-        self.picker = Some(Picker { items, selected: 0 });
+        self.picker = Some(Picker {
+            kind: PickerKind::Sessions,
+            items,
+            selected: 0,
+        });
+    }
+
+    /// Opens the rewind list with the newest turn selected, since that is the
+    /// usual target.
+    pub fn open_rewind(&mut self, items: Vec<SessionChoice>) {
+        self.shells_panel = None;
+        let selected = items.len().saturating_sub(1);
+        self.picker = Some(Picker {
+            kind: PickerKind::Rewind,
+            items,
+            selected,
+        });
     }
 
     pub fn close_picker(&mut self) {
@@ -516,6 +546,7 @@ impl App {
             Update::Info(text) => self.push(Role::Info, text),
             Update::ContextUsage(usage) => self.context_usage = Some(usage),
             Update::Sessions(items) => self.open_sessions(items),
+            Update::Rewind(items) => self.open_rewind(items),
             Update::CloseSessions => self.close_picker(),
             Update::Busy(busy) => self.set_busy(busy),
         }
@@ -671,11 +702,16 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                return self
-                    .picker
-                    .as_ref()
-                    .and_then(Picker::selected)
-                    .map(|choice| Action::PickSession(choice.id.clone()));
+                let picker = self.picker.as_ref()?;
+                let choice = picker.selected()?;
+                match picker.kind {
+                    PickerKind::Sessions => return Some(Action::PickSession(choice.id.clone())),
+                    PickerKind::Rewind => {
+                        if let Ok(seq) = choice.id.parse() {
+                            return Some(Action::PickRewind(seq));
+                        }
+                    }
+                }
             }
             _ => {}
         }
