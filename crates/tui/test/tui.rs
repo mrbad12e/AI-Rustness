@@ -1,7 +1,9 @@
 //! Unit tests for the `tui` crate. These never touch a real terminal.
 
 use super::*;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -11,13 +13,56 @@ fn ctrl(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::CONTROL)
 }
 
+fn shift(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::SHIFT)
+}
+
+fn alt(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::ALT)
+}
+
+fn mouse(kind: MouseEventKind, row: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind,
+        column: 0,
+        row,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
 /// The transcript as drawn, honoring the current tool-output toggle.
 fn rendered(app: &App) -> String {
     wrapped_lines(app.entries(), 40, app.shows_tool_output())
+        .0
         .iter()
         .map(RenderedLine::text)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[test]
+fn terminal_restore_disables_mouse_tracking() {
+    // Ctrl-C used to leave any-motion mouse tracking on: every pointer move
+    // then reached the cooked shell as `35;x;yM` noise.
+    let mut buffer = Vec::new();
+    terminal::restore_sequence(&mut buffer);
+    let sequence = String::from_utf8_lossy(&buffer);
+
+    for mode in ["1000", "1002", "1003", "1015", "1006"] {
+        assert!(
+            sequence.contains(&format!("\x1b[?{mode}l")),
+            "restore must disable mouse mode {mode}: {sequence:?}"
+        );
+    }
+    assert!(
+        sequence.contains("\x1b[?1049l"),
+        "restore must leave the alternate screen: {sequence:?}"
+    );
+    #[cfg(not(windows))]
+    assert!(
+        sequence.contains("\x1b[<1u"),
+        "restore must pop keyboard enhancement flags: {sequence:?}"
+    );
 }
 
 #[test]
@@ -35,6 +80,216 @@ fn typing_submits_and_clears_input() {
     );
     assert_eq!(app.input(), "");
     assert_eq!(app.cursor(), 0);
+}
+
+fn commands_app() -> App {
+    let mut app = App::new("test");
+    app.set_commands(vec![
+        CommandEntry {
+            name: "/compact".to_string(),
+            arguments: String::new(),
+            description: "summarize older messages".to_string(),
+        },
+        CommandEntry {
+            name: "/rewind".to_string(),
+            arguments: String::new(),
+            description: "jump back".to_string(),
+        },
+        CommandEntry {
+            name: "/stream".to_string(),
+            arguments: "[on|off]".to_string(),
+            description: "toggle streaming".to_string(),
+        },
+        CommandEntry {
+            name: "/history".to_string(),
+            arguments: String::new(),
+            description: "show recent turns".to_string(),
+        },
+        CommandEntry {
+            name: "/help".to_string(),
+            arguments: String::new(),
+            description: "list commands".to_string(),
+        },
+        CommandEntry {
+            name: "/agents".to_string(),
+            arguments: "[<name>|add|remove|show|edit]".to_string(),
+            description: "manage and switch assistant agents".to_string(),
+        },
+    ]);
+    app
+}
+
+#[test]
+fn command_menu_filters_navigates_and_completes() {
+    let mut app = commands_app();
+    app.set_input("/h");
+    let menu = app.command_menu().unwrap();
+    assert_eq!(
+        menu.items
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/history", "/help"]
+    );
+    assert_eq!(menu.selected, 0);
+
+    assert_eq!(app.handle_key(key(KeyCode::Down)), None);
+    assert_eq!(app.command_menu().unwrap().selected, 1);
+
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), None);
+    assert_eq!(app.input(), "/help");
+    assert!(app.command_menu().is_none());
+
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/help".to_string()))
+    );
+}
+
+#[test]
+fn fuzzy_matching_finds_subsequences_and_ranks_prefixes_first() {
+    let mut app = commands_app();
+
+    app.set_input("/hst");
+    assert_eq!(
+        app.command_menu()
+            .unwrap()
+            .items
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/history"]
+    );
+
+    app.set_input("/rwd");
+    assert_eq!(app.command_menu().unwrap().items[0].name, "/rewind");
+
+    // A prefix match outranks a looser subsequence match.
+    app.set_input("/st");
+    let names: Vec<&str> = app
+        .command_menu()
+        .unwrap()
+        .items
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["/stream", "/history"]);
+}
+
+#[test]
+fn palette_rows_show_argument_hints() {
+    let mut app = commands_app();
+    app.set_input("/str");
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 16).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("/stream"));
+    assert!(rendered.contains("[on|off]"));
+}
+
+#[test]
+fn palette_keeps_the_description_visible_with_a_long_argument_hint() {
+    let mut app = commands_app();
+    app.set_input("/ag");
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 16).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("/agents"));
+    assert!(
+        rendered.contains("manage and switch"),
+        "long arguments hid the description: {rendered}"
+    );
+}
+
+#[test]
+fn partial_command_runs_on_the_first_enter() {
+    let mut app = commands_app();
+    app.set_input("/his");
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/history".to_string()))
+    );
+    assert_eq!(app.input(), "");
+    assert!(app.command_menu().is_none());
+}
+
+#[test]
+fn command_with_a_required_argument_completes_instead_of_running() {
+    let mut app = App::new("test");
+    app.set_commands(vec![CommandEntry {
+        name: "/skill".to_string(),
+        arguments: "<skill-name>".to_string(),
+        description: "read a skill".to_string(),
+    }]);
+    app.set_input("/sk");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    assert_eq!(app.input(), "/skill ");
+    assert!(app.command_menu().is_none());
+}
+
+#[test]
+fn command_with_optional_arguments_runs_on_enter() {
+    let mut app = commands_app();
+    app.set_input("/str");
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/stream".to_string()))
+    );
+}
+
+#[test]
+fn command_menu_does_not_submit_while_busy() {
+    let mut app = commands_app();
+    app.set_busy(true);
+    app.set_input("/h");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    assert_eq!(app.input(), "/h");
+}
+
+#[test]
+fn esc_dismisses_the_command_menu_until_the_input_changes() {
+    let mut app = commands_app();
+    app.set_input("/c");
+    assert!(app.command_menu().is_some());
+
+    assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
+    assert!(app.command_menu().is_none());
+
+    app.handle_key(key(KeyCode::Char('o')));
+    assert_eq!(app.input(), "/co");
+    let menu = app.command_menu().unwrap();
+    assert_eq!(menu.items[0].name, "/compact");
+
+    // Arguments end the command-name query.
+    app.set_input("/compact now");
+    assert!(app.command_menu().is_none());
+}
+
+#[test]
+fn command_menu_is_drawn_above_the_input() {
+    let mut app = commands_app();
+    app.set_input("/h");
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 16).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("Commands 1/2"));
+    assert!(rendered.contains("/history"));
+    assert!(rendered.contains("Enter run"));
+    assert!(rendered.contains("▸ /history"));
+}
+
+#[test]
+fn info_entries_keep_source_newlines() {
+    let mut app = App::new("test");
+    app.apply(Update::Info(
+        "Commands:\n  /compact  summarise\n  /agents  manage".to_string(),
+    ));
+    let rendered = rendered(&app);
+    let compact = rendered.lines().find(|line| line.contains("/compact"));
+    let agents = rendered.lines().find(|line| line.contains("/agents"));
+    assert!(compact.is_some(), "missing /compact: {rendered}");
+    assert!(agents.is_some(), "missing /agents: {rendered}");
+    assert_ne!(compact, agents, "commands were collapsed onto one line");
 }
 
 #[test]
@@ -91,10 +346,81 @@ fn control_keys_quit_and_toggle_thinking() {
 }
 
 #[test]
-fn paste_sanitizes_newlines() {
+fn shift_enter_inserts_a_newline_in_the_chat_input() {
+    let mut app = App::new("t");
+    for ch in "first".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    assert_eq!(app.handle_key(shift(KeyCode::Enter)), None);
+    for ch in "second".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    assert_eq!(app.input(), "first\nsecond");
+    assert_eq!(app.cursor(), 12);
+
+    // A plain Enter still submits the multi-line message.
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("first\nsecond".to_string()))
+    );
+}
+
+#[test]
+fn alt_enter_is_a_newline_fallback() {
+    let mut app = App::new("t");
+    app.set_input("a");
+    assert_eq!(app.handle_key(alt(KeyCode::Enter)), None);
+    assert_eq!(app.input(), "a\n");
+    app.handle_key(key(KeyCode::Char('b')));
+    assert_eq!(app.input(), "a\nb");
+}
+
+#[test]
+fn paste_preserves_multi_line_text() {
     let mut app = App::new("test");
-    app.handle_event(Event::Paste("first\nsecond\r\nthird".to_string()));
-    assert_eq!(app.input(), "first second  third");
+    app.handle_event(Event::Paste("first\nsecond\r\nthird\rfourth".to_string()));
+    assert_eq!(app.input(), "first\nsecond\nthird\nfourth");
+}
+
+#[test]
+fn multi_line_input_wraps_and_keeps_the_cursor_visible() {
+    let mut app = App::new("t");
+    app.set_input("first\nsecond");
+
+    let mut buffer = Vec::new();
+    let cursor = draw(&mut buffer, &mut app, 40, 10).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+
+    assert!(rendered.contains("first"));
+    assert!(rendered.contains("second"));
+    // Height 10 reserves one status row: two input rows start at row 8.
+    assert_eq!(cursor, Cursor { x: 8, y: 9, visible: true });
+}
+
+#[test]
+fn a_leading_newline_does_not_show_the_placeholder() {
+    let mut app = App::new("t");
+    app.set_input("\nhello");
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 40, 10).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+
+    assert!(!rendered.contains("Type a message"));
+    assert!(rendered.contains("hello"));
+}
+
+#[test]
+fn long_input_wraps_and_does_not_hide_the_status_line() {
+    let mut app = App::new("t");
+    app.set_input(&"x".repeat(200));
+
+    let mut buffer = Vec::new();
+    let cursor = draw(&mut buffer, &mut app, 20, 8).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+
+    assert!(rendered.contains("thinking:ON"));
+    assert_eq!(cursor.y, 7);
 }
 
 #[test]
@@ -106,6 +432,45 @@ fn scrolling_moves_away_from_and_back_to_bottom() {
     assert_eq!(app.scroll(), 2);
     app.scroll_down(10);
     assert_eq!(app.scroll(), 0);
+}
+
+#[test]
+fn mouse_wheel_scrolls_the_transcript() {
+    let mut app = App::new("test");
+    app.handle_event(mouse(MouseEventKind::ScrollUp, 5));
+    assert_eq!(app.scroll(), 3);
+    app.handle_event(mouse(MouseEventKind::ScrollDown, 5));
+    assert_eq!(app.scroll(), 0);
+}
+
+#[test]
+fn clicking_a_scrolled_row_toggles_the_visible_thinking_entry() {
+    let mut app = App::new("test");
+    for index in 0..20 {
+        app.apply(Update::Thinking(format!("thinking {index}")));
+    }
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 40, 10).unwrap();
+    app.scroll_up(5);
+    draw(&mut buffer, &mut app, 40, 10).unwrap();
+
+    let visible_entry = app.row_to_entry[0];
+    assert_eq!(
+        app.handle_event(mouse(MouseEventKind::Down(MouseButton::Left), 1)),
+        Some(Action::ToggleCollapse(visible_entry))
+    );
+}
+
+#[test]
+fn collapsed_thinking_entries_show_a_placeholder() {
+    let mut app = App::new("test");
+    app.apply(Update::Thinking("secret reasoning".to_string()));
+    app.toggle_collapse(0);
+
+    let rendered = rendered(&app);
+    assert!(rendered.contains("thinking collapsed"), "{}", rendered);
+    assert!(!rendered.contains("secret reasoning"), "{}", rendered);
 }
 
 #[test]
@@ -142,24 +507,24 @@ fn updates_are_applied_to_the_transcript() {
 fn wrapping_is_word_aware_and_reflows_on_resize() {
     let entries = vec![Entry::new(Role::Assistant, "hello thinking world")];
     let lines = wrapped_lines(&entries, 12, false);
-    let texts: Vec<String> = lines.iter().map(RenderedLine::text).collect();
+    let texts: Vec<String> = lines.0.iter().map(RenderedLine::text).collect();
     assert_eq!(texts, vec!["hello", "thinking", "world"]);
-    assert!(lines.iter().all(|line| line.width() <= 12));
+    assert!(lines.0.iter().all(|line| line.width() <= 12));
 
     let wide = wrapped_lines(&entries, 40, false);
     let narrow = wrapped_lines(&entries, 8, false);
-    assert!(wide.iter().all(|line| line.width() <= 40));
-    assert!(narrow.iter().all(|line| line.width() <= 8));
+    assert!(wide.0.iter().all(|line| line.width() <= 40));
+    assert!(narrow.0.iter().all(|line| line.width() <= 8));
     assert!(
-        wide.iter().map(RenderedLine::text).collect::<Vec<_>>()
-            != narrow.iter().map(RenderedLine::text).collect::<Vec<_>>()
+        wide.0.iter().map(RenderedLine::text).collect::<Vec<_>>()
+            != narrow.0.iter().map(RenderedLine::text).collect::<Vec<_>>()
     );
 
     // Regression: a word that does not fit is moved whole to the next line
     // instead of being split at the boundary.
     let entries = vec![Entry::new(Role::Assistant, "aa thinking")];
     let lines = wrapped_lines(&entries, 10, false);
-    let texts: Vec<String> = lines.iter().map(RenderedLine::text).collect();
+    let texts: Vec<String> = lines.0.iter().map(RenderedLine::text).collect();
     assert_eq!(texts, vec!["aa", "thinking"]);
 }
 
@@ -167,9 +532,9 @@ fn wrapping_is_word_aware_and_reflows_on_resize() {
 fn long_unbreakable_words_are_split_only_when_needed() {
     let entries = vec![Entry::new(Role::User, "abcdefghijklmnop")];
     let lines = wrapped_lines(&entries, 10, false);
-    assert!(lines.iter().all(|line| line.width() <= 10));
-    assert_eq!(lines[0].text(), "▌ abcdefgh");
-    assert_eq!(lines[1].text(), "  ijklmnop");
+    assert!(lines.0.iter().all(|line| line.width() <= 10));
+    assert_eq!(lines.0[0].text(), "▌ abcdefgh");
+    assert_eq!(lines.0[1].text(), "  ijklmnop");
 }
 
 #[test]
@@ -177,7 +542,7 @@ fn assistant_markdown_is_rendered_without_syntax_markers() {
     let markdown = "# Heading\n\nThis is **bold**, *italic*, and `code`.\n\n| Name | Value |\n|:-----|------:|\n| one  | 1     |\n| two  | 2     |";
     let entries = vec![Entry::new(Role::Assistant, markdown)];
     let lines = wrapped_lines(&entries, 50, false);
-    let text = lines
+    let text = lines.0
         .iter()
         .map(RenderedLine::text)
         .collect::<Vec<_>>()
@@ -192,13 +557,13 @@ fn assistant_markdown_is_rendered_without_syntax_markers() {
     assert!(!text.contains("**"));
     assert!(!text.contains("# Heading"));
     assert!(
-        lines
+        lines.0
             .iter()
             .flat_map(|line| &line.spans)
             .any(|span| span.text.contains("bold") && span.style.bold)
     );
     assert!(
-        lines
+        lines.0
             .iter()
             .flat_map(|line| &line.spans)
             .any(|span| span.text.contains("italic") && span.style.italic)
@@ -210,6 +575,7 @@ fn code_blocks_do_not_apply_inline_markdown() {
     let entries = vec![Entry::new(Role::Assistant, "```text\n**not bold**\n```")];
     let lines = wrapped_lines(&entries, 40, false);
     let text = lines
+        .0
         .iter()
         .map(RenderedLine::text)
         .collect::<Vec<_>>()
@@ -217,6 +583,7 @@ fn code_blocks_do_not_apply_inline_markdown() {
     assert!(text.contains("**not bold**"));
     assert!(
         !lines
+        .0
             .iter()
             .flat_map(|line| &line.spans)
             .any(|span| span.text.contains("not bold") && span.style.bold)
@@ -244,7 +611,23 @@ fn draw_writes_content_and_positions_cursor() {
     assert!(!rendered.contains("Assistant: "));
     assert!(rendered.contains("thinking:ON"));
     assert!(rendered.contains("next"));
-    assert_eq!(cursor, Cursor { x: 2, y: 9 });
+    assert_eq!(cursor, Cursor { x: 2, y: 9, visible: true });
+}
+
+#[test]
+fn status_line_shows_context_usage() {
+    let mut app = App::new("t");
+    app.apply(Update::ContextUsage(ContextUsage {
+        text: "12.3k/128k 10%".to_string(),
+        level: ContextLevel::Normal,
+    }));
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 100, 10).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    // The label is its own styled span, so ANSI resets split it from "ctx".
+    assert!(rendered.contains("ctx"));
+    assert!(rendered.contains("12.3k/128k 10%"));
 }
 
 #[test]
@@ -264,9 +647,9 @@ fn streaming_keeps_a_scrolled_view_anchored() {
     // Height 10 leaves 7 transcript rows (title, status, input).
     let transcript_rows = 7;
     let before_lines = wrapped_lines(app.entries(), 40, false);
-    let before = before_lines.len().saturating_sub(transcript_rows);
-    let visible_before: Vec<String> = before_lines
-        [before_lines.len() - anchored - transcript_rows..before_lines.len() - anchored]
+    let before = before_lines.0.len().saturating_sub(transcript_rows);
+    let visible_before: Vec<String> = before_lines.0
+        [before_lines.0.len() - anchored - transcript_rows..before_lines.0.len() - anchored]
         .iter()
         .map(RenderedLine::text)
         .collect();
@@ -275,14 +658,14 @@ fn streaming_keeps_a_scrolled_view_anchored() {
         "\n\n# Heading\n\nbody text\n\n- one\n- two\n- three\n".to_string(),
     ));
     let after_lines = wrapped_lines(app.entries(), 40, false);
-    let after = after_lines.len().saturating_sub(transcript_rows);
+    let after = after_lines.0.len().saturating_sub(transcript_rows);
     assert!(after > before);
 
     draw(&mut buffer, &mut app, 40, 10).unwrap();
     assert_eq!(app.scroll(), anchored + (after - before));
 
-    let visible_after: Vec<String> = after_lines
-        [after_lines.len() - app.scroll() - transcript_rows..after_lines.len() - app.scroll()]
+    let visible_after: Vec<String> = after_lines.0
+        [after_lines.0.len() - app.scroll() - transcript_rows..after_lines.0.len() - app.scroll()]
         .iter()
         .map(RenderedLine::text)
         .collect();
@@ -418,6 +801,121 @@ fn str_replace_is_drawn_as_a_diff_instead_of_json() {
 }
 
 #[test]
+fn write_file_tool_call_shows_path_and_size_not_content() {
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "write_file".to_string(),
+        arguments: serde_json::json!({
+            "path": "src/lib.rs",
+            "content": "one\ntwo\nthree\n",
+        })
+        .to_string(),
+    });
+
+    let text = rendered(&app);
+    assert!(text.contains("→ write_file src/lib.rs"), "{}", text);
+    assert!(text.contains("+3 lines"), "{}", text);
+    assert!(!text.contains("one"), "{}", text);
+    assert!(!text.contains("content"), "{}", text);
+    assert!(!text.contains("\"path\""), "{}", text);
+}
+
+#[test]
+fn long_bash_tool_call_is_summarized() {
+    let mut app = App::new("t");
+    let command = "python3 << 'PYEOF'\nimport os\nprint(os.getcwd())\nPYEOF";
+    app.apply(Update::ToolCall {
+        name: "bash".to_string(),
+        arguments: serde_json::json!({"command": command}).to_string(),
+    });
+
+    let text = rendered(&app);
+    assert!(text.contains("→ bash python3 << 'PYEOF'"), "{}", text);
+    assert!(text.contains("4 lines"), "{}", text);
+    assert!(!text.contains("import os"), "{}", text);
+}
+
+#[test]
+fn long_single_line_bash_command_is_clipped() {
+    let mut app = App::new("t");
+    let command = format!("cargo {}", "x".repeat(200));
+    app.apply(Update::ToolCall {
+        name: "bash".to_string(),
+        arguments: serde_json::json!({"command": command}).to_string(),
+    });
+
+    let text = rendered(&app);
+    assert!(text.contains("→ bash cargo "), "{}", text);
+    assert!(text.contains('…'), "{}", text);
+    assert!(!text.contains(&"x".repeat(200)), "{}", text);
+}
+
+#[test]
+fn short_bash_tool_call_stays_on_one_line() {
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "bash".to_string(),
+        arguments: serde_json::json!({"command": "cargo test"}).to_string(),
+    });
+
+    let text = rendered(&app);
+    assert!(text.contains("→ bash cargo test"), "{}", text);
+    assert!(!text.contains('…'), "{}", text);
+}
+
+#[test]
+fn execute_tool_call_shows_program_and_args() {
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "execute".to_string(),
+        arguments: serde_json::json!({
+            "program": "cargo",
+            "args": ["test", "-p", "tui"],
+        })
+        .to_string(),
+    });
+
+    let text = rendered(&app);
+    assert!(text.contains("→ execute cargo test -p tui"), "{}", text);
+    assert!(!text.contains("\"args\""), "{}", text);
+}
+
+#[test]
+fn write_file_preview_expands_with_ctrl_o() {
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "write_file".to_string(),
+        arguments: serde_json::json!({
+            "path": "src/lib.rs",
+            "content": "one\ntwo\nthree\n",
+        })
+        .to_string(),
+    });
+
+    assert!(!rendered(&app).contains("+ one"));
+    app.handle_key(ctrl(KeyCode::Char('o')));
+    let text = rendered(&app);
+    assert!(text.contains("+ one"), "{}", text);
+    assert!(text.contains("+ three"), "{}", text);
+}
+
+#[test]
+fn long_bash_body_expands_with_ctrl_o() {
+    let mut app = App::new("t");
+    let command = "python3 << 'PYEOF'\nimport os\nprint(os.getcwd())\nPYEOF";
+    app.apply(Update::ToolCall {
+        name: "bash".to_string(),
+        arguments: serde_json::json!({"command": command}).to_string(),
+    });
+
+    assert!(!rendered(&app).contains("import os"));
+    app.handle_key(ctrl(KeyCode::Char('o')));
+    let text = rendered(&app);
+    assert!(text.contains("│ import os"), "{}", text);
+    assert!(text.contains("│ PYEOF"), "{}", text);
+}
+
+#[test]
 fn whole_file_diff_arguments_are_capped() {
     let mut app = App::new("t");
     let old_str = (0..12)
@@ -516,6 +1014,39 @@ fn session_picker_navigates_and_selects() {
 }
 
 #[test]
+fn rewind_picker_selects_a_message_seq() {
+    let mut app = App::new("t");
+    app.apply(Update::Rewind(vec![
+        SessionChoice {
+            id: "3".to_string(),
+            title: "first question".to_string(),
+            detail: "turn 1".to_string(),
+        },
+        SessionChoice {
+            id: "7".to_string(),
+            title: "second question".to_string(),
+            detail: "turn 2".to_string(),
+        },
+    ]));
+    assert_eq!(app.picker().map(|picker| picker.kind), Some(PickerKind::Rewind));
+    // The newest turn is selected first.
+    assert_eq!(app.picker().map(|picker| picker.selected), Some(1));
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 16).unwrap();
+    assert!(String::from_utf8_lossy(&buffer).contains("Rewind"));
+
+    assert_eq!(app.handle_key(key(KeyCode::Up)), None);
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::PickRewind(3))
+    );
+
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.picker().is_none());
+}
+
+#[test]
 fn scroll_shortcuts_jump_and_render_the_picker() {
     let mut app = App::new("t");
     for index in 0..30 {
@@ -549,4 +1080,340 @@ fn scroll_shortcuts_jump_and_render_the_picker() {
     assert!(rendered.contains("Sessions"));
     assert!(rendered.contains("Alpha"));
     assert!(rendered.contains("Sessions  ·"));
+}
+
+/// Fills name, description, model and provider, leaving the form at Generate
+/// so a test can simulate the AI response.
+fn drive_form_to_generate(app: &mut App, name: &str) {
+    app.set_input(name);
+    app.handle_key(key(KeyCode::Enter)); // name -> description
+    app.set_input("desc");
+    app.handle_key(key(KeyCode::Enter)); // description -> model
+    app.set_input("");
+    app.handle_key(key(KeyCode::Enter)); // model (blank) -> provider
+    app.set_input("");
+    app.handle_key(key(KeyCode::Enter)); // provider (blank) -> generate
+}
+
+#[test]
+fn agent_form_starts_at_name_and_steps_through() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Name);
+    assert_eq!(form.name, "");
+
+    // Enter a name.
+    app.set_input("code-reviewer");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Description);
+    assert_eq!(form.name, "code-reviewer");
+    assert_eq!(app.input(), "");
+
+    // Enter a description.
+    app.set_input("reviews pull requests");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Model);
+    assert_eq!(form.description, "reviews pull requests");
+    assert_eq!(app.input(), "");
+
+    // Preferred model and provider (both optional).
+    app.set_input("model-x");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Provider);
+    assert_eq!(form.model.as_deref(), Some("model-x"));
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None); // blank provider
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Generate);
+    assert_eq!(form.provider, None);
+    assert!(form.generating);
+    assert_eq!(app.input(), "");
+
+    // Simulate AI generation completing.
+    app.set_agent_generated_prompt("You are a code reviewer.");
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Review);
+    assert_eq!(form.system_prompt, "You are a code reviewer.");
+    assert!(!form.generating);
+
+    // Move to permissions.
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Permissions);
+
+    // Toggle a permission and save.
+    assert_eq!(app.handle_key(key(KeyCode::Char(' '))), None);
+    let form = app.agent_form().unwrap();
+    assert!(!form.permissions[0].allow); // toggled from allow to deny
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Done);
+
+    // Saving produces an agent.
+    let agent = app.take_agent_form().unwrap();
+    assert_eq!(agent.name, "code-reviewer");
+    assert_eq!(agent.description, "reviews pull requests");
+    assert_eq!(agent.system_prompt, "You are a code reviewer.");
+    assert_eq!(agent.model.as_deref(), Some("model-x"));
+    assert_eq!(agent.provider, None);
+    assert_eq!(agent.permissions.len(), 6);
+    assert!(!agent.permissions[0].allow);
+    assert!(app.agent_form().is_none());
+}
+
+#[test]
+fn agent_form_cancel_removes_it() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    assert!(app.agent_form().is_some());
+    app.cancel_agent_form();
+    assert!(app.agent_form().is_none());
+}
+
+#[test]
+fn agent_form_rejects_invalid_name() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    app.set_input("../escape");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Name);
+    assert!(form.error.is_some());
+}
+
+#[test]
+fn agent_form_rendered_in_terminal() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    app.set_input("code-reviewer");
+    app.handle_key(key(KeyCode::Enter));
+    app.set_input("reviews code");
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Enter)); // blank model
+    app.handle_key(key(KeyCode::Enter)); // blank provider
+    app.set_agent_generated_prompt("Review carefully.");
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 20).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("Create Agent"));
+    assert!(rendered.contains("code-reviewer"));
+    assert!(rendered.contains("reviews code"));
+    assert!(rendered.contains("Review carefully."));
+}
+
+#[test]
+fn agent_form_is_a_dedicated_screen_with_a_field_cursor() {
+    let mut app = App::new("test");
+    app.apply(Update::User("old chat message".to_string()));
+    app.start_agent_form();
+    for ch in "reviewer".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+
+    let mut buffer = Vec::new();
+    let cursor = draw(&mut buffer, &mut app, 80, 20).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+
+    // The form replaces the chat instead of sitting on top of it.
+    assert!(rendered.contains("Create Agent — Name"));
+    assert!(rendered.contains("❯"));
+    assert!(rendered.contains("reviewer"));
+    assert!(!rendered.contains("old chat message"));
+    assert!(!rendered.contains("thinking:ON"));
+    assert!(!rendered.contains("Type a message…"));
+
+    // Header row 0, top border 1, label 2, field 3; the `❯ ` prefix is two
+    // columns after the box border, so the cursor follows the typed name.
+    assert_eq!(cursor, Cursor { x: 12, y: 3, visible: true });
+}
+
+#[test]
+fn agent_form_description_accepts_shift_enter_newlines() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    app.set_input("agent");
+    app.handle_key(key(KeyCode::Enter)); // name -> description
+
+    app.set_input("first line");
+    assert_eq!(app.handle_key(shift(KeyCode::Enter)), None);
+    for ch in "second line".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    assert_eq!(app.agent_form().unwrap().step, AgentFormStep::Description);
+    assert_eq!(app.input(), "first line\nsecond line");
+
+    app.handle_key(key(KeyCode::Enter)); // description -> model
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Model);
+    assert_eq!(form.description, "first line\nsecond line");
+}
+
+#[test]
+fn agent_form_review_wraps_long_description_and_prompt() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    app.set_input("agent");
+    app.handle_key(key(KeyCode::Enter)); // name -> description
+
+    let description =
+        "This description is long enough that it must wrap across several rows inside \
+         the review panel instead of being clipped at the right edge.";
+    app.set_input(description);
+    app.handle_key(key(KeyCode::Enter)); // description -> model
+    app.handle_key(key(KeyCode::Enter)); // blank model -> provider
+    app.handle_key(key(KeyCode::Enter)); // blank provider -> generate
+
+    let prompt =
+        "You are a careful reviewer. Inspect the diff, run the tests, and report every \
+         problem you find in a concise list.\nEnd marker.";
+    app.set_agent_generated_prompt(prompt);
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 60, 40).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+
+    // The tails of both fields prove they were wrapped, not clipped. The final
+    // prompt line starts after an explicit newline so it is not split mid-word.
+    assert!(rendered.contains("right edge."));
+    assert!(rendered.contains("End marker."));
+}
+
+#[test]
+fn agent_form_review_owns_the_screen() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    app.set_input("agent");
+    app.handle_key(key(KeyCode::Enter)); // name -> description
+    app.handle_key(key(KeyCode::Enter)); // blank description -> model
+    app.handle_key(key(KeyCode::Enter)); // blank model -> provider
+    app.handle_key(key(KeyCode::Enter)); // blank provider -> generate
+    app.set_agent_generated_prompt("long prompt line\n".repeat(100));
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 60, 16).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+
+    // The form owns the screen: its help row survives at the bottom and the
+    // chat status line/input are gone.
+    assert!(rendered.contains("Review everything."));
+    assert!(rendered.contains("Create Agent — Review"));
+    assert!(!rendered.contains("thinking:ON"));
+    assert!(!rendered.contains("Type a message…"));
+}
+
+#[test]
+fn agent_form_back_navigation_keeps_the_prompt_editable() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    drive_form_to_generate(&mut app, "agent");
+    app.set_agent_generated_prompt("generated prompt");
+    app.handle_key(key(KeyCode::Enter)); // review -> permissions
+    app.handle_key(key(KeyCode::Left)); // permissions -> review
+    assert_eq!(app.agent_form().unwrap().step, AgentFormStep::Review);
+    app.handle_key(key(KeyCode::Left)); // review -> generate
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Generate);
+    assert_eq!(app.input(), "generated prompt");
+}
+
+#[test]
+fn agent_form_permissions_toggle_and_save() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    drive_form_to_generate(&mut app, "agent");
+    app.set_agent_generated_prompt("prompt");
+    app.handle_key(key(KeyCode::Enter)); // review -> permissions
+
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Permissions);
+    assert!(!form.permissions.is_empty());
+
+    // Move down and toggle.
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Char(' ')));
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.permission_selected, 1);
+    assert!(!form.permissions[1].allow);
+
+    // Save.
+    app.handle_key(key(KeyCode::Enter));
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Done);
+
+    let agent = app.take_agent_form().unwrap();
+    assert!(!agent.permissions[1].allow);
+}
+
+#[test]
+fn agent_form_allow_all_clears_rules_and_toggles_back() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    drive_form_to_generate(&mut app, "agent");
+    app.set_agent_generated_prompt("prompt");
+    app.handle_key(key(KeyCode::Enter)); // review -> permissions
+    assert!(!app.agent_form().unwrap().permissions.is_empty());
+
+    // "Allow all" stores no rules: the session policy then permits every tool.
+    app.handle_key(key(KeyCode::Char('a')));
+    let form = app.agent_form().unwrap();
+    assert!(form.allow_all);
+    assert!(form.permissions.is_empty());
+
+    // Toggling it off restores the default allowlist.
+    app.handle_key(key(KeyCode::Char('a')));
+    let form = app.agent_form().unwrap();
+    assert!(!form.allow_all);
+    assert_eq!(form.permissions.len(), 6);
+
+    app.handle_key(key(KeyCode::Char('a')));
+    app.handle_key(key(KeyCode::Enter)); // permissions -> done
+    let agent = app.take_agent_form().unwrap();
+    assert!(agent.permissions.is_empty());
+}
+
+#[test]
+fn agent_form_done_is_not_cancelled_by_a_stray_key() {
+    // A second Enter can arrive in the same input batch as the one that
+    // finished the form; it must not cancel the form before the caller saves.
+    let mut app = App::new("test");
+    app.start_agent_form();
+    drive_form_to_generate(&mut app, "agent");
+    app.set_agent_generated_prompt("prompt");
+    app.handle_key(key(KeyCode::Enter)); // review -> permissions
+    app.handle_key(key(KeyCode::Enter)); // permissions -> done
+
+    let form = app.agent_form().expect("form should remain at Done");
+    assert_eq!(form.step, AgentFormStep::Done);
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.agent_form().is_some());
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.agent_form().is_some());
+    assert!(app.take_agent_form().is_some());
+}
+
+#[test]
+fn agent_form_esc_cancels() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    app.set_input("test-agent");
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
+    assert!(app.agent_form().is_none());
+}
+
+#[test]
+fn agent_form_needs_generation_flag() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    assert!(!app.agent_form_needs_generation());
+
+    drive_form_to_generate(&mut app, "name");
+    assert!(app.agent_form_needs_generation());
+
+    app.set_agent_generated_prompt("prompt");
+    assert!(!app.agent_form_needs_generation());
 }

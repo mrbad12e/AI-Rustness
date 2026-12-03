@@ -18,8 +18,11 @@ fn stored(seq: i64, role: &str, content: Option<&str>) -> StoredMessage {
 
 #[test]
 fn options_default_and_round_trip() {
-    assert!(!SessionOptions::from_json("{}").thinking);
-    assert!(!SessionOptions::from_json("not json").thinking);
+    // Thinking is the default mode; only an explicit `false` turns it off.
+    assert!(SessionOptions::from_json("{}").thinking);
+    assert!(SessionOptions::from_json("not json").thinking);
+    assert!(SessionOptions::default().thinking);
+    assert!(!SessionOptions::from_json(r#"{"thinking":false}"#).thinking);
     // New sessions stream by default; explicit stored options still win.
     assert!(SessionOptions::default().stream);
 
@@ -64,6 +67,116 @@ fn stored_history_replays_tool_calls_and_drops_reasoning() {
     assert_eq!(history[3].tool_call_id.as_deref(), Some("c1"));
     // ChatMessage has no reasoning field, so it cannot be replayed.
     assert_eq!(history[2].content.as_deref(), Some("checking"));
+}
+
+#[test]
+fn tool_calls_map_to_permission_actions() {
+    use crate::turn::action_for_tool;
+    use permissions::Action;
+    use serde_json::json;
+
+    // Read-only tools resolve to the file/directory they touch.
+    let path = json!({"path": "src/main.rs"});
+    assert_eq!(
+        action_for_tool("read_file", &path),
+        Action::read_file("src/main.rs")
+    );
+    assert_eq!(
+        action_for_tool("read_lines", &path),
+        Action::read_file("src/main.rs")
+    );
+    assert_eq!(
+        action_for_tool("write_file", &path),
+        Action::write_file("src/main.rs")
+    );
+    assert_eq!(
+        action_for_tool("str_replace", &path),
+        Action::write_file("src/main.rs")
+    );
+
+    // Path-based search/list tools fall back to the working directory.
+    assert_eq!(
+        action_for_tool("list_dir", &json!({})),
+        Action::read_file(".")
+    );
+    assert_eq!(
+        action_for_tool("grep", &json!({"pattern": "x"})),
+        Action::read_file(".")
+    );
+    assert_eq!(
+        action_for_tool("grep", &json!({"pattern": "x", "path": "src"})),
+        Action::read_file("src")
+    );
+    assert_eq!(
+        action_for_tool("find_files", &json!({"pattern": "**/*.rs", "base": "src"})),
+        Action::read_file("src")
+    );
+    assert_eq!(
+        action_for_tool("find_files", &json!({"pattern": "**/*.rs"})),
+        Action::read_file(".")
+    );
+
+    // Command and network tools carry their target.
+    assert_eq!(
+        action_for_tool("bash", &json!({"command": "cargo test"})),
+        Action::run_command("cargo test")
+    );
+    assert_eq!(
+        action_for_tool("execute", &json!({"program": "rg", "args": ["x"]})),
+        Action::run_command("rg")
+    );
+    assert_eq!(
+        action_for_tool("web_fetch", &json!({"url": "https://example.com"})),
+        Action::network("https://example.com")
+    );
+    assert_eq!(
+        action_for_tool("web_search", &json!({"query": "rust"})),
+        Action::network("rust")
+    );
+
+    // A tool added later still goes through the policy.
+    assert_eq!(
+        action_for_tool("future_tool", &json!({})),
+        Action::run_command("future_tool")
+    );
+}
+
+#[test]
+fn resumed_history_replays_the_compaction_summary() {
+    let session = store::Session {
+        id: "s".to_string(),
+        title: String::new(),
+        provider: "test".to_string(),
+        base_url: "http://localhost/v1".to_string(),
+        model: "model-a".to_string(),
+        cwd: "/tmp".to_string(),
+        system_prompt: "You are a test.".to_string(),
+        options_json: "{}".to_string(),
+        context_summary: "the user asked an old question".to_string(),
+        compacted_until: 2,
+        context_window: 0,
+        permissions: vec![],
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let messages = vec![
+        stored(0, "system", Some("You are a test.")),
+        stored(3, "user", Some("new question")),
+    ];
+
+    let (history, next_seq) = history_from_session(&session, &messages).unwrap();
+
+    assert_eq!(next_seq, 4);
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0].content.as_deref(), Some("You are a test."));
+    assert!(
+        history[1]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("the user asked an old question")
+    );
+    assert_eq!(history[2].content.as_deref(), Some("new question"));
 }
 
 #[derive(Default)]

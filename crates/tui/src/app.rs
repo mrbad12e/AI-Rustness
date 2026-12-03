@@ -4,9 +4,12 @@
 //! events and [`Update`]s, then draw it. That keeps most behavior unit-testable
 //! without a terminal.
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+use permissions::Rule;
 use shells::Shells;
-
 use crate::markdown::{self, Block};
 
 /// How a transcript entry is styled and prefixed.
@@ -35,6 +38,8 @@ pub struct Entry {
     /// The tool behind a request or result row. Kept so the transcript can
     /// render tool-specific views instead of a clipped JSON argument dump.
     pub(crate) tool: Option<Tool>,
+    /// User-set collapse state for thinking entries.
+    pub(crate) collapsed: bool,
 }
 
 /// A tool request (`arguments` is the raw JSON) or result (empty arguments).
@@ -58,6 +63,7 @@ impl Entry {
             blocks,
             streaming: false,
             tool: None,
+            collapsed: false,
         }
     }
 
@@ -77,8 +83,24 @@ impl Entry {
     }
 }
 
-/// One row in the session picker. `detail` is preformatted by the binary so the
-/// UI crate does not need to know about the store.
+/// How full the model's context window is, driving the status-line color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ContextLevel {
+    Normal,
+    Warning,
+    Critical,
+}
+
+/// Context-window usage shown in the status line. The text is preformatted by
+/// the binary so the UI crate does not need token-counting logic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextUsage {
+    pub text: String,
+    pub level: ContextLevel,
+}
+
+/// One row in the session or rewind picker. `detail` is preformatted by the
+/// binary so the UI crate does not need to know about the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionChoice {
     pub id: String,
@@ -86,8 +108,34 @@ pub struct SessionChoice {
     pub detail: String,
 }
 
+/// One command offered by the input autocomplete. Names include the leading
+/// slash; descriptions come from the `commands` crate via the binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandEntry {
+    pub name: String,
+    /// Inline usage hint such as `[on|off]`; empty for zero-argument commands.
+    pub arguments: String,
+    pub description: String,
+}
+
+/// The filtered command list shown above the input while the user types `/...`.
+pub struct CommandMenu<'a> {
+    pub items: Vec<&'a CommandEntry>,
+    pub selected: usize,
+}
+
+/// Which list the picker is showing. Rewind reuses `SessionChoice` with the
+/// message `seq` in `id` so the UI crate stays store-agnostic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PickerKind {
+    #[default]
+    Sessions,
+    Rewind,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Picker {
+    pub kind: PickerKind,
     pub items: Vec<SessionChoice>,
     pub selected: usize,
 }
@@ -97,6 +145,103 @@ pub struct Picker {
 #[derive(Debug, Clone, Default)]
 pub struct ShellPicker {
     pub selected: usize,
+}
+
+/// State for the interactive agent creation form (`/agents add` in the TUI).
+///
+/// Flow: name → description → preferred model → preferred provider →
+/// AI-generated system prompt → review → permissions → save. Each step is a
+/// separate screen with its own help line.
+#[derive(Debug, Clone, Default)]
+pub struct AgentForm {
+    pub step: AgentFormStep,
+    /// The agent name entered at step 1 (validated before proceeding).
+    pub name: String,
+    /// The agent description entered at step 2 (may be empty).
+    pub description: String,
+    /// Preferred model (None = keep session default).
+    pub model: Option<String>,
+    /// Preferred provider (None = keep session default).
+    pub provider: Option<String>,
+    /// The AI-generated system prompt at step 5 (user may edit before saving).
+    pub system_prompt: String,
+    /// Whether AI generation of the system prompt is in flight.
+    pub generating: bool,
+    /// Permission rules selected at step 6.
+    pub permissions: Vec<Rule>,
+    /// Index of the highlighted permission row in step 6.
+    pub permission_selected: usize,
+    /// Error message shown at the top of the current step.
+    pub error: Option<String>,
+    /// Whether "allow all" is selected at the permissions step.
+    pub allow_all: bool,
+}
+
+/// Which screen of the agent creation form is currently shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AgentFormStep {
+    /// Enter the agent's name.
+    #[default]
+    Name,
+    /// Enter a brief description.
+    Description,
+    /// Enter a preferred model (blank = none).
+    Model,
+    /// Enter a preferred provider (blank = none).
+    Provider,
+    /// AI generates a system prompt from name + description; user reviews/edits.
+    Generate,
+    /// Review all fields before choosing permissions.
+    Review,
+    /// Choose which permissions to grant.
+    Permissions,
+    /// Form complete; the caller saves the agent.
+    Done,
+}
+
+impl AgentForm {
+    /// Starts a new form at the name step.
+    pub fn start() -> Self {
+        Self {
+            step: AgentFormStep::Name,
+            permissions: default_permissions(),
+            ..Default::default()
+        }
+    }
+
+    /// Returns the help line shown at the bottom of the current step.
+    pub fn help(&self) -> String {
+        match self.step {
+            AgentFormStep::Name => {
+                "Agent name (letters, digits, '-', '_', max 64 chars). Enter next, Esc cancel."
+                    .to_string()
+            }
+            AgentFormStep::Description => {
+                "Brief description (blank ok). Enter next, Shift-Enter newline, Esc cancel."
+                    .to_string()
+            }
+            AgentFormStep::Model => {
+                "Preferred model (blank = keep session default). Enter next, Esc cancel."
+                    .to_string()
+            }
+            AgentFormStep::Provider => {
+                "Preferred provider (blank = keep session default). Enter next, Esc cancel."
+                    .to_string()
+            }
+            AgentFormStep::Generate => {
+                "Edit the AI-generated prompt. Enter next, Shift-Enter newline, Esc cancel."
+                    .to_string()
+            }
+            AgentFormStep::Review => {
+                "Review everything. Enter choose permissions, ←/h back, Esc cancel.".to_string()
+            }
+            AgentFormStep::Permissions => {
+                "↑/↓ move, Space toggle allow/deny, A toggle allow-all, Enter save, ←/h back, Esc cancel."
+                    .to_string()
+            }
+            AgentFormStep::Done => "Ready to save. Press a key to create the agent and return.".to_string(),
+        }
+    }
 }
 
 impl Picker {
@@ -140,8 +285,12 @@ pub enum Update {
     Error(String),
     Warning(String),
     Info(String),
+    /// Replaces the context-window usage shown in the status line.
+    ContextUsage(ContextUsage),
     /// Replaces the session picker contents.
     Sessions(Vec<SessionChoice>),
+    /// Replaces the rewind picker contents (`id` is the message `seq`).
+    Rewind(Vec<SessionChoice>),
     CloseSessions,
     Busy(bool),
 }
@@ -155,8 +304,17 @@ pub enum Action {
     ToggleThinking,
     /// Open the session picker; the caller supplies `Update::Sessions`.
     OpenSessions,
+    /// Interrupt an in-progress model turn (ESC while busy).
+    Interrupt,
+    /// Toggle collapse of a thinking entry at the given index.
+    ToggleCollapse(usize),
     /// The user chose a session in the picker.
     PickSession(String),
+    /// The user chose a message to rewind to, identified by its `seq`.
+    PickRewind(i64),
+    /// The agent creation form reached Done and the user pressed a key to
+    /// confirm saving. The caller saves the agent and clears the form.
+    AgentFormDone,
 }
 
 /// Keep memory bounded for very long sessions; the scrollback is best-effort.
@@ -175,19 +333,32 @@ pub struct App {
     busy: bool,
     thinking: bool,
     stream: bool,
+    /// `None` until the first usage update; the status line then omits the gauge.
+    context_usage: Option<ContextUsage>,
     /// Whether successful tool output is drawn under its request row.
     show_tool_output: bool,
     /// Background shells started with `Ctrl-B`; they outlive chat turns.
     shells: Shells,
     /// Set while the shells panel is open.
     shells_panel: Option<ShellPicker>,
+    /// The interactive agent creation form, when `/agents add` is active.
+    agent_form: Option<AgentForm>,
     tick: u64,
     picker: Option<Picker>,
+    /// Commands available to the input autocomplete, set by the binary.
+    commands: Vec<CommandEntry>,
+    command_selected: usize,
+    /// Set by Esc so the menu stays closed until the input is edited again.
+    command_dismissed: bool,
     /// Bumped whenever transcript content changes. The renderer uses this to
     /// distinguish new output from a resize when anchoring a scrolled view.
     revision: u64,
     last_revision: u64,
     last_max_scroll: usize,
+    /// Maps each visible transcript row (0 = the first row under the title) to
+    /// the entry it came from, so mouse clicks can toggle collapse on thinking
+    /// entries. Populated by the renderer after the scroll offset is applied.
+    pub(crate) row_to_entry: Vec<usize>,
 }
 
 impl App {
@@ -200,16 +371,22 @@ impl App {
             scroll: 0,
             follow: true,
             busy: false,
-            thinking: false,
+            thinking: true,
             stream: true,
+            context_usage: None,
             show_tool_output: false,
             shells: Shells::new(),
             shells_panel: None,
+            agent_form: None,
             tick: 0,
             picker: None,
+            commands: Vec::new(),
+            command_selected: 0,
+            command_dismissed: false,
             revision: 0,
             last_revision: 0,
             last_max_scroll: 0,
+            row_to_entry: Vec::new(),
         }
     }
 
@@ -261,6 +438,10 @@ impl App {
         self.stream
     }
 
+    pub fn context_usage(&self) -> Option<&ContextUsage> {
+        self.context_usage.as_ref()
+    }
+
     /// Whether `Ctrl-O` has expanded tool output.
     pub fn shows_tool_output(&self) -> bool {
         self.show_tool_output
@@ -279,12 +460,157 @@ impl App {
         self.shells_panel.as_ref()
     }
 
+    /// The active agent creation form, if any.
+    pub fn agent_form(&self) -> Option<&AgentForm> {
+        self.agent_form.as_ref()
+    }
+
+    /// The active agent creation form, if any (mutable).
+    pub fn agent_form_mut(&mut self) -> Option<&mut AgentForm> {
+        self.agent_form.as_mut()
+    }
+
+    /// Returns `true` when the form is at the Generate step and AI generation
+    /// is in flight (waiting for the caller to produce a system prompt).
+    pub fn agent_form_needs_generation(&self) -> bool {
+        matches!(
+            self.agent_form.as_ref(),
+            Some(form) if form.step == AgentFormStep::Generate && form.generating
+        )
+    }
+
+    /// Sets the AI-generated system prompt and advances the form to Review.
+    pub fn set_agent_generated_prompt(&mut self, prompt: impl Into<String>) {
+        let prompt = prompt.into();
+        if self.agent_form.is_none() {
+            return;
+        }
+        // Keep the editable buffer in sync so back-navigating to the Generate
+        // step shows the generated text instead of an empty field.
+        self.set_input(prompt.clone());
+        let Some(form) = self.agent_form.as_mut() else {
+            return;
+        };
+        form.system_prompt = prompt;
+        form.generating = false;
+        form.step = AgentFormStep::Review;
+    }
+
+    /// Takes the completed agent form and returns the `Agent` to save.
+    /// Returns `None` unless the form is at the Done step.
+    pub fn take_agent_form(&mut self) -> Option<agents::Agent> {
+        let form = self.agent_form.as_ref()?;
+        if form.step != AgentFormStep::Done {
+            return None;
+        }
+        let mut agent = match agents::Agent::new(&form.name, &form.system_prompt, &form.description) {
+            Ok(agent) => agent,
+            Err(_) => {
+                // The name is validated before the form can advance, so this is
+                // unreachable in practice. Drop the form anyway instead of
+                // leaving it stuck on Done with nothing left to save.
+                self.cancel_agent_form();
+                return None;
+            }
+        };
+        agent.model = form.model.clone();
+        agent.provider = form.provider.clone();
+        agent.permissions = form.permissions.clone();
+        self.cancel_agent_form();
+        Some(agent)
+    }
+
+    /// Returns `true` when an agent form or picker or shells panel is open.
+    pub fn has_overlay(&self) -> bool {
+        self.agent_form.is_some() || self.picker.is_some() || self.shells_panel.is_some()
+    }
+
+    /// Starts the agent creation form on its own screen.
+    pub fn start_agent_form(&mut self) {
+        self.shells_panel = None;
+        self.picker = None;
+        self.clear_input();
+        self.agent_form = Some(AgentForm::start());
+    }
+
+    /// Cancels the agent creation form and drops any text typed into it.
+    pub fn cancel_agent_form(&mut self) {
+        self.agent_form = None;
+        self.clear_input();
+    }
+
     pub fn picker(&self) -> Option<&Picker> {
         self.picker.as_ref()
     }
 
     pub fn tick_count(&self) -> u64 {
         self.tick
+    }
+
+    /// Supplies the slash commands shown by the input autocomplete.
+    pub fn set_commands(&mut self, commands: Vec<CommandEntry>) {
+        self.commands = commands;
+        self.command_selected = 0;
+        self.command_dismissed = false;
+    }
+
+    /// The current `/prefix` query, if the cursor is in the command name.
+    fn command_query(&self) -> Option<&str> {
+        let rest = self.input.trim_start().strip_prefix('/')?;
+        if rest.chars().any(char::is_whitespace) {
+            return None;
+        }
+        Some(rest)
+    }
+
+    /// Filters the command list for the current input. `None` hides the menu
+    /// when the input is not a command, no command matches, or Esc dismissed it.
+    pub fn command_menu(&self) -> Option<CommandMenu<'_>> {
+        if self.command_dismissed || self.picker.is_some() || self.shells_panel.is_some() || self.agent_form.is_some() {
+            return None;
+        }
+        let query = self.command_query()?.to_ascii_lowercase();
+        // Rank exact/prefix matches above looser subsequence matches, keeping
+        // the catalog order as the tie-breaker so the list is stable.
+        let mut scored: Vec<(i32, usize, &CommandEntry)> = self
+            .commands
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let name = entry.name.strip_prefix('/').unwrap_or(&entry.name);
+                fuzzy_score(name, &query).map(|score| (score, index, entry))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let items: Vec<&CommandEntry> = scored
+            .into_iter()
+            .map(|(_, _, entry)| entry)
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        let selected = self.command_selected.min(items.len() - 1);
+        Some(CommandMenu { items, selected })
+    }
+
+    fn complete_command(&mut self, name: &str, arguments: &str) {
+        // Commands that accept arguments get a trailing space so the user can
+        // type them without adding it manually. Argument-less commands are
+        // completed exactly and submitted with the next Enter.
+        let text = if arguments.trim().is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} ")
+        };
+        self.set_input(text);
+        // A completed name would otherwise keep the menu open.
+        self.command_dismissed = true;
+    }
+
+    /// Editing the input re-arms the menu and selects the top match again.
+    fn input_changed(&mut self) {
+        self.command_selected = 0;
+        self.command_dismissed = false;
     }
 
     pub fn set_busy(&mut self, busy: bool) {
@@ -303,6 +629,16 @@ impl App {
         self.stream = stream;
     }
 
+    /// Toggle collapse state of a thinking entry at the given index.
+    pub fn toggle_collapse(&mut self, index: usize) {
+        if let Some(entry) = self.entries.get_mut(index) {
+            if entry.role == Role::Thinking {
+                entry.collapsed = !entry.collapsed;
+                self.revision = self.revision.wrapping_add(1);
+            }
+        }
+    }
+
     /// Clears the transcript for a session switch.
     pub fn reset(&mut self, title: impl Into<String>) {
         self.title = title.into();
@@ -311,6 +647,10 @@ impl App {
         self.follow = true;
         self.picker = None;
         self.shells_panel = None;
+        self.agent_form = None;
+        self.context_usage = None;
+        self.command_selected = 0;
+        self.command_dismissed = false;
     }
     /// Toggles tool output. Bumps `revision` so a scrolled reader keeps the
     /// same lines on screen when the transcript grows under them.
@@ -397,9 +737,244 @@ impl App {
         None
     }
 
+    /// Handles key events while the agent creation form is open.
+    fn handle_agent_form_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let step = self.agent_form.as_ref()?.step;
+        match step {
+            AgentFormStep::Name
+            | AgentFormStep::Description
+            | AgentFormStep::Model
+            | AgentFormStep::Provider
+            | AgentFormStep::Generate => {
+                let cancelled = self.handle_form_text_key(key);
+                if cancelled {
+                    self.cancel_agent_form();
+                }
+                None
+            }
+            AgentFormStep::Review => match key.code {
+                KeyCode::Esc => {
+                    self.cancel_agent_form();
+                    None
+                }
+                KeyCode::Enter => {
+                    let form = self.agent_form.as_mut()?;
+                    form.step = AgentFormStep::Permissions;
+                    form.permission_selected = 0;
+                    None
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    // Back-navigation: return to Generate step so the prompt
+                    // can be re-edited. Seed the buffer with the current prompt
+                    // so it is edited rather than silently blanked.
+                    let prompt = self.agent_form.as_ref()?.system_prompt.clone();
+                    let form = self.agent_form.as_mut()?;
+                    form.step = AgentFormStep::Generate;
+                    self.set_input(prompt);
+                    None
+                }
+                _ => None,
+            },
+            AgentFormStep::Permissions => match key.code {
+                KeyCode::Esc => {
+                    self.cancel_agent_form();
+                    None
+                }
+                KeyCode::Enter => {
+                    let form = self.agent_form.as_mut()?;
+                    form.step = AgentFormStep::Done;
+                    None
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    let form = self.agent_form.as_mut()?;
+                    form.permission_selected = form.permission_selected.saturating_sub(1);
+                    None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let form = self.agent_form.as_mut()?;
+                    let len = form.permissions.len();
+                    form.permission_selected = (form.permission_selected + 1).min(len.saturating_sub(1));
+                    None
+                }
+                KeyCode::Char(' ') => {
+                    let form = self.agent_form.as_mut()?;
+                    if let Some(rule) = form.permissions.get_mut(form.permission_selected) {
+                        rule.allow = !rule.allow;
+                    }
+                    None
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    let form = self.agent_form.as_mut()?;
+                    form.allow_all = !form.allow_all;
+                    if form.allow_all {
+                        // When "allow all" is selected, clear individual rules.
+                        form.permissions.clear();
+                    } else {
+                        // Restore defaults when leaving allow-all.
+                        form.permissions = default_permissions();
+                    }
+                    None
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    // Back-navigation: return to Review.
+                    let form = self.agent_form.as_mut()?;
+                    form.step = AgentFormStep::Review;
+                    None
+                }
+                _ => None,
+            },
+            AgentFormStep::Done => match key.code {
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char(_) => {
+                    // Signal the caller to save the agent. The caller saves
+                    // the agent and clears the form; the Done screen stays
+                    // visible until the user presses a key.
+                    Some(Action::AgentFormDone)
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// Handles text-entry keys (name, description, model, provider, system prompt).
+    /// Returns `true` when the form was cancelled (Esc).
+    fn handle_form_text_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc => return true,
+            KeyCode::Enter => {
+                // Shift+Enter (or Alt+Enter, which works in terminals without
+                // the kitty keyboard protocol) inserts a newline instead of
+                // advancing the step, for the multi-line form fields.
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                {
+                    let multiline = matches!(
+                        self.agent_form.as_ref().map(|form| form.step),
+                        Some(AgentFormStep::Description | AgentFormStep::Generate)
+                    );
+                    if multiline {
+                        self.insert_char('\n');
+                    }
+                    return false;
+                }
+                let text = self.input.trim().to_string();
+                let step = match self.agent_form.as_ref() {
+                    Some(form) => form.step,
+                    None => return false,
+                };
+                match step {
+                    AgentFormStep::Name => {
+                        if text.is_empty() {
+                            let form = self.agent_form.as_mut().unwrap();
+                            form.error = Some("This field must not be empty.".to_string());
+                            return false;
+                        }
+                        if agents::validate_name(&text).is_err() {
+                            let form = self.agent_form.as_mut().unwrap();
+                            form.error = Some(
+                                "Invalid name. Use ASCII letters, digits, '-', '_' (max 64)."
+                                    .to_string(),
+                            );
+                            return false;
+                        }
+                        let form = self.agent_form.as_mut().unwrap();
+                        form.name = text.clone();
+                        form.step = AgentFormStep::Description;
+                        form.error = None;
+                        self.clear_input();
+                    }
+                    AgentFormStep::Description => {
+                        // Description may be empty (unlike name/system prompt).
+                        let form = self.agent_form.as_mut().unwrap();
+                        form.description = text.clone();
+                        form.step = AgentFormStep::Model;
+                        form.error = None;
+                        self.clear_input();
+                    }
+                    AgentFormStep::Model => {
+                        let form = self.agent_form.as_mut().unwrap();
+                        form.model = if text.is_empty() { None } else { Some(text.clone()) };
+                        form.step = AgentFormStep::Provider;
+                        form.error = None;
+                        self.clear_input();
+                    }
+                    AgentFormStep::Provider => {
+                        let form = self.agent_form.as_mut().unwrap();
+                        form.provider = if text.is_empty() { None } else { Some(text.clone()) };
+                        form.step = AgentFormStep::Generate;
+                        form.generating = true;
+                        form.error = None;
+                        self.clear_input();
+                    }
+                    AgentFormStep::Generate => {
+                        if text.is_empty() {
+                            let form = self.agent_form.as_mut().unwrap();
+                            form.error = Some("This field must not be empty.".to_string());
+                            return false;
+                        }
+                        let form = self.agent_form.as_mut().unwrap();
+                        form.system_prompt = text.clone();
+                        form.step = AgentFormStep::Review;
+                        form.error = None;
+                        self.clear_input();
+                    }
+                    _ => {}
+                }
+                false
+            }
+            KeyCode::Backspace => {
+                self.backspace();
+                false
+            }
+            KeyCode::Delete => {
+                self.delete();
+                false
+            }
+            KeyCode::Left => {
+                self.move_left();
+                false
+            }
+            KeyCode::Right => {
+                self.move_right();
+                false
+            }
+            KeyCode::Home => {
+                self.move_home();
+                false
+            }
+            KeyCode::End => {
+                self.move_end();
+                false
+            }
+            KeyCode::Char(ch)
+                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.insert_char(ch);
+                false
+            }
+            _ => false,
+        }
+    }
+
     pub fn open_sessions(&mut self, items: Vec<SessionChoice>) {
         self.shells_panel = None;
-        self.picker = Some(Picker { items, selected: 0 });
+        self.picker = Some(Picker {
+            kind: PickerKind::Sessions,
+            items,
+            selected: 0,
+        });
+    }
+
+    /// Opens the rewind list with the newest turn selected, since that is the
+    /// usual target.
+    pub fn open_rewind(&mut self, items: Vec<SessionChoice>) {
+        self.shells_panel = None;
+        let selected = items.len().saturating_sub(1);
+        self.picker = Some(Picker {
+            kind: PickerKind::Rewind,
+            items,
+            selected,
+        });
     }
 
     pub fn close_picker(&mut self) {
@@ -488,7 +1063,9 @@ impl App {
             Update::Error(text) => self.push(Role::Error, text),
             Update::Warning(text) => self.push(Role::Warning, text),
             Update::Info(text) => self.push(Role::Info, text),
+            Update::ContextUsage(usage) => self.context_usage = Some(usage),
             Update::Sessions(items) => self.open_sessions(items),
+            Update::Rewind(items) => self.open_rewind(items),
             Update::CloseSessions => self.close_picker(),
             Update::Busy(busy) => self.set_busy(busy),
         }
@@ -498,23 +1075,27 @@ impl App {
     pub fn set_input(&mut self, text: impl Into<String>) {
         self.input = text.into();
         self.cursor = self.input.chars().count();
+        self.input_changed();
     }
 
     pub fn clear_input(&mut self) {
         self.input.clear();
         self.cursor = 0;
+        self.input_changed();
     }
 
     pub fn insert_char(&mut self, ch: char) {
         let index = self.byte_index(self.cursor);
         self.input.insert(index, ch);
         self.cursor += 1;
+        self.input_changed();
     }
 
     pub fn insert_str(&mut self, text: &str) {
         let index = self.byte_index(self.cursor);
         self.input.insert_str(index, text);
         self.cursor += text.chars().count();
+        self.input_changed();
     }
 
     pub fn backspace(&mut self) {
@@ -525,6 +1106,7 @@ impl App {
         let end = self.byte_index(self.cursor);
         self.input.replace_range(start..end, "");
         self.cursor -= 1;
+        self.input_changed();
     }
 
     pub fn delete(&mut self) {
@@ -534,6 +1116,7 @@ impl App {
         let start = self.byte_index(self.cursor);
         let end = self.byte_index(self.cursor + 1);
         self.input.replace_range(start..end, "");
+        self.input_changed();
     }
 
     pub fn move_left(&mut self) {
@@ -571,6 +1154,7 @@ impl App {
         let end_byte = self.byte_index(self.cursor);
         self.input.replace_range(start_byte..end_byte, "");
         self.cursor = start;
+        self.input_changed();
     }
 
     /// Scrolls the transcript view up by `lines`, away from the bottom.
@@ -644,11 +1228,16 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                return self
-                    .picker
-                    .as_ref()
-                    .and_then(Picker::selected)
-                    .map(|choice| Action::PickSession(choice.id.clone()));
+                let picker = self.picker.as_ref()?;
+                let choice = picker.selected()?;
+                match picker.kind {
+                    PickerKind::Sessions => return Some(Action::PickSession(choice.id.clone())),
+                    PickerKind::Rewind => {
+                        if let Ok(seq) = choice.id.parse() {
+                            return Some(Action::PickRewind(seq));
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -658,16 +1247,52 @@ impl App {
     pub fn handle_event(&mut self, event: Event) -> Option<Action> {
         match event {
             Event::Key(key) => self.handle_key(key),
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Paste(text) => {
-                let sanitized: String = text
-                    .chars()
-                    .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
-                    .collect();
-                self.insert_str(&sanitized);
+                // The input supports multiple lines, so keep line breaks and
+                // only normalize Windows/Mac line endings.
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                self.insert_str(&normalized);
                 None
             }
             _ => None,
         }
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<Action> {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                self.scroll_up(3);
+                return None;
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll_down(3);
+                return None;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return None,
+        }
+
+        // Don't toggle entries behind a picker, the shells panel, the agent
+        // form, or the command palette.
+        if self.has_overlay() || self.command_menu().is_some() {
+            return None;
+        }
+
+        // Row 0 is the title; transcript rows start at 1. `row_to_entry` holds
+        // only the rows currently visible, so this also works when scrolled.
+        let row = mouse.row as usize;
+        if row > 0 && row - 1 < self.row_to_entry.len() {
+            let entry_index = self.row_to_entry[row - 1];
+            if self
+                .entries
+                .get(entry_index)
+                .is_some_and(|entry| entry.role == Role::Thinking)
+            {
+                return Some(Action::ToggleCollapse(entry_index));
+            }
+        }
+        None
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
@@ -685,8 +1310,67 @@ impl App {
         if self.shells_panel.is_some() {
             return self.handle_shells_key(key);
         }
+        if self.agent_form.is_some() {
+            return self.handle_agent_form_key(key);
+        }
+
+        // Copy what the menu needs before mutating the app, since the menu
+        // borrows the command list.
+        let menu = self.command_menu().map(|menu| {
+            (
+                menu.items.len(),
+                menu.selected,
+                menu.items
+                    .get(menu.selected)
+                    .map(|entry| (entry.name.clone(), entry.arguments.clone())),
+            )
+        });
+        if let Some((count, selected, chosen)) = menu {
+            match key.code {
+                KeyCode::Up => {
+                    self.command_selected = selected.saturating_sub(1);
+                    return None;
+                }
+                KeyCode::Down => {
+                    self.command_selected = (selected + 1).min(count - 1);
+                    return None;
+                }
+                KeyCode::Tab => {
+                    if let Some((name, arguments)) = chosen {
+                        self.complete_command(&name, &arguments);
+                    }
+                    return None;
+                }
+                KeyCode::Esc => {
+                    self.command_dismissed = true;
+                    return None;
+                }
+                KeyCode::Enter => {
+                    // Enter runs the highlighted command directly. Commands
+                    // with a required argument (such as /skill <name>) are
+                    // completed with a trailing space first so the user can
+                    // type the argument instead of running an incomplete one.
+                    if let Some((name, arguments)) = chosen {
+                        if requires_argument(&arguments) {
+                            self.complete_command(&name, &arguments);
+                            return None;
+                        }
+                        // A running turn blocks submission, just like the
+                        // normal input path.
+                        if self.busy {
+                            return None;
+                        }
+                        self.clear_input();
+                        return Some(Action::Submit(name));
+                    }
+                    return None;
+                }
+                _ => {}
+            }
+        }
 
         match key.code {
+            KeyCode::Esc if self.busy => return Some(Action::Interrupt),
             KeyCode::Char('t') if control => return Some(Action::ToggleThinking),
             KeyCode::Char('b') if control => self.background(),
             KeyCode::Char('s') if control => {
@@ -700,6 +1384,17 @@ impl App {
             KeyCode::Char('u') if control => self.clear_input(),
             KeyCode::Char('w') if control => self.delete_word(),
             KeyCode::Enter => {
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                {
+                    // Shift+Enter inserts a newline for multi-line messages.
+                    // Alt+Enter is the fallback for terminals that do not
+                    // report modified Enter keys. This stays editable while a
+                    // turn is busy, matching the other editing keys.
+                    self.insert_char('\n');
+                    return None;
+                }
                 if self.busy {
                     return None;
                 }
@@ -744,4 +1439,64 @@ impl App {
             .map(|(index, _)| index)
             .unwrap_or(self.input.len())
     }
+}
+
+/// Whether a command hint describes a required argument (as opposed to the
+/// optional `[on|off]` or `[<name>|add]` forms).
+fn requires_argument(arguments: &str) -> bool {
+    arguments.trim_start().starts_with('<')
+}
+
+/// Scores a case-insensitive subsequence match, or `None` when the needle does
+/// not fit. Exact and prefix matches dominate; consecutive characters and an
+/// early first match improve the rest.
+fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let hay: Vec<char> = haystack.to_ascii_lowercase().chars().collect();
+    let needle: Vec<char> = needle.to_ascii_lowercase().chars().collect();
+    let mut positions = Vec::with_capacity(needle.len());
+    let mut from = 0;
+    for ch in &needle {
+        let pos = from + hay.get(from..)?.iter().position(|c| c == ch)?;
+        positions.push(pos);
+        from = pos + 1;
+    }
+
+    let mut score = 0;
+    let mut previous = None;
+    for (index, pos) in positions.iter().enumerate() {
+        score += if *pos == index { 8 } else { 2 };
+        if let Some(previous) = previous {
+            if *pos == previous + 1 {
+                score += 6;
+            } else {
+                score -= (*pos - previous - 1) as i32;
+            }
+        }
+        previous = Some(*pos);
+    }
+    if hay.starts_with(&needle) {
+        score += 40;
+    }
+    if hay == needle {
+        score += 100;
+    }
+    score -= positions.first().copied().unwrap_or(0) as i32;
+    Some(score)
+}
+
+/// Default permission rules offered during agent creation. The user toggles
+/// each rule between allow and deny; rules left at their default are saved as
+/// presented. An empty list means deny-by-default.
+fn default_permissions() -> Vec<Rule> {
+    vec![
+        Rule::allow_read("src/**"),
+        Rule::allow_read("*.md"),
+        Rule::allow_read("*.toml"),
+        Rule::allow_write("src/**"),
+        Rule::allow_command("cargo test"),
+        Rule::allow_command("cargo build"),
+    ]
 }

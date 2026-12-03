@@ -9,6 +9,7 @@ use std::env;
 use std::error::Error;
 use std::path::PathBuf;
 use std::process;
+use std::time::Duration;
 
 use crate::config::{
     ActiveModel, AgentsConfig, load_active, load_config, save_active, save_provider_config,
@@ -16,7 +17,7 @@ use crate::config::{
 use crate::models::fetch_models;
 use crate::prompt::prompt;
 use crate::repl::{run_chat, run_once};
-use chat::{SessionOptions, history_from_stored, initial_history, system_prompt};
+use chat::{SessionOptions, history_from_session, initial_history, system_prompt};
 use reqwest::Client;
 use store::{NewSession, Store};
 
@@ -43,7 +44,7 @@ Options:
   -r, --resume <ID>           Resume a session by id prefix or 'latest'
       --rename <ID> <TITLE>   Rename a session and exit
       --delete <ID>           Delete a session (and its messages) and exit
-      --thinking              Enable extended thinking for this session
+      --thinking              Enable extended thinking (the default)
       --no-thinking           Disable extended thinking for this session
       --stream                Stream responses (default for new sessions)
       --no-stream             Disable streamed responses
@@ -262,11 +263,16 @@ fn choose_provider(cfg: &AgentsConfig) -> Result<(String, String, String), Box<d
     }
 }
 
+struct ChosenModel {
+    id: String,
+    context_window: Option<usize>,
+}
+
 async fn choose_model(
     client: &Client,
     base_url: &str,
     api_key: &str,
-) -> Result<String, Box<dyn Error>> {
+) -> Result<ChosenModel, Box<dyn Error>> {
     let models_res = fetch_models(client, base_url, api_key).await?;
 
     println!("\nAvailable models:");
@@ -276,12 +282,38 @@ async fn choose_model(
 
     let chosen_idx_str = prompt("\nChoose model index to chat (default 0):")?;
     let chosen_idx: usize = chosen_idx_str.parse().unwrap_or(0);
-    Ok(models_res
+    let chosen = models_res
         .data
         .get(chosen_idx)
-        .ok_or("Invalid model index")?
-        .id
-        .clone())
+        .ok_or("Invalid model index")?;
+    Ok(ChosenModel {
+        id: chosen.id.clone(),
+        context_window: chosen.context_window(),
+    })
+}
+
+/// Best-effort lookup of the chosen model's context window. Providers that do
+/// not implement `/models` (or omit the field) simply leave it unknown, so this
+/// never blocks or fails a session; the timeout keeps a hung server from
+/// delaying startup.
+async fn lookup_context_window(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+) -> Option<usize> {
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        fetch_models(client, base_url, api_key),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    response
+        .data
+        .into_iter()
+        .find(|item| item.id == model)
+        .and_then(|item| item.context_window())
 }
 
 struct NewTarget {
@@ -289,6 +321,7 @@ struct NewTarget {
     base_url: String,
     api_key: String,
     model: String,
+    context_window: Option<usize>,
 }
 
 /// Resolves the provider/model for a new session, preferring `active.json` so
@@ -341,14 +374,18 @@ async fn choose_new_target(
             (provider, base_url, api_key, None)
         };
 
-    let model = if let Some(model) = active_model.filter(|model| !model.is_empty()) {
+    let (model, context_window) = if let Some(model) =
+        active_model.filter(|model| !model.is_empty())
+    {
         println!(
             "Using saved model '{}' from provider '{}' (--choose to pick another).",
             model, provider
         );
-        model
+        let window = lookup_context_window(client, &base_url, &api_key, &model).await;
+        (model, window)
     } else {
-        choose_model(client, &base_url, &api_key).await?
+        let chosen = choose_model(client, &base_url, &api_key).await?;
+        (chosen.id, chosen.context_window)
     };
 
     Ok(NewTarget {
@@ -356,6 +393,7 @@ async fn choose_new_target(
         base_url,
         api_key,
         model,
+        context_window,
     })
 }
 
@@ -407,7 +445,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if let Some(target) = cli.resume.as_deref() {
         let loaded = store.load_session(target)?;
         let provider = loaded.session.provider.clone();
-        let api_key = cfg
+        let mut api_key = cfg
             .get(&provider)
             .map(|provider| provider.key.clone())
             .ok_or_else(|| {
@@ -462,7 +500,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             &loaded.session.model,
         );
 
-        let (mut history, mut next_seq) = history_from_stored(&loaded.messages)?;
+        let (mut history, mut next_seq) =
+            history_from_session(&loaded.session, &loaded.messages)?;
         match &cli.prompt {
             Some(text) => {
                 run_once(
@@ -483,6 +522,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         &client,
                         &loaded.session,
                         &api_key,
+                        &cfg,
                         &mut store,
                         options,
                         history,
@@ -493,7 +533,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     run_chat(
                         &client,
                         &loaded.session,
-                        &api_key,
+                        &mut api_key,
+                        &cfg,
                         &mut store,
                         options,
                         history,
@@ -506,11 +547,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let target = choose_new_target(&client, &cfg, &cli).await?;
+    let mut target = choose_new_target(&client, &cfg, &cli).await?;
 
     let system_prompt = system_prompt();
     let options = SessionOptions {
-        thinking: cli.thinking.unwrap_or(false),
+        thinking: cli.thinking.unwrap_or(true),
         stream: cli.stream.unwrap_or(true),
         ..Default::default()
     };
@@ -523,6 +564,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         cwd: &cwd,
         system_prompt: &system_prompt,
         options_json: &options_json,
+        context_window: target.context_window.map_or(0, |window| window as i64),
+        permissions: &[],
     })?;
     remember_active(&target.provider, &target.base_url, &target.model);
 
@@ -554,6 +597,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     &client,
                     &session,
                     &target.api_key,
+                    &cfg,
                     &mut store,
                     options,
                     history,
@@ -564,7 +608,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 run_chat(
                     &client,
                     &session,
-                    &target.api_key,
+                    &mut target.api_key,
+                    &cfg,
                     &mut store,
                     options,
                     history,

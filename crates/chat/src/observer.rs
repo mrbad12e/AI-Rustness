@@ -72,4 +72,8 @@ impl ChatObserver for PrintObserver {
     fn warning(&mut self, text: &str) {
         eprintln!("warning: {}", text);
     }
+
+    fn info(&mut self, text: &str) {
+        println!("{}", text);
+    }
 }

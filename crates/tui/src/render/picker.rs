@@ -1,13 +1,13 @@
-//! Session picker: saved sessions as a centered boxed list.
+//! Session and rewind pickers: a centered boxed list over the transcript.
 
 use std::io::{self, Write};
 
-use crate::app::Picker;
+use crate::app::{Picker, PickerKind};
 
 use super::panel::draw_panel;
 
-/// Draws the session list. `detail` is already formatted by the binary, so the
-/// UI crate stays ignorant of the store.
+/// Draws the picker list. `title`/`detail` are already formatted by the binary,
+/// so the UI crate stays ignorant of the store.
 pub(super) fn draw_picker(
     out: &mut impl Write,
     picker: &Picker,
@@ -27,14 +27,14 @@ pub(super) fn draw_picker(
         })
         .collect();
 
+    let (name, empty) = match picker.kind {
+        PickerKind::Sessions => ("Sessions", "No saved sessions yet."),
+        PickerKind::Rewind => ("Rewind", "No earlier messages to rewind to."),
+    };
     let title = if picker.items.is_empty() {
-        " Sessions ".to_string()
+        format!(" {} ", name)
     } else {
-        format!(
-            " Sessions {}/{} ",
-            picker.selected + 1,
-            picker.items.len()
-        )
+        format!(" {} {}/{} ", name, picker.selected + 1, picker.items.len())
     };
 
     draw_panel(
@@ -42,7 +42,7 @@ pub(super) fn draw_picker(
         &title,
         &rows,
         picker.selected,
-        "No saved sessions yet.",
+        empty,
         width,
         bottom_row,
     )

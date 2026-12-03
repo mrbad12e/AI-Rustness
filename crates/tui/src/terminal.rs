@@ -3,7 +3,10 @@
 use std::io::{self, Stdout};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, size,
 };
@@ -22,9 +25,27 @@ impl Terminal {
     pub fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut out = io::stdout();
-        if let Err(error) = execute!(out, EnterAlternateScreen, EnableBracketedPaste) {
+        if let Err(error) = execute!(
+            out,
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        ) {
+            restore_sequence(&mut out);
             let _ = disable_raw_mode();
             return Err(error);
+        }
+        // Make modified keys (notably Shift+Enter) distinguishable from their
+        // unmodified counterparts. Terminals that do not implement the kitty
+        // keyboard protocol ignore this, and Alt+Enter remains as a fallback.
+        #[cfg(not(windows))]
+        {
+            let _ = execute!(
+                out,
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                )
+            );
         }
         Ok(Self { out })
     }
@@ -33,14 +54,36 @@ impl Terminal {
         let (width, height) = size()?;
         queue!(self.out, Hide)?;
         let cursor = render::draw(&mut self.out, app, width, height)?;
-        queue!(self.out, MoveTo(cursor.x, cursor.y), Show)?;
+        if cursor.visible {
+            queue!(self.out, MoveTo(cursor.x, cursor.y), Show)?;
+        }
         io::Write::flush(&mut self.out)
     }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = execute!(self.out, DisableBracketedPaste, Show, LeaveAlternateScreen);
+        restore_sequence(&mut self.out);
         let _ = disable_raw_mode();
     }
+}
+
+/// Writes the escape sequences that undo [`Terminal::enter`].
+///
+/// `DisableMouseCapture` matters: `EnableMouseCapture` turns on any-motion
+/// tracking (`?1003h`) plus SGR coordinates (`?1006h`), so leaving it enabled
+/// makes the terminal report every pointer movement. After cooked mode comes
+/// back the shell echoes those reports as literal `35;x;yM` text. Keeping the
+/// sequence in its own function lets the enter error path reuse it and lets a
+/// test inspect it without a real terminal.
+pub(crate) fn restore_sequence(out: &mut impl io::Write) {
+    #[cfg(not(windows))]
+    let _ = execute!(out, PopKeyboardEnhancementFlags);
+    let _ = execute!(
+        out,
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        Show,
+        LeaveAlternateScreen
+    );
 }

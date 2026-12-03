@@ -1,0 +1,215 @@
+//! Unit tests for `context`.
+
+use super::*;
+
+fn message(role: &str, content: &str) -> ChatMessage {
+    ChatMessage {
+        role: role.to_string(),
+        content: Some(content.to_string()),
+        tool_call_id: None,
+        tool_calls: None,
+    }
+}
+
+fn tool_result(call_id: &str) -> ChatMessage {
+    ChatMessage {
+        role: "tool".to_string(),
+        content: Some("[tool result: read_file]\nok".to_string()),
+        tool_call_id: Some(call_id.to_string()),
+        tool_calls: None,
+    }
+}
+
+fn conversation() -> Vec<ChatMessage> {
+    vec![
+        message("system", "You are a test."),
+        message("user", "first question"),
+        message("assistant", "first answer"),
+        message("user", "second question"),
+        message("assistant", "second answer"),
+        message("user", "third question"),
+        message("assistant", "third answer"),
+        message("user", "fourth question"),
+        message("assistant", "fourth answer"),
+    ]
+}
+
+#[test]
+fn split_starts_at_a_user_turn_and_keeps_the_tail() {
+    let history = conversation();
+    let split = split_index(&history, 3).unwrap();
+    assert_eq!(history[split].role, "user");
+    assert_eq!(history[split].content.as_deref(), Some("third question"));
+    assert_eq!(history.len() - split, 4); // one whole turn at least
+}
+
+#[test]
+fn split_never_separates_a_tool_result_from_its_call() {
+    let mut history = conversation();
+    history.push(message("assistant", ""));
+    history.push(tool_result("c1"));
+    history.push(message("user", "after the tool"));
+    history.push(message("assistant", "final answer"));
+
+    // The cut lands inside the tool round, so the split walks back to the user
+    // message that opened it instead of orphaning the tool result.
+    let split = split_index(&history, 3).unwrap();
+    assert_eq!(history[split].role, "user");
+    assert_eq!(history[split].content.as_deref(), Some("fourth question"));
+}
+
+#[test]
+fn short_or_uncompactable_history_is_left_alone() {
+    let history = vec![
+        message("system", "sys"),
+        message("user", "hello"),
+        message("assistant", "hi"),
+    ];
+    assert_eq!(split_index(&history, DEFAULT_KEEP_RECENT), None);
+    assert!(plan(&history, DEFAULT_KEEP_RECENT).is_none());
+}
+
+#[test]
+fn summary_request_includes_previous_summary() {
+    let request = summary_request(Some("earlier work"), &conversation());
+    assert_eq!(request.len(), 2);
+    assert_eq!(request[0].role, "system");
+    let prompt = request[1].content.as_deref().unwrap();
+    assert!(prompt.contains("earlier work"));
+    assert!(prompt.contains("USER: first question"));
+}
+
+#[test]
+fn apply_keeps_the_system_prompt_and_summary() {
+    let history = conversation();
+    let split = split_index(&history, 3).unwrap();
+    let compacted = apply(&history, "short summary", split);
+
+    assert_eq!(compacted[0].content.as_deref(), Some("You are a test."));
+    assert_eq!(compacted[1].role, "system");
+    assert!(
+        compacted[1]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("short summary")
+    );
+    assert_eq!(compacted.len(), 2 + history.len() - split);
+}
+
+#[test]
+fn usage_formats_tokens_and_percent() {
+    let usage = ContextUsage::new(12_345, DEFAULT_CONTEXT_WINDOW);
+    assert_eq!(usage.percent(), 10);
+    assert_eq!(usage.label(), "12.3k/128k 10%");
+    assert_eq!(usage.level(), ContextLevel::Normal);
+
+    let small = ContextUsage::new(842, DEFAULT_CONTEXT_WINDOW);
+    assert_eq!(small.label(), "842/128k 1%");
+
+    let million = ContextUsage::new(1_000_000, 1_000_000);
+    assert_eq!(million.label(), "1m/1m 100%");
+}
+
+#[test]
+fn usage_levels_cross_warning_and_critical_thresholds() {
+    let below = ContextUsage::new(100_000, 128_000);
+    assert_eq!(below.percent(), 78);
+    assert_eq!(below.level(), ContextLevel::Normal);
+
+    let warning = ContextUsage::new(103_000, 128_000);
+    assert_eq!(warning.percent(), 80);
+    assert_eq!(warning.level(), ContextLevel::Warning);
+
+    let critical = ContextUsage::new(122_000, 128_000);
+    assert_eq!(critical.percent(), 95);
+    assert_eq!(critical.level(), ContextLevel::Critical);
+
+    let over = ContextUsage::new(200_000, 128_000);
+    assert_eq!(over.percent(), 156);
+    assert_eq!(over.level(), ContextLevel::Critical);
+}
+
+#[test]
+fn alert_fires_once_per_upward_crossing_and_rearms() {
+    let mut alert = ContextAlert::default();
+    assert_eq!(alert.observe(ContextLevel::Normal), None);
+    assert_eq!(
+        alert.observe(ContextLevel::Warning),
+        Some(ContextLevel::Warning)
+    );
+    // Staying at the same level (even across turns) must not re-trigger.
+    assert_eq!(alert.observe(ContextLevel::Warning), None);
+    assert_eq!(
+        alert.observe(ContextLevel::Critical),
+        Some(ContextLevel::Critical)
+    );
+    assert_eq!(alert.observe(ContextLevel::Critical), None);
+    // Dropping back down re-arms the next crossing.
+    assert_eq!(alert.observe(ContextLevel::Normal), None);
+    assert_eq!(
+        alert.observe(ContextLevel::Warning),
+        Some(ContextLevel::Warning)
+    );
+    assert_eq!(alert.level(), Some(ContextLevel::Warning));
+}
+
+#[test]
+fn estimate_tokens_is_monotonic() {
+    let small = estimate_tokens(&conversation());
+    let mut longer = conversation();
+    longer.push(message("user", &"word ".repeat(400)));
+    assert!(estimate_tokens(&longer) > small);
+}
+
+#[tokio::test]
+async fn compact_replaces_old_turns_with_a_summary() {
+    let history = conversation();
+    let mut seen_prompt = String::new();
+    let compacted = compact(&history, 3, |request| {
+        seen_prompt = request[1].content.clone().unwrap();
+        async { Ok("the user asked four questions".to_string()) }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert!(seen_prompt.contains("USER: first question"));
+    assert!(!seen_prompt.contains("USER: fourth question"));
+    assert_eq!(compacted.summarized, 4);
+    assert_eq!(compacted.kept, 4);
+    assert_eq!(compacted.history[0].content.as_deref(), Some("You are a test."));
+    assert!(
+        compacted.history[1]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("the user asked four questions")
+    );
+    assert_eq!(
+        compacted.history.last().unwrap().content.as_deref(),
+        Some("fourth answer")
+    );
+}
+
+fn never_summarizes(_: Vec<ChatMessage>) -> std::future::Ready<Result<String>> {
+    panic!("summarizer must not run for a short history");
+}
+
+#[tokio::test]
+async fn compact_reports_nothing_to_do() {
+    let history = conversation();
+    let compacted = compact(&history, DEFAULT_KEEP_RECENT, never_summarizes)
+        .await
+        .unwrap();
+    assert!(compacted.is_none());
+}
+
+#[tokio::test]
+async fn compact_rejects_an_empty_summary() {
+    let history = conversation();
+    let error = compact(&history, 3, |_| async { Ok("   ".to_string()) })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("empty summary"));
+}

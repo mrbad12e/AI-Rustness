@@ -14,9 +14,10 @@ use crossterm::style::{
 };
 use crossterm::terminal::{Clear, ClearType};
 
-use crate::app::App;
+use crate::app::{App, ContextLevel, PickerKind};
 use crate::markdown::{Span, Style};
 
+mod commands;
 mod input;
 mod panel;
 mod picker;
@@ -24,7 +25,9 @@ mod shells;
 mod table;
 mod transcript;
 mod wrap;
+mod agent_form;
 
+use commands::draw_commands;
 use input::draw_input;
 use picker::draw_picker;
 use shells::draw_shells;
@@ -38,6 +41,27 @@ const SPINNER: [char; 4] = ['|', '/', '-', '\\'];
 pub struct Cursor {
     pub x: u16,
     pub y: u16,
+    /// `false` on screens with no editable field, so the terminal cursor is
+    /// hidden instead of blinking at the edge of a read-only panel.
+    pub visible: bool,
+}
+
+impl Cursor {
+    pub(crate) fn visible(x: u16, y: u16) -> Self {
+        Self {
+            x,
+            y,
+            visible: true,
+        }
+    }
+
+    pub(crate) fn hidden() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            visible: false,
+        }
+    }
 }
 
 /// One already-wrapped line of transcript.
@@ -67,8 +91,31 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
 
     queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
 
-    let status_y = height.saturating_sub(2);
-    let input_y = height.saturating_sub(1);
+    // The agent form owns the whole screen; the chat transcript, status line,
+    // and input are not drawn while it is open.
+    if app.agent_form().is_some() {
+        return agent_form::draw_agent_form(out, app, width, height);
+    }
+
+    // Determine how many rows the multi-line chat input needs so we can wrap
+    // long messages across several lines at the bottom of the screen. Keep at
+    // least one row for the title and one for the status line.
+    let prefix_width = text_width(INPUT_PREFIX);
+    let available = width.saturating_sub(prefix_width + 1).max(1);
+    let desired_input_rows = input::layout(app.input(), available).rows.len();
+    let max_input_rows = height.saturating_sub(2).max(1);
+    let input_rows = desired_input_rows.min(max_input_rows);
+
+    // Slash-command suggestions live in the composer: they occupy rows
+    // directly above the input instead of floating over the transcript.
+    let menu_capacity = height.saturating_sub(input_rows + 2);
+    let menu_rows = app
+        .command_menu()
+        .map(|menu| menu.items.len().min(commands::MAX_ROWS).min(menu_capacity))
+        .unwrap_or(0);
+    let status_y = height.saturating_sub(input_rows + 1 + menu_rows);
+    let menu_start_y = status_y + 1;
+    let input_start_y = height.saturating_sub(input_rows);
 
     draw_text(
         out,
@@ -82,7 +129,7 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
         app.title(),
     )?;
 
-    let lines = wrapped_lines(app.entries(), width, app.shows_tool_output());
+    let (lines, entry_indices) = wrapped_lines(app.entries(), width, app.shows_tool_output());
     let transcript_rows = status_y.saturating_sub(1);
     let max_scroll = lines.len().saturating_sub(transcript_rows);
 
@@ -101,21 +148,14 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     app.set_rendered_scroll(scroll);
     let end = lines.len().saturating_sub(scroll);
     let start = end.saturating_sub(transcript_rows);
+    debug_assert_eq!(entry_indices.len(), lines.len());
+    app.row_to_entry = entry_indices[start..end].to_vec();
     for (row, line) in lines[start..end].iter().enumerate() {
         draw_spans(out, 1 + row, width, &line.spans)?;
     }
 
     if height >= 2 {
-        draw_text(
-            out,
-            status_y,
-            width,
-            Style {
-                fg: Some(Color::DarkGrey),
-                ..Style::default()
-            },
-            &status_line(app, width),
-        )?;
+        draw_spans(out, status_y, width, &status_line(app, width))?;
     }
 
     if let Some(picker) = app.picker() {
@@ -124,8 +164,10 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     if app.shell_picker().is_some() {
         draw_shells(out, app, width, status_y)?;
     }
+    // The menu hides itself while a picker or the shells panel is open.
+    draw_commands(out, app, width, menu_start_y, menu_rows)?;
 
-    draw_input(out, app, width, input_y)
+    draw_input(out, app, width, input_start_y, input_rows)
 }
 
 fn draw_text(
@@ -180,19 +222,50 @@ fn draw_spans(out: &mut impl Write, row: usize, width: usize, spans: &[Span]) ->
     queue!(out, ResetColor, SetAttribute(Attribute::Reset))
 }
 
-fn status_line(app: &App, width: usize) -> String {
-    if app.picker().is_some() {
-        return clip_to_width("Sessions  ·  ↑/↓ move  ·  Enter open  ·  Esc close", width);
+fn status_line(app: &App, width: usize) -> Vec<Span> {
+    let base = Style {
+        fg: Some(Color::DarkGrey),
+        ..Style::default()
+    };
+    if let Some(picker) = app.picker() {
+        let hint = match picker.kind {
+            PickerKind::Sessions => "Sessions  ·  ↑/↓ move  ·  Enter open  ·  Esc close",
+            PickerKind::Rewind => "Rewind  ·  ↑/↓ move  ·  Enter jump  ·  Esc close",
+        };
+        return vec![Span::new(clip_to_width(hint, width), base)];
     }
     if app.shell_picker().is_some() {
-        return clip_to_width(
-            "Shells  ·  ↑/↓ move  ·  Ctrl-D kill  ·  Ctrl-B/Esc close",
-            width,
-        );
+        return vec![Span::new(
+            clip_to_width(
+                "Shells  ·  ↑/↓ move  ·  Ctrl-D kill  ·  Ctrl-B/Esc close",
+                width,
+            ),
+            base,
+        )];
+    }
+    if let Some(menu) = app.command_menu() {
+        return vec![Span::new(
+            clip_to_width(
+                &format!(
+                    "Commands {}/{}  ·  ↑/↓ move  ·  Enter run  ·  Tab complete  ·  Esc close",
+                    menu.selected + 1,
+                    menu.items.len()
+                ),
+                width,
+            ),
+            base,
+        )];
     }
 
     // Mode flags and the background-shell count come first: the hint list is
-    // longer than most terminals, so anything after it is clipped away.
+    // longer than most terminals, so anything after it is clipped away. The
+    // context gauge follows them so it stays visible on narrow terminals.
+    let mut spans = Vec::new();
+    if app.busy() {
+        let spinner = SPINNER[(app.tick_count() as usize) % SPINNER.len()];
+        spans.push(Span::new(format!("{} working…  ", spinner), base));
+    }
+
     let mut modes = format!(
         "thinking:{}  stream:{}  tools:{}",
         if app.thinking() { "ON" } else { "OFF" },
@@ -208,20 +281,37 @@ fn status_line(app: &App, width: usize) -> String {
         let shells = if running == 1 { "shell" } else { "shells" };
         modes = format!("{}  {} {} running", modes, running, shells);
     }
+    spans.push(Span::new(modes, base));
 
-    let state = if app.busy() {
-        let spinner = SPINNER[(app.tick_count() as usize) % SPINNER.len()];
-        format!("{} working…  {}", spinner, modes)
-    } else {
-        format!(
-            "{}  Enter send  ↑↓ scroll  Ctrl-S sessions  Ctrl-T thinking  Ctrl-O tools  Ctrl-B shells  Ctrl-C quit",
-            modes
-        )
-    };
-    let state = if app.scroll() > 0 {
-        format!("{}  ↑ scrolled (Ctrl-End bottom)", state)
-    } else {
-        state
-    };
-    clip_to_width(&state, width)
+    if let Some(usage) = app.context_usage() {
+        spans.push(Span::new("  ctx ", base));
+        spans.push(Span::new(usage.text.clone(), context_style(usage.level)));
+    }
+
+    if !app.busy() {
+        spans.push(Span::new(
+            "  Enter send  Shift-Enter newline  ↑↓ scroll  Ctrl-S sessions  Ctrl-T thinking  Ctrl-O tools  Ctrl-B shells  Ctrl-C quit",
+            base,
+        ));
+    }
+    if app.scroll() > 0 {
+        spans.push(Span::new("  ↑ scrolled (Ctrl-End bottom)", base));
+    }
+    spans
+}
+
+fn context_style(level: ContextLevel) -> Style {
+    match level {
+        ContextLevel::Normal => Style::fg(Color::DarkGrey),
+        ContextLevel::Warning => Style {
+            fg: Some(Color::Yellow),
+            bold: true,
+            ..Style::default()
+        },
+        ContextLevel::Critical => Style {
+            fg: Some(Color::Red),
+            bold: true,
+            ..Style::default()
+        },
+    }
 }

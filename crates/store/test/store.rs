@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::messages::{derive_title, DEFAULT_TITLE_LEN};
+use permissions::Rule;
 use rusqlite::params;
 use std::fs;
 use std::path::PathBuf;
@@ -40,6 +41,8 @@ fn new_session(store: &mut Store, model: &str) -> Session {
 			cwd: "/tmp",
 			system_prompt: "You are a test.",
 			options_json: r#"{"thinking":false}"#,
+			context_window: 0,
+			permissions: &[],
 		})
 		.unwrap()
 }
@@ -55,7 +58,7 @@ fn migrations_apply_once_and_survive_reopen() {
 			.conn
 			.pragma_query_value(None, "user_version", |row| row.get(0))
 			.unwrap();
-		assert_eq!(version, 1);
+		assert_eq!(version, 4);
 	}
 	{
 		let store = Store::open(tmp.db()).unwrap();
@@ -63,8 +66,46 @@ fn migrations_apply_once_and_survive_reopen() {
 			.conn
 			.pragma_query_value(None, "user_version", |row| row.get(0))
 			.unwrap();
-		assert_eq!(version, 1);
+		assert_eq!(version, 4);
 	}
+}
+
+#[test]
+fn permissions_round_trip_and_load_by_id() {
+	let mut store = Store::open_in_memory().unwrap();
+	let rules = vec![
+		Rule::allow_read("src/**"),
+		Rule::deny_write("*.secret"),
+		Rule::allow_command("cargo test"),
+	];
+	let session = store
+		.create_session(NewSession {
+			provider: "test",
+			base_url: "http://localhost/v1",
+			model: "model-a",
+			cwd: "/tmp",
+			system_prompt: "sys",
+			options_json: "{}",
+			context_window: 0,
+			permissions: &rules,
+		})
+		.unwrap();
+	assert_eq!(session.permissions, rules);
+
+	// `fetch_session` (used by resume, which has no prefix to resolve) must
+	// return the stored rules, not silently fall back to an empty list.
+	let loaded = store.load_session(&session.id).unwrap();
+	assert_eq!(loaded.session.permissions, rules);
+
+	store
+		.update_permissions(&session.id, &rules[..1])
+		.unwrap();
+	let loaded = store.load_session(&session.id).unwrap();
+	assert_eq!(loaded.session.permissions, rules[..1].to_vec());
+
+	// Sessions without a policy stay unrestricted (empty).
+	let plain = new_session(&mut store, "model-b");
+	assert!(plain.permissions.is_empty());
 }
 
 #[test]
@@ -130,6 +171,215 @@ fn round_trips_messages_in_order() {
 	assert_eq!(
 		loaded.messages[3].content.as_deref(),
 		Some("[tool result: read_file]\nfn main() {}")
+	);
+}
+
+#[test]
+fn update_system_prompt_updates_session_and_first_message() {
+	let mut store = Store::open_in_memory().unwrap();
+	let session = new_session(&mut store, "model-a");
+
+	store
+		.update_system_prompt(&session.id, "You are a reviewer.")
+		.unwrap();
+
+	let loaded = store.load_session(&session.id).unwrap();
+	assert_eq!(loaded.session.system_prompt, "You are a reviewer.");
+	assert_eq!(loaded.messages[0].role, "system");
+	assert_eq!(
+		loaded.messages[0].content.as_deref(),
+		Some("You are a reviewer.")
+	);
+	assert!(store.update_system_prompt("missing", "Nope.").is_err());
+}
+
+#[test]
+fn context_window_round_trips() {
+	let mut store = Store::open_in_memory().unwrap();
+	let session = store
+		.create_session(NewSession {
+			provider: "test",
+			base_url: "http://localhost/v1",
+			model: "model-a",
+			cwd: "/tmp",
+			system_prompt: "sys",
+			options_json: "{}",
+			context_window: 200_000,
+			permissions: &[],
+		})
+		.unwrap();
+	assert_eq!(session.context_window, 200_000);
+
+	let loaded = store.load_session(&session.id).unwrap();
+	assert_eq!(loaded.session.context_window, 200_000);
+}
+
+#[test]
+fn rewind_truncates_messages_and_recomputes_title() {
+	let mut store = Store::open_in_memory().unwrap();
+	let session = new_session(&mut store, "model-a");
+	store
+		.append_message(&session.id, 1, &NewMessage::user("first question"))
+		.unwrap();
+	store
+		.append_message(&session.id, 2, &NewMessage::assistant(Some("first answer"), None, None))
+		.unwrap();
+	store
+		.append_message(&session.id, 3, &NewMessage::user("second question"))
+		.unwrap();
+	store
+		.append_message(&session.id, 4, &NewMessage::assistant(Some("second answer"), None, None))
+		.unwrap();
+
+	let points = store.rewind_points(&session.id).unwrap();
+	assert_eq!(points.iter().map(|point| point.seq).collect::<Vec<_>>(), vec![1, 3]);
+	assert_eq!(points[0].preview, "first question");
+	assert!(store.rewind_session(&session.id, 2).is_err());
+
+	store.rewind_session(&session.id, 3).unwrap();
+	let loaded = store.load_session(&session.id).unwrap();
+	assert_eq!(loaded.messages.len(), 3);
+	assert_eq!(loaded.session.title, "first question");
+	assert_eq!(
+		loaded.messages.last().unwrap().content.as_deref(),
+		Some("first answer")
+	);
+
+	// Rewinding the first user turn leaves only the system prompt.
+	store.rewind_session(&session.id, 1).unwrap();
+	let loaded = store.load_session(&session.id).unwrap();
+	assert_eq!(loaded.messages.len(), 1);
+	assert_eq!(loaded.session.title, "");
+	assert!(store.rewind_points(&session.id).unwrap().is_empty());
+}
+
+#[test]
+fn rewind_before_a_compaction_restores_the_full_transcript() {
+	let mut store = Store::open_in_memory().unwrap();
+	let session = new_session(&mut store, "model-a");
+	store
+		.append_message(&session.id, 1, &NewMessage::user("old question"))
+		.unwrap();
+	store
+		.append_message(&session.id, 2, &NewMessage::assistant(Some("old answer"), None, None))
+		.unwrap();
+	store
+		.append_message(&session.id, 3, &NewMessage::user("middle question"))
+		.unwrap();
+	store
+		.append_message(&session.id, 4, &NewMessage::assistant(Some("middle answer"), None, None))
+		.unwrap();
+	store
+		.append_message(&session.id, 5, &NewMessage::user("new question"))
+		.unwrap();
+	store
+		.save_compaction(&session.id, "the user asked old and middle questions", 4)
+		.unwrap();
+
+	// Rewinding to a turn inside the compacted range must drop the summary and
+	// make the remaining raw rows visible again.
+	store.rewind_session(&session.id, 3).unwrap();
+	let loaded = store.load_session(&session.id).unwrap();
+	assert_eq!(loaded.session.context_summary, "");
+	assert_eq!(loaded.session.compacted_until, -1);
+	assert_eq!(
+		loaded
+			.messages
+			.iter()
+			.map(|message| message.role.as_str())
+			.collect::<Vec<_>>(),
+		vec!["system", "user", "assistant"]
+	);
+	assert_eq!(
+		loaded.messages[1].content.as_deref(),
+		Some("old question")
+	);
+}
+
+#[test]
+fn rewind_after_a_compaction_keeps_the_summary() {
+	let mut store = Store::open_in_memory().unwrap();
+	let session = new_session(&mut store, "model-a");
+	store
+		.append_message(&session.id, 1, &NewMessage::user("one"))
+		.unwrap();
+	store
+		.append_message(&session.id, 2, &NewMessage::assistant(Some("one answer"), None, None))
+		.unwrap();
+	store
+		.append_message(&session.id, 3, &NewMessage::user("two"))
+		.unwrap();
+	store
+		.append_message(&session.id, 4, &NewMessage::assistant(Some("two answer"), None, None))
+		.unwrap();
+	store
+		.append_message(&session.id, 5, &NewMessage::user("three"))
+		.unwrap();
+	store
+		.append_message(&session.id, 6, &NewMessage::assistant(Some("three answer"), None, None))
+		.unwrap();
+	store
+		.save_compaction(&session.id, "summary of the first turn", 2)
+		.unwrap();
+
+	// The rewind point is after the compacted boundary, so the summary still
+	// covers rows 0..=2 and must survive.
+	store.rewind_session(&session.id, 5).unwrap();
+	let loaded = store.load_session(&session.id).unwrap();
+	assert_eq!(loaded.session.context_summary, "summary of the first turn");
+	assert_eq!(loaded.session.compacted_until, 2);
+	assert_eq!(
+		loaded
+			.messages
+			.iter()
+			.map(|message| message.role.as_str())
+			.collect::<Vec<_>>(),
+		vec!["system", "user", "assistant"]
+	);
+	assert_eq!(loaded.messages[1].content.as_deref(), Some("two"));
+	assert_eq!(
+		store
+			.rewind_points(&session.id)
+			.unwrap()
+			.iter()
+			.map(|point| point.seq)
+			.collect::<Vec<_>>(),
+		vec![1, 3]
+	);
+}
+
+#[test]
+fn compaction_hides_summarized_messages_on_load() {
+	let mut store = Store::open_in_memory().unwrap();
+	let session = new_session(&mut store, "model-a");
+	store
+		.append_message(&session.id, 1, &NewMessage::user("old question"))
+		.unwrap();
+	store
+		.append_message(&session.id, 2, &NewMessage::assistant(Some("old answer"), None, None))
+		.unwrap();
+	store
+		.append_message(&session.id, 3, &NewMessage::user("new question"))
+		.unwrap();
+
+	store
+		.save_compaction(&session.id, "the user asked an old question", 2)
+		.unwrap();
+
+	let loaded = store.load_session(&session.id).unwrap();
+	assert_eq!(loaded.session.context_summary, "the user asked an old question");
+	assert_eq!(loaded.session.compacted_until, 2);
+	assert_eq!(
+		loaded
+			.messages
+			.iter()
+			.map(|message| message.role.as_str())
+			.collect::<Vec<_>>(),
+		vec!["system", "user"]
+	);
+	assert_eq!(
+		loaded.messages[1].content.as_deref(),
+		Some("new question")
 	);
 }
 

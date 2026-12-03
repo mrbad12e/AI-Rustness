@@ -4,40 +4,45 @@ use super::*;
 
 #[test]
 fn parses_known_commands_and_toggle_values() {
+    assert_eq!(Command::parse("/compact"), Some(Command::Compact));
+    assert_eq!(Command::parse("/rewind"), Some(Command::Rewind));
+    assert_eq!(Command::parse("/init"), Some(Command::Init));
+    assert_eq!(Command::parse("/history"), Some(Command::History));
+    assert_eq!(Command::parse("/sessions"), Some(Command::Sessions));
+    assert_eq!(Command::parse("/skill"), Some(Command::Skill("".to_string())));
     assert_eq!(
-        Command::parse("/thinking"),
-        Some(Command::Thinking(ThinkingArg::Toggle))
+        Command::parse("/skill find-skills"),
+        Some(Command::Skill("find-skills".to_string()))
+    );
+    assert_eq!(
+        Command::parse("/skill:find-skills"),
+        Some(Command::Skill("find-skills".to_string()))
+    );
+    assert_eq!(Command::parse("/new"), Some(Command::New));
+    assert_eq!(Command::parse("/help"), Some(Command::Help));
+    assert_eq!(
+        Command::parse("/stream"),
+        Some(Command::Stream(ToggleArg::Toggle))
+    );
+    assert_eq!(
+        Command::parse("/stream on"),
+        Some(Command::Stream(ToggleArg::On))
     );
     for value in ["on", "true", "1"] {
         assert_eq!(
-            Command::parse(&format!("/thinking {}", value)),
-            Some(Command::Thinking(ThinkingArg::On))
+            Command::parse(&format!("/stream {}", value)),
+            Some(Command::Stream(ToggleArg::On))
         );
     }
     for value in ["off", "false", "0"] {
         assert_eq!(
-            Command::parse(&format!("/thinking {}", value)),
-            Some(Command::Thinking(ThinkingArg::Off))
+            Command::parse(&format!("/stream {}", value)),
+            Some(Command::Stream(ToggleArg::Off))
         );
     }
     assert_eq!(
-        Command::parse("/thinking maybe"),
-        Some(Command::Thinking(ThinkingArg::Invalid("maybe".to_string())))
-    );
-    assert_eq!(Command::parse("/history"), Some(Command::History));
-    assert_eq!(Command::parse("/sessions"), Some(Command::Sessions));
-    assert_eq!(Command::parse("/help"), Some(Command::Help));
-    assert_eq!(
-        Command::parse("/stream"),
-        Some(Command::Stream(ThinkingArg::Toggle))
-    );
-    assert_eq!(
-        Command::parse("/stream on"),
-        Some(Command::Stream(ThinkingArg::On))
-    );
-    assert_eq!(
         Command::parse("/stream maybe"),
-        Some(Command::Stream(ThinkingArg::Invalid("maybe".to_string())))
+        Some(Command::Stream(ToggleArg::Invalid("maybe".to_string())))
     );
     assert_eq!(
         Command::parse("/nope"),
@@ -47,11 +52,88 @@ fn parses_known_commands_and_toggle_values() {
 }
 
 #[test]
-fn identifies_commands_and_exit() {
+fn parses_agent_subcommands() {
+    assert_eq!(
+        Command::parse("/agents"),
+        Some(Command::Agent(AgentSubcommand::List))
+    );
+    assert_eq!(
+        Command::parse("/agents code-reviewer"),
+        Some(Command::Agent(AgentSubcommand::Activate(
+            "code-reviewer".to_string()
+        )))
+    );
+    assert_eq!(
+        Command::parse("/agents add code-reviewer"),
+        Some(Command::Agent(AgentSubcommand::Add(
+            "code-reviewer".to_string()
+        )))
+    );
+    assert_eq!(
+        Command::parse("/agents remove code-reviewer"),
+        Some(Command::Agent(AgentSubcommand::Remove(
+            "code-reviewer".to_string()
+        )))
+    );
+    assert_eq!(
+        Command::parse("/agents show code-reviewer"),
+        Some(Command::Agent(AgentSubcommand::Show(
+            "code-reviewer".to_string()
+        )))
+    );
+    assert_eq!(
+        Command::parse("/agents edit code-reviewer"),
+        Some(Command::Agent(AgentSubcommand::Edit(
+            "code-reviewer".to_string()
+        )))
+    );
+    assert_eq!(
+        Command::parse("/agents add"),
+        Some(Command::Agent(AgentSubcommand::Unknown(
+            "/agents add <name>".to_string()
+        )))
+    );
+    assert_eq!(
+        Command::parse("/agents unknown-subcommand"),
+        Some(Command::Agent(AgentSubcommand::Activate(
+            "unknown-subcommand".to_string()
+        )))
+    );
+}
+
+#[test]
+fn help_text_lists_every_command() {
+    let help = help_text();
+    for spec in COMMANDS {
+        assert!(help.contains(spec.name), "{} missing from {}", spec.name, help);
+    }
+    assert!(help.contains("/init"));
+    assert!(help.contains("/stream [on|off]"));
+    assert!(help.starts_with("Commands:\n  "));
+    assert_eq!(help.lines().count(), COMMANDS.len() + 1);
+    assert!(help.lines().any(|line| {
+        line.contains("/agents [<name>|add|remove|show|edit]")
+            && line.contains("manage and switch assistant agents")
+    }));
+}
+
+#[test]
+fn thinking_is_toggled_by_a_key_not_a_command() {
+    assert_eq!(
+        Command::parse("/thinking"),
+        Some(Command::Unknown("/thinking".to_string()))
+    );
+}
+
+#[test]
+fn identifies_commands_and_quit() {
     assert!(is_command("/history"));
     assert!(!is_command("history"));
-    for input in ["exit", "EXIT", "/exit", "/ExIt"] {
-        assert!(is_exit(input), "{input} should exit");
+    for input in ["/quit", "/QUIT", "/Quit"] {
+        assert!(is_exit(input), "{input} should quit");
     }
-    assert!(!is_exit("/exit now"));
+    assert!(!is_exit("/quit now"));
+    // Bare `exit` is a normal prompt now; only the slash command quits.
+    assert!(!is_exit("exit"));
+    assert!(!is_exit("/exit"));
 }

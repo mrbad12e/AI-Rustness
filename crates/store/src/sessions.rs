@@ -1,6 +1,7 @@
 //! Session rows: creation, lookup, options, rename, and delete.
 
 use anyhow::{anyhow, bail, Context, Result};
+use permissions::Rule;
 use rusqlite::{params, OptionalExtension};
 use uuid::Uuid;
 
@@ -17,6 +18,16 @@ pub struct Session {
 	pub cwd: String,
 	pub system_prompt: String,
 	pub options_json: String,
+	/// Summary that replaced the messages at or below `compacted_until`.
+	pub context_summary: String,
+	/// Highest `seq` folded into `context_summary`; `-1` means none.
+	pub compacted_until: i64,
+	/// Provider-reported context window; `0` means unknown.
+	pub context_window: i64,
+	/// Permission rules for tools run in this session. Empty means no policy
+	/// is stored, so tool calls stay unrestricted (the historical behavior).
+	/// A non-empty list is evaluated deny-by-default.
+	pub permissions: Vec<Rule>,
 	pub created_at: String,
 	pub updated_at: String,
 }
@@ -37,6 +48,11 @@ pub struct NewSession<'a> {
 	pub cwd: &'a str,
 	pub system_prompt: &'a str,
 	pub options_json: &'a str,
+	/// Provider-reported context window; `0` means unknown.
+	pub context_window: i64,
+	/// Permission rules for tools run in this session (JSON array). Empty
+	/// leaves tool calls unrestricted; agent activation copies its rules here.
+	pub permissions: &'a [Rule],
 }
 
 #[derive(Debug)]
@@ -50,9 +66,11 @@ impl Store {
 	pub fn create_session(&mut self, new: NewSession<'_>) -> Result<Session> {
 		let id = Uuid::now_v7().to_string();
 		let tx = self.conn.transaction()?;
+		let permissions_json = serde_json::to_string(new.permissions)?;
 		tx.execute(
-			"INSERT INTO sessions (id, provider, base_url, model, cwd, system_prompt, options_json)
-			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+			"INSERT INTO sessions
+			 (id, provider, base_url, model, cwd, system_prompt, options_json, context_window, permissions)
+			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
 			params![
 				id,
 				new.provider,
@@ -60,7 +78,9 @@ impl Store {
 				new.model,
 				new.cwd,
 				new.system_prompt,
-				new.options_json
+				new.options_json,
+				new.context_window,
+				permissions_json,
 			],
 		)
 		.context("inserting session")?;
@@ -81,6 +101,8 @@ impl Store {
 			.fetch_session(&id)?
 			.ok_or_else(|| anyhow!("session {} not found", id))?;
 		let mut messages = self.load_messages(&id)?;
+		// System rows always survive: they hold the prompt the summary builds on.
+		messages.retain(|message| message.role == "system" || message.seq > session.compacted_until);
 		self.repair_interrupted_tool_calls(&id, &mut messages)?;
 		Ok(LoadedSession { session, messages })
 	}
@@ -88,7 +110,8 @@ impl Store {
 	pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>> {
 		let mut stmt = self.conn.prepare(
 			"SELECT s.id, s.title, s.updated_at, s.model,
-			        COALESCE(SUM(CASE WHEN m.role <> 'system' THEN 1 ELSE 0 END), 0)
+			        COALESCE(SUM(CASE WHEN m.role <> 'system' AND m.seq > s.compacted_until
+			                          THEN 1 ELSE 0 END), 0)
 			 FROM sessions s
 			 LEFT JOIN messages m ON m.session_id = s.id
 			 GROUP BY s.id
@@ -121,6 +144,68 @@ impl Store {
 		Ok(())
 	}
 
+	/// Updates the session's system prompt and its stored `seq = 0` system
+	/// message, so a resumed session uses the new prompt. Returns an error if
+	/// the session does not exist.
+	pub fn update_system_prompt(&mut self, session_id: &str, system_prompt: &str) -> Result<()> {
+		let tx = self.conn.transaction()?;
+		let changed = tx.execute(
+			"UPDATE sessions
+			 SET system_prompt = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+			 WHERE id = ?2",
+			params![system_prompt, session_id],
+		)?;
+		if changed == 0 {
+			bail!("session {} not found", session_id);
+		}
+		tx.execute(
+			"UPDATE messages
+			 SET content = ?1
+			 WHERE session_id = ?2 AND seq = 0 AND role = 'system'",
+			params![system_prompt, session_id],
+		)?;
+		tx.commit()?;
+		Ok(())
+	}
+
+	/// Replaces the session's permission rules, so agent activation persists the
+	/// policy that `chat::run_turn` enforces. Returns an error if the session
+	/// does not exist.
+	pub fn update_permissions(&mut self, session_id: &str, permissions: &[Rule]) -> Result<()> {
+		let permissions_json = serde_json::to_string(permissions)?;
+		let changed = self.conn.execute(
+			"UPDATE sessions
+			 SET permissions = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+			 WHERE id = ?2",
+			params![permissions_json, session_id],
+		)?;
+		if changed == 0 {
+			bail!("session {} not found", session_id);
+		}
+		Ok(())
+	}
+
+	/// Records a compaction: `summary` replaces every message at or below
+	/// `compacted_until` for future loads, while the rows themselves stay in the DB.
+	pub fn save_compaction(
+		&mut self,
+		session_id: &str,
+		summary: &str,
+		compacted_until: i64,
+	) -> Result<()> {
+		let changed = self.conn.execute(
+			"UPDATE sessions
+			 SET context_summary = ?1, compacted_until = ?2,
+			     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+			 WHERE id = ?3",
+			params![summary, compacted_until, session_id],
+		)?;
+		if changed == 0 {
+			bail!("session {} not found", session_id);
+		}
+		Ok(())
+	}
+
 	pub fn rename_session(&mut self, target: &str, title: &str) -> Result<()> {
 		let id = self.resolve_session_id(target)?;
 		self.conn.execute(
@@ -142,10 +227,16 @@ impl Store {
 		self.conn
 			.query_row(
 				"SELECT id, title, provider, base_url, model, cwd, system_prompt,
-				        options_json, created_at, updated_at
+				        options_json, context_summary, compacted_until,
+				        context_window, created_at, updated_at, permissions
 				 FROM sessions WHERE id = ?1",
 				params![id],
 				|row| {
+					// Read strictly: a missing column used to make every
+					// session silently fall back to "[]" (unrestricted).
+					let permissions_json: String = row.get(13)?;
+					let permissions: Vec<Rule> =
+						serde_json::from_str(&permissions_json).unwrap_or_default();
 					Ok(Session {
 						id: row.get(0)?,
 						title: row.get(1)?,
@@ -155,8 +246,12 @@ impl Store {
 						cwd: row.get(5)?,
 						system_prompt: row.get(6)?,
 						options_json: row.get(7)?,
-						created_at: row.get(8)?,
-						updated_at: row.get(9)?,
+						context_summary: row.get(8)?,
+						compacted_until: row.get(9)?,
+						context_window: row.get(10)?,
+						permissions,
+						created_at: row.get(11)?,
+						updated_at: row.get(12)?,
 					})
 				},
 			)
