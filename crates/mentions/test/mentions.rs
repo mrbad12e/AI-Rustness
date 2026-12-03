@@ -1,0 +1,340 @@
+//! Unit tests for `mentions`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use super::*;
+
+fn scratch_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "my-rust-harness-mentions-{}-{}",
+        std::process::id(),
+        name
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn cleanup(dir: &Path) {
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn reviewer() -> AgentInfo {
+    AgentInfo::new(
+        "reviewer",
+        "Reviews code for bugs",
+        "You are a strict code reviewer.",
+    )
+}
+
+// ---------------------------------------------------------------- expansion
+
+#[test]
+fn attaches_file_content_after_the_prompt() {
+    let dir = scratch_dir("file");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    let expanded = expand_mentions_in("explain @src/main.rs please", &dir);
+
+    assert!(expanded.warnings.is_empty());
+    assert!(expanded.text.starts_with("explain @src/main.rs please"));
+    assert!(expanded
+        .text
+        .contains("<file path=\"src/main.rs\">\nfn main() {}\n</file>"));
+    cleanup(&dir);
+}
+
+#[test]
+fn supports_quoted_paths_and_trailing_punctuation() {
+    let dir = scratch_dir("paths");
+    fs::write(dir.join("notes file.md"), "hello").unwrap();
+    fs::write(dir.join("notes.md"), "hi").unwrap();
+
+    let quoted = expand_mentions_in("read @\"notes file.md\"", &dir);
+    assert!(quoted
+        .text
+        .contains("<file path=\"notes file.md\">\nhello\n</file>"));
+
+    let punctuated = expand_mentions_in("summarize @notes.md.", &dir);
+    assert!(punctuated.text.contains("<file path=\"notes.md\">"));
+
+    cleanup(&dir);
+}
+
+#[test]
+fn missing_targets_warn_and_leave_the_prompt_unchanged() {
+    let dir = scratch_dir("missing");
+
+    let expanded = expand_mentions_in("check @nope.txt", &dir);
+
+    assert_eq!(expanded.text, "check @nope.txt");
+    assert_eq!(expanded.warnings.len(), 1);
+    assert!(expanded.warnings[0].contains("nope.txt"));
+
+    cleanup(&dir);
+}
+
+#[test]
+fn emails_and_stray_at_signs_are_not_mentions() {
+    let dir = scratch_dir("not-mentions");
+
+    let email = expand_mentions_in("mail dev@example.com", &dir);
+    assert_eq!(email.text, "mail dev@example.com");
+    assert!(email.warnings.is_empty());
+
+    let stray = expand_mentions_in("what does @ mean?", &dir);
+    assert_eq!(stray.text, "what does @ mean?");
+    assert!(stray.warnings.is_empty());
+
+    cleanup(&dir);
+}
+
+#[test]
+fn mention_can_follow_an_opening_bracket() {
+    let dir = scratch_dir("bracket");
+    fs::write(dir.join("a.txt"), "alpha").unwrap();
+
+    let expanded = expand_mentions_in("see (@a.txt)", &dir);
+
+    assert!(expanded.text.contains("<file path=\"a.txt\">\nalpha\n</file>"));
+    cleanup(&dir);
+}
+
+#[test]
+fn directories_attach_a_sorted_listing() {
+    let dir = scratch_dir("directory");
+    fs::create_dir_all(dir.join("src/sub")).unwrap();
+    fs::write(dir.join("src/b.txt"), "").unwrap();
+    fs::write(dir.join("src/a.txt"), "").unwrap();
+
+    let expanded = expand_mentions_in("@src", &dir);
+
+    assert!(expanded
+        .text
+        .contains("<directory path=\"src\">\na.txt\nb.txt\nsub/\n</directory>"));
+    cleanup(&dir);
+}
+
+#[test]
+fn duplicate_mentions_attach_once() {
+    let dir = scratch_dir("duplicate");
+    fs::write(dir.join("a.txt"), "x").unwrap();
+
+    let expanded = expand_mentions_in("@a.txt and @a.txt", &dir);
+
+    assert_eq!(expanded.text.matches("<file path=\"a.txt\">").count(), 1);
+    cleanup(&dir);
+}
+
+#[test]
+fn binary_files_are_skipped() {
+    let dir = scratch_dir("binary");
+    fs::write(dir.join("blob.bin"), [0u8, 1, 2]).unwrap();
+
+    let expanded = expand_mentions_in("@blob.bin", &dir);
+
+    assert_eq!(expanded.text, "@blob.bin");
+    assert_eq!(expanded.warnings.len(), 1);
+    assert!(expanded.warnings[0].contains("binary"));
+
+    cleanup(&dir);
+}
+
+// ------------------------------------------------------------------- agents
+
+#[test]
+fn agent_mentions_attach_the_definition() {
+    let dir = scratch_dir("agent");
+    let agents = [reviewer()];
+
+    let expanded = expand_mentions_with("ask @reviewer about this", &dir, &agents);
+
+    assert!(expanded.warnings.is_empty(), "{:?}", expanded.warnings);
+    assert!(expanded.text.contains("<agent name=\"reviewer\""));
+    assert!(expanded.text.contains("You are a strict code reviewer."));
+    cleanup(&dir);
+}
+
+#[test]
+fn agent_names_match_case_insensitively_once() {
+    let dir = scratch_dir("agent-case");
+    let agents = [reviewer()];
+
+    let expanded = expand_mentions_with("@Reviewer and @reviewer", &dir, &agents);
+
+    assert_eq!(expanded.text.matches("<agent name=").count(), 1);
+    cleanup(&dir);
+}
+
+#[test]
+fn agent_wins_over_a_same_named_file_and_warns() {
+    let dir = scratch_dir("agent-shadow");
+    fs::write(dir.join("reviewer"), "not the agent").unwrap();
+    let agents = [reviewer()];
+
+    let expanded = expand_mentions_with("@reviewer", &dir, &agents);
+
+    assert!(expanded.text.contains("<agent name=\"reviewer\""));
+    assert!(!expanded.text.contains("not the agent"));
+    assert_eq!(expanded.warnings.len(), 1);
+    assert!(expanded.warnings[0].contains("@./reviewer"));
+
+    // The explicit path form still reaches the file.
+    let file = expand_mentions_with("@./reviewer", &dir, &agents);
+    assert!(file.text.contains("not the agent"));
+    cleanup(&dir);
+}
+
+#[test]
+fn an_agent_without_a_prompt_is_skipped() {
+    let dir = scratch_dir("agent-empty");
+    let agents = [AgentInfo::new("empty", "no prompt", "   ")];
+
+    let expanded = expand_mentions_with("@empty", &dir, &agents);
+
+    assert!(!expanded.text.contains("<agent"));
+    assert_eq!(expanded.warnings.len(), 1);
+    assert!(expanded.warnings[0].contains("empty system prompt"));
+    cleanup(&dir);
+}
+
+#[test]
+fn descriptions_cannot_close_the_attribute() {
+    let dir = scratch_dir("agent-escape");
+    let agents = [AgentInfo::new("tricky", "say \"hi\" & bye", "prompt")];
+
+    let expanded = expand_mentions_with("@tricky", &dir, &agents);
+
+    assert!(expanded.text.contains("description=\"say &quot;hi&quot; &amp; bye\""));
+    cleanup(&dir);
+}
+
+// ------------------------------------------------------------------ queries
+
+#[test]
+fn mention_at_finds_the_token_under_the_cursor() {
+    let text = "see @src/ma";
+    let query = mention_at(text, text.chars().count()).unwrap();
+    assert_eq!(query.target, "src/ma");
+    assert_eq!(query.start, 4);
+    assert!(!query.quoted);
+
+    let quoted = "see @\"notes fi";
+    let query = mention_at(quoted, quoted.chars().count()).unwrap();
+    assert_eq!(query.target, "notes fi");
+    assert!(query.quoted);
+}
+
+#[test]
+fn mention_at_ignores_prose_and_emails() {
+    assert!(mention_at("no mention here", 15).is_none());
+    assert!(mention_at("mail dev@example.com", 20).is_none());
+    // A space ends the token, so the cursor is no longer in a mention.
+    assert!(mention_at("@src then more", 14).is_none());
+    // A bare `@` is the start of a mention with an empty fragment.
+    let query = mention_at("@", 1).unwrap();
+    assert_eq!(query.target, "");
+}
+
+#[test]
+fn is_mention_start_matches_the_tokenizer() {
+    assert!(is_mention_start("@a", 0));
+    assert!(is_mention_start("hi @a", 3));
+    assert!(!is_mention_start("dev@x", 3));
+}
+
+// --------------------------------------------------------------- suggestion
+
+#[test]
+fn suggest_ranks_prefixes_and_lists_agents_first() {
+    let entries = vec![
+        MentionEntry::file("src/review/report.rs"),
+        MentionEntry::agent("reviewer", "reviews code"),
+        MentionEntry::directory("src"),
+        MentionEntry::file("docs/notes.md"),
+    ];
+    let query = MentionQuery {
+        start: 0,
+        target: "rev".to_string(),
+        quoted: false,
+    };
+
+    let ranked = suggest(&query, &entries);
+    assert_eq!(ranked[0].target, "reviewer");
+    assert_eq!(ranked[0].kind, MentionKind::Agent);
+    assert_eq!(ranked[1].target, "src/review/report.rs");
+    // A non-matching path is filtered out entirely.
+    assert!(!ranked.iter().any(|entry| entry.target == "docs/notes.md"));
+}
+
+#[test]
+fn an_empty_query_offers_everything() {
+    let entries = vec![
+        MentionEntry::agent("reviewer", "reviews code"),
+        MentionEntry::file("src/main.rs"),
+    ];
+    let query = MentionQuery {
+        start: 0,
+        target: String::new(),
+        quoted: false,
+    };
+
+    assert_eq!(suggest(&query, &entries).len(), 2);
+}
+
+#[test]
+fn kind_labels_are_short() {
+    assert_eq!(MentionKind::Agent.label(), "agent");
+    assert_eq!(MentionKind::File.label(), "file");
+    assert_eq!(MentionKind::Directory.label(), "dir");
+}
+// ------------------------------------------------------------------ walking
+
+#[test]
+fn walk_lists_files_and_directories_and_skips_noise() {
+    let dir = scratch_dir("walk");
+    fs::create_dir_all(dir.join("src/nested")).unwrap();
+    fs::create_dir_all(dir.join("target")).unwrap();
+    fs::write(dir.join("src/main.rs"), "fn main() {}").unwrap();
+    fs::write(dir.join("src/nested/mod.rs"), "").unwrap();
+    fs::write(dir.join("README.md"), "# readme").unwrap();
+    fs::write(dir.join("target/ignored.rs"), "").unwrap();
+
+    let entries = walk(&dir, 100);
+    let targets: Vec<&str> = entries.iter().map(|entry| entry.target.as_str()).collect();
+
+    assert!(targets.contains(&"src/"), "{targets:?}");
+    assert!(targets.contains(&"src/main.rs"), "{targets:?}");
+    assert!(targets.contains(&"src/nested/mod.rs"), "{targets:?}");
+    assert!(targets.contains(&"README.md"), "{targets:?}");
+    // Build output is noise and must not be suggested.
+    assert!(!targets.iter().any(|target| target.starts_with("target/")), "{targets:?}");
+    cleanup(&dir);
+}
+
+#[test]
+fn walk_respects_the_entry_limit() {
+    let dir = scratch_dir("walk-limit");
+    for index in 0..20 {
+        fs::write(dir.join(format!("f{index}.txt")), "").unwrap();
+    }
+
+    assert_eq!(walk(&dir, 5).len(), 5);
+    cleanup(&dir);
+}
+
+#[test]
+fn collect_entries_puts_agents_first() {
+    let dir = scratch_dir("collect");
+    fs::write(dir.join("a.rs"), "").unwrap();
+    let agents = [reviewer()];
+
+    let entries = collect_entries(&dir, &agents, 100);
+
+    assert_eq!(entries[0].kind, MentionKind::Agent);
+    assert_eq!(entries[0].target, "reviewer");
+    assert!(entries.iter().any(|entry| entry.target == "a.rs"));
+    cleanup(&dir);
+}

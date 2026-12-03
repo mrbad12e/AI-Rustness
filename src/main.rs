@@ -628,3 +628,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 #[path = "../test/active.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../test/mention_adapter.rs"]
+mod mention_adapter_tests;

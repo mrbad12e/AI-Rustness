@@ -124,6 +124,21 @@ pub struct CommandMenu<'a> {
     pub selected: usize,
 }
 
+/// One mention offered by the `@` autocomplete: an agent, a file, or a
+/// directory. Kept separate from [`CommandEntry`] because a mention is inserted
+/// after an `@` rather than run as a command.
+pub use mentions::MentionEntry as MentionSuggestion;
+
+/// The filtered mention list shown above the input while the user types `@...`.
+pub struct MentionMenu<'a> {
+    pub items: Vec<&'a MentionSuggestion>,
+    pub selected: usize,
+    /// Character index of the `@` being completed, so the token can be replaced.
+    pub start: usize,
+    /// Whether the token was opened with a quote, so completion can keep it.
+    pub quoted: bool,
+}
+
 /// Which list the picker is showing. Rewind reuses `SessionChoice` with the
 /// message `seq` in `id` so the UI crate stays store-agnostic.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -365,6 +380,12 @@ pub struct App {
     commands: Vec<CommandEntry>,
     /// Installed skills offered after `/skill:` in the autocomplete.
     skills: Vec<CommandEntry>,
+    /// Agents, files, and directories offered after `@` in the autocomplete.
+    mentions: Vec<MentionSuggestion>,
+    /// Index of the highlighted `@` suggestion.
+    mention_selected: usize,
+    /// Set by Esc so the `@` palette stays closed until the input is edited.
+    mention_dismissed: bool,
     command_selected: usize,
     /// Set by Esc so the menu stays closed until the input is edited again.
     command_dismissed: bool,
@@ -402,6 +423,9 @@ impl App {
             picker: None,
             commands: Vec::new(),
             skills: Vec::new(),
+            mentions: Vec::new(),
+            mention_selected: 0,
+            mention_dismissed: false,
             command_selected: 0,
             command_dismissed: false,
             revision: 0,
@@ -597,6 +621,13 @@ impl App {
         self.skills = skills;
     }
 
+    /// Supplies the agents, files, and directories offered after `@`.
+    pub fn set_mentions(&mut self, mentions: Vec<MentionSuggestion>) {
+        self.mentions = mentions;
+        self.mention_selected = 0;
+        self.mention_dismissed = false;
+    }
+
     /// The current `/prefix` query, if the cursor is in the command name.
     fn command_query(&self) -> Option<&str> {
         let rest = self.input.trim_start().strip_prefix('/')?;
@@ -681,6 +712,72 @@ impl App {
         Some(CommandMenu { items, selected })
     }
 
+    /// The `@` palette rows for the token the cursor sits in. `None` hides the
+    /// menu when the cursor is not in a mention, nothing matches, an overlay is
+    /// open, or Esc dismissed it.
+    ///
+    /// Unlike the command palette this ignores the whole input and looks only at
+    /// the cursor's token, so `explain @src/ma` suggests paths while the prose
+    /// around it stays untouched.
+    pub fn mention_menu(&self) -> Option<MentionMenu<'_>> {
+        if self.mention_dismissed
+            || self.picker.is_some()
+            || self.shells_panel.is_some()
+            || self.agent_form.is_some()
+        {
+            return None;
+        }
+        // A slash command is never an `@` mention; keep the two palettes from
+        // fighting over the input.
+        if self.input.trim_start().starts_with('/') {
+            return None;
+        }
+        let query = mentions::mention_at(&self.input, self.cursor)?;
+        let items = mentions::suggest(&query, &self.mentions);
+        if items.is_empty() {
+            return None;
+        }
+        let selected = self.mention_selected.min(items.len() - 1);
+        Some(MentionMenu {
+            items,
+            selected,
+            start: query.start,
+            quoted: query.quoted,
+        })
+    }
+
+    /// Replaces the token under the cursor with the chosen mention, quoting the
+    /// target when it contains a space so the tokenizer finds it again.
+    ///
+    /// Takes the pieces it needs by value so the caller is free to hold a menu
+    /// borrow while calling it.
+    fn complete_mention(&mut self, target: &str, start: usize, quoted: bool) {
+        // The token runs to the cursor; a quoted token also consumed the opening
+        // quote, which `start` points at.
+        let end = self.cursor;
+        let text = if quoted || target.contains(' ') {
+            format!("@\"{}\"", target)
+        } else {
+            format!("@{}", target)
+        };
+        self.replace_range(start, end, &text);
+        // Completing closes the palette (the next Enter sends the message), the
+        // same way a completed command name stops matching itself. Editing the
+        // input re-arms it, so a directory target can still be extended.
+        self.mention_dismissed = true;
+        self.mention_selected = 0;
+    }
+
+    /// Replaces characters `start..=end` (character indices) with `text` and
+    /// puts the cursor after it.
+    fn replace_range(&mut self, start: usize, end: usize, text: &str) {
+        let start_byte = self.byte_index(start);
+        let end_byte = self.byte_index(end);
+        self.input.replace_range(start_byte..end_byte, text);
+        self.cursor = start + text.chars().count();
+        self.input_changed();
+    }
+
     fn complete_command(&mut self, name: &str, arguments: &str) {
         // Commands that accept arguments get a trailing space so the user can
         // type them without adding it manually. Argument-less commands are
@@ -707,10 +804,12 @@ impl App {
         self.command_dismissed = true;
     }
 
-    /// Editing the input re-arms the menu and selects the top match again.
+    /// Editing the input re-arms the menus and selects the top match again.
     fn input_changed(&mut self) {
         self.command_selected = 0;
         self.command_dismissed = false;
+        self.mention_selected = 0;
+        self.mention_dismissed = false;
     }
 
     pub fn set_busy(&mut self, busy: bool) {
@@ -752,6 +851,8 @@ impl App {
         self.context_usage = None;
         self.command_selected = 0;
         self.command_dismissed = false;
+        self.mention_selected = 0;
+        self.mention_dismissed = false;
     }
     /// Toggles tool output. Bumps `revision` so a scrolled reader keeps the
     /// same lines on screen when the transcript grows under them.
@@ -1389,8 +1490,8 @@ impl App {
         }
 
         // Don't toggle entries behind a picker, the shells panel, the agent
-        // form, or the command palette.
-        if self.has_overlay() || self.command_menu().is_some() {
+        // form, or either autocomplete palette.
+        if self.has_overlay() || self.command_menu().is_some() || self.mention_menu().is_some() {
             return None;
         }
 
@@ -1433,6 +1534,62 @@ impl App {
         }
         if self.agent_form.is_some() {
             return self.handle_agent_form_key(key);
+        }
+
+        // Copy what the mention menu needs before mutating the app, since the menu
+        // borrows the entry list. The `@` palette is independent of the command
+        // menu: the cursor's token decides whether it is open, so typing prose
+        // around a mention does not disturb it. Up/Down/Tab/Enter/Esc are only
+        // consumed while it is open.
+        let mentions_menu = self.mention_menu().map(|menu| {
+            (
+                menu.items.len(),
+                menu.selected,
+                menu.start,
+                menu.quoted,
+                menu.items
+                    .get(menu.selected)
+                    .map(|entry| entry.target.clone()),
+            )
+        });
+        if let Some((count, selected, start, quoted, chosen)) = mentions_menu {
+            match key.code {
+                KeyCode::Up => {
+                    self.mention_selected = selected.saturating_sub(1);
+                    return None;
+                }
+                KeyCode::Down => {
+                    self.mention_selected = (selected + 1).min(count - 1);
+                    return None;
+                }
+                KeyCode::Tab => {
+                    if let Some(target) = chosen {
+                        self.complete_mention(&target, start, quoted);
+                    }
+                    return None;
+                }
+                KeyCode::Esc => {
+                    self.mention_dismissed = true;
+                    return None;
+                }
+                // Enter picks the highlighted mention instead of sending a
+                // half-typed `@src/ma` to the model. A second Enter, with the
+                // palette closed, submits the finished message.
+                KeyCode::Enter => {
+                    if key
+                        .modifiers
+                        .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                    {
+                        // Shift/Alt+Enter still inserts a newline.
+                    } else {
+                        if let Some(target) = chosen {
+                            self.complete_mention(&target, start, quoted);
+                        }
+                        return None;
+                    }
+                }
+                _ => {}
+            }
         }
 
         // Copy what the menu needs before mutating the app, since the menu

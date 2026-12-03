@@ -46,6 +46,13 @@ fn system_prompt_prioritizes_builtin_tools_and_agents_md() {
 }
 
 #[test]
+fn system_prompt_discourages_over_thinking() {
+    let prompt = system_prompt();
+    assert!(prompt.contains("over-think"), "{}", prompt);
+    assert!(prompt.contains("code first"), "{}", prompt);
+}
+
+#[test]
 fn stored_history_replays_tool_calls_and_drops_reasoning() {
     let calls = r#"[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"x\"}"}}]"#;
 

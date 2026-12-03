@@ -12,7 +12,7 @@ use reqwest::Client;
 use store::{NewMessage, NewSession, Session, Store};
 
 use crate::config::{AgentsConfig, load_config, save_provider_config};
-use crate::mentions::{expand_mentions, expand_mentions_in};
+use crate::mentions::{expand_mentions, expand_with_installed_agents};
 use crate::models::fetch_models_timeout;
 use crate::prompt::prompt;
 use std::fs;
@@ -722,7 +722,7 @@ async fn review_code(
 
     // Read the target files using the same mention-resolution machinery that
     // @path uses, so large/binary files are handled consistently.
-    let expanded = expand_mentions_in(target, std::path::Path::new(&cwd));
+    let expanded = expand_with_installed_agents(target, std::path::Path::new(&cwd));
     for warning in &expanded.warnings {
         observer.warning(warning);
     }

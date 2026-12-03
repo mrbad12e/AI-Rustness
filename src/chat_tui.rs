@@ -394,6 +394,7 @@ pub async fn run_chat(
             .collect(),
     );
     set_skill_entries(&mut app);
+    set_mention_entries(&mut app);
     seed_history(&mut app, &history);
     let mut context_alert = context::ContextAlert::default();
     if auto_compact_on_threshold(
@@ -1019,6 +1020,13 @@ fn set_skill_entries(app: &mut App) {
     app.set_skills(entries);
 }
 
+/// Seeds the `@` palette with every installed agent plus a bounded walk of the
+/// current project, so `@reviewer` and `@src/ma` can be picked instead of typed.
+/// Called at startup and after a session switch, like `set_skill_entries`.
+fn set_mention_entries(app: &mut App) {
+    app.set_mentions(crate::mentions::palette_entries_here());
+}
+
 fn open_session_picker(store: &Store, app: &mut App) {
     match store.list_sessions(100) {
         Ok(sessions) if sessions.is_empty() => {
@@ -1085,6 +1093,9 @@ fn switch_session(
     app.reset(session_title(session));
     app.set_thinking(options.thinking);
     app.set_stream(options.stream);
+    // The working directory may differ between sessions, so the `@` palette's
+    // file list is rebuilt rather than kept from the previous session.
+    set_mention_entries(app);
     seed_history(app, history);
     app.apply(Update::Info(format!(
         "Switched to session {} ({} messages).",
@@ -1357,7 +1368,7 @@ async fn run_ui_review(
         .map(|d| d.to_string_lossy().to_string())
         .unwrap_or_else(|_| ".".to_string());
 
-    let expanded = crate::mentions::expand_mentions_in(target, std::path::Path::new(&cwd));
+    let expanded = crate::mentions::expand_with_installed_agents(target, std::path::Path::new(&cwd));
     if expanded.warnings.iter().any(|w| w.contains("could not read")) {
         for warning in &expanded.warnings {
             app.apply(Update::Warning(warning.clone()));

@@ -42,6 +42,8 @@ pub fn system_prompt() -> String {
         tool cannot express (building, testing, git, package managers, pipelines). Never \
         use cat, sed, awk, or python just to read or edit a file when a built-in tool can \
         do it. Put scratch files in /tmp, not in the repository.\n\n\
+        Do not over-think. When the fix looks obvious, write the code first and refine \
+        it afterwards instead of planning at length up front.\n\n\
         For multi-step tasks, keep a plan with the todo_add and todo_list tools, and mark \
         items completed with todo_toggle as you finish them.",
     )

@@ -19,6 +19,7 @@ use crate::markdown::{Span, Style};
 
 mod commands;
 mod input;
+mod mentions;
 mod panel;
 mod picker;
 mod shells;
@@ -106,13 +107,22 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     let max_input_rows = height.saturating_sub(2).max(1);
     let input_rows = desired_input_rows.min(max_input_rows);
 
-    // Slash-command suggestions live in the composer: they occupy rows
-    // directly above the input instead of floating over the transcript.
+    // Slash-command and `@`-mention suggestions live in the composer: they
+    // occupy rows directly above the input instead of floating over the
+    // transcript. Only one is ever open, so they share the same rows.
     let menu_capacity = height.saturating_sub(input_rows + 2);
-    let menu_rows = app
+    let command_rows = app
         .command_menu()
         .map(|menu| menu.items.len().min(commands::MAX_ROWS).min(menu_capacity))
         .unwrap_or(0);
+    let mention_rows = if command_rows == 0 {
+        app.mention_menu()
+            .map(|menu| menu.items.len().min(mentions::MAX_ROWS).min(menu_capacity))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let menu_rows = command_rows.max(mention_rows);
     let status_y = height.saturating_sub(input_rows + 1 + menu_rows);
     let menu_start_y = status_y + 1;
     let input_start_y = height.saturating_sub(input_rows);
@@ -164,8 +174,12 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     if app.shell_picker().is_some() {
         draw_shells(out, app, width, status_y)?;
     }
-    // The menu hides itself while a picker or the shells panel is open.
-    draw_commands(out, app, width, menu_start_y, menu_rows)?;
+    // The menus hide themselves while a picker or the shells panel is open.
+    if command_rows > 0 {
+        draw_commands(out, app, width, menu_start_y, command_rows)?;
+    } else if mention_rows > 0 {
+        mentions::draw_mentions(out, app, width, menu_start_y, mention_rows)?;
+    }
 
     draw_input(out, app, width, input_start_y, input_rows)
 }
@@ -248,6 +262,19 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
             clip_to_width(
                 &format!(
                     "Commands {}/{}  ·  ↑/↓ move  ·  Enter run  ·  Tab complete  ·  Esc close",
+                    menu.selected + 1,
+                    menu.items.len()
+                ),
+                width,
+            ),
+            base,
+        )];
+    }
+    if let Some(menu) = app.mention_menu() {
+        return vec![Span::new(
+            clip_to_width(
+                &format!(
+                    "Mentions {}/{}  ·  ↑/↓ move  ·  Enter/Tab insert  ·  Esc close",
                     menu.selected + 1,
                     menu.items.len()
                 ),

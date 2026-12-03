@@ -19,7 +19,7 @@ mod terminal;
 
 pub use app::{
     Action, AgentForm, AgentFormStep, App, CommandEntry, CommandMenu, ContextLevel, ContextUsage,
-    Entry, Picker, PickerKind, Role, SessionChoice, Update,
+    Entry, MentionMenu, MentionSuggestion, Picker, PickerKind, Role, SessionChoice, Update,
 };
 pub use crossterm::event::Event;
 pub use event::EventReader;
