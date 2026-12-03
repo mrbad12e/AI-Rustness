@@ -631,6 +631,121 @@ fn str_replace_is_drawn_as_a_diff_instead_of_json() {
 }
 
 #[test]
+fn write_file_tool_call_shows_path_and_size_not_content() {
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "write_file".to_string(),
+        arguments: serde_json::json!({
+            "path": "src/lib.rs",
+            "content": "one\ntwo\nthree\n",
+        })
+        .to_string(),
+    });
+
+    let text = rendered(&app);
+    assert!(text.contains("→ write_file src/lib.rs"), "{}", text);
+    assert!(text.contains("+3 lines"), "{}", text);
+    assert!(!text.contains("one"), "{}", text);
+    assert!(!text.contains("content"), "{}", text);
+    assert!(!text.contains("\"path\""), "{}", text);
+}
+
+#[test]
+fn long_bash_tool_call_is_summarized() {
+    let mut app = App::new("t");
+    let command = "python3 << 'PYEOF'\nimport os\nprint(os.getcwd())\nPYEOF";
+    app.apply(Update::ToolCall {
+        name: "bash".to_string(),
+        arguments: serde_json::json!({"command": command}).to_string(),
+    });
+
+    let text = rendered(&app);
+    assert!(text.contains("→ bash python3 << 'PYEOF'"), "{}", text);
+    assert!(text.contains("4 lines"), "{}", text);
+    assert!(!text.contains("import os"), "{}", text);
+}
+
+#[test]
+fn long_single_line_bash_command_is_clipped() {
+    let mut app = App::new("t");
+    let command = format!("cargo {}", "x".repeat(200));
+    app.apply(Update::ToolCall {
+        name: "bash".to_string(),
+        arguments: serde_json::json!({"command": command}).to_string(),
+    });
+
+    let text = rendered(&app);
+    assert!(text.contains("→ bash cargo "), "{}", text);
+    assert!(text.contains('…'), "{}", text);
+    assert!(!text.contains(&"x".repeat(200)), "{}", text);
+}
+
+#[test]
+fn short_bash_tool_call_stays_on_one_line() {
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "bash".to_string(),
+        arguments: serde_json::json!({"command": "cargo test"}).to_string(),
+    });
+
+    let text = rendered(&app);
+    assert!(text.contains("→ bash cargo test"), "{}", text);
+    assert!(!text.contains('…'), "{}", text);
+}
+
+#[test]
+fn execute_tool_call_shows_program_and_args() {
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "execute".to_string(),
+        arguments: serde_json::json!({
+            "program": "cargo",
+            "args": ["test", "-p", "tui"],
+        })
+        .to_string(),
+    });
+
+    let text = rendered(&app);
+    assert!(text.contains("→ execute cargo test -p tui"), "{}", text);
+    assert!(!text.contains("\"args\""), "{}", text);
+}
+
+#[test]
+fn write_file_preview_expands_with_ctrl_o() {
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "write_file".to_string(),
+        arguments: serde_json::json!({
+            "path": "src/lib.rs",
+            "content": "one\ntwo\nthree\n",
+        })
+        .to_string(),
+    });
+
+    assert!(!rendered(&app).contains("+ one"));
+    app.handle_key(ctrl(KeyCode::Char('o')));
+    let text = rendered(&app);
+    assert!(text.contains("+ one"), "{}", text);
+    assert!(text.contains("+ three"), "{}", text);
+}
+
+#[test]
+fn long_bash_body_expands_with_ctrl_o() {
+    let mut app = App::new("t");
+    let command = "python3 << 'PYEOF'\nimport os\nprint(os.getcwd())\nPYEOF";
+    app.apply(Update::ToolCall {
+        name: "bash".to_string(),
+        arguments: serde_json::json!({"command": command}).to_string(),
+    });
+
+    assert!(!rendered(&app).contains("import os"));
+    app.handle_key(ctrl(KeyCode::Char('o')));
+    let text = rendered(&app);
+    assert!(text.contains("│ import os"), "{}", text);
+    assert!(text.contains("│ PYEOF"), "{}", text);
+}
+
+#[test]
 fn whole_file_diff_arguments_are_capped() {
     let mut app = App::new("t");
     let old_str = (0..12)
