@@ -1,0 +1,11 @@
+[package]
+name = "tui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+crossterm.workspace = true
+serde_json.workspace = true
+shells = { path = "../shells" }
+tui-markdown = { path = "../tui-markdown" }
+unicode-width.workspace = true

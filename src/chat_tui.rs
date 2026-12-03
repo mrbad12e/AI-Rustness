@@ -1,0 +1,620 @@
+//! Full-screen chat front end.
+//!
+//! This module is the bridge between the `tui` crate (terminal/keyboard) and
+//! the `chat` crate (HTTP/tool loop). The chat loop runs concurrently with the
+//! event loop so the UI stays responsive while a request is in flight.
+
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::Duration;
+
+use anyhow::Result;
+use chat::{ChatMessage, ChatObserver, SessionOptions, history_from_stored};
+use commands::{Command, HELP, ThinkingArg, is_command, is_exit};
+use reqwest::Client;
+use store::{LoadedSession, Session, Store};
+use tui::{Action, App, Event, EventReader, SessionChoice, Terminal, Update};
+
+use crate::repl::run_once_with;
+
+struct TuiObserver {
+    tx: Sender<Update>,
+}
+
+impl TuiObserver {
+    fn send(&self, update: Update) {
+        let _ = self.tx.send(update);
+    }
+}
+
+impl ChatObserver for TuiObserver {
+    fn thinking(&mut self, text: &str) {
+        self.send(Update::Thinking(text.to_string()));
+    }
+
+    fn thinking_delta(&mut self, text: &str) {
+        self.send(Update::ThinkingDelta(text.to_string()));
+    }
+
+    fn thinking_end(&mut self) {
+        self.send(Update::ThinkingEnd);
+    }
+
+    fn assistant(&mut self, text: &str) {
+        self.send(Update::Assistant(text.to_string()));
+    }
+
+    fn assistant_delta(&mut self, text: &str) {
+        self.send(Update::AssistantDelta(text.to_string()));
+    }
+
+    fn assistant_end(&mut self) {
+        self.send(Update::AssistantEnd);
+    }
+
+    fn tool_call(&mut self, name: &str, arguments: &str) {
+        self.send(Update::ToolCall {
+            name: name.to_string(),
+            arguments: arguments.to_string(),
+        });
+    }
+
+    fn tool_result(&mut self, name: &str, text: &str, is_error: bool) {
+        self.send(Update::Tool {
+            name: name.to_string(),
+            text: text.to_string(),
+            is_error,
+        });
+    }
+
+    fn error(&mut self, text: &str) {
+        self.send(Update::Error(text.to_string()));
+    }
+
+    fn warning(&mut self, text: &str) {
+        self.send(Update::Warning(text.to_string()));
+    }
+}
+
+#[derive(Default)]
+struct Polled {
+    submit: Option<String>,
+    toggle_thinking: bool,
+    open_sessions: bool,
+    pick_session: Option<String>,
+    quit: bool,
+    /// Any key event or chat update changed what should be on screen.
+    changed: bool,
+}
+
+/// Drains pending keyboard and chat events without blocking.
+fn poll_ui(events: &Receiver<Event>, updates: &Receiver<Update>, app: &mut App) -> Polled {
+    let mut polled = Polled::default();
+
+    loop {
+        match events.try_recv() {
+            Ok(event) => {
+                polled.changed = true;
+                match app.handle_event(event) {
+                    Some(Action::Submit(text)) => polled.submit = Some(text),
+                    Some(Action::Quit) => {
+                        polled.quit = true;
+                        break;
+                    }
+                    Some(Action::ToggleThinking) => polled.toggle_thinking = true,
+                    Some(Action::OpenSessions) => {
+                        polled.open_sessions = true;
+                        // Wait for the caller to supply the session list before
+                        // consuming picker keys.
+                        break;
+                    }
+                    Some(Action::PickSession(id)) => {
+                        polled.pick_session = Some(id);
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => {
+                polled.quit = true;
+                break;
+            }
+        }
+    }
+
+    if drain_updates(updates, app) {
+        polled.changed = true;
+    }
+
+    polled
+}
+
+/// Applies every queued update, merging consecutive stream deltas so a burst of
+/// tokens only reparses the Markdown once per frame.
+fn drain_updates(updates: &Receiver<Update>, app: &mut App) -> bool {
+    let mut changed = false;
+    let mut assistant = String::new();
+    let mut thinking = String::new();
+
+    loop {
+        match updates.try_recv() {
+            Ok(Update::AssistantDelta(text)) => {
+                // Preserve arrival order if reasoning and content interleave.
+                if !thinking.is_empty() {
+                    app.apply(Update::ThinkingDelta(std::mem::take(&mut thinking)));
+                }
+                assistant.push_str(&text);
+                changed = true;
+            }
+            Ok(Update::ThinkingDelta(text)) => {
+                if !assistant.is_empty() {
+                    app.apply(Update::AssistantDelta(std::mem::take(&mut assistant)));
+                }
+                thinking.push_str(&text);
+                changed = true;
+            }
+            Ok(update) => {
+                flush_deltas(app, &mut assistant, &mut thinking);
+                app.apply(update);
+                changed = true;
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        }
+    }
+
+    flush_deltas(app, &mut assistant, &mut thinking);
+    changed
+}
+
+fn flush_deltas(app: &mut App, assistant: &mut String, thinking: &mut String) {
+    if !thinking.is_empty() {
+        app.apply(Update::ThinkingDelta(std::mem::take(thinking)));
+    }
+    if !assistant.is_empty() {
+        app.apply(Update::AssistantDelta(std::mem::take(assistant)));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_chat(
+    client: &Client,
+    session: &Session,
+    api_key: &str,
+    store: &mut Store,
+    mut options: SessionOptions,
+    mut history: Vec<ChatMessage>,
+    mut next_seq: i64,
+) -> Result<()> {
+    let mut session = session.clone();
+    let mut api_key = api_key.to_string();
+
+    let mut terminal = Terminal::enter()?;
+    let (reader, events) = EventReader::spawn()?;
+    let (updates_tx, updates) = mpsc::channel::<Update>();
+
+    let mut app = App::new(session_title(&session));
+    app.set_thinking(options.thinking);
+    app.set_stream(options.stream);
+    seed_history(&mut app, &history);
+
+    let mut dirty = true;
+    loop {
+        let polled = poll_ui(&events, &updates, &mut app);
+        if polled.quit {
+            break;
+        }
+        if polled.changed {
+            dirty = true;
+        }
+
+        if polled.toggle_thinking {
+            if app.busy() {
+                app.apply(Update::Warning(
+                    "Wait for the current turn before changing thinking mode.".to_string(),
+                ));
+            } else {
+                toggle_thinking(&mut options, store, &session, &mut app)?;
+            }
+            dirty = true;
+        }
+
+        if polled.open_sessions {
+            open_session_picker(store, &mut app);
+            dirty = true;
+        }
+
+        if let Some(target) = polled.pick_session {
+            app.close_picker();
+            if app.busy() {
+                app.apply(Update::Warning(
+                    "Wait for the current turn before switching sessions.".to_string(),
+                ));
+            } else {
+                match switch_session(
+                    store,
+                    &target,
+                    &mut app,
+                    &mut session,
+                    &mut api_key,
+                    &mut options,
+                    &mut history,
+                    &mut next_seq,
+                ) {
+                    Ok(()) => {}
+                    Err(error) => app.apply(Update::Error(format!(
+                        "Could not switch session: {:#}",
+                        error
+                    ))),
+                }
+            }
+            dirty = true;
+        }
+
+        if let Some(text) = polled.submit {
+            if is_exit(&text) {
+                break;
+            }
+            if is_command(&text) {
+                handle_command(
+                    &text,
+                    &mut options,
+                    store,
+                    &session,
+                    &mut app,
+                    history.len(),
+                )?;
+            } else {
+                let quit = run_ui_turn(
+                    client,
+                    &session,
+                    &api_key,
+                    &options,
+                    &mut history,
+                    &mut next_seq,
+                    store,
+                    &text,
+                    &updates_tx,
+                    &events,
+                    &updates,
+                    &mut app,
+                    &mut terminal,
+                )
+                .await?;
+                if quit {
+                    break;
+                }
+            }
+            dirty = true;
+        }
+
+        // Background shells change state and print without any chat update,
+        // so keep repainting while one runs or the panel is open.
+        if app.running_shells() > 0 || app.shell_picker().is_some() {
+            dirty = true;
+        }
+
+        if dirty {
+            app.tick();
+            terminal.draw(&mut app)?;
+            dirty = false;
+        }
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+
+    drop(reader);
+    Ok(())
+}
+
+fn session_title(session: &Session) -> String {
+    format!(
+        "my-rust-harness  ·  {}  ·  session {}",
+        session.model,
+        crate::short_session_id(&session.id)
+    )
+}
+
+fn open_session_picker(store: &Store, app: &mut App) {
+    match store.list_sessions(100) {
+        Ok(sessions) if sessions.is_empty() => {
+            app.apply(Update::Info("No saved sessions yet.".to_string()));
+        }
+        Ok(sessions) => {
+            let items = sessions
+                .into_iter()
+                .map(|session| SessionChoice {
+                    id: session.id,
+                    title: if session.title.is_empty() {
+                        "(untitled)".to_string()
+                    } else {
+                        session.title
+                    },
+                    detail: format!(
+                        "{} msgs · {} · {}",
+                        session.message_count,
+                        crate::clip(&session.model, 24),
+                        session.updated_at
+                    ),
+                })
+                .collect();
+            app.apply(Update::Sessions(items));
+        }
+        Err(error) => app.apply(Update::Error(format!(
+            "Could not list sessions: {:#}",
+            error
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn switch_session(
+    store: &mut Store,
+    target: &str,
+    app: &mut App,
+    session: &mut Session,
+    api_key: &mut String,
+    options: &mut SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+) -> Result<()> {
+    let config = crate::config::load_config().map_err(|error| anyhow::anyhow!("{}", error))?;
+    let LoadedSession {
+        session: loaded,
+        messages,
+    } = store.load_session(target)?;
+    let provider = config.get(&loaded.provider).ok_or_else(|| {
+        anyhow::anyhow!(
+            "provider '{}' is not in ~/.agents/config.json",
+            loaded.provider
+        )
+    })?;
+    let (loaded_history, loaded_seq) = history_from_stored(&messages)?;
+
+    *api_key = provider.key.clone();
+    *options = SessionOptions::from_json(&loaded.options_json);
+    *history = loaded_history;
+    *next_seq = loaded_seq;
+    *session = loaded;
+    crate::remember_active(&session.provider, &session.base_url, &session.model);
+
+    app.reset(session_title(session));
+    app.set_thinking(options.thinking);
+    app.set_stream(options.stream);
+    seed_history(app, history);
+    app.apply(Update::Info(format!(
+        "Switched to session {} ({} messages).",
+        crate::short_session_id(&session.id),
+        history
+            .iter()
+            .filter(|message| message.role != "system")
+            .count()
+    )));
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd = cwd.canonicalize().unwrap_or(cwd);
+        if cwd.to_string_lossy() != session.cwd {
+            app.apply(Update::Warning(format!(
+                "Session was created in {}; relative tool paths may not match.",
+                session.cwd
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ui_turn(
+    client: &Client,
+    session: &Session,
+    api_key: &str,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    text: &str,
+    updates_tx: &Sender<Update>,
+    events: &Receiver<Event>,
+    updates: &Receiver<Update>,
+    app: &mut App,
+    terminal: &mut Terminal,
+) -> Result<bool> {
+    app.apply(Update::User(text.to_string()));
+    app.apply(Update::Busy(true));
+    app.tick();
+    terminal.draw(app)?;
+
+    let mut observer = TuiObserver {
+        tx: updates_tx.clone(),
+    };
+    let turn = run_once_with(
+        client,
+        session,
+        api_key,
+        options,
+        history,
+        next_seq,
+        store,
+        text,
+        &mut observer,
+    );
+    tokio::pin!(turn);
+
+    let outcome = loop {
+        tokio::select! {
+            result = &mut turn => break result,
+            _ = tokio::time::sleep(Duration::from_millis(33)) => {
+                drain_updates(updates, app);
+                loop {
+                    match events.try_recv() {
+                        Ok(event) => {
+                            if let Some(Action::Quit) = app.handle_event(event) {
+                                app.apply(Update::Busy(false));
+                                return Ok(true);
+                            }
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            app.apply(Update::Busy(false));
+                            return Ok(true);
+                        }
+                    }
+                }
+                app.tick();
+                terminal.draw(app)?;
+            }
+        }
+    };
+
+    app.apply(Update::Busy(false));
+    if let Err(error) = outcome {
+        app.apply(Update::Error(format!("{:#}", error)));
+    }
+    app.tick();
+    terminal.draw(app)?;
+    Ok(false)
+}
+
+fn set_thinking(
+    desired: bool,
+    options: &mut SessionOptions,
+    store: &mut Store,
+    session: &Session,
+    app: &mut App,
+) -> Result<()> {
+    options.thinking = desired;
+    store.update_options(&session.id, &options.to_json())?;
+    app.set_thinking(desired);
+    app.apply(Update::Info(format!(
+        "Thinking mode {}.",
+        if desired { "ON" } else { "OFF" }
+    )));
+    Ok(())
+}
+
+fn toggle_thinking(
+    options: &mut SessionOptions,
+    store: &mut Store,
+    session: &Session,
+    app: &mut App,
+) -> Result<()> {
+    set_thinking(!options.thinking, options, store, session, app)
+}
+
+fn set_stream(
+    desired: bool,
+    options: &mut SessionOptions,
+    store: &mut Store,
+    session: &Session,
+    app: &mut App,
+) -> Result<()> {
+    options.stream = desired;
+    store.update_options(&session.id, &options.to_json())?;
+    app.set_stream(desired);
+    app.apply(Update::Info(format!(
+        "Streaming mode {}.",
+        if desired { "ON" } else { "OFF" }
+    )));
+    Ok(())
+}
+
+fn handle_command(
+    input: &str,
+    options: &mut SessionOptions,
+    store: &mut Store,
+    session: &Session,
+    app: &mut App,
+    history_len: usize,
+) -> Result<()> {
+    let Some(command) = Command::parse(input) else {
+        return Ok(());
+    };
+
+    match command {
+        Command::Thinking(ThinkingArg::Toggle) => {
+            toggle_thinking(options, store, session, app)?;
+        }
+        Command::Thinking(ThinkingArg::On) => {
+            set_thinking(true, options, store, session, app)?;
+        }
+        Command::Thinking(ThinkingArg::Off) => {
+            set_thinking(false, options, store, session, app)?;
+        }
+        Command::Thinking(ThinkingArg::Invalid(value)) => {
+            app.apply(Update::Error(format!(
+                "Unknown value '{}'. Usage: /thinking [on|off]",
+                value
+            )));
+        }
+        Command::History => {
+            app.apply(Update::Info(format!(
+                "{} messages in this session. Use ↑/↓, PgUp/PgDn, Shift-↑/↓, or Ctrl-Home/Ctrl-End to scroll. Ctrl-S or /sessions opens the session picker.",
+                history_len
+            )));
+        }
+        Command::Sessions => {
+            open_session_picker(store, app);
+        }
+        Command::Help => {
+            app.apply(Update::Info(format!(
+                "{}\nTUI: Enter send · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-S sessions · Ctrl-T thinking · Ctrl-C quit",
+                HELP
+            )));
+        }
+        Command::Stream(ThinkingArg::Toggle) => {
+            set_stream(!options.stream, options, store, session, app)?;
+        }
+        Command::Stream(ThinkingArg::On) => {
+            set_stream(true, options, store, session, app)?;
+        }
+        Command::Stream(ThinkingArg::Off) => {
+            set_stream(false, options, store, session, app)?;
+        }
+        Command::Stream(ThinkingArg::Invalid(value)) => {
+            app.apply(Update::Error(format!(
+                "Unknown value '{}'. Usage: /stream [on|off]",
+                value
+            )));
+        }
+        Command::Unknown(name) => {
+            app.apply(Update::Error(format!(
+                "Unknown command '{}'. Try /help.",
+                name
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn seed_history(app: &mut App, history: &[ChatMessage]) {
+    for message in history {
+        match message.role.as_str() {
+            "user" => {
+                if let Some(content) = &message.content {
+                    app.apply(Update::User(content.clone()));
+                }
+            }
+            "assistant" => {
+                if let Some(content) = message.content.as_deref().filter(|c| !c.trim().is_empty()) {
+                    app.apply(Update::Assistant(content.to_string()));
+                }
+                if let Some(calls) = &message.tool_calls {
+                    for call in calls {
+                        app.apply(Update::ToolCall {
+                            name: call.function.name.clone(),
+                            arguments: crate::clip(&call.function.arguments, 400),
+                        });
+                    }
+                }
+            }
+            "tool" => {
+                app.apply(Update::Tool {
+                    name: "tool".to_string(),
+                    text: message.content.clone().unwrap_or_default(),
+                    is_error: false,
+                });
+            }
+            _ => {}
+        }
+    }
+}

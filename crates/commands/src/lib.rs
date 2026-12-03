@@ -2,27 +2,31 @@
 //! transcript summary shared with `--resume`.
 
 use anyhow::Result;
-use chat::{ChatMessage, SessionOptions};
+use chat_protocol::{ChatMessage, SessionOptions};
 use store::{Session, Store};
 
 const HISTORY_LIMIT: usize = 20;
 const HISTORY_TEXT_LIMIT: usize = 400;
 
-pub const HELP: &str =
-    "Commands: /thinking [on|off] (toggle extended thinking), /history (show recent turns), exit";
+pub const HELP: &str = "Commands: /thinking [on|off] (extended thinking), /stream [on|off] (streamed responses), /history (show recent turns), /sessions (switch sessions in the TUI), /help, exit";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ThinkingArg {
+pub enum ToggleArg {
     Toggle,
     On,
     Off,
     Invalid(String),
 }
 
+/// Kept as an alias so existing callers/tests that name `ThinkingArg` keep working.
+pub type ThinkingArg = ToggleArg;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Thinking(ThinkingArg),
+    Thinking(ToggleArg),
+    Stream(ToggleArg),
     History,
+    Sessions,
     Help,
     Unknown(String),
 }
@@ -36,17 +40,23 @@ impl Command {
         let mut parts = input.split_whitespace();
         let name = parts.next()?;
         let command = match name {
-            "/thinking" => Command::Thinking(match parts.next() {
-                None => ThinkingArg::Toggle,
-                Some("on" | "true" | "1") => ThinkingArg::On,
-                Some("off" | "false" | "0") => ThinkingArg::Off,
-                Some(other) => ThinkingArg::Invalid(other.to_string()),
-            }),
+            "/thinking" => Command::Thinking(parse_toggle(parts.next())),
+            "/stream" => Command::Stream(parse_toggle(parts.next())),
             "/history" => Command::History,
+            "/sessions" => Command::Sessions,
             "/help" => Command::Help,
             other => Command::Unknown(other.to_string()),
         };
         Some(command)
+    }
+}
+
+fn parse_toggle(value: Option<&str>) -> ToggleArg {
+    match value {
+        None => ToggleArg::Toggle,
+        Some("on" | "true" | "1") => ToggleArg::On,
+        Some("off" | "false" | "0") => ToggleArg::Off,
+        Some(other) => ToggleArg::Invalid(other.to_string()),
     }
 }
 
@@ -138,6 +148,18 @@ fn set_thinking(
     Ok(())
 }
 
+fn set_stream(
+    desired: bool,
+    options: &mut SessionOptions,
+    store: &mut Store,
+    session: &Session,
+) -> Result<()> {
+    options.stream = desired;
+    store.update_options(&session.id, &options.to_json())?;
+    println!("Streaming mode {}.", if desired { "ON" } else { "OFF" });
+    Ok(())
+}
+
 /// Handles a slash command in place. `options` is mutated and persisted so the
 /// next request and the next resume both see the change.
 pub fn handle(
@@ -152,18 +174,30 @@ pub fn handle(
             let desired = !options.thinking;
             set_thinking(desired, options, store, session)
         }
-        Some(Command::Thinking(ThinkingArg::On)) => {
-            set_thinking(true, options, store, session)
-        }
-        Some(Command::Thinking(ThinkingArg::Off)) => {
-            set_thinking(false, options, store, session)
-        }
+        Some(Command::Thinking(ThinkingArg::On)) => set_thinking(true, options, store, session),
+        Some(Command::Thinking(ThinkingArg::Off)) => set_thinking(false, options, store, session),
         Some(Command::Thinking(ThinkingArg::Invalid(value))) => {
             println!("Unknown value '{}'. Usage: /thinking [on|off]", value);
             Ok(())
         }
+        Some(Command::Stream(ThinkingArg::Toggle)) => {
+            let desired = !options.stream;
+            set_stream(desired, options, store, session)
+        }
+        Some(Command::Stream(ThinkingArg::On)) => set_stream(true, options, store, session),
+        Some(Command::Stream(ThinkingArg::Off)) => set_stream(false, options, store, session),
+        Some(Command::Stream(ThinkingArg::Invalid(value))) => {
+            println!("Unknown value '{}'. Usage: /stream [on|off]", value);
+            Ok(())
+        }
         Some(Command::History) => {
             print_history(history);
+            Ok(())
+        }
+        Some(Command::Sessions) => {
+            println!(
+                "Session switching is available in the TUI (Ctrl-S or /sessions); use --list and --resume here."
+            );
             Ok(())
         }
         Some(Command::Help) => {

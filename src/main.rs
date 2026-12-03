@@ -1,3 +1,4 @@
+mod chat_tui;
 mod config;
 mod mentions;
 mod models;
@@ -10,12 +11,12 @@ use std::path::PathBuf;
 use std::process;
 
 use crate::config::{
-    load_active, load_config, save_active, save_provider_config, ActiveModel, AgentsConfig,
+    ActiveModel, AgentsConfig, load_active, load_config, save_active, save_provider_config,
 };
 use crate::models::fetch_models;
 use crate::prompt::prompt;
 use crate::repl::{run_chat, run_once};
-use chat::{history_from_stored, initial_history, system_prompt, SessionOptions};
+use chat::{SessionOptions, history_from_stored, initial_history, system_prompt};
 use reqwest::Client;
 use store::{NewSession, Store};
 
@@ -27,9 +28,11 @@ struct Cli {
     rename: Option<(String, String)>,
     delete: Option<String>,
     thinking: Option<bool>,
+    stream: Option<bool>,
     provider: Option<String>,
     prompt: Option<String>,
     choose: bool,
+    tui: bool,
 }
 
 fn usage() -> &'static str {
@@ -42,8 +45,11 @@ Options:
       --delete <ID>           Delete a session (and its messages) and exit
       --thinking              Enable extended thinking for this session
       --no-thinking           Disable extended thinking for this session
+      --stream                Stream responses (default for new sessions)
+      --no-stream             Disable streamed responses
       --provider <NAME>       Use a saved provider for a new session
       --prompt <TEXT>         Send one prompt, save the turn, and exit
+      --tui                   Use the full-screen terminal UI
       --choose                Show the provider/model menus even if a model is saved
       --db <PATH>             Database path (default: $HOME/.agents/harness.db)
   -h, --help                  Show this help"
@@ -62,15 +68,18 @@ fn parse_args() -> Result<Cli, String> {
                 ));
             }
             "--resume" | "-r" => {
-                cli.resume = Some(
-                    args.next()
-                        .ok_or_else(|| "--resume requires an id, prefix, or 'latest'".to_string())?,
-                );
+                cli.resume =
+                    Some(args.next().ok_or_else(|| {
+                        "--resume requires an id, prefix, or 'latest'".to_string()
+                    })?);
             }
             "--list" | "-l" => cli.list = true,
             "--thinking" => cli.thinking = Some(true),
             "--no-thinking" => cli.thinking = Some(false),
+            "--stream" => cli.stream = Some(true),
+            "--no-stream" => cli.stream = Some(false),
             "--choose" => cli.choose = true,
+            "--tui" => cli.tui = true,
             "--provider" => {
                 cli.provider = Some(
                     args.next()
@@ -134,17 +143,25 @@ fn parse_args() -> Result<Cli, String> {
         return Err("choose only one of --list, --resume, --rename, --delete".to_string());
     }
     if cli.resume.is_some() && (cli.provider.is_some() || cli.choose) {
-        return Err(
-            "--provider and --choose only apply to new sessions, not --resume".to_string(),
-        );
+        return Err("--provider and --choose only apply to new sessions, not --resume".to_string());
     }
     if cli.prompt.is_some() && (cli.list || cli.rename.is_some() || cli.delete.is_some()) {
         return Err("--prompt cannot be combined with --list, --rename, or --delete".to_string());
     }
+    if cli.tui && cli.prompt.is_some() {
+        return Err("choose one of --tui or --prompt".to_string());
+    }
+    if cli.tui && (cli.list || cli.rename.is_some() || cli.delete.is_some()) {
+        return Err("--tui cannot be combined with --list, --rename, or --delete".to_string());
+    }
     if cli.provider.as_deref().is_some_and(str::is_empty) {
         return Err("--provider must not be empty".to_string());
     }
-    if cli.prompt.as_deref().is_some_and(|text| text.trim().is_empty()) {
+    if cli
+        .prompt
+        .as_deref()
+        .is_some_and(|text| text.trim().is_empty())
+    {
         return Err("--prompt must not be empty".to_string());
     }
     Ok(cli)
@@ -237,7 +254,11 @@ fn choose_provider(cfg: &AgentsConfig) -> Result<(String, String, String), Box<d
     } else {
         let idx: usize = choice.parse().map_err(|_| "Invalid option")?;
         let (name, provider) = cfg.iter().nth(idx).ok_or("Invalid provider index")?;
-        Ok((name.clone(), provider.base_url.clone(), provider.key.clone()))
+        Ok((
+            name.clone(),
+            provider.base_url.clone(),
+            provider.key.clone(),
+        ))
     }
 }
 
@@ -301,29 +322,24 @@ async fn choose_new_target(
         None => None,
     };
 
-    let (provider, base_url, api_key, active_model) = if let Some((
-        provider,
-        base_url,
-        api_key,
-        saved_model,
-    )) = explicit_provider
-    {
-        (provider, base_url, api_key, saved_model)
-    } else if let Some(active) = active
-        .as_ref()
-        .filter(|active| cfg.contains_key(&active.provider))
-    {
-        let provider = &cfg[&active.provider];
-        (
-            active.provider.clone(),
-            provider.base_url.clone(),
-            provider.key.clone(),
-            Some(active.model.clone()),
-        )
-    } else {
-        let (provider, base_url, api_key) = choose_provider(cfg)?;
-        (provider, base_url, api_key, None)
-    };
+    let (provider, base_url, api_key, active_model) =
+        if let Some((provider, base_url, api_key, saved_model)) = explicit_provider {
+            (provider, base_url, api_key, saved_model)
+        } else if let Some(active) = active
+            .as_ref()
+            .filter(|active| cfg.contains_key(&active.provider))
+        {
+            let provider = &cfg[&active.provider];
+            (
+                active.provider.clone(),
+                provider.base_url.clone(),
+                provider.key.clone(),
+                Some(active.model.clone()),
+            )
+        } else {
+            let (provider, base_url, api_key) = choose_provider(cfg)?;
+            (provider, base_url, api_key, None)
+        };
 
     let model = if let Some(model) = active_model.filter(|model| !model.is_empty()) {
         println!(
@@ -402,11 +418,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
             })?;
 
         let mut options = SessionOptions::from_json(&loaded.session.options_json);
-        if let Some(thinking) = cli.thinking {
-            if options.thinking != thinking {
-                options.thinking = thinking;
-                store.update_options(&loaded.session.id, &options.to_json())?;
-            }
+        let mut options_changed = false;
+        if let Some(thinking) = cli.thinking
+            && options.thinking != thinking
+        {
+            options.thinking = thinking;
+            options_changed = true;
+        }
+        if let Some(stream) = cli.stream
+            && options.stream != stream
+        {
+            options.stream = stream;
+            options_changed = true;
+        }
+        if options_changed {
+            store.update_options(&loaded.session.id, &options.to_json())?;
         }
 
         let cwd = env::current_dir()?.canonicalize()?;
@@ -452,16 +478,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .await?;
             }
             None => {
-                run_chat(
-                    &client,
-                    &loaded.session,
-                    &api_key,
-                    &mut store,
-                    options,
-                    history,
-                    next_seq,
-                )
-                .await?;
+                if cli.tui {
+                    chat_tui::run_chat(
+                        &client,
+                        &loaded.session,
+                        &api_key,
+                        &mut store,
+                        options,
+                        history,
+                        next_seq,
+                    )
+                    .await?;
+                } else {
+                    run_chat(
+                        &client,
+                        &loaded.session,
+                        &api_key,
+                        &mut store,
+                        options,
+                        history,
+                        next_seq,
+                    )
+                    .await?;
+                }
             }
         }
         return Ok(());
@@ -472,6 +511,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let system_prompt = system_prompt();
     let options = SessionOptions {
         thinking: cli.thinking.unwrap_or(false),
+        stream: cli.stream.unwrap_or(true),
         ..Default::default()
     };
     let options_json = options.to_json();
@@ -509,16 +549,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .await?;
         }
         None => {
-            run_chat(
-                &client,
-                &session,
-                &target.api_key,
-                &mut store,
-                options,
-                history,
-                next_seq,
-            )
-            .await?;
+            if cli.tui {
+                chat_tui::run_chat(
+                    &client,
+                    &session,
+                    &target.api_key,
+                    &mut store,
+                    options,
+                    history,
+                    next_seq,
+                )
+                .await?;
+            } else {
+                run_chat(
+                    &client,
+                    &session,
+                    &target.api_key,
+                    &mut store,
+                    options,
+                    history,
+                    next_seq,
+                )
+                .await?;
+            }
         }
     }
 

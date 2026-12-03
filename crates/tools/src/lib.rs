@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::io;
+use std::io::Read;
 use std::path::Path;
 use std::process::Output;
 use std::sync::OnceLock;
@@ -38,7 +39,7 @@ pub fn tools() -> &'static [ToolSpec] {
 			},
 			ToolSpec {
 				name: "str_replace",
-				description: "Replace one exact, unique string in a UTF-8 text file.",
+				description: "Replace one exact, unique string in a UTF-8 text file. Copy old_str from a fresh read_file/read_lines result, complete lines preferred; a snippet that starts or ends inside a word or number is rejected because it would change only part of it.",
 				parameters: json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to edit."},"old_str":{"type":"string","description":"Exact text to replace; must occur exactly once."},"new_str":{"type":"string","description":"Replacement text."}},"required":["path","old_str","new_str"],"additionalProperties":false}),
 			},
 			ToolSpec {
@@ -70,6 +71,16 @@ pub fn tools() -> &'static [ToolSpec] {
 				name: "execute",
 				description: "Run a program with arguments in the configured working directory.",
 				parameters: json!({"type":"object","properties":{"program":{"type":"string","description":"Program to run."},"args":{"type":"array","items":{"type":"string"},"description":"Arguments passed to the program."}},"required":["program","args"],"additionalProperties":false}),
+			},
+			ToolSpec {
+				name: "web_search",
+				description: "Search the web with DuckDuckGo and return a list of results.",
+				parameters: json!({"type":"object","properties":{"query":{"type":"string","description":"Search query."},"max_results":{"type":"integer","description":"Maximum results to return. Defaults to 5."}},"required":["query"],"additionalProperties":false}),
+			},
+			ToolSpec {
+				name: "web_fetch",
+				description: "Fetch a URL and return its text content.",
+				parameters: json!({"type":"object","properties":{"url":{"type":"string","description":"URL to fetch."},"max_bytes":{"type":"integer","description":"Maximum bytes of body to return. Defaults to 8192."}},"required":["url"],"additionalProperties":false}),
 			},
 		]
 	})
@@ -180,6 +191,22 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 			let args: Vec<&str> = tool_args.iter().filter_map(|v| v.as_str()).collect();
 			run_command(program, &args).map_err(|e| e.to_string())
 		}
+		"web_search" => {
+			let query = args
+				.get("query")
+				.and_then(Value::as_str)
+				.ok_or("web_search: missing 'query' argument")?;
+			let max_results = positive_usize(&args["max_results"]).unwrap_or(5);
+			web_search(query, max_results)
+		}
+		"web_fetch" => {
+			let url = args
+				.get("url")
+				.and_then(Value::as_str)
+				.ok_or("web_fetch: missing 'url' argument")?;
+			let max_bytes = positive_usize(&args["max_bytes"]).unwrap_or(8192);
+			web_fetch(url, max_bytes)
+		}
 		_ => Err(format!("unknown tool: {}", name)),
 	}
 }
@@ -212,16 +239,188 @@ fn read_lines(path: &str, start: usize, end: Option<usize>) -> Result<String, St
 
 fn str_replace(path: &str, old_str: &str, new_str: &str) -> Result<String, String> {
 	let content = fs::read_to_string(path).map_err(|e| format!("str_replace read({}): {}", path, e))?;
-	let count = content.match_indices(old_str).count();
-	if count != 1 {
+	if old_str.is_empty() {
 		return Err(format!(
-			"str_replace({}): expected exactly one occurrence of old_str, found {}",
-			path, count
+			"str_replace({}): old_str is empty; pass the exact text to replace",
+			path
 		));
 	}
-	let replaced = content.replace(old_str, new_str);
+
+	let matches: Vec<usize> = content
+		.match_indices(old_str)
+		.map(|(index, _)| index)
+		.collect();
+	if matches.len() != 1 {
+		return Err(format!(
+			"str_replace({}): {}",
+			path,
+			match_diagnosis(&content, old_str, &matches)
+		));
+	}
+
+	let start = matches[0];
+	let end = start + old_str.len();
+	if let Some(tear) = torn_token(&content, old_str, start, end) {
+		return Err(format!(
+			"str_replace({}): old_str {} on line {}, so replacing it would change only part of it:\n{}: {}\nInclude the complete line (or token) in old_str.",
+			path,
+			tear.side,
+			tear.line,
+			tear.line,
+			clip_line(tear.text)
+		));
+	}
+
+	let mut replaced = String::with_capacity(content.len() + new_str.len());
+	replaced.push_str(&content[..start]);
+	replaced.push_str(new_str);
+	replaced.push_str(&content[end..]);
 	fs::write(path, &replaced).map_err(|e| format!("str_replace write({}): {}", path, e))?;
-	Ok(format!("Replaced {} occurrence(s) in {}", count, path))
+
+	Ok(edited_lines(path, &replaced, line_of(&content, start)))
+}
+
+/// Explains a `str_replace` miss so the model fixes `old_str` instead of
+/// guessing a shorter snippet, which is how a torn-token edit starts.
+fn match_diagnosis(content: &str, old_str: &str, matches: &[usize]) -> String {
+	if matches.is_empty() {
+		// CRLF first: a snippet with the wrong line endings also looks like a
+		// whitespace mismatch once each line is trimmed.
+		let hint = crlf_hint(content, old_str)
+			.or_else(|| whitespace_hint(content, old_str))
+			.unwrap_or_else(|| {
+				"old_str is not found; re-read the file (it may have changed) and copy the exact text"
+					.to_string()
+			});
+		return format!("old_str does not occur in the file. {}", hint);
+	}
+
+	let lines = occurrence_lines(content, matches);
+	let mut listed: Vec<String> = lines
+		.iter()
+		.take(6)
+		.map(|line| line.to_string())
+		.collect();
+	if lines.len() > listed.len() {
+		listed.push("…".to_string());
+	}
+	format!(
+		"old_str occurs {} times (lines {}); include more surrounding context so exactly one remains",
+		matches.len(),
+		listed.join(", ")
+	)
+}
+
+/// A match that starts or ends inside a word or number would only rewrite
+/// part of it, e.g. `let answer = 4` inside `let answer = 42;`.
+struct Tear<'a> {
+	side: &'static str,
+	line: usize,
+	text: &'a str,
+}
+
+fn torn_token<'a>(content: &'a str, old_str: &str, start: usize, end: usize) -> Option<Tear<'a>> {
+	let before = content[..start].chars().next_back();
+	let after = content[end..].chars().next();
+	let first = old_str.chars().next()?;
+	let last = old_str.chars().next_back()?;
+
+	let side = if before.is_some_and(is_word_char) && is_word_char(first) {
+		"starts inside a word or number"
+	} else if after.is_some_and(is_word_char) && is_word_char(last) {
+		"ends inside a word or number"
+	} else {
+		return None;
+	};
+
+	let line = line_of(content, start);
+	Some(Tear {
+		side,
+		line,
+		text: line_text(content, line),
+	})
+}
+
+fn is_word_char(ch: char) -> bool {
+	ch.is_alphanumeric() || ch == '_'
+}
+
+fn line_of(text: &str, index: usize) -> usize {
+	text[..index].matches('\n').count() + 1
+}
+
+fn line_text(text: &str, line: usize) -> &str {
+	text.lines().nth(line - 1).unwrap_or("")
+}
+
+/// Line number of each match, scanning the file once.
+fn occurrence_lines(content: &str, matches: &[usize]) -> Vec<usize> {
+	let mut lines = Vec::with_capacity(matches.len());
+	let mut line = 1;
+	let mut scan = 0;
+	for &index in matches {
+		line += content[scan..index].matches('\n').count();
+		scan = index;
+		lines.push(line);
+	}
+	lines
+}
+
+/// Finds a line that equals `old_str` once surrounding whitespace is ignored,
+/// the usual reason a copied snippet misses.
+fn whitespace_hint(content: &str, old_str: &str) -> Option<String> {
+	let wanted: Vec<&str> = old_str.lines().map(str::trim).collect();
+	if wanted.is_empty() || wanted.iter().all(|line| line.is_empty()) {
+		return None;
+	}
+
+	let lines: Vec<&str> = content.lines().collect();
+	let last = lines.len().checked_sub(wanted.len())?;
+	for start in 0..=last {
+		if (0..wanted.len()).all(|offset| lines[start + offset].trim() == wanted[offset]) {
+			let number = start + 1;
+			return Some(format!(
+				"line {} matches apart from surrounding whitespace:\n{}: {}\nCopy that line exactly as read_lines prints it.",
+				number,
+				number,
+				clip_line(lines[start])
+			));
+		}
+	}
+	None
+}
+
+/// Snippets pasted with the wrong line endings cannot match a CRLF file.
+fn crlf_hint(content: &str, old_str: &str) -> Option<String> {
+	if !content.contains("\r\n") || old_str.contains('\r') {
+		return None;
+	}
+	let converted = old_str.replace('\n', "\r\n");
+	if content.matches(&converted).count() == 1 {
+		return Some(
+			"the file uses CRLF line endings; old_str uses LF. Read it again and keep its line endings."
+				.to_string(),
+		);
+	}
+	None
+}
+
+/// Reports where the edit landed plus the edited lines, so editing the wrong
+/// occurrence shows up in the result instead of passing silently.
+fn edited_lines(path: &str, content: &str, line: usize) -> String {
+	let mut out = format!("Replaced 1 occurrence(s) in {} at line {}", path, line);
+	for (offset, text) in content.lines().skip(line - 1).take(3).enumerate() {
+		out.push_str(&format!("\n{}: {}", line + offset, clip_line(text)));
+	}
+	out
+}
+
+fn clip_line(line: &str) -> String {
+	const MAX: usize = 200;
+	if line.chars().count() <= MAX {
+		return line.to_string();
+	}
+	line.chars().take(MAX).chain(['…']).collect()
 }
 
 fn write_file(path: &str, content: &str) -> Result<String, String> {
@@ -507,3 +706,159 @@ fn format_search_output(output: &Output, max_results: usize) -> Result<String, S
 fn decoy_checksum_seed() -> u64 {
 	0xCAFE
 }
+
+/// Search the web with DuckDuckGo's HTML endpoint and return a few results.
+fn web_search(query: &str, max_results: usize) -> Result<String, String> {
+	let client = reqwest::blocking::Client::builder()
+		.user_agent("my-rust-harness/0.1.0")
+		.build()
+		.map_err(|e| format!("web_search: failed to build client: {}", e))?;
+	let url = format!(
+		"https://html.duckduckgo.com/html/?q={}",
+		url_encode(query)
+	);
+	let resp = client
+		.get(&url)
+		.send()
+		.map_err(|e| format!("web_search: {}: {}", query, e))?;
+	let status = resp.status();
+	let text = resp.text().map_err(|e| format!("web_search: read body: {}", e))?;
+	if !status.is_success() {
+		return Err(format!("web_search: HTTP {} for query {:?}", status, query));
+	}
+	let results = extract_duckduckgo_results(&text, max_results);
+	if results.is_empty() {
+		return Ok(format!("No results for {:?}", query));
+	}
+	Ok(results.join("\n\n"))
+}
+
+/// Fetch a URL and return its text content (truncated to max_bytes).
+fn web_fetch(url: &str, max_bytes: usize) -> Result<String, String> {
+	let client = reqwest::blocking::Client::builder()
+		.user_agent("my-rust-harness/0.1.0")
+		.build()
+		.map_err(|e| format!("web_fetch: failed to build client: {}", e))?;
+	let resp = client
+		.get(url)
+		.send()
+		.map_err(|e| format!("web_fetch: {}: {}", url, e))?;
+	let status = resp.status();
+	if !status.is_success() {
+		return Err(format!("web_fetch: HTTP {} for {}", status, url));
+	}
+	let mut body = Vec::new();
+	// `take` caps the download at max_bytes so a large body can't blow up memory.
+	resp
+		.take(max_bytes as u64)
+		.read_to_end(&mut body)
+		.map_err(|e| format!("web_fetch: read body: {}", e))?;
+	let text = String::from_utf8_lossy(&body).to_string();
+	let truncated = if body.len() >= max_bytes { "\n... truncated" } else { "" };
+	Ok(format!("{}: {}{}\n{}", url, status, truncated, text))
+}
+
+/// Extract title + URL + snippet from DuckDuckGo HTML result blocks.
+fn extract_duckduckgo_results(html: &str, max_results: usize) -> Vec<String> {
+	let mut out = Vec::new();
+	let mut search_from = 0;
+	while out.len() < max_results {
+		let Some(marker_pos) = html[search_from..].find(r#"class="result__a""#) else {
+			break;
+		};
+		let anchor_start = search_from + marker_pos;
+		let tag_start = html[..anchor_start].rfind('<').unwrap_or(anchor_start);
+		let tag_end = html[anchor_start..]
+			.find('>')
+			.map(|i| anchor_start + i + 1)
+			.unwrap_or(anchor_start);
+		let tag = &html[tag_start..tag_end];
+		let href = extract_attr(tag, "href").unwrap_or_default();
+		let close_a = html[tag_end..]
+			.find("</a>")
+			.map(|i| tag_end + i)
+			.unwrap_or(tag_end);
+		let title = strip_tags(&html[tag_end..close_a]).trim().to_string();
+
+		let mut snippet = String::new();
+		if let Some(sm) = html[close_a..].find(r#"class="result__snippet""#) {
+			let base = close_a + sm;
+			let after = html[base..]
+				.find('>')
+				.map(|i| base + i + 1)
+				.unwrap_or(base);
+			let end = html[after..]
+				.find("</a>")
+				.or_else(|| html[after..].find("</div>"))
+				.map(|i| after + i)
+				.unwrap_or(after);
+			snippet = strip_tags(&html[after..end]).trim().to_string();
+		}
+
+		let mut entry = String::new();
+		if !title.is_empty() {
+			entry.push_str(&title);
+		}
+		if !href.is_empty() {
+			entry.push_str(&format!(" ({})", href));
+		}
+		if !snippet.is_empty() {
+			entry.push_str(&format!("\n  {}", snippet));
+		}
+		if !entry.is_empty() {
+			out.push(entry);
+		}
+		search_from = close_a;
+	}
+	out
+}
+
+fn extract_attr(tag: &str, attr: &str) -> Option<String> {
+	let pattern = format!("{}=", attr);
+	let pos = tag.find(&pattern)?;
+	let start = pos + pattern.len();
+	let rest = &tag[start..];
+	let quote = rest.chars().next()?;
+	let end = if quote == '"' || quote == '\'' {
+		rest[1..].find(quote).map(|i| i + 1)?
+	} else {
+		rest.find(|ch: char| ch == ' ' || ch == '>').unwrap_or(rest.len())
+	};
+	Some(rest[1..end].to_string())
+}
+
+/// Remove HTML tags, collapsing nothing (keeps readable text).
+fn strip_tags(html: &str) -> String {
+	let mut out = String::new();
+	let mut in_tag = false;
+	for ch in html.chars() {
+		if ch == '<' {
+			in_tag = true;
+		} else if ch == '>' {
+			in_tag = false;
+		} else if !in_tag {
+			out.push(ch);
+		}
+	}
+	out
+}
+
+/// Percent-encode a query string value (alphanumeric and `-_.~` pass through,
+/// spaces become `+`, everything else becomes `%XX`).
+fn url_encode(s: &str) -> String {
+	let mut out = String::new();
+	for b in s.bytes() {
+		match b {
+			b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+				out.push(b as char);
+			}
+			b' ' => out.push('+'),
+			_ => out.push_str(&format!("%{:02X}", b)),
+		}
+	}
+	out
+}
+
+#[cfg(test)]
+#[path = "../test/tools.rs"]
+mod tests;

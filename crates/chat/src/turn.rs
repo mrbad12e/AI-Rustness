@@ -1,0 +1,158 @@
+//! The assistant -> tool -> assistant request loop.
+
+use anyhow::Result;
+use chat_protocol::{ChatMessage, ChatObserver, SessionOptions, ThinkingKwargs};
+use reqwest::Client;
+use serde_json::Value;
+use store::{NewMessage, Session, Store};
+use tools::{execute_tool, tools};
+
+use crate::stream::send_request;
+use crate::wire::{ApiTool, ChatRequest};
+
+/// Runs one user turn: sends the current history, executes any tool calls, and
+/// appends every assistant/tool message to both `history` and the store.
+///
+/// The caller is responsible for appending the user message first. The function
+/// reports thinking blocks, tool output, and the final assistant text through
+/// `observer`; the REPL layer owns prompts and slash commands.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_turn(
+    client: &Client,
+    session: &Session,
+    api_key: &str,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    observer: &mut dyn ChatObserver,
+) -> Result<()> {
+    let clean_base = session.base_url.trim_end_matches('/');
+    let chat_url = format!("{}/chat/completions", clean_base);
+
+    let api_tools: Vec<ApiTool> = tools()
+        .iter()
+        .map(|t| ApiTool {
+            r#type: "function".to_string(),
+            function: t.clone(),
+        })
+        .collect();
+
+    'tool_round: loop {
+        let payload = ChatRequest {
+            model: session.model.clone(),
+            messages: history.clone(),
+            stream: options.stream,
+            chat_template_kwargs: ThinkingKwargs {
+                thinking: options.thinking,
+            },
+            tools: Some(api_tools.clone()),
+            tool_choice: Some(options.tool_choice.clone()),
+        };
+
+        let mut chat_req = client.post(&chat_url).json(&payload);
+        if !api_key.is_empty() {
+            chat_req = chat_req.bearer_auth(api_key);
+        }
+
+        let (msg, streamed) =
+            match send_request(chat_req, options.stream, options.thinking, observer).await {
+                Ok(result) => result,
+                Err(error) => {
+                    observer.error(&error);
+                    break 'tool_round;
+                }
+            };
+
+        // Streaming already forwarded reasoning deltas; only non-streamed
+        // reasoning needs the complete block reported here.
+        if !streamed.reasoning
+            && options.thinking
+            && let Some(reasoning) = msg
+                .reasoning_content
+                .as_deref()
+                .map(str::trim)
+                .filter(|reasoning| !reasoning.is_empty())
+        {
+            observer.thinking(reasoning);
+        }
+
+        // Persist the assistant message exactly as it will be replayed.
+        let tool_calls_json = if msg.tool_calls.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&msg.tool_calls)?)
+        };
+        history.push(ChatMessage {
+            role: msg.role,
+            content: msg.content.clone(),
+            tool_call_id: None,
+            tool_calls: if msg.tool_calls.is_empty() {
+                None
+            } else {
+                Some(msg.tool_calls.clone())
+            },
+        });
+        store.append_message(
+            &session.id,
+            *next_seq,
+            &NewMessage::assistant(
+                msg.content.as_deref(),
+                tool_calls_json.as_deref(),
+                msg.reasoning_content.as_deref(),
+            ),
+        )?;
+        *next_seq += 1;
+
+        // Streamed content was already printed/appended as it arrived. For a
+        // non-streamed response, show any content even when tool calls follow.
+        if !streamed.assistant {
+            match msg.content.as_deref().filter(|content| !content.is_empty()) {
+                Some(content) => observer.assistant(content),
+                None if msg.tool_calls.is_empty() => observer.assistant("(no content)"),
+                None => {}
+            }
+        }
+
+        if msg.tool_calls.is_empty() {
+            break 'tool_round;
+        }
+
+        // Execute each tool call and feed results back.
+        for call in msg.tool_calls {
+            observer.tool_call(&call.function.name, &call.function.arguments);
+            let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
+            let tool_name = call.function.name.clone();
+            // Run blocking tool work off the async worker so the UI can paint
+            // the request while a slow command runs.
+            let result =
+                match tokio::task::spawn_blocking(move || execute_tool(&tool_name, &args)).await {
+                    Ok(result) => result,
+                    Err(error) => Err(format!("tool task failed: {}", error)),
+                };
+            let is_error = result.is_err();
+            let result_str = match result {
+                Ok(text) => format!("[tool result: {}]\n{}", call.function.name, text),
+                Err(e) => format!("[tool error: {}]\n{}", call.function.name, e),
+            };
+            observer.tool_result(&call.function.name, &result_str, is_error);
+
+            store.append_message(
+                &session.id,
+                *next_seq,
+                &NewMessage::tool(&call.id, &call.function.name, &result_str, is_error),
+            )?;
+            *next_seq += 1;
+
+            history.push(ChatMessage {
+                role: "tool".to_string(),
+                content: Some(result_str),
+                tool_call_id: Some(call.id),
+                tool_calls: None,
+            });
+        }
+        // Loop again so the model sees the tool results.
+    }
+
+    Ok(())
+}

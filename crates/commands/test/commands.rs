@@ -22,12 +22,23 @@ fn parses_known_commands_and_toggle_values() {
     }
     assert_eq!(
         Command::parse("/thinking maybe"),
-        Some(Command::Thinking(ThinkingArg::Invalid(
-            "maybe".to_string()
-        )))
+        Some(Command::Thinking(ThinkingArg::Invalid("maybe".to_string())))
     );
     assert_eq!(Command::parse("/history"), Some(Command::History));
+    assert_eq!(Command::parse("/sessions"), Some(Command::Sessions));
     assert_eq!(Command::parse("/help"), Some(Command::Help));
+    assert_eq!(
+        Command::parse("/stream"),
+        Some(Command::Stream(ThinkingArg::Toggle))
+    );
+    assert_eq!(
+        Command::parse("/stream on"),
+        Some(Command::Stream(ThinkingArg::On))
+    );
+    assert_eq!(
+        Command::parse("/stream maybe"),
+        Some(Command::Stream(ThinkingArg::Invalid("maybe".to_string())))
+    );
     assert_eq!(
         Command::parse("/nope"),
         Some(Command::Unknown("/nope".to_string()))
