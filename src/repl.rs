@@ -1,12 +1,14 @@
 //! Interactive REPL: reads prompts, dispatches slash commands, and drives one
 //! chat turn at a time. All conversation logic lives in the `chat` crate.
 
+use agents::{Agent, AgentStore};
 use anyhow::Result;
 use chat::{ChatMessage, ChatObserver, PrintObserver, SessionOptions, initial_history, run_turn};
 use commands::{Handled, handle, is_command, is_exit, print_history};
 use reqwest::Client;
 use store::{NewMessage, NewSession, Session, Store};
 
+use crate::config::AgentsConfig;
 use crate::mentions::expand_mentions;
 use crate::prompt::prompt;
 
@@ -124,10 +126,12 @@ pub async fn compact_history(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_chat(
     client: &Client,
     session: &Session,
-    api_key: &str,
+    api_key: &mut String,
+    cfg: &AgentsConfig,
     store: &mut Store,
     mut options: SessionOptions,
     mut history: Vec<ChatMessage>,
@@ -157,13 +161,32 @@ pub async fn run_chat(
                     compact_history(
                         client,
                         &current_session,
-                        api_key,
+                        api_key.as_str(),
                         &mut history,
                         next_seq,
                         store,
                         &mut PrintObserver::default(),
                     )
                     .await?;
+                }
+                Handled::AgentActivated(agent_name) => {
+                    activate_agent(
+                        &agent_name,
+                        &mut current_session,
+                        &mut history,
+                        &mut next_seq,
+                        api_key,
+                        &options,
+                        cfg,
+                        store,
+                        &mut PrintObserver::default(),
+                    )?;
+                }
+                Handled::AgentAdd(agent_name) => {
+                    add_agent(&agent_name, &mut PrintObserver::default())?;
+                }
+                Handled::AgentEdit(agent_name) => {
+                    edit_agent(&agent_name, &mut PrintObserver::default())?;
                 }
                 Handled::New => {
                     let system_prompt = chat::system_prompt();
@@ -203,7 +226,7 @@ pub async fn run_chat(
         run_once(
             client,
             &current_session,
-            api_key,
+            api_key.as_str(),
             &options,
             &mut history,
             &mut next_seq,
@@ -213,5 +236,198 @@ pub async fn run_chat(
         .await?;
     }
 
+    Ok(())
+}
+
+/// Applies an activated agent to the current session. Returns `false` when the
+/// agent could not be applied (for example it does not exist).
+///
+/// The agent's system prompt replaces the session's system prompt (both in
+/// memory and in the database). If the agent specifies a different model or
+/// provider, a new session is created with those settings and the agent prompt
+/// so the next request uses them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn activate_agent(
+    agent_name: &str,
+    current_session: &mut Session,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    api_key: &mut String,
+    options: &SessionOptions,
+    cfg: &AgentsConfig,
+    store: &mut Store,
+    observer: &mut dyn ChatObserver,
+) -> Result<bool> {
+    let agent_store = AgentStore::open()?;
+    let agent = match agent_store.get(agent_name)? {
+        Some(agent) => agent,
+        None => {
+            observer.warning(&format!("Agent '{}' not found.", agent_name));
+            return Ok(false);
+        }
+    };
+
+    let target_provider = agent
+        .provider
+        .clone()
+        .unwrap_or_else(|| current_session.provider.clone());
+    let target_model = agent
+        .model
+        .clone()
+        .unwrap_or_else(|| current_session.model.clone());
+    let provider_changed = target_provider != current_session.provider;
+    let model_changed = target_model != current_session.model;
+
+    if provider_changed || model_changed {
+        let (base_url, new_key) = if provider_changed {
+            let provider = match cfg.get(&target_provider) {
+                Some(provider) => provider,
+                None => {
+                    observer.error(&format!(
+                        "Provider '{}' for agent '{}' is not in ~/.agents/config.json.",
+                        target_provider, agent_name
+                    ));
+                    return Ok(false);
+                }
+            };
+            (provider.base_url.clone(), Some(provider.key.clone()))
+        } else {
+            (current_session.base_url.clone(), None)
+        };
+
+        let new_session = store.create_session(NewSession {
+            provider: &target_provider,
+            base_url: &base_url,
+            model: &target_model,
+            cwd: &current_session.cwd,
+            system_prompt: &agent.system_prompt,
+            options_json: &options.to_json(),
+            // The old window belongs to a different model/provider.
+            context_window: 0,
+        })?;
+        if let Some(key) = new_key {
+            *api_key = key;
+        }
+        crate::remember_active(
+            &new_session.provider,
+            &new_session.base_url,
+            &new_session.model,
+        );
+        observer.info(&format!(
+            "Activated agent '{}': started session {} (model: {}, provider: {}).",
+            agent_name,
+            short_session_id(&new_session.id),
+            new_session.model,
+            new_session.provider
+        ));
+        *current_session = new_session;
+        *history = initial_history(current_session);
+        *next_seq = 1;
+        return Ok(true);
+    }
+
+    store.update_system_prompt(&current_session.id, &agent.system_prompt)?;
+    current_session.system_prompt = agent.system_prompt.clone();
+    if let Some(first) = history.first_mut()
+        && first.role == "system"
+    {
+        first.content = Some(current_session.system_prompt.clone());
+    }
+    observer.info(&format!(
+        "Activated agent '{}'. System prompt updated.",
+        agent_name
+    ));
+    Ok(true)
+}
+
+/// Prompts for one agent field, returning the default when the input is blank.
+fn prompt_agent_field(label: &str, default: &str) -> Result<String> {
+    let label = if default.is_empty() {
+        format!("{}: ", label)
+    } else {
+        format!("{} [{}]: ", label, default)
+    };
+    let value = prompt(&label)?;
+    if value.is_empty() {
+        Ok(default.to_string())
+    } else {
+        Ok(value)
+    }
+}
+
+fn optional_field(value: &str) -> Option<String> {
+    if value.is_empty() || value == "-" {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+/// Creates an agent by prompting for its fields (REPL only; the TUI has no
+/// form yet).
+fn add_agent(name: &str, observer: &mut dyn ChatObserver) -> Result<()> {
+    if let Err(error) = agents::validate_name(name) {
+        observer.error(&format!("Invalid agent name '{}': {}", name, error));
+        return Ok(());
+    }
+    let agent_store = AgentStore::open()?;
+    if agent_store.get(name)?.is_some() {
+        observer.info(&format!(
+            "Agent '{}' already exists. Use /agents edit <name> to change it.",
+            name
+        ));
+        return Ok(());
+    }
+
+    let system_prompt = prompt_agent_field("System prompt", "")?;
+    if system_prompt.is_empty() {
+        observer.error("Agent not created: the system prompt must not be empty.");
+        return Ok(());
+    }
+    let description = prompt_agent_field("Description", "")?;
+    let model = prompt_agent_field("Preferred model (blank for none)", "")?;
+    let provider = prompt_agent_field("Preferred provider (blank for none)", "")?;
+
+    let mut agent = Agent::new(name, &system_prompt, &description)?;
+    agent.model = optional_field(&model);
+    agent.provider = optional_field(&provider);
+    agent_store.save(&agent)?;
+    observer.info(&format!("Agent '{}' created.", name));
+    Ok(())
+}
+
+/// Edits an agent by prompting for its fields, keeping the current value when
+/// the input is blank (REPL only).
+fn edit_agent(name: &str, observer: &mut dyn ChatObserver) -> Result<()> {
+    let agent_store = AgentStore::open()?;
+    let mut agent = match agent_store.get(name)? {
+        Some(agent) => agent,
+        None => {
+            observer.warning(&format!("Agent '{}' not found.", name));
+            return Ok(());
+        }
+    };
+
+    let system_prompt = prompt_agent_field("System prompt", &agent.system_prompt)?;
+    if system_prompt.is_empty() {
+        observer.error("Agent not updated: the system prompt must not be empty.");
+        return Ok(());
+    }
+    let description = prompt_agent_field("Description", &agent.description)?;
+    let model = prompt_agent_field(
+        "Preferred model ('-' to clear)",
+        agent.model.as_deref().unwrap_or(""),
+    )?;
+    let provider = prompt_agent_field(
+        "Preferred provider ('-' to clear)",
+        agent.provider.as_deref().unwrap_or(""),
+    )?;
+
+    agent.system_prompt = system_prompt;
+    agent.description = description;
+    agent.model = optional_field(&model);
+    agent.provider = optional_field(&provider);
+    agent_store.save(&agent)?;
+    observer.info(&format!("Agent '{}' updated.", name));
     Ok(())
 }

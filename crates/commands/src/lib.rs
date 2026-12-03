@@ -1,6 +1,7 @@
 //! Slash commands available inside the chat REPL, plus the human-readable
 //! transcript summary shared with `--resume`.
 
+use agents::AgentStore;
 use anyhow::Result;
 use chat_protocol::{ChatMessage, SessionOptions};
 use store::{Session, Store};
@@ -56,6 +57,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "read a skill from ~/.agents/skills/<skill-name>/SKILL.md",
     },
     CommandSpec {
+        name: "/agents",
+        arguments: "[<name> | add <name> | remove <name> | show <name> | edit <name>]",
+        description: "manage and switch assistant agents",
+    },
+    CommandSpec {
         name: "/new",
         arguments: "",
         description: "start a fresh conversation session",
@@ -95,6 +101,18 @@ pub enum ToggleArg {
     Invalid(String),
 }
 
+/// A subcommand of `/agents`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentSubcommand {
+    List,
+    Activate(String),
+    Add(String),
+    Remove(String),
+    Show(String),
+    Edit(String),
+    Unknown(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Compact,
@@ -104,6 +122,7 @@ pub enum Command {
     History,
     Sessions,
     Skill(String),
+    Agent(AgentSubcommand),
     New,
     Help,
     Unknown(String),
@@ -111,11 +130,18 @@ pub enum Command {
 
 /// Commands are parsed and partly executed here, but `/compact` needs a model
 /// request, so the caller runs it with its own client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Handled {
     Done,
     Compact,
     New,
+    /// Activate an agent; the caller applies its system prompt (and possibly
+    /// recreates the session if model/provider differ). Carries the agent name.
+    AgentActivated(String),
+    /// Create an agent; the caller prompts for its fields.
+    AgentAdd(String),
+    /// Edit an agent; the caller prompts for its fields.
+    AgentEdit(String),
 }
 
 impl Command {
@@ -143,9 +169,33 @@ impl Command {
             }
             "/new" => Command::New,
             "/help" => Command::Help,
+            "/agents" => Command::Agent(parse_agent(parts)),
             other => Command::Unknown(other.to_string()),
         };
         Some(command)
+    }
+}
+
+fn parse_agent(mut parts: std::str::SplitWhitespace<'_>) -> AgentSubcommand {
+    match parts.next() {
+        None => AgentSubcommand::List,
+        Some("add") => match parts.next() {
+            Some(name) => AgentSubcommand::Add(name.to_string()),
+            None => AgentSubcommand::Unknown("/agents add <name>".to_string()),
+        },
+        Some("remove") => match parts.next() {
+            Some(name) => AgentSubcommand::Remove(name.to_string()),
+            None => AgentSubcommand::Unknown("/agents remove <name>".to_string()),
+        },
+        Some("show") => match parts.next() {
+            Some(name) => AgentSubcommand::Show(name.to_string()),
+            None => AgentSubcommand::Unknown("/agents show <name>".to_string()),
+        },
+        Some("edit") => match parts.next() {
+            Some(name) => AgentSubcommand::Edit(name.to_string()),
+            None => AgentSubcommand::Unknown("/agents edit <name>".to_string()),
+        },
+        Some(name) => AgentSubcommand::Activate(name.to_string()),
     }
 }
 
@@ -321,6 +371,7 @@ pub fn handle(
             }
             Ok(Handled::Done)
         }
+        Some(Command::Agent(agent)) => handle_agent(agent),
         Some(Command::New) => {
             println!("Starting a new conversation session.");
             Ok(Handled::New)
@@ -335,6 +386,111 @@ pub fn handle(
         }
         // `is_command` gates this, so `None` only happens for empty input.
         None => Ok(Handled::Done),
+    }
+}
+
+/// Handles an `/agents` subcommand. Returns `Handled::AgentActivated(name)` when
+/// the caller should apply the agent to the current session.
+fn handle_agent(subcommand: AgentSubcommand) -> Result<Handled> {
+    if let Some(name) = agent_name(&subcommand)
+        && let Err(error) = agents::validate_name(name)
+    {
+        println!("Invalid agent name '{}': {}", name, error);
+        return Ok(Handled::Done);
+    }
+
+    let agent_store = AgentStore::open()?;
+    match subcommand {
+        AgentSubcommand::List => {
+            let agents = agent_store.list()?;
+            if agents.is_empty() {
+                println!("No agents found. Create one with /agents add <name>.");
+            } else {
+                println!("Agents:");
+                for agent in &agents {
+                    let model = agent.model.as_deref().unwrap_or("-");
+                    let provider = agent.provider.as_deref().unwrap_or("-");
+                    println!(
+                        "  {} — {} (model: {}, provider: {})",
+                        agent.name, agent.description, model, provider
+                    );
+                }
+            }
+            Ok(Handled::Done)
+        }
+        AgentSubcommand::Show(name) => {
+            match agent_store.get(&name) {
+                Ok(Some(agent)) => {
+                    println!("\n=== Agent: {} ===", agent.name);
+                    println!("Description: {}", agent.description);
+                    println!("System prompt:\n{}", agent.system_prompt);
+                    println!(
+                        "Model: {}",
+                        agent.model.as_deref().unwrap_or("<keep current>")
+                    );
+                    println!(
+                        "Provider: {}",
+                        agent.provider.as_deref().unwrap_or("<keep current>")
+                    );
+                    println!("Created: {}", agent.created_at);
+                    println!("Updated: {}", agent.updated_at);
+                }
+                Ok(None) => {
+                    println!("Agent '{}' not found.", name);
+                }
+                Err(error) => {
+                    println!("Could not read agent '{}': {}", name, error);
+                }
+            }
+            Ok(Handled::Done)
+        }
+        AgentSubcommand::Add(name) => Ok(Handled::AgentAdd(name)),
+        AgentSubcommand::Remove(name) => {
+            match agent_store.delete(&name) {
+                Ok(true) => println!("Agent '{}' deleted.", name),
+                Ok(false) => println!("Agent '{}' not found.", name),
+                Err(error) => println!("Could not delete agent '{}': {}", name, error),
+            }
+            Ok(Handled::Done)
+        }
+        AgentSubcommand::Edit(name) => match agent_store.get(&name) {
+            Ok(Some(_)) => Ok(Handled::AgentEdit(name)),
+            Ok(None) => {
+                println!("Agent '{}' not found.", name);
+                Ok(Handled::Done)
+            }
+            Err(error) => {
+                println!("Could not read agent '{}': {}", name, error);
+                Ok(Handled::Done)
+            }
+        },
+        AgentSubcommand::Activate(name) => match agent_store.get(&name) {
+            Ok(Some(_)) => Ok(Handled::AgentActivated(name)),
+            Ok(None) => {
+                println!("Agent '{}' not found.", name);
+                Ok(Handled::Done)
+            }
+            Err(error) => {
+                println!("Could not read agent '{}': {}", name, error);
+                Ok(Handled::Done)
+            }
+        },
+        AgentSubcommand::Unknown(usage) => {
+            println!("Unknown agent command '{}'. Try /help.", usage);
+            Ok(Handled::Done)
+        }
+    }
+}
+
+/// Returns the name carried by a subcommand that targets one agent.
+fn agent_name(subcommand: &AgentSubcommand) -> Option<&str> {
+    match subcommand {
+        AgentSubcommand::Activate(name)
+        | AgentSubcommand::Add(name)
+        | AgentSubcommand::Remove(name)
+        | AgentSubcommand::Show(name)
+        | AgentSubcommand::Edit(name) => Some(name),
+        AgentSubcommand::List | AgentSubcommand::Unknown(_) => None,
     }
 }
 

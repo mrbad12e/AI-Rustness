@@ -134,6 +134,30 @@ impl Store {
 		Ok(())
 	}
 
+	/// Updates the session's system prompt and its stored `seq = 0` system
+	/// message, so a resumed session uses the new prompt. Returns an error if
+	/// the session does not exist.
+	pub fn update_system_prompt(&mut self, session_id: &str, system_prompt: &str) -> Result<()> {
+		let tx = self.conn.transaction()?;
+		let changed = tx.execute(
+			"UPDATE sessions
+			 SET system_prompt = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+			 WHERE id = ?2",
+			params![system_prompt, session_id],
+		)?;
+		if changed == 0 {
+			bail!("session {} not found", session_id);
+		}
+		tx.execute(
+			"UPDATE messages
+			 SET content = ?1
+			 WHERE session_id = ?2 AND seq = 0 AND role = 'system'",
+			params![system_prompt, session_id],
+		)?;
+		tx.commit()?;
+		Ok(())
+	}
+
 	/// Records a compaction: `summary` replaces every message at or below
 	/// `compacted_until` for future loads, while the rows themselves stay in the DB.
 	pub fn save_compaction(

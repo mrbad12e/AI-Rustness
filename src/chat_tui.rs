@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
 use anyhow::Result;
+use agents::AgentStore;
 use chat::{
     ChatMessage, ChatObserver, SessionOptions, history_from_session, initial_history, system_prompt,
 };
@@ -19,7 +20,8 @@ use tui::{
     Terminal, Update,
 };
 
-use crate::repl::{compact_history, run_once_with};
+use crate::config::AgentsConfig;
+use crate::repl::{activate_agent, compact_history, run_once_with};
 
 struct TuiObserver {
     tx: Sender<Update>,
@@ -317,6 +319,7 @@ pub async fn run_chat(
     client: &Client,
     session: &Session,
     api_key: &str,
+    cfg: &AgentsConfig,
     store: &mut Store,
     mut options: SessionOptions,
     mut history: Vec<ChatMessage>,
@@ -558,6 +561,43 @@ pub async fn run_chat(
                             "Started new session {}.",
                             crate::short_session_id(&session.id)
                         )));
+                    }
+                    CommandOutcome::AgentActivated(ref agent_name) => {
+                        // Apply the agent to the current session and reset the UI.
+                        match activate_agent(
+                            agent_name,
+                            &mut session,
+                            &mut history,
+                            &mut next_seq,
+                            &mut api_key,
+                            &options,
+                            cfg,
+                            store,
+                            &mut TuiObserver {
+                                tx: updates_tx.clone(),
+                            },
+                        ) {
+                            Ok(true) => {
+                                app.reset(session_title(&session));
+                                app.set_thinking(options.thinking);
+                                app.set_stream(options.stream);
+                                seed_history(&mut app, &history);
+                                // A new session may have a different window;
+                                // reseed the gauge without auto-compacting.
+                                context_alert = context::ContextAlert::default();
+                                let usage = update_context_gauge(
+                                    &mut app,
+                                    &history,
+                                    session_context_window(&session),
+                                );
+                                let _ = context_alert.observe(usage.level());
+                            }
+                            Ok(false) => {}
+                            Err(error) => app.apply(Update::Error(format!(
+                                "Could not activate agent '{}': {:#}",
+                                agent_name, error
+                            ))),
+                        }
                     }
                     CommandOutcome::None => {}
                 }
@@ -1012,6 +1052,53 @@ fn handle_command(
                 }
             }
         }
+        Command::Agent(subcommand) => match subcommand {
+            commands::AgentSubcommand::List => {
+                match agent_store_list(app) {
+                    Ok(()) => {}
+                    Err(error) => app.apply(Update::Error(format!(
+                        "Could not list agents: {:#}",
+                        error
+                    ))),
+                }
+            }
+            commands::AgentSubcommand::Show(name) => {
+                match agent_store_show(&name, app) {
+                    Ok(()) => {}
+                    Err(error) => app.apply(Update::Error(format!(
+                        "Could not show agent '{}': {:#}",
+                        name, error
+                    ))),
+                }
+            }
+            commands::AgentSubcommand::Activate(name) => {
+                return Ok(CommandOutcome::AgentActivated(name));
+            }
+            commands::AgentSubcommand::Add(_name) => {
+                app.apply(Update::Info(
+                    "Agent creation is not yet available in the TUI. Use /agents add <name> in the REPL."
+                        .to_string(),
+                ));
+            }
+            commands::AgentSubcommand::Remove(_name) => {
+                app.apply(Update::Info(
+                    "Agent removal is not yet available in the TUI. Use /agents remove <name> in the REPL."
+                        .to_string(),
+                ));
+            }
+            commands::AgentSubcommand::Edit(_name) => {
+                app.apply(Update::Info(
+                    "Agent editing is not yet available in the TUI. Use /agents edit <name> in the REPL."
+                        .to_string(),
+                ));
+            }
+            commands::AgentSubcommand::Unknown(usage) => {
+                app.apply(Update::Error(format!(
+                    "Unknown agent command '{}'. Try /help.",
+                    usage
+                )));
+            }
+        },
         Command::New => {
             app.apply(Update::Info("Starting a new conversation session...".to_string()));
             return Ok(CommandOutcome::New);
@@ -1048,12 +1135,59 @@ fn handle_command(
     Ok(CommandOutcome::None)
 }
 
+/// Lists all agents in the TUI via an info update.
+fn agent_store_list(app: &mut App) -> Result<()> {
+    let agent_store = AgentStore::open()?;
+    let agents = agent_store.list()?;
+    if agents.is_empty() {
+        app.apply(Update::Info(
+            "No agents found. Create one with /agents add <name> in the REPL.".to_string(),
+        ));
+    } else {
+        let mut text = "Agents:\n".to_string();
+        for agent in &agents {
+            let model = agent.model.as_deref().unwrap_or("-");
+            let provider = agent.provider.as_deref().unwrap_or("-");
+            text.push_str(&format!(
+                "  {} — {} (model: {}, provider: {})\n",
+                agent.name, agent.description, model, provider
+            ));
+        }
+        app.apply(Update::Info(text));
+    }
+    Ok(())
+}
+
+/// Shows a single agent's details in the TUI via an info update.
+fn agent_store_show(name: &str, app: &mut App) -> Result<()> {
+    let agent_store = AgentStore::open()?;
+    match agent_store.get(name)? {
+        Some(agent) => {
+            let text = format!(
+                "\n=== Agent: {} ===\nDescription: {}\nSystem prompt:\n{}\nModel: {}\nProvider: {}\nCreated: {}\nUpdated: {}",
+                agent.name,
+                agent.description,
+                agent.system_prompt,
+                agent.model.as_deref().unwrap_or("<keep current>"),
+                agent.provider.as_deref().unwrap_or("<keep current>"),
+                agent.created_at,
+                agent.updated_at
+            );
+            app.apply(Update::Info(text));
+        }
+        None => app.apply(Update::Info(format!("Agent '{}' not found.", name))),
+    }
+    Ok(())
+}
+
 /// Outcome of handling a slash command in the TUI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CommandOutcome {
     None,
     Compact,
     New,
+    /// Activate an agent; carries the agent name.
+    AgentActivated(String),
 }
 
 /// Lists every stored user turn, including ones hidden by a compaction, and

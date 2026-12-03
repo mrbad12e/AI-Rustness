@@ -445,7 +445,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if let Some(target) = cli.resume.as_deref() {
         let loaded = store.load_session(target)?;
         let provider = loaded.session.provider.clone();
-        let api_key = cfg
+        let mut api_key = cfg
             .get(&provider)
             .map(|provider| provider.key.clone())
             .ok_or_else(|| {
@@ -522,6 +522,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         &client,
                         &loaded.session,
                         &api_key,
+                        &cfg,
                         &mut store,
                         options,
                         history,
@@ -532,7 +533,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     run_chat(
                         &client,
                         &loaded.session,
-                        &api_key,
+                        &mut api_key,
+                        &cfg,
                         &mut store,
                         options,
                         history,
@@ -545,7 +547,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let target = choose_new_target(&client, &cfg, &cli).await?;
+    let mut target = choose_new_target(&client, &cfg, &cli).await?;
 
     let system_prompt = system_prompt();
     let options = SessionOptions {
@@ -594,6 +596,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     &client,
                     &session,
                     &target.api_key,
+                    &cfg,
                     &mut store,
                     options,
                     history,
@@ -604,7 +607,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 run_chat(
                     &client,
                     &session,
-                    &target.api_key,
+                    &mut target.api_key,
+                    &cfg,
                     &mut store,
                     options,
                     history,
