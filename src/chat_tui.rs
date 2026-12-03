@@ -12,7 +12,9 @@ use chat::{ChatMessage, ChatObserver, SessionOptions, history_from_session};
 use commands::{Command, HELP, ToggleArg, is_command, is_exit};
 use reqwest::Client;
 use store::{LoadedSession, Session, Store};
-use tui::{Action, App, Event, EventReader, SessionChoice, Terminal, Update};
+use tui::{
+    Action, App, ContextLevel, ContextUsage, Event, EventReader, SessionChoice, Terminal, Update,
+};
 
 use crate::repl::{compact_history, run_once_with};
 
@@ -73,6 +75,46 @@ impl ChatObserver for TuiObserver {
     fn warning(&mut self, text: &str) {
         self.send(Update::Warning(text.to_string()));
     }
+}
+
+#[derive(Default)]
+struct ContextAlert {
+    level: Option<ContextLevel>,
+}
+
+/// Updates the status-line gauge and warns once per severity crossing. Dropping
+/// back to normal (e.g. after `/compact`) re-arms the warning for later.
+fn refresh_context_usage(app: &mut App, history: &[ChatMessage], alert: &mut ContextAlert) {
+    let usage = context::ContextUsage::new(
+        context::estimate_tokens(history),
+        context::DEFAULT_CONTEXT_WINDOW,
+    );
+    // The UI crate has its own level enum so it stays independent of `context`.
+    let level = match usage.level() {
+        context::ContextLevel::Normal => ContextLevel::Normal,
+        context::ContextLevel::Warning => ContextLevel::Warning,
+        context::ContextLevel::Critical => ContextLevel::Critical,
+    };
+    app.apply(Update::ContextUsage(ContextUsage {
+        text: usage.label(),
+        level,
+    }));
+
+    let previous = alert.level.unwrap_or(ContextLevel::Normal);
+    if level > previous {
+        match level {
+            ContextLevel::Warning => app.apply(Update::Warning(format!(
+                "Context is getting full ({}). Run /compact to summarize older messages.",
+                usage.label()
+            ))),
+            ContextLevel::Critical => app.apply(Update::Warning(format!(
+                "Context is almost full ({}). Run /compact now.",
+                usage.label()
+            ))),
+            ContextLevel::Normal => {}
+        }
+    }
+    alert.level = Some(level);
 }
 
 #[derive(Default)]
@@ -196,6 +238,8 @@ pub async fn run_chat(
     app.set_thinking(options.thinking);
     app.set_stream(options.stream);
     seed_history(&mut app, &history);
+    let mut context_alert = ContextAlert::default();
+    refresh_context_usage(&mut app, &history, &mut context_alert);
 
     let mut dirty = true;
     loop {
@@ -240,7 +284,7 @@ pub async fn run_chat(
                     &mut history,
                     &mut next_seq,
                 ) {
-                    Ok(()) => {}
+                    Ok(()) => refresh_context_usage(&mut app, &history, &mut context_alert),
                     Err(error) => app.apply(Update::Error(format!(
                         "Could not switch session: {:#}",
                         error
@@ -281,6 +325,7 @@ pub async fn run_chat(
                     if quit {
                         break;
                     }
+                    refresh_context_usage(&mut app, &history, &mut context_alert);
                 }
             } else {
                 let quit = run_ui_turn(
@@ -302,6 +347,7 @@ pub async fn run_chat(
                 if quit {
                     break;
                 }
+                refresh_context_usage(&mut app, &history, &mut context_alert);
             }
             dirty = true;
         }

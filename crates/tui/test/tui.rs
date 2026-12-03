@@ -248,6 +248,22 @@ fn draw_writes_content_and_positions_cursor() {
 }
 
 #[test]
+fn status_line_shows_context_usage() {
+    let mut app = App::new("t");
+    app.apply(Update::ContextUsage(ContextUsage {
+        text: "12.3k/128k 10%".to_string(),
+        level: ContextLevel::Normal,
+    }));
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 100, 10).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    // The label is its own styled span, so ANSI resets split it from "ctx".
+    assert!(rendered.contains("ctx"));
+    assert!(rendered.contains("12.3k/128k 10%"));
+}
+
+#[test]
 fn streaming_keeps_a_scrolled_view_anchored() {
     let mut app = App::new("t");
     for index in 0..40 {

@@ -77,6 +77,22 @@ impl Entry {
     }
 }
 
+/// How full the model's context window is, driving the status-line color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ContextLevel {
+    Normal,
+    Warning,
+    Critical,
+}
+
+/// Context-window usage shown in the status line. The text is preformatted by
+/// the binary so the UI crate does not need token-counting logic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextUsage {
+    pub text: String,
+    pub level: ContextLevel,
+}
+
 /// One row in the session picker. `detail` is preformatted by the binary so the
 /// UI crate does not need to know about the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +156,8 @@ pub enum Update {
     Error(String),
     Warning(String),
     Info(String),
+    /// Replaces the context-window usage shown in the status line.
+    ContextUsage(ContextUsage),
     /// Replaces the session picker contents.
     Sessions(Vec<SessionChoice>),
     CloseSessions,
@@ -175,6 +193,8 @@ pub struct App {
     busy: bool,
     thinking: bool,
     stream: bool,
+    /// `None` until the first usage update; the status line then omits the gauge.
+    context_usage: Option<ContextUsage>,
     /// Whether successful tool output is drawn under its request row.
     show_tool_output: bool,
     /// Background shells started with `Ctrl-B`; they outlive chat turns.
@@ -202,6 +222,7 @@ impl App {
             busy: false,
             thinking: true,
             stream: true,
+            context_usage: None,
             show_tool_output: false,
             shells: Shells::new(),
             shells_panel: None,
@@ -261,6 +282,10 @@ impl App {
         self.stream
     }
 
+    pub fn context_usage(&self) -> Option<&ContextUsage> {
+        self.context_usage.as_ref()
+    }
+
     /// Whether `Ctrl-O` has expanded tool output.
     pub fn shows_tool_output(&self) -> bool {
         self.show_tool_output
@@ -311,6 +336,7 @@ impl App {
         self.follow = true;
         self.picker = None;
         self.shells_panel = None;
+        self.context_usage = None;
     }
     /// Toggles tool output. Bumps `revision` so a scrolled reader keeps the
     /// same lines on screen when the transcript grows under them.
@@ -488,6 +514,7 @@ impl App {
             Update::Error(text) => self.push(Role::Error, text),
             Update::Warning(text) => self.push(Role::Warning, text),
             Update::Info(text) => self.push(Role::Info, text),
+            Update::ContextUsage(usage) => self.context_usage = Some(usage),
             Update::Sessions(items) => self.open_sessions(items),
             Update::CloseSessions => self.close_picker(),
             Update::Busy(busy) => self.set_busy(busy),

@@ -17,7 +17,9 @@ pub(crate) use tui_markdown as markdown;
 mod render;
 mod terminal;
 
-pub use app::{Action, App, Entry, Picker, Role, SessionChoice, Update};
+pub use app::{
+    Action, App, ContextLevel, ContextUsage, Entry, Picker, Role, SessionChoice, Update,
+};
 pub use crossterm::event::Event;
 pub use event::EventReader;
 pub use markdown::{Span, Style};

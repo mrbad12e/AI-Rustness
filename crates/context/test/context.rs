@@ -98,6 +98,39 @@ fn apply_keeps_the_system_prompt_and_summary() {
 }
 
 #[test]
+fn usage_formats_tokens_and_percent() {
+    let usage = ContextUsage::new(12_345, DEFAULT_CONTEXT_WINDOW);
+    assert_eq!(usage.percent(), 10);
+    assert_eq!(usage.label(), "12.3k/128k 10%");
+    assert_eq!(usage.level(), ContextLevel::Normal);
+
+    let small = ContextUsage::new(842, DEFAULT_CONTEXT_WINDOW);
+    assert_eq!(small.label(), "842/128k 1%");
+
+    let million = ContextUsage::new(1_000_000, 1_000_000);
+    assert_eq!(million.label(), "1m/1m 100%");
+}
+
+#[test]
+fn usage_levels_cross_warning_and_critical_thresholds() {
+    let below = ContextUsage::new(100_000, 128_000);
+    assert_eq!(below.percent(), 78);
+    assert_eq!(below.level(), ContextLevel::Normal);
+
+    let warning = ContextUsage::new(103_000, 128_000);
+    assert_eq!(warning.percent(), 80);
+    assert_eq!(warning.level(), ContextLevel::Warning);
+
+    let critical = ContextUsage::new(122_000, 128_000);
+    assert_eq!(critical.percent(), 95);
+    assert_eq!(critical.level(), ContextLevel::Critical);
+
+    let over = ContextUsage::new(200_000, 128_000);
+    assert_eq!(over.percent(), 156);
+    assert_eq!(over.level(), ContextLevel::Critical);
+}
+
+#[test]
 fn estimate_tokens_is_monotonic() {
     let small = estimate_tokens(&conversation());
     let mut longer = conversation();

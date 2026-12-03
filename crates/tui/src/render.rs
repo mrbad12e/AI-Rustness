@@ -14,7 +14,7 @@ use crossterm::style::{
 };
 use crossterm::terminal::{Clear, ClearType};
 
-use crate::app::App;
+use crate::app::{App, ContextLevel};
 use crate::markdown::{Span, Style};
 
 mod input;
@@ -106,16 +106,7 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     }
 
     if height >= 2 {
-        draw_text(
-            out,
-            status_y,
-            width,
-            Style {
-                fg: Some(Color::DarkGrey),
-                ..Style::default()
-            },
-            &status_line(app, width),
-        )?;
+        draw_spans(out, status_y, width, &status_line(app, width))?;
     }
 
     if let Some(picker) = app.picker() {
@@ -180,19 +171,36 @@ fn draw_spans(out: &mut impl Write, row: usize, width: usize, spans: &[Span]) ->
     queue!(out, ResetColor, SetAttribute(Attribute::Reset))
 }
 
-fn status_line(app: &App, width: usize) -> String {
+fn status_line(app: &App, width: usize) -> Vec<Span> {
+    let base = Style {
+        fg: Some(Color::DarkGrey),
+        ..Style::default()
+    };
     if app.picker().is_some() {
-        return clip_to_width("Sessions  ·  ↑/↓ move  ·  Enter open  ·  Esc close", width);
+        return vec![Span::new(
+            clip_to_width("Sessions  ·  ↑/↓ move  ·  Enter open  ·  Esc close", width),
+            base,
+        )];
     }
     if app.shell_picker().is_some() {
-        return clip_to_width(
-            "Shells  ·  ↑/↓ move  ·  Ctrl-D kill  ·  Ctrl-B/Esc close",
-            width,
-        );
+        return vec![Span::new(
+            clip_to_width(
+                "Shells  ·  ↑/↓ move  ·  Ctrl-D kill  ·  Ctrl-B/Esc close",
+                width,
+            ),
+            base,
+        )];
     }
 
     // Mode flags and the background-shell count come first: the hint list is
-    // longer than most terminals, so anything after it is clipped away.
+    // longer than most terminals, so anything after it is clipped away. The
+    // context gauge follows them so it stays visible on narrow terminals.
+    let mut spans = Vec::new();
+    if app.busy() {
+        let spinner = SPINNER[(app.tick_count() as usize) % SPINNER.len()];
+        spans.push(Span::new(format!("{} working…  ", spinner), base));
+    }
+
     let mut modes = format!(
         "thinking:{}  stream:{}  tools:{}",
         if app.thinking() { "ON" } else { "OFF" },
@@ -208,20 +216,37 @@ fn status_line(app: &App, width: usize) -> String {
         let shells = if running == 1 { "shell" } else { "shells" };
         modes = format!("{}  {} {} running", modes, running, shells);
     }
+    spans.push(Span::new(modes, base));
 
-    let state = if app.busy() {
-        let spinner = SPINNER[(app.tick_count() as usize) % SPINNER.len()];
-        format!("{} working…  {}", spinner, modes)
-    } else {
-        format!(
-            "{}  Enter send  ↑↓ scroll  Ctrl-S sessions  Ctrl-T thinking  Ctrl-O tools  Ctrl-B shells  Ctrl-C quit",
-            modes
-        )
-    };
-    let state = if app.scroll() > 0 {
-        format!("{}  ↑ scrolled (Ctrl-End bottom)", state)
-    } else {
-        state
-    };
-    clip_to_width(&state, width)
+    if let Some(usage) = app.context_usage() {
+        spans.push(Span::new("  ctx ", base));
+        spans.push(Span::new(usage.text.clone(), context_style(usage.level)));
+    }
+
+    if !app.busy() {
+        spans.push(Span::new(
+            "  Enter send  ↑↓ scroll  Ctrl-S sessions  Ctrl-T thinking  Ctrl-O tools  Ctrl-B shells  Ctrl-C quit",
+            base,
+        ));
+    }
+    if app.scroll() > 0 {
+        spans.push(Span::new("  ↑ scrolled (Ctrl-End bottom)", base));
+    }
+    spans
+}
+
+fn context_style(level: ContextLevel) -> Style {
+    match level {
+        ContextLevel::Normal => Style::fg(Color::DarkGrey),
+        ContextLevel::Warning => Style {
+            fg: Some(Color::Yellow),
+            bold: true,
+            ..Style::default()
+        },
+        ContextLevel::Critical => Style {
+            fg: Some(Color::Red),
+            bold: true,
+            ..Style::default()
+        },
+    }
 }

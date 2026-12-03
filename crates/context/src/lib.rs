@@ -1,5 +1,5 @@
-//! Context-window management: estimating transcript size and compacting old
-//! turns into a summary so a long session keeps fitting in the model's window.
+//! Context-window management: reporting usage against an assumed window and
+//! compacting old turns into a summary so a long session keeps fitting.
 //!
 //! The crate is deliberately transport-agnostic. [`compact`] takes a
 //! caller-supplied summarization callback, so this crate depends only on the
@@ -13,6 +13,16 @@ use chat_protocol::ChatMessage;
 
 /// Messages kept verbatim after a compaction; everything older becomes summary.
 pub const DEFAULT_KEEP_RECENT: usize = 8;
+
+/// Assumed model context window, in tokens. Model metadata is not available
+/// through the OpenAI-compatible `/models` response, so this is a conservative
+/// default rather than a per-model lookup.
+pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
+
+/// Usage at or above this percentage is a warning.
+pub const WARN_PERCENT: usize = 80;
+/// Usage at or above this percentage is critical; `/compact` should run now.
+pub const CRITICAL_PERCENT: usize = 95;
 
 /// Roughly four characters per token, the usual English/code estimate.
 const CHARS_PER_TOKEN: usize = 4;
@@ -38,6 +48,78 @@ pub struct Compacted {
     pub summarized: usize,
     /// How many trailing messages were kept verbatim.
     pub kept: usize,
+}
+
+/// How full the context window is, in the TUI's terms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ContextLevel {
+    Normal,
+    Warning,
+    Critical,
+}
+
+/// Estimated transcript usage against an assumed window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextUsage {
+    tokens: usize,
+    window: usize,
+}
+
+impl ContextUsage {
+    pub fn new(tokens: usize, window: usize) -> Self {
+        Self {
+            tokens,
+            window: window.max(1),
+        }
+    }
+
+    pub fn tokens(&self) -> usize {
+        self.tokens
+    }
+
+    pub fn window(&self) -> usize {
+        self.window
+    }
+
+    pub fn percent(&self) -> usize {
+        ((self.tokens as f64 / self.window as f64) * 100.0).round() as usize
+    }
+
+    pub fn level(&self) -> ContextLevel {
+        let percent = self.percent();
+        if percent >= CRITICAL_PERCENT {
+            ContextLevel::Critical
+        } else if percent >= WARN_PERCENT {
+            ContextLevel::Warning
+        } else {
+            ContextLevel::Normal
+        }
+    }
+
+    /// Compact status text, e.g. `12.3k/128k 10%`.
+    pub fn label(&self) -> String {
+        format!(
+            "{}/{} {}%",
+            format_tokens(self.tokens),
+            format_tokens(self.window),
+            self.percent()
+        )
+    }
+}
+
+fn format_tokens(tokens: usize) -> String {
+    let (value, suffix) = if tokens >= 1_000_000 {
+        (tokens as f64 / 1_000_000.0, "m")
+    } else if tokens >= 1_000 {
+        (tokens as f64 / 1_000.0, "k")
+    } else {
+        return tokens.to_string();
+    };
+    if value.fract() == 0.0 {
+        format!("{:.0}{}", value, suffix)
+    } else {
+        format!("{:.1}{}", value, suffix)
+    }
 }
 
 /// Approximate token count, used for user-facing reporting rather than billing.
