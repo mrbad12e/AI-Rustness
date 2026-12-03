@@ -224,7 +224,7 @@ fn draw_writes_content_and_positions_cursor() {
     app.move_home();
 
     let mut buffer = Vec::new();
-    let cursor = draw(&mut buffer, &app, 40, 10).unwrap();
+    let cursor = draw(&mut buffer, &mut app, 40, 10).unwrap();
     let rendered = String::from_utf8_lossy(&buffer);
 
     assert!(rendered.contains("harness"));
@@ -246,9 +246,123 @@ fn draw_uses_the_last_lines_when_scrolled_to_bottom() {
     }
 
     let mut buffer = Vec::new();
-    draw(&mut buffer, &app, 40, 8).unwrap();
+    draw(&mut buffer, &mut app, 40, 8).unwrap();
     let rendered = String::from_utf8_lossy(&buffer);
 
     assert!(rendered.contains("line 19"));
     assert!(!rendered.contains("line 0"));
+}
+
+#[test]
+fn streamed_deltas_extend_one_entry_and_end_closes_it() {
+    let mut app = App::new("t");
+    app.apply(Update::AssistantDelta("hel".to_string()));
+    app.apply(Update::AssistantDelta("lo".to_string()));
+    app.apply(Update::AssistantEnd);
+    app.apply(Update::AssistantDelta("!".to_string()));
+
+    assert_eq!(app.entries().len(), 2);
+    assert_eq!(app.entries()[0].role, Role::Assistant);
+    assert_eq!(app.entries()[0].text, "hello");
+    assert_eq!(app.entries()[1].text, "!");
+}
+
+#[test]
+fn streamed_thinking_is_separate_from_assistant_text() {
+    let mut app = App::new("t");
+    app.apply(Update::ThinkingDelta("hmm".to_string()));
+    app.apply(Update::ThinkingEnd);
+    app.apply(Update::AssistantDelta("answer".to_string()));
+
+    let roles: Vec<Role> = app.entries().iter().map(|entry| entry.role).collect();
+    assert_eq!(roles, vec![Role::Thinking, Role::Assistant]);
+    assert_eq!(app.entries()[0].text, "hmm");
+    assert_eq!(app.entries()[1].text, "answer");
+}
+
+#[test]
+fn tool_calls_are_visible_before_results() {
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "read_file".to_string(),
+        arguments: r#"{"path":"x"}"#.to_string(),
+    });
+    app.apply(Update::Tool {
+        name: "read_file".to_string(),
+        text: "[tool result: read_file]\nok".to_string(),
+        is_error: false,
+    });
+
+    assert_eq!(app.entries()[0].role, Role::ToolCall);
+    assert_eq!(app.entries()[0].text, r#"read_file({"path":"x"})"#);
+    assert_eq!(app.entries()[1].role, Role::Tool);
+}
+
+#[test]
+fn session_picker_navigates_and_selects() {
+    let mut app = App::new("t");
+    assert_eq!(
+        app.handle_key(ctrl(KeyCode::Char('s'))),
+        Some(Action::OpenSessions)
+    );
+
+    app.apply(Update::Sessions(vec![
+        SessionChoice {
+            id: "a".to_string(),
+            title: "Alpha".to_string(),
+            detail: "2 msgs".to_string(),
+        },
+        SessionChoice {
+            id: "b".to_string(),
+            title: "Beta".to_string(),
+            detail: "4 msgs".to_string(),
+        },
+    ]));
+    assert_eq!(app.picker().map(|picker| picker.selected), Some(0));
+
+    assert_eq!(app.handle_key(key(KeyCode::Down)), None);
+    assert_eq!(app.picker().map(|picker| picker.selected), Some(1));
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::PickSession("b".to_string()))
+    );
+
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.picker().is_none());
+}
+
+#[test]
+fn scroll_shortcuts_jump_and_render_the_picker() {
+    let mut app = App::new("t");
+    for index in 0..30 {
+        app.apply(Update::User(format!("line {index}")));
+    }
+
+    app.scroll_to_top();
+    assert!(app.scroll() > 0);
+
+    // The renderer clamps the top sentinel; Down then moves exactly one line.
+    let mut top_buffer = Vec::new();
+    draw(&mut top_buffer, &mut app, 40, 10).unwrap();
+    let top = app.scroll();
+    assert!(top > 0);
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(app.scroll(), top - 1);
+
+    app.handle_key(ctrl(KeyCode::End));
+    assert_eq!(app.scroll(), 0);
+    app.handle_key(ctrl(KeyCode::Home));
+    assert!(app.scroll() > 0);
+
+    app.apply(Update::Sessions(vec![SessionChoice {
+        id: "a".to_string(),
+        title: "Alpha".to_string(),
+        detail: "2 msgs".to_string(),
+    }]));
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 60, 20).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("Sessions"));
+    assert!(rendered.contains("Alpha"));
+    assert!(rendered.contains("Sessions  ·"));
 }

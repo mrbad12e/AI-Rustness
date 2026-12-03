@@ -15,7 +15,7 @@ use crossterm::style::{
 use crossterm::terminal::{Clear, ClearType};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Entry, Role};
+use crate::app::{App, Entry, Picker, Role};
 use crate::markdown::{self, Align, Block, Span, Style};
 
 const INPUT_PREFIX: &str = "❯ ";
@@ -48,7 +48,7 @@ impl RenderedLine {
 }
 
 /// Draws the whole screen and returns where the terminal cursor should sit.
-pub fn draw(out: &mut impl Write, app: &App, width: u16, height: u16) -> io::Result<Cursor> {
+pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io::Result<Cursor> {
     let width = width.max(1) as usize;
     let height = height.max(1) as usize;
 
@@ -73,6 +73,7 @@ pub fn draw(out: &mut impl Write, app: &App, width: u16, height: u16) -> io::Res
     let transcript_rows = status_y.saturating_sub(1);
     let max_scroll = lines.len().saturating_sub(transcript_rows);
     let scroll = app.scroll().min(max_scroll);
+    app.set_rendered_scroll(scroll);
     let end = lines.len().saturating_sub(scroll);
     let start = end.saturating_sub(transcript_rows);
     for (row, line) in lines[start..end].iter().enumerate() {
@@ -92,7 +93,160 @@ pub fn draw(out: &mut impl Write, app: &App, width: u16, height: u16) -> io::Res
         )?;
     }
 
+    if let Some(picker) = app.picker() {
+        draw_picker(out, picker, width, status_y)?;
+    }
+
     draw_input(out, app, width, input_y)
+}
+
+/// Draws a centered session list over the transcript area.
+fn draw_picker(
+    out: &mut impl Write,
+    picker: &Picker,
+    width: usize,
+    bottom_row: usize,
+) -> io::Result<()> {
+    let rows = bottom_row.saturating_sub(1);
+    let panel_width = width.min(88);
+    if rows < 3 || panel_width < 10 {
+        return Ok(());
+    }
+
+    let inner = panel_width - 4;
+    let item_rows = rows.saturating_sub(2).max(1);
+    let visible = if picker.items.is_empty() {
+        0
+    } else {
+        item_rows.min(picker.items.len())
+    };
+    let empty_row = picker.items.is_empty();
+    let panel_height = visible + 2 + usize::from(empty_row);
+    let top = 1 + rows.saturating_sub(panel_height) / 2;
+    let left = (width - panel_width) / 2;
+
+    let border = Style::fg(Color::DarkGrey);
+    let title_style = Style {
+        fg: Some(Color::Cyan),
+        bold: true,
+        ..Style::default()
+    };
+    let margin = vec![Span::new(" ".repeat(left), Style::default())];
+
+    let title = if picker.items.is_empty() {
+        " Sessions ".to_string()
+    } else {
+        format!(" Sessions {}/{} ", picker.selected + 1, picker.items.len())
+    };
+    let title = clip_to_width(&title, panel_width.saturating_sub(4));
+    let mut top_spans = margin.clone();
+    push_span_merged(&mut top_spans, Span::new("┌", border));
+    push_span_merged(&mut top_spans, Span::new(title.clone(), title_style));
+    let fill = panel_width.saturating_sub(2 + text_width(&title));
+    push_span_merged(&mut top_spans, Span::new("─".repeat(fill), border));
+    push_span_merged(&mut top_spans, Span::new("┐", border));
+    draw_spans(out, top, width, &top_spans)?;
+
+    let start = if picker.items.len() > visible {
+        picker
+            .selected
+            .saturating_sub(visible / 2)
+            .min(picker.items.len() - visible)
+    } else {
+        0
+    };
+
+    if empty_row {
+        draw_picker_row(
+            out,
+            top + 1,
+            width,
+            inner,
+            &margin,
+            &[Span::new(
+                "  No saved sessions yet.",
+                Style {
+                    fg: Some(Color::DarkGrey),
+                    italic: true,
+                    ..Style::default()
+                },
+            )],
+            border,
+        )?;
+    } else {
+        for (offset, choice) in picker.items[start..start + visible].iter().enumerate() {
+            let selected = start + offset == picker.selected;
+            let marker = if selected { "▸ " } else { "  " };
+            let mut content = format!("{}{}", marker, choice.title);
+            if !choice.detail.is_empty() {
+                let detail = format!("  ·  {}", choice.detail);
+                if text_width(&content) + text_width(&detail) <= inner {
+                    content.push_str(&detail);
+                }
+            }
+            let content = clip_to_width(&content, inner);
+            let style = if selected {
+                Style {
+                    bg: Some(Color::DarkGrey),
+                    bold: true,
+                    ..Style::default()
+                }
+            } else {
+                Style::default()
+            };
+            draw_picker_row(
+                out,
+                top + 1 + offset,
+                width,
+                inner,
+                &margin,
+                &[Span::new(content, style)],
+                border,
+            )?;
+        }
+    }
+
+    let mut bottom_spans = margin;
+    push_span_merged(&mut bottom_spans, Span::new("└", border));
+    push_span_merged(
+        &mut bottom_spans,
+        Span::new("─".repeat(panel_width.saturating_sub(2)), border),
+    );
+    push_span_merged(&mut bottom_spans, Span::new("┘", border));
+    draw_spans(
+        out,
+        top + 1 + empty_row as usize + visible,
+        width,
+        &bottom_spans,
+    )?;
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_picker_row(
+    out: &mut impl Write,
+    row: usize,
+    width: usize,
+    inner: usize,
+    margin: &[Span],
+    content: &[Span],
+    border: Style,
+) -> io::Result<()> {
+    let mut spans = margin.to_vec();
+    push_span_merged(&mut spans, Span::new("│", border));
+    push_span_merged(&mut spans, Span::new(" ", Style::default()));
+    let used = spans_width(content);
+    for span in content {
+        push_span_merged(&mut spans, span.clone());
+    }
+    if used < inner {
+        let pad_style = content.first().map(|span| span.style).unwrap_or_default();
+        push_span_merged(&mut spans, Span::new(" ".repeat(inner - used), pad_style));
+    }
+    push_span_merged(&mut spans, Span::new(" ", Style::default()));
+    push_span_merged(&mut spans, Span::new("│", border));
+    draw_spans(out, row, width, &spans)
 }
 
 fn draw_input(out: &mut impl Write, app: &App, width: usize, row: usize) -> io::Result<Cursor> {
@@ -205,19 +359,28 @@ fn draw_spans(out: &mut impl Write, row: usize, width: usize, spans: &[Span]) ->
 }
 
 fn status_line(app: &App, width: usize) -> String {
-    let thinking = if app.thinking() {
-        "thinking:ON"
-    } else {
-        "thinking:OFF"
-    };
+    if app.picker().is_some() {
+        return clip_to_width("Sessions  ·  ↑/↓ move  ·  Enter open  ·  Esc close", width);
+    }
+
+    let modes = format!(
+        "thinking:{}  stream:{}",
+        if app.thinking() { "ON" } else { "OFF" },
+        if app.stream() { "ON" } else { "OFF" }
+    );
     let state = if app.busy() {
         let spinner = SPINNER[(app.tick_count() as usize) % SPINNER.len()];
-        format!("{} working…  {}", spinner, thinking)
+        format!("{} working…  {}", spinner, modes)
     } else {
         format!(
-            "{}  Enter send  ↑↓ scroll  Ctrl-T thinking  Ctrl-C quit",
-            thinking
+            "{}  Enter send  ↑↓/PgUp/PgDn scroll  Ctrl-S sessions  Ctrl-T thinking  Ctrl-C quit",
+            modes
         )
+    };
+    let state = if app.scroll() > 0 {
+        format!("{}  ↑ scrolled (Ctrl-End bottom)", state)
+    } else {
+        state
     };
     clip_to_width(&state, width)
 }
@@ -229,6 +392,11 @@ fn role_style(role: Role) -> Style {
         Role::Thinking => Style {
             fg: Some(Color::DarkGrey),
             italic: true,
+            ..Style::default()
+        },
+        Role::ToolCall => Style {
+            fg: Some(Color::Cyan),
+            bold: true,
             ..Style::default()
         },
         Role::Tool => Style::fg(Color::DarkGrey),
@@ -245,6 +413,7 @@ fn role_prefixes(role: Role) -> (&'static str, &'static str) {
         Role::User => ("▌ ", "  "),
         Role::Assistant => ("", ""),
         Role::Thinking => ("│ ", "│ "),
+        Role::ToolCall => ("→ ", "  "),
         Role::Tool => ("│ ", "│ "),
         Role::Error => ("! ", "  "),
         Role::Warning => ("! ", "  "),
@@ -262,7 +431,8 @@ pub fn wrapped_lines(entries: &[Entry], width: usize) -> Vec<RenderedLine> {
         let gap = !lines.is_empty()
             && (entry.role == Role::User
                 || (entry.role == Role::Assistant
-                    && matches!(previous, Some(Role::Tool | Role::Thinking))));
+                    && matches!(previous, Some(Role::Tool | Role::ToolCall | Role::Thinking)))
+                || (entry.role == Role::ToolCall && previous == Some(Role::Assistant)));
         if gap {
             lines.push(RenderedLine::blank());
         }

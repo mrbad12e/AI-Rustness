@@ -19,6 +19,8 @@ fn stored(seq: i64, role: &str, content: Option<&str>) -> StoredMessage {
 fn options_default_and_round_trip() {
     assert!(!SessionOptions::from_json("{}").thinking);
     assert!(!SessionOptions::from_json("not json").thinking);
+    // New sessions stream by default; explicit stored options still win.
+    assert!(SessionOptions::default().stream);
 
     let enabled = SessionOptions::from_json(r#"{"thinking":true}"#);
     assert!(enabled.thinking);
@@ -61,4 +63,88 @@ fn stored_history_replays_tool_calls_and_drops_reasoning() {
     assert_eq!(history[3].tool_call_id.as_deref(), Some("c1"));
     // ChatMessage has no reasoning field, so it cannot be replayed.
     assert_eq!(history[2].content.as_deref(), Some("checking"));
+}
+
+#[derive(Default)]
+struct Recorded {
+    content: String,
+    reasoning: String,
+}
+
+impl ChatObserver for Recorded {
+    fn thinking_delta(&mut self, text: &str) {
+        self.reasoning.push_str(text);
+    }
+
+    fn assistant_delta(&mut self, text: &str) {
+        self.content.push_str(text);
+    }
+}
+
+#[test]
+fn stream_lines_accumulate_content_reasoning_and_tool_calls() {
+    let mut observer = Recorded::default();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut calls: Vec<ToolCall> = Vec::new();
+    let mut streamed = false;
+    let mut saw_reasoning = false;
+
+    let lines = [
+        ": keep-alive comment",
+        r#"data: {"choices":[{"delta":{"reasoning_content":"plan"}}]}"#,
+        r#"data: {"choices":[{"delta":{"content":"Hel"}}]}"#,
+        r#"data: {"choices":[{"delta":{"content":"lo"}}]}"#,
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"pa"}}]}}]}"#,
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"x\"}"}}]}}]}"#,
+        "data: [DONE]",
+    ];
+    for line in lines {
+        apply_stream_line(
+            line,
+            true,
+            &mut content,
+            &mut reasoning,
+            &mut calls,
+            &mut streamed,
+            &mut saw_reasoning,
+            &mut observer,
+        )
+        .unwrap();
+    }
+
+    assert_eq!(content, "Hello");
+    assert_eq!(observer.content, "Hello");
+    assert_eq!(reasoning, "plan");
+    assert_eq!(observer.reasoning, "plan");
+    assert!(streamed);
+    assert!(saw_reasoning);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "c1");
+    assert_eq!(calls[0].function.name, "read_file");
+    assert_eq!(calls[0].function.arguments, r#"{"path":"x"}"#);
+}
+
+#[test]
+fn stream_errors_are_reported() {
+    let mut observer = Recorded::default();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut calls = Vec::new();
+    let mut streamed = false;
+    let mut saw_reasoning = false;
+
+    let error = apply_stream_line(
+        r#"data: {"error":{"message":"bad key"}}"#,
+        false,
+        &mut content,
+        &mut reasoning,
+        &mut calls,
+        &mut streamed,
+        &mut saw_reasoning,
+        &mut observer,
+    )
+    .unwrap_err();
+
+    assert!(error.contains("bad key"));
 }

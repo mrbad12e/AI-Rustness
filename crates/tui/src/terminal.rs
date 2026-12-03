@@ -29,7 +29,7 @@ impl Terminal {
         Ok(Self { out })
     }
 
-    pub fn draw(&mut self, app: &App) -> io::Result<()> {
+    pub fn draw(&mut self, app: &mut App) -> io::Result<()> {
         let (width, height) = size()?;
         queue!(self.out, Hide)?;
         let cursor = render::draw(&mut self.out, app, width, height)?;

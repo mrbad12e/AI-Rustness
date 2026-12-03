@@ -17,7 +17,7 @@ mod markdown;
 mod render;
 mod terminal;
 
-pub use app::{Action, App, Entry, Role, Update};
+pub use app::{Action, App, Entry, Picker, Role, SessionChoice, Update};
 pub use crossterm::event::Event;
 pub use event::EventReader;
 pub use markdown::{Span, Style};

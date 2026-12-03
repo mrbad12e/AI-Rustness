@@ -2,7 +2,7 @@
 //! chat turn at a time. All conversation logic lives in the `chat` crate.
 
 use anyhow::Result;
-use chat::{run_turn, ChatMessage, ChatObserver, PrintObserver, SessionOptions};
+use chat::{ChatMessage, ChatObserver, PrintObserver, SessionOptions, run_turn};
 use commands::{handle, is_command, is_exit, print_history};
 use reqwest::Client;
 use store::{NewMessage, Session, Store};
@@ -32,7 +32,7 @@ pub async fn run_once(
         next_seq,
         store,
         text,
-        &mut PrintObserver,
+        &mut PrintObserver::default(),
     )
     .await
 }
