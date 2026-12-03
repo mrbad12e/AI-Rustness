@@ -15,6 +15,25 @@ pub fn initial_history(session: &Session) -> Vec<ChatMessage> {
     }]
 }
 
+/// Like [`history_from_stored`], but also re-inserts the session's compaction
+/// summary, so a resumed session stays compacted instead of reloading every
+/// message the summary replaced.
+pub fn history_from_session(
+    session: &Session,
+    messages: &[StoredMessage],
+) -> Result<(Vec<ChatMessage>, i64)> {
+    let (mut history, next_seq) = history_from_stored(messages)?;
+    if !session.context_summary.is_empty() {
+        let index = usize::from(
+            history
+                .first()
+                .is_some_and(|message| message.role == "system"),
+        );
+        history.insert(index, context::summary_message(&session.context_summary));
+    }
+    Ok((history, next_seq))
+}
+
 /// Converts persisted rows back into the wire-shaped history and returns the
 /// next free `seq`. `reasoning_content` is intentionally dropped: it is
 /// display-only and some providers reject it when sent back.

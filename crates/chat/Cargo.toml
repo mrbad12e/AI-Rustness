@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 chat-protocol = { path = "../chat-protocol" }
+context = { path = "../context" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

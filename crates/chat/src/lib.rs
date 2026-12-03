@@ -11,6 +11,7 @@
 //! - `turn`: the tool-calling loop.
 //! - `wire`: request/response JSON shapes.
 
+mod complete;
 mod history;
 mod observer;
 mod stream;
@@ -20,7 +21,8 @@ mod wire;
 pub use chat_protocol::{
     ChatMessage, ChatObserver, FunctionCall, SessionOptions, ThinkingKwargs, ToolCall,
 };
-pub use history::{history_from_stored, initial_history};
+pub use complete::complete;
+pub use history::{history_from_session, history_from_stored, initial_history};
 pub use observer::PrintObserver;
 pub use turn::run_turn;
 

@@ -17,6 +17,10 @@ pub struct Session {
 	pub cwd: String,
 	pub system_prompt: String,
 	pub options_json: String,
+	/// Summary that replaced the messages at or below `compacted_until`.
+	pub context_summary: String,
+	/// Highest `seq` folded into `context_summary`; `-1` means none.
+	pub compacted_until: i64,
 	pub created_at: String,
 	pub updated_at: String,
 }
@@ -81,6 +85,8 @@ impl Store {
 			.fetch_session(&id)?
 			.ok_or_else(|| anyhow!("session {} not found", id))?;
 		let mut messages = self.load_messages(&id)?;
+		// System rows always survive: they hold the prompt the summary builds on.
+		messages.retain(|message| message.role == "system" || message.seq > session.compacted_until);
 		self.repair_interrupted_tool_calls(&id, &mut messages)?;
 		Ok(LoadedSession { session, messages })
 	}
@@ -121,6 +127,27 @@ impl Store {
 		Ok(())
 	}
 
+	/// Records a compaction: `summary` replaces every message at or below
+	/// `compacted_until` for future loads, while the rows themselves stay in the DB.
+	pub fn save_compaction(
+		&mut self,
+		session_id: &str,
+		summary: &str,
+		compacted_until: i64,
+	) -> Result<()> {
+		let changed = self.conn.execute(
+			"UPDATE sessions
+			 SET context_summary = ?1, compacted_until = ?2,
+			     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+			 WHERE id = ?3",
+			params![summary, compacted_until, session_id],
+		)?;
+		if changed == 0 {
+			bail!("session {} not found", session_id);
+		}
+		Ok(())
+	}
+
 	pub fn rename_session(&mut self, target: &str, title: &str) -> Result<()> {
 		let id = self.resolve_session_id(target)?;
 		self.conn.execute(
@@ -142,7 +169,8 @@ impl Store {
 		self.conn
 			.query_row(
 				"SELECT id, title, provider, base_url, model, cwd, system_prompt,
-				        options_json, created_at, updated_at
+				        options_json, context_summary, compacted_until,
+				        created_at, updated_at
 				 FROM sessions WHERE id = ?1",
 				params![id],
 				|row| {
@@ -155,8 +183,10 @@ impl Store {
 						cwd: row.get(5)?,
 						system_prompt: row.get(6)?,
 						options_json: row.get(7)?,
-						created_at: row.get(8)?,
-						updated_at: row.get(9)?,
+						context_summary: row.get(8)?,
+						compacted_until: row.get(9)?,
+						created_at: row.get(10)?,
+						updated_at: row.get(11)?,
 					})
 				},
 			)
