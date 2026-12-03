@@ -37,6 +37,22 @@ fn options_default_and_round_trip() {
 }
 
 #[test]
+fn system_prompt_prioritizes_builtin_tools_and_agents_md() {
+    let prompt = system_prompt();
+    assert!(prompt.contains("AGENTS.md"), "{}", prompt);
+    assert!(prompt.contains("built-in tools"), "{}", prompt);
+    assert!(prompt.contains("read_file"), "{}", prompt);
+    assert!(prompt.contains("bash"), "{}", prompt);
+}
+
+#[test]
+fn system_prompt_discourages_over_thinking() {
+    let prompt = system_prompt();
+    assert!(prompt.contains("over-think"), "{}", prompt);
+    assert!(prompt.contains("code first"), "{}", prompt);
+}
+
+#[test]
 fn stored_history_replays_tool_calls_and_drops_reasoning() {
     let calls = r#"[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"x\"}"}}]"#;
 
@@ -133,6 +149,23 @@ fn tool_calls_map_to_permission_actions() {
         action_for_tool("web_search", &json!({"query": "rust"})),
         Action::network("rust")
     );
+
+    // TODO tools use a synthetic in-memory target under read/write.
+    assert_eq!(
+        action_for_tool("todo_list", &json!({})),
+        Action::read_file("todo:todos")
+    );
+    for (name, args) in [
+        ("todo_add", json!({"title": "x"})),
+        ("todo_toggle", json!({"id": "x", "completed": true})),
+        ("todo_rename", json!({"id": "x", "title": "y"})),
+        ("todo_remove", json!({"id": "x"})),
+    ] {
+        assert_eq!(
+            action_for_tool(name, &args),
+            Action::write_file("todo:todos")
+        );
+    }
 
     // A tool added later still goes through the policy.
     assert_eq!(
@@ -261,4 +294,100 @@ fn stream_errors_are_reported() {
     .unwrap_err();
 
     assert!(error.contains("bad key"));
+}
+
+#[test]
+fn steering_queue_takes_messages_once_and_ignores_blanks() {
+    let steering = Steering::default();
+    assert!(steering.is_empty());
+
+    // Blank input would make the model see an empty user turn, so it is dropped.
+    assert!(!steering.push("   "));
+    assert!(steering.is_empty());
+
+    assert!(steering.push("  use tabs, not spaces  "));
+    assert!(steering.push("and add a test"));
+    assert!(!steering.is_empty());
+
+    // Queue order is the order the user typed in; text is trimmed.
+    assert_eq!(
+        steering.drain(),
+        vec!["use tabs, not spaces".to_string(), "and add a test".to_string()]
+    );
+    // Draining is destructive: the turn must not see the same message twice.
+    assert!(steering.is_empty());
+    assert!(steering.drain().is_empty());
+}
+
+#[test]
+fn steering_handle_is_shared_between_clones() {
+    let turn_side = Steering::default();
+    let ui_side = turn_side.clone();
+    assert!(ui_side.push("focus on the parser"));
+    // The turn holds a different handle but sees the same mailbox.
+    assert_eq!(turn_side.drain(), vec!["focus on the parser".to_string()]);
+}
+
+#[test]
+fn responses_body_text_is_extracted_from_output_items() {
+    // Shape documented for `POST /compatible-mode/v1/responses`.
+    let body = r#"{
+        "id": "resp_1",
+        "object": "response",
+        "model": "qwen4-max",
+        "output": [
+            {"type": "reasoning", "summary": []},
+            {"type": "message", "role": "assistant", "content": [
+                {"type": "output_text", "text": "Summary: the user asked "},
+                {"type": "output_text", "text": "four questions."}
+            ]}
+        ]
+    }"#;
+    assert_eq!(
+        crate::responses::extract_text(body).unwrap(),
+        "Summary: the user asked four questions."
+    );
+}
+
+#[test]
+fn responses_body_text_falls_back_to_output_text_and_chat_shape() {
+    // Some gateways aggregate the text at the top level.
+    let aggregated = r#"{"output_text": "one line"}"#;
+    assert_eq!(crate::responses::extract_text(aggregated).unwrap(), "one line");
+
+    // Others answer with the chat-completions shape.
+    let chat = r#"{"choices": [{"message": {"role": "assistant", "content": "chat shape"}}]}"#;
+    assert_eq!(crate::responses::extract_text(chat).unwrap(), "chat shape");
+}
+
+#[test]
+fn responses_body_errors_and_empty_output_are_reported() {
+    let error = crate::responses::extract_text(r#"{"error": {"message": "bad key"}}"#).unwrap_err();
+    assert!(error.to_string().contains("bad key"));
+
+    let error = crate::responses::extract_text(r#"{"error": "overloaded"}"#).unwrap_err();
+    assert!(error.to_string().contains("overloaded"));
+
+    // An empty or unparsable body must not silently summarize to nothing.
+    let error = crate::responses::extract_text(r#"{"output": []}"#).unwrap_err();
+    assert!(error.to_string().contains("empty response"));
+    assert!(crate::responses::extract_text("not json").is_err());
+}
+
+#[test]
+fn responses_request_matches_the_documented_body() {
+    let request = crate::responses::ResponsesRequest {
+        model: "qwen4-max",
+        input: "Please briefly introduce artificial intelligence.",
+        max_output_tokens: context::SUMMARY_MAX_OUTPUT_TOKENS,
+    };
+    let json = serde_json::to_value(&request).unwrap();
+    assert_eq!(json["model"], "qwen4-max");
+    assert_eq!(
+        json["input"],
+        "Please briefly introduce artificial intelligence."
+    );
+    assert_eq!(json["max_output_tokens"], 131072);
+    // Nothing else is sent: the endpoint rejects unknown control fields.
+    assert_eq!(json.as_object().unwrap().len(), 3);
 }

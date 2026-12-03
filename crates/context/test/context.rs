@@ -70,6 +70,21 @@ fn short_or_uncompactable_history_is_left_alone() {
 }
 
 #[test]
+fn summary_input_is_one_string_with_instructions_and_transcript() {
+    let input = summary_input(None, &conversation());
+    assert!(input.starts_with(SUMMARY_SYSTEM_PROMPT));
+    assert!(input.contains("Conversation transcript to summarize:"));
+    assert!(input.contains("USER: first question"));
+    assert!(input.contains("ASSISTANT: fourth answer"));
+
+    let folded = summary_input(Some("earlier work"), &conversation());
+    assert!(folded.contains("Summary so far:\nearlier work"));
+    assert!(folded.contains("Fold these older messages into that summary:"));
+    // A blank previous summary must not be restated.
+    assert!(!summary_input(Some("   "), &conversation()).contains("Summary so far:"));
+}
+
+#[test]
 fn summary_request_includes_previous_summary() {
     let request = summary_request(Some("earlier work"), &conversation());
     assert_eq!(request.len(), 2);
@@ -100,12 +115,12 @@ fn apply_keeps_the_system_prompt_and_summary() {
 #[test]
 fn usage_formats_tokens_and_percent() {
     let usage = ContextUsage::new(12_345, DEFAULT_CONTEXT_WINDOW);
-    assert_eq!(usage.percent(), 10);
-    assert_eq!(usage.label(), "12.3k/128k 10%");
+    assert_eq!(usage.percent(), 2);
+    assert_eq!(usage.label(), "12.3k/512k 2%");
     assert_eq!(usage.level(), ContextLevel::Normal);
 
     let small = ContextUsage::new(842, DEFAULT_CONTEXT_WINDOW);
-    assert_eq!(small.label(), "842/128k 1%");
+    assert_eq!(small.label(), "842/512k 0%");
 
     let million = ContextUsage::new(1_000_000, 1_000_000);
     assert_eq!(million.label(), "1m/1m 100%");
@@ -165,17 +180,20 @@ fn estimate_tokens_is_monotonic() {
 #[tokio::test]
 async fn compact_replaces_old_turns_with_a_summary() {
     let history = conversation();
-    let mut seen_prompt = String::new();
-    let compacted = compact(&history, 3, |request| {
-        seen_prompt = request[1].content.clone().unwrap();
+    let mut seen_input = String::new();
+    let compacted = compact(&history, 3, |input| {
+        seen_input = input;
         async { Ok("the user asked four questions".to_string()) }
     })
     .await
     .unwrap()
     .unwrap();
 
-    assert!(seen_prompt.contains("USER: first question"));
-    assert!(!seen_prompt.contains("USER: fourth question"));
+    assert!(seen_input.contains("USER: first question"));
+    assert!(!seen_input.contains("USER: fourth question"));
+    // The Responses API takes one input string, so the instructions ride along
+    // with the transcript instead of a separate system message.
+    assert!(seen_input.starts_with(SUMMARY_SYSTEM_PROMPT));
     assert_eq!(compacted.summarized, 4);
     assert_eq!(compacted.kept, 4);
     assert_eq!(compacted.history[0].content.as_deref(), Some("You are a test."));
@@ -192,7 +210,7 @@ async fn compact_replaces_old_turns_with_a_summary() {
     );
 }
 
-fn never_summarizes(_: Vec<ChatMessage>) -> std::future::Ready<Result<String>> {
+fn never_summarizes(_: String) -> std::future::Ready<Result<String>> {
     panic!("summarizer must not run for a short history");
 }
 

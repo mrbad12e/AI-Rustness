@@ -59,12 +59,65 @@ impl Terminal {
         }
         io::Write::flush(&mut self.out)
     }
+
+    /// Enables or disables terminal mouse reporting. Disabling it hands drag
+    /// selection and the terminal's copy shortcut back to the emulator, which is
+    /// how Ctrl-G lets the user select transcript text.
+    pub fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
+        mouse_capture_sequence(&mut self.out, enabled)?;
+        io::Write::flush(&mut self.out)
+    }
+
+    /// Runs an interactive external command (such as an editor) by handing the
+    /// terminal back to it, then restores the TUI. Without this, `vi` would run
+    /// against raw mode and the alternate screen and draw over the transcript.
+    pub fn run_external(&mut self, command: &mut std::process::Command) -> io::Result<bool> {
+        restore_sequence(&mut self.out);
+        io::Write::flush(&mut self.out)?;
+        let _ = disable_raw_mode();
+
+        let success = command.status().map(|status| status.success());
+
+        // Re-enter no matter how the command ended, so the TUI keeps drawing.
+        enable_raw_mode()?;
+        execute!(
+            self.out,
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        )?;
+        #[cfg(not(windows))]
+        {
+            let _ = execute!(
+                self.out,
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                )
+            );
+        }
+        success
+    }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
         restore_sequence(&mut self.out);
         let _ = disable_raw_mode();
+    }
+}
+
+/// Writes the escape sequences that enable or disable mouse reporting.
+///
+/// Keeping this separate from [`Terminal`] lets tests inspect the exact modes
+/// without a real terminal.
+pub(crate) fn mouse_capture_sequence(
+    out: &mut impl io::Write,
+    enabled: bool,
+) -> io::Result<()> {
+    if enabled {
+        execute!(out, EnableMouseCapture)
+    } else {
+        execute!(out, DisableMouseCapture)
     }
 }
 

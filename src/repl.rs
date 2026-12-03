@@ -3,14 +3,20 @@
 
 use agents::{Agent, AgentStore};
 use anyhow::Result;
-use chat::{ChatMessage, ChatObserver, PrintObserver, SessionOptions, initial_history, run_turn};
+use chat::{
+    ChatMessage, ChatObserver, PrintObserver, SessionOptions, Steering, initial_history,
+    run_turn,
+};
 use commands::{Handled, handle, is_command, is_exit, print_history};
 use reqwest::Client;
 use store::{NewMessage, NewSession, Session, Store};
 
-use crate::config::AgentsConfig;
-use crate::mentions::expand_mentions;
+use crate::config::{AgentsConfig, load_config, save_provider_config};
+use crate::mentions::{expand_mentions, expand_with_installed_agents};
+use crate::models::fetch_models_timeout;
 use crate::prompt::prompt;
+use std::fs;
+use std::path::PathBuf;
 
 fn short_session_id(id: &str) -> &str {
     id.get(..16).unwrap_or(id)
@@ -39,6 +45,7 @@ pub async fn run_once(
         store,
         text,
         &mut PrintObserver::default(),
+        &Steering::default(),
     )
     .await
 }
@@ -56,6 +63,7 @@ pub async fn run_once_with(
     store: &mut Store,
     text: &str,
     observer: &mut dyn ChatObserver,
+    steering: &Steering,
 ) -> Result<()> {
     let expanded = expand_mentions(text);
     for warning in &expanded.warnings {
@@ -73,7 +81,7 @@ pub async fn run_once_with(
     *next_seq += 1;
 
     run_turn(
-        client, session, api_key, options, history, next_seq, store, observer,
+        client, session, api_key, options, history, next_seq, store, observer, steering,
     )
     .await
 }
@@ -92,11 +100,14 @@ pub async fn compact_history(
     observer: &mut dyn ChatObserver,
 ) -> Result<()> {
     let before_tokens = context::estimate_tokens(history);
-    let outcome = match context::compact(
-        history,
-        context::DEFAULT_KEEP_RECENT,
-        |messages| async move { chat::complete(client, session, api_key, &messages).await },
-    )
+    // Compaction posts to the Responses API (`POST {base_url}/responses` with
+    // `model`, `input`, and `max_output_tokens`), so the callback receives the
+    // whole prompt as one string.
+    let outcome = match context::compact(history, context::DEFAULT_KEEP_RECENT, |input| {
+        async move {
+            chat::complete_responses(client, session, api_key, &input).await
+        }
+    })
     .await
     {
         Ok(outcome) => outcome,
@@ -188,6 +199,42 @@ pub async fn run_chat(
                 Handled::AgentEdit(agent_name) => {
                     edit_agent(&agent_name, &mut PrintObserver::default())?;
                 }
+                Handled::Provider => {
+                    handle_provider_command(
+                        client,
+                        &mut current_session,
+                        api_key,
+                        &options,
+                        &mut history,
+                        &mut next_seq,
+                        store,
+                        &mut PrintObserver::default(),
+                    )
+                    .await?;
+                }
+                Handled::Models => {
+                    list_models_command(
+                        client,
+                        &current_session,
+                        api_key.as_str(),
+                        &mut PrintObserver::default(),
+                    )
+                    .await;
+                }
+                Handled::Review(path) => {
+                    review_code(
+                        client,
+                        &current_session,
+                        api_key.as_str(),
+                        &mut options,
+                        &mut history,
+                        &mut next_seq,
+                        store,
+                        path.as_deref(),
+                        &mut PrintObserver::default(),
+                    )
+                    .await?;
+                }
                 Handled::New => {
                     let system_prompt = chat::system_prompt();
                     let new_session = store.create_session(NewSession {
@@ -221,6 +268,15 @@ pub async fn run_chat(
                     );
                 }
                 Handled::Done => {}
+                Handled::Init => {
+                    match init_project() {
+                        Ok(path) => {
+                            println!("Project instructions initialized at {}.", path.display());
+                            println!("Edit that file to describe the project for coding agents.");
+                        }
+                        Err(error) => println!("Could not initialize project: {}", error),
+                    }
+                }
             }
             continue;
         }
@@ -438,4 +494,323 @@ fn edit_agent(name: &str, observer: &mut dyn ChatObserver) -> Result<()> {
     agent_store.save(&agent)?;
     observer.info(&format!("Agent '{}' updated.", name));
     Ok(())
+}
+
+/// Formats a model's context window for a listing, or an empty string when the
+/// provider does not advertise one.
+pub(crate) fn window_suffix(window: Option<usize>) -> String {
+    match window {
+        Some(tokens) => format!(" ({} tokens)", tokens),
+        None => String::new(),
+    }
+}
+
+/// Prompts for a new provider's details and saves them to
+/// `~/.agents/config.json`. Returns `None` when the user cancels with a blank
+/// name or base URL.
+fn prompt_new_provider(
+    observer: &mut dyn ChatObserver,
+) -> Result<Option<(String, String, String)>> {
+    let name = prompt("Input provider name (blank to cancel): ")?;
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let base_url = prompt("Input base url: ")?;
+    if base_url.is_empty() {
+        return Ok(None);
+    }
+    let api_key = prompt("Input api key (blank for none): ")?;
+    let saved_path = save_provider_config(&name, &base_url, &api_key)
+        .map_err(|error| anyhow::anyhow!("{}", error))?;
+    observer.info(&format!(
+        "Saved provider '{}' to {}.",
+        name,
+        saved_path.display()
+    ));
+    Ok(Some((name, base_url, api_key)))
+}
+
+/// Shows the saved providers and lets the user pick one or add a new one.
+/// Returns the provider's name, base URL, and API key.
+fn choose_provider_for_session(
+    cfg: &AgentsConfig,
+    observer: &mut dyn ChatObserver,
+) -> Result<Option<(String, String, String)>> {
+    if cfg.is_empty() {
+        observer.info("No saved providers found. Please enter provider details:");
+        return prompt_new_provider(observer);
+    }
+
+    // HashMap order is unspecified; sort so the indices stay stable across runs.
+    let mut providers: Vec<(&String, &crate::config::ProviderConfig)> = cfg.iter().collect();
+    providers.sort_by(|left, right| left.0.cmp(right.0));
+
+    observer.info("Available providers:");
+    for (index, (name, _)) in providers.iter().enumerate() {
+        observer.info(&format!("  [{}] {}", index, name));
+    }
+    observer.info("  [N] Add another provider");
+
+    let choice = prompt("\nChoose an option (index or 'N' for new, blank to cancel): ")?;
+    if choice.is_empty() {
+        return Ok(None);
+    }
+    if choice.eq_ignore_ascii_case("n") || choice.eq_ignore_ascii_case("new") {
+        return prompt_new_provider(observer);
+    }
+
+    let index: usize = match choice.parse() {
+        Ok(index) => index,
+        Err(_) => {
+            observer.error(&format!("Invalid provider option '{}'.", choice));
+            return Ok(None);
+        }
+    };
+    let Some((name, provider)) = providers.get(index) else {
+        observer.error(&format!("Invalid provider index {}.", index));
+        return Ok(None);
+    };
+    Ok(Some((
+        (*name).clone(),
+        provider.base_url.clone(),
+        provider.key.clone(),
+    )))
+}
+
+/// Fetches a provider's models, reporting failures through the observer.
+/// Returns `None` when the request fails or the provider reports no models.
+async fn fetch_provider_models(
+    client: &Client,
+    provider: &str,
+    base_url: &str,
+    api_key: &str,
+    observer: &mut dyn ChatObserver,
+) -> Option<Vec<(String, Option<usize>)>> {
+    match fetch_models_timeout(client, base_url, api_key).await {
+        Ok(response) if response.data.is_empty() => {
+            observer.warning(&format!("Provider '{}' reports no models.", provider));
+            None
+        }
+        Ok(response) => Some(
+            response
+                .data
+                .into_iter()
+                .map(|model| {
+                    let window = model.context_window();
+                    (model.id, window)
+                })
+                .collect(),
+        ),
+        Err(error) => {
+            observer.error(&format!(
+                "Could not fetch models for provider '{}': {}",
+                provider, error
+            ));
+            None
+        }
+    }
+}
+
+/// Handles `/provider`: shows the saved providers, can add one, fetches the
+/// chosen provider's models, and starts a new session with the selected
+/// provider/model. A new session is used because the persisted session row
+/// carries its provider and model (the same rule `/agents` follows).
+#[allow(clippy::too_many_arguments)]
+async fn handle_provider_command(
+    client: &Client,
+    session: &mut Session,
+    api_key: &mut String,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    observer: &mut dyn ChatObserver,
+) -> Result<()> {
+    let cfg = load_config().map_err(|error| anyhow::anyhow!("{}", error))?;
+    let Some((provider, base_url, new_key)) = choose_provider_for_session(&cfg, observer)? else {
+        return Ok(());
+    };
+    let Some(models) = fetch_provider_models(client, &provider, &base_url, &new_key, observer).await
+    else {
+        return Ok(());
+    };
+
+    observer.info(&format!("Available models for provider '{}':", provider));
+    for (index, (model, window)) in models.iter().enumerate() {
+        observer.info(&format!(
+            "  [{}] {}{}",
+            index,
+            model,
+            window_suffix(*window)
+        ));
+    }
+
+    let choice = prompt("\nChoose model index to chat (default 0): ")?;
+    let index: usize = choice.parse().unwrap_or(0);
+    let Some((model, context_window)) = models.get(index).cloned() else {
+        observer.error(&format!("Invalid model index {}.", index));
+        return Ok(());
+    };
+
+    let new_session = store.create_session(NewSession {
+        provider: &provider,
+        base_url: &base_url,
+        model: &model,
+        cwd: &session.cwd,
+        system_prompt: &session.system_prompt,
+        options_json: &options.to_json(),
+        context_window: context_window.map_or(0, |window| window as i64),
+        // Keep the current tool policy across the switch.
+        permissions: &session.permissions,
+    })?;
+    *api_key = new_key;
+    *session = new_session;
+    *history = initial_history(session);
+    *next_seq = 1;
+    crate::remember_active(&session.provider, &session.base_url, &session.model);
+    observer.info(&format!(
+        "Switched to provider '{}', model '{}' (new session {}).",
+        session.provider,
+        session.model,
+        short_session_id(&session.id)
+    ));
+    Ok(())
+}
+
+/// Handles `/models`: lists the current session provider's models.
+async fn list_models_command(
+    client: &Client,
+    session: &Session,
+    api_key: &str,
+    observer: &mut dyn ChatObserver,
+) {
+    let Some(models) =
+        fetch_provider_models(client, &session.provider, &session.base_url, api_key, observer).await
+    else {
+        return;
+    };
+
+    observer.info(&format!(
+        "Available models for provider '{}':",
+        session.provider
+    ));
+    for (index, (model, window)) in models.iter().enumerate() {
+        observer.info(&format!(
+            "  [{}] {}{}",
+            index,
+            model,
+            window_suffix(*window)
+        ));
+    }
+}
+
+/// Sends a code-review request for `target` (defaults to the current directory)
+/// to the model, appending the review as a user turn. Files are read with
+/// `expand_mentions_in` so they are attached exactly like `@path` content.
+async fn review_code(
+    client: &Client,
+    session: &Session,
+    api_key: &str,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    target: Option<&str>,
+    observer: &mut dyn ChatObserver,
+) -> Result<()> {
+    let target = target.unwrap_or(".");
+    let cwd = std::env::current_dir()
+        .map(|d| d.to_string_lossy().to_string())
+        .unwrap_or_else(|_| ".".to_string());
+
+    // Read the target files using the same mention-resolution machinery that
+    // @path uses, so large/binary files are handled consistently.
+    let expanded = expand_with_installed_agents(target, std::path::Path::new(&cwd));
+    for warning in &expanded.warnings {
+        observer.warning(warning);
+    }
+
+    // If no files could be attached at all, the expanded text is just the raw
+    // path; review that path directly so the model can report the problem.
+    let file_block = if expanded.text == target {
+        format!("<path>{}</path>", target)
+    } else {
+        expanded.text
+    };
+
+    let review_prompt = format!(
+        "Please review the following code from path `{}` in this project.\n\n\
+         For each issue you find, report:\n\
+         1. File and line (if known)\n\
+         2. Severity: minor / major / critical\n\
+         3. A clear description of the problem\n\
+         4. A suggested fix\n\n\
+         Be concise and focus on correctness, bugs, security, and maintainability.\
+         Do not just praise the code; look for real issues.\n\n{}",
+        target, file_block
+    );
+
+    history.push(ChatMessage {
+        role: "user".to_string(),
+        content: Some(review_prompt.clone()),
+        tool_call_id: None,
+        tool_calls: None,
+    });
+    store.append_message(&session.id, *next_seq, &NewMessage::user(&review_prompt))?;
+    *next_seq += 1;
+
+    run_turn(
+        client,
+        session,
+        api_key,
+        options,
+        history,
+        next_seq,
+        store,
+        observer,
+        &Steering::default(),
+    )
+    .await
+}
+
+/// Initializes project instructions by writing an `AGENTS.md` file in the
+/// current working directory with a template for coding agents.
+pub(crate) fn init_project() -> Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    let path = cwd.join("AGENTS.md");
+
+    if path.exists() {
+        return Err(anyhow::anyhow!(
+            "{} already exists; refusing to overwrite",
+            path.display()
+        ));
+    }
+
+    let template = r#"# AGENTS.md
+
+Instructions for coding agents working in this project. Edit this file to
+describe the project's conventions, commands, and expectations.
+
+## Role
+
+You are a helpful coding assistant working on this project. You have access
+to tools for reading, writing, and editing files and running commands. Use
+the tools when they help answer the user's request.
+
+## Planning
+
+For multi-step tasks, create a TODO list with `todo_add`, review it with
+`todo_list`, and mark items completed with `todo_toggle` as you finish them.
+
+## Guidelines
+
+- Read files before editing them; do not assume you know their contents.
+- Prefer small, targeted edits over large rewrites.
+- Run tests after making changes, and report any failures.
+- Explain your reasoning briefly; do not dump raw tool output unless asked.
+- If a task is ambiguous, ask clarifying questions instead of guessing.
+"#;
+
+    fs::write(&path, template)?;
+    Ok(path)
 }

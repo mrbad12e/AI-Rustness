@@ -10,4 +10,5 @@ shells = { path = "../shells" }
 tui-markdown = { path = "../tui-markdown" }
 unicode-width.workspace = true
 agents = { path = "../agents" }
+mentions = { path = "../mentions" }
 permissions = { path = "../permissions" }

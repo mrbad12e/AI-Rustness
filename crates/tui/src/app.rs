@@ -124,6 +124,21 @@ pub struct CommandMenu<'a> {
     pub selected: usize,
 }
 
+/// One mention offered by the `@` autocomplete: an agent, a file, or a
+/// directory. Kept separate from [`CommandEntry`] because a mention is inserted
+/// after an `@` rather than run as a command.
+pub use mentions::MentionEntry as MentionSuggestion;
+
+/// The filtered mention list shown above the input while the user types `@...`.
+pub struct MentionMenu<'a> {
+    pub items: Vec<&'a MentionSuggestion>,
+    pub selected: usize,
+    /// Character index of the `@` being completed, so the token can be replaced.
+    pub start: usize,
+    /// Whether the token was opened with a quote, so completion can keep it.
+    pub quoted: bool,
+}
+
 /// Which list the picker is showing. Rewind reuses `SessionChoice` with the
 /// message `seq` in `id` so the UI crate stays store-agnostic.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -293,6 +308,68 @@ pub enum Update {
     Rewind(Vec<SessionChoice>),
     CloseSessions,
     Busy(bool),
+    /// Replaces the TODO panel contents. The payload is the JSON snapshot the
+    /// `todo` crate produces, kept as a string so the UI needs no `todo` or
+    /// serde model dependency; malformed JSON leaves the panel unchanged.
+    Todos(Todos),
+    /// A steering message actually reached the model; rendered where it landed
+    /// in the transcript.
+    Steered { text: String },
+}
+
+/// The TODO list as the panel draws it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Todos {
+    pub items: Vec<TodoRow>,
+    pub total: usize,
+    pub active: usize,
+    pub completed: usize,
+}
+
+/// One TODO row: the handle `todo_list` prints, its title, and its state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TodoRow {
+    pub id: String,
+    pub title: String,
+    pub completed: bool,
+}
+
+impl Todos {
+    /// Parse the JSON snapshot the `todo` crate emits.
+    ///
+    /// Returns `None` for anything unparseable so a version skew shows a stale
+    /// panel instead of a panic or an empty list that looks like real data.
+    pub fn from_json(raw: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let items = value
+            .get("items")?
+            .as_array()?
+            .iter()
+            .map(|item| {
+                Some(TodoRow {
+                    id: item.get("id")?.as_str()?.to_string(),
+                    title: item.get("title")?.as_str()?.to_string(),
+                    completed: item.get("completed")?.as_bool()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let count = |key: &str| value.get(key).and_then(|n| n.as_u64()).unwrap_or(0) as usize;
+        Some(Self {
+            total: count("total"),
+            active: count("active"),
+            completed: count("completed"),
+            items,
+        })
+    }
+
+    /// `2/5`-style progress, or `None` for an empty list.
+    pub fn done_of(&self) -> Option<(usize, usize)> {
+        if self.total == 0 {
+            None
+        } else {
+            Some((self.completed, self.total))
+        }
+    }
 }
 
 /// What the caller should do after a key event.
@@ -300,6 +377,9 @@ pub enum Update {
 pub enum Action {
     /// The user pressed Enter on non-empty input. The input has been cleared.
     Submit(String),
+    /// The user pressed Enter while a turn was running. The input has been
+    /// cleared and the text should be handed to the running turn.
+    Steer(String),
     Quit,
     ToggleThinking,
     /// Open the session picker; the caller supplies `Update::Sessions`.
@@ -315,6 +395,9 @@ pub enum Action {
     /// The agent creation form reached Done and the user pressed a key to
     /// confirm saving. The caller saves the agent and clears the form.
     AgentFormDone,
+    /// Release (or re-acquire) mouse capture so the terminal's own drag-select
+    /// and copy shortcuts work instead of being consumed by the TUI.
+    ToggleMouseCapture,
 }
 
 /// Keep memory bounded for very long sessions; the scrollback is best-effort.
@@ -331,8 +414,15 @@ pub struct App {
     /// Whether new entries should keep the view pinned to the bottom.
     follow: bool,
     busy: bool,
+    /// Whether the current turn has started writing its answer. Reset when a
+    /// turn begins so "answer started" is precise even when the transcript
+    /// does not start with a user entry.
+    answer_started: bool,
     thinking: bool,
     stream: bool,
+    /// Whether the terminal reports mouse events. Disabled temporarily with
+    /// Ctrl-G so native drag-select/copy works.
+    mouse_capture: bool,
     /// `None` until the first usage update; the status line then omits the gauge.
     context_usage: Option<ContextUsage>,
     /// Whether successful tool output is drawn under its request row.
@@ -341,12 +431,24 @@ pub struct App {
     shells: Shells,
     /// Set while the shells panel is open.
     shells_panel: Option<ShellPicker>,
+    /// The model's TODO list, pushed by the binary after every change.
+    todos: Todos,
+    /// Set while the TODO panel is open (`Ctrl-K`).
+    todos_panel: bool,
     /// The interactive agent creation form, when `/agents add` is active.
     agent_form: Option<AgentForm>,
     tick: u64,
     picker: Option<Picker>,
     /// Commands available to the input autocomplete, set by the binary.
     commands: Vec<CommandEntry>,
+    /// Installed skills offered after `/skill:` in the autocomplete.
+    skills: Vec<CommandEntry>,
+    /// Agents, files, and directories offered after `@` in the autocomplete.
+    mentions: Vec<MentionSuggestion>,
+    /// Index of the highlighted `@` suggestion.
+    mention_selected: usize,
+    /// Set by Esc so the `@` palette stays closed until the input is edited.
+    mention_dismissed: bool,
     command_selected: usize,
     /// Set by Esc so the menu stays closed until the input is edited again.
     command_dismissed: bool,
@@ -371,16 +473,24 @@ impl App {
             scroll: 0,
             follow: true,
             busy: false,
+            answer_started: false,
             thinking: true,
             stream: true,
+            mouse_capture: true,
             context_usage: None,
             show_tool_output: false,
             shells: Shells::new(),
             shells_panel: None,
+            todos: Todos::default(),
+            todos_panel: false,
             agent_form: None,
             tick: 0,
             picker: None,
             commands: Vec::new(),
+            skills: Vec::new(),
+            mentions: Vec::new(),
+            mention_selected: 0,
+            mention_dismissed: false,
             command_selected: 0,
             command_dismissed: false,
             revision: 0,
@@ -430,12 +540,29 @@ impl App {
         self.busy
     }
 
+    /// Whether the current busy turn has started writing its answer (as opposed
+    /// to still thinking or calling tools). Used to decide whether a steering
+    /// message should cut the answer short.
+    pub fn streaming_answer(&self) -> bool {
+        self.answer_started
+    }
+
     pub fn thinking(&self) -> bool {
         self.thinking
     }
 
     pub fn stream(&self) -> bool {
         self.stream
+    }
+
+    /// Whether the terminal is currently reporting mouse events to the TUI.
+    pub fn mouse_capture(&self) -> bool {
+        self.mouse_capture
+    }
+
+    /// Records the terminal's mouse-capture state after the caller changes it.
+    pub fn set_mouse_capture(&mut self, enabled: bool) {
+        self.mouse_capture = enabled;
     }
 
     pub fn context_usage(&self) -> Option<&ContextUsage> {
@@ -454,6 +581,30 @@ impl App {
     /// How many background shells are still running.
     pub fn running_shells(&self) -> usize {
         self.shells.running()
+    }
+
+    /// The model's TODO list as last pushed by the binary.
+    pub fn todos(&self) -> &Todos {
+        &self.todos
+    }
+
+    /// Whether the TODO panel is open.
+    pub fn todos_panel(&self) -> bool {
+        self.todos_panel
+    }
+
+    /// Replaces the TODO list. An empty list closes the panel, so it cannot sit
+    /// open on nothing after the model finishes and clears its list.
+    pub fn set_todos(&mut self, todos: Todos) {
+        if todos.total == 0 {
+            self.todos_panel = false;
+        }
+        self.todos = todos;
+    }
+
+    /// `Ctrl-K`: toggle the TODO panel, or open it when the list is non-empty.
+    fn toggle_todos_panel(&mut self) {
+        self.todos_panel = !self.todos_panel && self.todos.total > 0;
     }
 
     pub fn shell_picker(&self) -> Option<&ShellPicker> {
@@ -520,14 +671,19 @@ impl App {
         Some(agent)
     }
 
-    /// Returns `true` when an agent form or picker or shells panel is open.
+    /// Returns `true` when an agent form, picker, shells panel, or TODO panel
+    /// is open.
     pub fn has_overlay(&self) -> bool {
-        self.agent_form.is_some() || self.picker.is_some() || self.shells_panel.is_some()
+        self.agent_form.is_some()
+            || self.picker.is_some()
+            || self.shells_panel.is_some()
+            || self.todos_panel
     }
 
     /// Starts the agent creation form on its own screen.
     pub fn start_agent_form(&mut self) {
         self.shells_panel = None;
+        self.todos_panel = false;
         self.picker = None;
         self.clear_input();
         self.agent_form = Some(AgentForm::start());
@@ -554,6 +710,18 @@ impl App {
         self.command_dismissed = false;
     }
 
+    /// Supplies the installed skill names offered while typing `/skill:<name>`.
+    pub fn set_skills(&mut self, skills: Vec<CommandEntry>) {
+        self.skills = skills;
+    }
+
+    /// Supplies the agents, files, and directories offered after `@`.
+    pub fn set_mentions(&mut self, mentions: Vec<MentionSuggestion>) {
+        self.mentions = mentions;
+        self.mention_selected = 0;
+        self.mention_dismissed = false;
+    }
+
     /// The current `/prefix` query, if the cursor is in the command name.
     fn command_query(&self) -> Option<&str> {
         let rest = self.input.trim_start().strip_prefix('/')?;
@@ -563,11 +731,32 @@ impl App {
         Some(rest)
     }
 
+    /// The partial skill name while the user types `/skill:<name>` or
+    /// `/skill <name>`, so installed skills can be picked from the palette
+    /// instead of typed from memory.
+    fn skill_query(&self) -> Option<&str> {
+        let rest = self.input.trim_start().strip_prefix("/skill")?;
+        let rest = match rest.strip_prefix(':') {
+            Some(after) => after,
+            None if rest.is_empty() => return None,
+            None => rest.strip_prefix(' ')?,
+        };
+        if rest.chars().any(char::is_whitespace) {
+            return None;
+        }
+        Some(rest)
+    }
+
     /// Filters the command list for the current input. `None` hides the menu
     /// when the input is not a command, no command matches, or Esc dismissed it.
+    /// While a `/skill:` argument is being typed, the list switches to the
+    /// installed skill names so the user can pick instead of typing them.
     pub fn command_menu(&self) -> Option<CommandMenu<'_>> {
         if self.command_dismissed || self.picker.is_some() || self.shells_panel.is_some() || self.agent_form.is_some() {
             return None;
+        }
+        if let Some(query) = self.skill_query() {
+            return self.skill_menu(query);
         }
         let query = self.command_query()?.to_ascii_lowercase();
         // Rank exact/prefix matches above looser subsequence matches, keeping
@@ -593,6 +782,96 @@ impl App {
         Some(CommandMenu { items, selected })
     }
 
+    /// The `/skill:` picker rows: installed skill names with their descriptions.
+    /// A name starting with the typed text ranks first, then substring matches.
+    fn skill_menu(&self, query: &str) -> Option<CommandMenu<'_>> {
+        let query = query.to_ascii_lowercase();
+        let mut scored: Vec<(i32, usize, &CommandEntry)> = self
+            .skills
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                fuzzy_score(&entry.name, &query).map(|score| (score, index, entry))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let items: Vec<&CommandEntry> = scored
+            .into_iter()
+            .map(|(_, _, entry)| entry)
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        let selected = self.command_selected.min(items.len() - 1);
+        Some(CommandMenu { items, selected })
+    }
+
+    /// The `@` palette rows for the token the cursor sits in. `None` hides the
+    /// menu when the cursor is not in a mention, nothing matches, an overlay is
+    /// open, or Esc dismissed it.
+    ///
+    /// Unlike the command palette this ignores the whole input and looks only at
+    /// the cursor's token, so `explain @src/ma` suggests paths while the prose
+    /// around it stays untouched.
+    pub fn mention_menu(&self) -> Option<MentionMenu<'_>> {
+        if self.mention_dismissed
+            || self.picker.is_some()
+            || self.shells_panel.is_some()
+            || self.agent_form.is_some()
+        {
+            return None;
+        }
+        // A slash command is never an `@` mention; keep the two palettes from
+        // fighting over the input.
+        if self.input.trim_start().starts_with('/') {
+            return None;
+        }
+        let query = mentions::mention_at(&self.input, self.cursor)?;
+        let items = mentions::suggest(&query, &self.mentions);
+        if items.is_empty() {
+            return None;
+        }
+        let selected = self.mention_selected.min(items.len() - 1);
+        Some(MentionMenu {
+            items,
+            selected,
+            start: query.start,
+            quoted: query.quoted,
+        })
+    }
+
+    /// Replaces the token under the cursor with the chosen mention, quoting the
+    /// target when it contains a space so the tokenizer finds it again.
+    ///
+    /// Takes the pieces it needs by value so the caller is free to hold a menu
+    /// borrow while calling it.
+    fn complete_mention(&mut self, target: &str, start: usize, quoted: bool) {
+        // The token runs to the cursor; a quoted token also consumed the opening
+        // quote, which `start` points at.
+        let end = self.cursor;
+        let text = if quoted || target.contains(' ') {
+            format!("@\"{}\"", target)
+        } else {
+            format!("@{}", target)
+        };
+        self.replace_range(start, end, &text);
+        // Completing closes the palette (the next Enter sends the message), the
+        // same way a completed command name stops matching itself. Editing the
+        // input re-arms it, so a directory target can still be extended.
+        self.mention_dismissed = true;
+        self.mention_selected = 0;
+    }
+
+    /// Replaces characters `start..=end` (character indices) with `text` and
+    /// puts the cursor after it.
+    fn replace_range(&mut self, start: usize, end: usize, text: &str) {
+        let start_byte = self.byte_index(start);
+        let end_byte = self.byte_index(end);
+        self.input.replace_range(start_byte..end_byte, text);
+        self.cursor = start + text.chars().count();
+        self.input_changed();
+    }
+
     fn complete_command(&mut self, name: &str, arguments: &str) {
         // Commands that accept arguments get a trailing space so the user can
         // type them without adding it manually. Argument-less commands are
@@ -603,19 +882,34 @@ impl App {
             format!("{name} ")
         };
         self.set_input(text);
-        // A completed name would otherwise keep the menu open.
+        // A completed command keeps its own list open (so `/skill ` immediately
+        // shows the installed skills), but a completed command name must not
+        // keep matching itself: the query is reset instead of dismissing.
+        self.command_selected = 0;
+        if !self.input.trim_start().starts_with("/skill") {
+            self.command_dismissed = true;
+        }
+    }
+
+    /// Replaces the partial skill name with the selected one, keeping the
+    /// `/skill:` form and closing the palette.
+    fn complete_skill(&mut self, name: &str) {
+        self.set_input(format!("/skill:{}", name));
         self.command_dismissed = true;
     }
 
-    /// Editing the input re-arms the menu and selects the top match again.
+    /// Editing the input re-arms the menus and selects the top match again.
     fn input_changed(&mut self) {
         self.command_selected = 0;
         self.command_dismissed = false;
+        self.mention_selected = 0;
+        self.mention_dismissed = false;
     }
 
     pub fn set_busy(&mut self, busy: bool) {
         self.busy = busy;
         if busy {
+            self.answer_started = false;
             self.close_picker();
             self.scroll_to_bottom();
         }
@@ -647,10 +941,14 @@ impl App {
         self.follow = true;
         self.picker = None;
         self.shells_panel = None;
+        self.todos_panel = false;
+        self.todos = Todos::default();
         self.agent_form = None;
         self.context_usage = None;
         self.command_selected = 0;
         self.command_dismissed = false;
+        self.mention_selected = 0;
+        self.mention_dismissed = false;
     }
     /// Toggles tool output. Bumps `revision` so a scrolled reader keeps the
     /// same lines on screen when the transcript grows under them.
@@ -688,6 +986,7 @@ impl App {
         }
         self.shells.poll();
         self.picker = None;
+        self.todos_panel = false;
         self.shells_panel = Some(ShellPicker {
             selected: self.shells.shells().len().saturating_sub(1),
         });
@@ -958,6 +1257,7 @@ impl App {
 
     pub fn open_sessions(&mut self, items: Vec<SessionChoice>) {
         self.shells_panel = None;
+        self.todos_panel = false;
         self.picker = Some(Picker {
             kind: PickerKind::Sessions,
             items,
@@ -969,6 +1269,7 @@ impl App {
     /// usual target.
     pub fn open_rewind(&mut self, items: Vec<SessionChoice>) {
         self.shells_panel = None;
+        self.todos_panel = false;
         let selected = items.len().saturating_sub(1);
         self.picker = Some(Picker {
             kind: PickerKind::Rewind,
@@ -1031,8 +1332,14 @@ impl App {
     pub fn apply(&mut self, update: Update) {
         match update {
             Update::User(text) => self.push(Role::User, text),
-            Update::Assistant(text) => self.push(Role::Assistant, text),
-            Update::AssistantDelta(text) => self.append_stream(Role::Assistant, &text),
+            Update::Assistant(text) => {
+                self.answer_started = true;
+                self.push(Role::Assistant, text);
+            }
+            Update::AssistantDelta(text) => {
+                self.answer_started = true;
+                self.append_stream(Role::Assistant, &text);
+            }
             Update::AssistantEnd => self.end_stream(Role::Assistant),
             Update::Thinking(text) => self.push(Role::Thinking, text),
             Update::ThinkingDelta(text) => self.append_stream(Role::Thinking, &text),
@@ -1068,6 +1375,10 @@ impl App {
             Update::Rewind(items) => self.open_rewind(items),
             Update::CloseSessions => self.close_picker(),
             Update::Busy(busy) => self.set_busy(busy),
+            Update::Todos(todos) => self.set_todos(todos),
+            Update::Steered { text } => {
+                self.push(Role::User, format!("(steering)\n{}", text));
+            }
         }
     }
 
@@ -1260,6 +1571,11 @@ impl App {
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<Action> {
+        // With capture released, the terminal owns drag-select/copy and should
+        // not receive TUI scroll or click actions from stale queued events.
+        if !self.mouse_capture {
+            return None;
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 self.scroll_up(3);
@@ -1274,8 +1590,8 @@ impl App {
         }
 
         // Don't toggle entries behind a picker, the shells panel, the agent
-        // form, or the command palette.
-        if self.has_overlay() || self.command_menu().is_some() {
+        // form, or either autocomplete palette.
+        if self.has_overlay() || self.command_menu().is_some() || self.mention_menu().is_some() {
             return None;
         }
 
@@ -1304,6 +1620,12 @@ impl App {
         if (key.code == KeyCode::Char('c') && control) || key.code == KeyCode::Char('\u{3}') {
             return Some(Action::Quit);
         }
+        // Available even under a picker or form: releasing the mouse is a
+        // terminal-level operation, not an edit to the current screen.
+        if key.code == KeyCode::Char('g') && control {
+            self.mouse_capture = !self.mouse_capture;
+            return Some(Action::ToggleMouseCapture);
+        }
         if self.picker.is_some() {
             return self.handle_picker_key(key);
         }
@@ -1312,6 +1634,62 @@ impl App {
         }
         if self.agent_form.is_some() {
             return self.handle_agent_form_key(key);
+        }
+
+        // Copy what the mention menu needs before mutating the app, since the menu
+        // borrows the entry list. The `@` palette is independent of the command
+        // menu: the cursor's token decides whether it is open, so typing prose
+        // around a mention does not disturb it. Up/Down/Tab/Enter/Esc are only
+        // consumed while it is open.
+        let mentions_menu = self.mention_menu().map(|menu| {
+            (
+                menu.items.len(),
+                menu.selected,
+                menu.start,
+                menu.quoted,
+                menu.items
+                    .get(menu.selected)
+                    .map(|entry| entry.target.clone()),
+            )
+        });
+        if let Some((count, selected, start, quoted, chosen)) = mentions_menu {
+            match key.code {
+                KeyCode::Up => {
+                    self.mention_selected = selected.saturating_sub(1);
+                    return None;
+                }
+                KeyCode::Down => {
+                    self.mention_selected = (selected + 1).min(count - 1);
+                    return None;
+                }
+                KeyCode::Tab => {
+                    if let Some(target) = chosen {
+                        self.complete_mention(&target, start, quoted);
+                    }
+                    return None;
+                }
+                KeyCode::Esc => {
+                    self.mention_dismissed = true;
+                    return None;
+                }
+                // Enter picks the highlighted mention instead of sending a
+                // half-typed `@src/ma` to the model. A second Enter, with the
+                // palette closed, submits the finished message.
+                KeyCode::Enter => {
+                    if key
+                        .modifiers
+                        .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                    {
+                        // Shift/Alt+Enter still inserts a newline.
+                    } else {
+                        if let Some(target) = chosen {
+                            self.complete_mention(&target, start, quoted);
+                        }
+                        return None;
+                    }
+                }
+                _ => {}
+            }
         }
 
         // Copy what the menu needs before mutating the app, since the menu
@@ -1337,7 +1715,11 @@ impl App {
                 }
                 KeyCode::Tab => {
                     if let Some((name, arguments)) = chosen {
-                        self.complete_command(&name, &arguments);
+                        if self.skill_query().is_some() {
+                            self.complete_skill(&name);
+                        } else {
+                            self.complete_command(&name, &arguments);
+                        }
                     }
                     return None;
                 }
@@ -1346,12 +1728,23 @@ impl App {
                     return None;
                 }
                 KeyCode::Enter => {
-                    // Enter runs the highlighted command directly. Commands
-                    // with a required argument (such as /skill <name>) are
-                    // completed with a trailing space first so the user can
-                    // type the argument instead of running an incomplete one.
+                    // Enter runs the highlighted command directly. A command
+                    // whose hint requires an argument (such as /skill <name>)
+                    // is only completed with a trailing space when the user has
+                    // not started typing that argument (for example
+                    // `/skill:find-...`), so a partial skill name is not
+                    // silently replaced by the bare command.
                     if let Some((name, arguments)) = chosen {
-                        if requires_argument(&arguments) {
+                        if self.skill_query().is_some() {
+                            self.complete_skill(&name);
+                            return None;
+                        }
+                        let typed = self.input.trim().to_string();
+                        // Anything past the command name (such as
+                        // `/skill:find-…`) is an argument the user is typing;
+                        // Enter submits it instead of replacing it.
+                        let argument_started = typed.len() > name.len();
+                        if requires_argument(&arguments) && !argument_started {
                             self.complete_command(&name, &arguments);
                             return None;
                         }
@@ -1361,7 +1754,8 @@ impl App {
                             return None;
                         }
                         self.clear_input();
-                        return Some(Action::Submit(name));
+                        let submit = if argument_started { typed } else { name };
+                        return Some(Action::Submit(submit));
                     }
                     return None;
                 }
@@ -1370,6 +1764,8 @@ impl App {
         }
 
         match key.code {
+            // Esc closes the TODO panel before it interrupts or clears input.
+            KeyCode::Esc if self.todos_panel => self.todos_panel = false,
             KeyCode::Esc if self.busy => return Some(Action::Interrupt),
             KeyCode::Char('t') if control => return Some(Action::ToggleThinking),
             KeyCode::Char('b') if control => self.background(),
@@ -1379,6 +1775,7 @@ impl App {
                 }
             }
             KeyCode::Char('o') if control => self.toggle_tool_output(),
+            KeyCode::Char('k') if control => self.toggle_todos_panel(),
             KeyCode::Char('a') if control => self.move_home(),
             KeyCode::Char('e') if control => self.move_end(),
             KeyCode::Char('u') if control => self.clear_input(),
@@ -1396,7 +1793,15 @@ impl App {
                     return None;
                 }
                 if self.busy {
-                    return None;
+                    // A turn is already running: hand the text to it instead of
+                    // ignoring Enter, so the user can redirect the model without
+                    // waiting for it to finish.
+                    let text = self.input.trim().to_string();
+                    if text.is_empty() {
+                        return None;
+                    }
+                    self.clear_input();
+                    return Some(Action::Steer(text));
                 }
                 let text = self.input.trim().to_string();
                 if text.is_empty() {
@@ -1498,5 +1903,7 @@ fn default_permissions() -> Vec<Rule> {
         Rule::allow_write("src/**"),
         Rule::allow_command("cargo test"),
         Rule::allow_command("cargo build"),
+        Rule::allow_read("todo:todos"),
+        Rule::allow_write("todo:todos"),
     ]
 }

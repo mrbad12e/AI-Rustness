@@ -8,6 +8,7 @@
 //! - `complete`: a one-shot, tool-less request for background work (compaction).
 //! - `history`: persisted rows <-> API-shaped messages.
 //! - `observer`: plain-stdout output.
+//! - `responses`: one-shot Responses API request (used by compaction).
 //! - `stream`: HTTP send plus JSON/SSE decoding.
 //! - `turn`: the tool-calling loop.
 //! - `wire`: request/response JSON shapes.
@@ -15,6 +16,7 @@
 mod complete;
 mod history;
 mod observer;
+mod responses;
 mod stream;
 mod turn;
 mod wire;
@@ -25,7 +27,8 @@ pub use chat_protocol::{
 pub use complete::complete;
 pub use history::{history_from_session, history_from_stored, initial_history};
 pub use observer::PrintObserver;
-pub use turn::run_turn;
+pub use responses::complete_responses;
+pub use turn::{Steering, run_turn};
 
 #[cfg(test)]
 pub(crate) use stream::apply_stream_line;
@@ -33,8 +36,19 @@ pub(crate) use stream::apply_stream_line;
 pub fn system_prompt() -> String {
     String::from(
         "You are a helpful coding assistant with access to tools for reading, writing, \
-        and editing files and running commands. Use the tools when they help answer \
-        the user's request.",
+        and editing files and running commands.\n\n\
+        When starting work in a project, read AGENTS.md at the repository root first if \
+        it exists, and follow its instructions.\n\n\
+        PRIORITY: use the built-in tools instead of bash for file work. Use read_file, \
+        read_lines, list_dir, find_files, and grep to inspect code, and str_replace or \
+        write_file to change it. Use bash or execute only for commands that a dedicated \
+        tool cannot express (building, testing, git, package managers, pipelines). Never \
+        use cat, sed, awk, or python just to read or edit a file when a built-in tool can \
+        do it. Put scratch files in /tmp, not in the repository.\n\n\
+        Do not over-think. When the fix looks obvious, write the code first and refine \
+        it afterwards instead of planning at length up front.\n\n\
+        For multi-step tasks, keep a plan with the todo_add and todo_list tools, and mark \
+        items completed with todo_toggle as you finish them.",
     )
 }
 

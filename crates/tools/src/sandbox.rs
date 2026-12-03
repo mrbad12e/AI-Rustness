@@ -34,6 +34,10 @@ impl SandboxedCommand {
 				let mut cmd = Command::new(bwrap);
 				cmd.args(["--die-with-parent", "--new-session", "--unshare-net"])
 					.args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
+					// `--ro-bind / /` also makes the host `/tmp` read-only. Builds,
+					// tests, and mktemp need a writable temp dir, so give every
+					// command a private tmpfs instead of letting it litter the repo.
+					.args(["--perms", "1777", "--tmpfs", "/tmp"])
 					.arg("--bind")
 					.arg(&project)
 					.arg(&project)
@@ -100,7 +104,7 @@ pub fn run_command(command: impl AsRef<str>, args: &[impl AsRef<str>]) -> io::Re
 fn seatbelt_profile(project: &Path) -> String {
 	let project = project.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
 	format!(
-		"(version 1)\n(deny default)\n(allow process*)\n(allow file-read*)\n(allow file-write* (subpath \"{project}\"))\n(deny file-write* (subpath \"{project}/.git\"))\n(deny network*)\n"
+		"(version 1)\n(deny default)\n(allow process*)\n(allow file-read*)\n(allow file-write* (subpath \"{project}\"))\n(allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\"))\n(deny file-write* (subpath \"{project}/.git\"))\n(deny network*)\n"
 	)
 }
 

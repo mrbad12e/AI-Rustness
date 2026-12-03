@@ -66,6 +66,65 @@ fn terminal_restore_disables_mouse_tracking() {
 }
 
 #[test]
+fn terminal_mouse_capture_can_be_released_and_restored() {
+    let mut buffer = Vec::new();
+    terminal::mouse_capture_sequence(&mut buffer, false).unwrap();
+    let sequence = String::from_utf8_lossy(&buffer);
+    for mode in ["1000", "1002", "1003", "1015", "1006"] {
+        assert!(
+            sequence.contains(&format!("\x1b[?{mode}l")),
+            "release must disable mouse mode {mode}: {sequence:?}"
+        );
+    }
+
+    let mut buffer = Vec::new();
+    terminal::mouse_capture_sequence(&mut buffer, true).unwrap();
+    let sequence = String::from_utf8_lossy(&buffer);
+    for mode in ["1000", "1002", "1003", "1015", "1006"] {
+        assert!(
+            sequence.contains(&format!("\x1b[?{mode}h")),
+            "restore must enable mouse mode {mode}: {sequence:?}"
+        );
+    }
+}
+
+#[test]
+fn ctrl_g_releases_mouse_capture_for_terminal_selection() {
+    let mut app = App::new("t");
+    for index in 0..40 {
+        app.apply(Update::User(format!("line {index}")));
+    }
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 120, 10).unwrap();
+
+    // With capture on, the wheel scrolls the transcript.
+    assert_eq!(app.handle_event(mouse(MouseEventKind::ScrollUp, 5)), None);
+    assert!(app.scroll() > 0);
+
+    // Ctrl-G hands the mouse to the terminal; queued wheel events are ignored.
+    assert_eq!(
+        app.handle_key(ctrl(KeyCode::Char('g'))),
+        Some(Action::ToggleMouseCapture)
+    );
+    assert!(!app.mouse_capture());
+    let scroll_before = app.scroll();
+    assert_eq!(app.handle_event(mouse(MouseEventKind::ScrollUp, 5)), None);
+    assert_eq!(app.scroll(), scroll_before);
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 120, 10).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("mouse:off"), "{rendered}");
+
+    // Ctrl-G restores TUI mouse handling.
+    assert_eq!(
+        app.handle_key(ctrl(KeyCode::Char('g'))),
+        Some(Action::ToggleMouseCapture)
+    );
+    assert!(app.mouse_capture());
+}
+
+#[test]
 fn typing_submits_and_clears_input() {
     let mut app = App::new("test");
     for ch in "hello".chars() {
@@ -228,6 +287,77 @@ fn command_with_a_required_argument_completes_instead_of_running() {
 }
 
 #[test]
+fn skill_palette_offers_installed_names_and_completes_to_the_colon_form() {
+    let mut app = commands_app();
+    app.set_skills(vec![
+        CommandEntry {
+            name: "find-skills".to_string(),
+            arguments: String::new(),
+            description: "discovers skills".to_string(),
+        },
+        CommandEntry {
+            name: "reverse-engineer-anything".to_string(),
+            arguments: String::new(),
+            description: "reverse engineering".to_string(),
+        },
+    ]);
+
+    app.set_input("/skill:rev");
+    let menu = app.command_menu().unwrap();
+    assert_eq!(menu.items[0].name, "reverse-engineer-anything");
+
+    // Enter picks the highlighted skill instead of submitting a partial name.
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    assert_eq!(app.input(), "/skill:reverse-engineer-anything");
+
+    // The completed form is submitted by the next Enter.
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/skill:reverse-engineer-anything".to_string()))
+    );
+}
+
+#[test]
+fn typing_a_skill_name_survives_enter_without_the_palette() {
+    // With no installed skills the palette is empty, so a typed name must still
+    // reach the command handler instead of being replaced by `/skill `.
+    let mut app = App::new("test");
+    app.set_commands(vec![CommandEntry {
+        name: "/skill".to_string(),
+        arguments: "<skill-name>|list".to_string(),
+        description: "load a skill".to_string(),
+    }]);
+    app.set_input("/skill:find-skills");
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/skill:find-skills".to_string()))
+    );
+}
+
+#[test]
+fn completing_the_skill_command_reveals_installed_skills() {
+    // Tab on `/skill` must leave the palette open on the skill list, otherwise
+    // the user has to type one more character to discover the names.
+    let mut app = App::new("test");
+    app.set_commands(vec![CommandEntry {
+        name: "/skill".to_string(),
+        arguments: "<skill-name>|list".to_string(),
+        description: "load a skill".to_string(),
+    }]);
+    app.set_skills(vec![CommandEntry {
+        name: "find-skills".to_string(),
+        arguments: String::new(),
+        description: "discovers skills".to_string(),
+    }]);
+
+    app.set_input("/sk");
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), None);
+    assert_eq!(app.input(), "/skill ");
+    let menu = app.command_menu().expect("skill list should stay open");
+    assert_eq!(menu.items[0].name, "find-skills");
+}
+
+#[test]
 fn command_with_optional_arguments_runs_on_enter() {
     let mut app = commands_app();
     app.set_input("/str");
@@ -279,6 +409,36 @@ fn command_menu_is_drawn_above_the_input() {
 }
 
 #[test]
+fn skill_menu_renders_skill_names_above_the_input() {
+    let mut app = App::new("test");
+    app.set_skills(vec![
+        CommandEntry {
+            name: "find-skills".to_string(),
+            arguments: String::new(),
+            description: "discovers skills".to_string(),
+        },
+        CommandEntry {
+            name: "reverse-engineer-anything".to_string(),
+            arguments: String::new(),
+            description: "reverse engineering".to_string(),
+        },
+    ]);
+    app.set_input("/skill:rev");
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 16).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("reverse-engineer-anything"), "{rendered}");
+    assert!(rendered.contains("reverse engineering"), "{rendered}");
+    assert!(!rendered.contains("find-skills"), "{rendered}");
+    // The long name must not push the description off the row.
+    let row = rendered
+        .lines()
+        .find(|line| line.contains("reverse-engineer-anything"))
+        .unwrap();
+    assert!(row.contains("reverse engineering"), "{row}");
+}
+
+#[test]
 fn info_entries_keep_source_newlines() {
     let mut app = App::new("test");
     app.apply(Update::Info(
@@ -301,15 +461,78 @@ fn empty_input_does_not_submit() {
 }
 
 #[test]
-fn busy_input_stays_editable_but_does_not_submit() {
+fn busy_input_stays_editable_and_enter_steers_the_running_turn() {
     let mut app = App::new("test");
     app.set_input("hello");
     app.set_busy(true);
-    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
-    assert_eq!(app.input(), "hello");
+    // Enter while busy no longer silently swallows the text: it becomes a
+    // steering message, and the input is cleared so the next message can be typed.
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Steer("hello".to_string()))
+    );
+    assert_eq!(app.input(), "");
 
+    // Editing still works while busy.
+    app.set_input("abc");
     app.handle_key(key(KeyCode::Backspace));
-    assert_eq!(app.input(), "hell");
+    assert_eq!(app.input(), "ab");
+    app.handle_key(key(KeyCode::Char('d')));
+    assert_eq!(app.input(), "abd");
+}
+
+#[test]
+fn empty_input_does_not_steer_a_busy_turn() {
+    let mut app = App::new("test");
+    app.set_busy(true);
+    app.set_input("   ");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    assert_eq!(app.input(), "   ");
+}
+
+#[test]
+fn answer_started_tracks_whether_the_model_is_writing() {
+    let mut app = App::new("test");
+    app.apply(Update::Busy(true));
+    assert!(!app.streaming_answer());
+
+    // Thinking and tool rows are not answers: steering them can wait for the
+    // next tool boundary instead of cancelling the turn.
+    app.apply(Update::ThinkingDelta("considering…".to_string()));
+    assert!(!app.streaming_answer());
+    app.apply(Update::ToolCall {
+        name: "read_file".to_string(),
+        arguments: "{}".to_string(),
+    });
+    assert!(!app.streaming_answer());
+
+    app.apply(Update::AssistantDelta("Here is".to_string()));
+    assert!(app.streaming_answer());
+
+    // A new turn resets the flag.
+    app.apply(Update::Busy(false));
+    app.apply(Update::Busy(true));
+    assert!(!app.streaming_answer());
+}
+
+#[test]
+fn steered_messages_render_where_they_reached_the_model() {
+    let mut app = App::new("test");
+    app.apply(Update::User("do the thing".to_string()));
+    app.apply(Update::ToolCall {
+        name: "read_file".to_string(),
+        arguments: "{}".to_string(),
+    });
+    app.apply(Update::Steered {
+        text: "also check the tests".to_string(),
+    });
+    let rendered = rendered(&app);
+    assert!(rendered.contains("also check the tests"), "{rendered}");
+    assert!(rendered.contains("(steering)"), "{rendered}");
+    // It lands after the tool call it steered, not at the top.
+    let user = rendered.find("do the thing").unwrap();
+    let steer = rendered.find("also check the tests").unwrap();
+    assert!(user < steer, "{rendered}");
 }
 
 #[test]
@@ -1159,7 +1382,7 @@ fn agent_form_starts_at_name_and_steps_through() {
     assert_eq!(agent.system_prompt, "You are a code reviewer.");
     assert_eq!(agent.model.as_deref(), Some("model-x"));
     assert_eq!(agent.provider, None);
-    assert_eq!(agent.permissions.len(), 6);
+    assert_eq!(agent.permissions.len(), 8);
     assert!(!agent.permissions[0].allow);
     assert!(app.agent_form().is_none());
 }
@@ -1367,7 +1590,7 @@ fn agent_form_allow_all_clears_rules_and_toggles_back() {
     app.handle_key(key(KeyCode::Char('a')));
     let form = app.agent_form().unwrap();
     assert!(!form.allow_all);
-    assert_eq!(form.permissions.len(), 6);
+    assert_eq!(form.permissions.len(), 8);
 
     app.handle_key(key(KeyCode::Char('a')));
     app.handle_key(key(KeyCode::Enter)); // permissions -> done
@@ -1416,4 +1639,324 @@ fn agent_form_needs_generation_flag() {
 
     app.set_agent_generated_prompt("prompt");
     assert!(!app.agent_form_needs_generation());
+}
+
+// ------------------------------------------------------- `@` mention palette
+
+fn mentions_app() -> App {
+    let mut app = App::new("test");
+    app.set_mentions(vec![
+        MentionSuggestion::agent("reviewer", "reviews code"),
+        MentionSuggestion::file("src/main.rs"),
+        MentionSuggestion::directory("src/"),
+        MentionSuggestion::file("notes file.md"),
+    ]);
+    app
+}
+
+#[test]
+fn mention_menu_opens_on_at_and_filters_by_the_cursor_token() {
+    let mut app = mentions_app();
+    app.set_input("please explain @rev");
+
+    let menu = app.mention_menu().unwrap();
+    assert_eq!(menu.items[0].target, "reviewer");
+    assert_eq!(menu.selected, 0);
+    assert_eq!(menu.start, 15);
+
+    // The query only covers the cursor's token, so prose before it does not
+    // stop the palette.
+    app.set_input("explain @src/ma");
+    let menu = app.mention_menu().unwrap();
+    assert_eq!(menu.items[0].target, "src/main.rs");
+}
+
+#[test]
+fn mention_menu_is_hidden_outside_a_mention_and_for_commands() {
+    let mut app = mentions_app();
+    app.set_input("no mention here");
+    assert!(app.mention_menu().is_none());
+
+    app.set_input("/compact @src/ma");
+    assert!(app.mention_menu().is_none());
+
+    app.set_input("mail dev@example.com");
+    assert!(app.mention_menu().is_none());
+}
+
+#[test]
+fn tab_completes_the_selected_mention_in_place() {
+    let mut app = mentions_app();
+    app.set_input("please explain @rev");
+
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), None);
+    assert_eq!(app.input(), "please explain @reviewer");
+    assert_eq!(app.cursor(), app.input().chars().count());
+}
+
+#[test]
+fn enter_picks_the_mention_then_the_next_enter_sends() {
+    let mut app = mentions_app();
+    app.set_input("@src/ma");
+
+    // First Enter: insert the highlighted target instead of sending.
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    assert_eq!(app.input(), "@src/main.rs");
+
+    // The palette closed with the completed token, so Enter now submits.
+    assert!(app.mention_menu().is_none());
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("@src/main.rs".to_string()))
+    );
+}
+
+#[test]
+fn a_target_with_a_space_is_completed_quoted() {
+    let mut app = mentions_app();
+    app.set_input("@notes");
+
+    // The only match contains a space, so completion must quote it or the
+    // tokenizer would split the mention.
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), None);
+    assert_eq!(app.input(), "@\"notes file.md\"");
+}
+
+#[test]
+fn down_moves_the_mention_selection() {
+    let mut app = mentions_app();
+    app.set_input("@s");
+    let first = app.mention_menu().unwrap().items[0].target.clone();
+
+    assert_eq!(app.handle_key(key(KeyCode::Down)), None);
+    let menu = app.mention_menu().unwrap();
+    assert_eq!(menu.selected, 1);
+    assert_ne!(menu.items[1].target, first);
+}
+
+#[test]
+fn esc_dismisses_the_mention_palette_until_the_input_changes() {
+    let mut app = mentions_app();
+    app.set_input("@src");
+    assert!(app.mention_menu().is_some());
+
+    assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
+    assert!(app.mention_menu().is_none());
+
+    // Backspace edits the input and re-arms the palette, and `@sr` still
+    // matches `src/`.
+    app.handle_key(key(KeyCode::Backspace));
+    assert_eq!(app.input(), "@sr");
+    assert!(app.mention_menu().is_some());
+}
+
+#[test]
+fn mention_menu_is_drawn_above_the_input_with_its_kind() {
+    let mut app = mentions_app();
+    app.set_input("@rev");
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 16).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("Mentions 1/1"), "{rendered}");
+    assert!(rendered.contains("▸ @reviewer"), "{rendered}");
+    assert!(rendered.contains("agent"), "{rendered}");
+    assert!(rendered.contains("reviews code"), "{rendered}");
+}
+
+// ---- TODO panel -----------------------------------------------------------
+
+/// A snapshot shaped like the JSON `todo` emits.
+fn todos_json(items: &[(&str, &str, bool)]) -> String {
+    let rows: Vec<String> = items
+        .iter()
+        .map(|(id, title, completed)| {
+            format!(
+                r#"{{"id":"{}","title":"{}","completed":{}}}"#,
+                id, title, completed
+            )
+        })
+        .collect();
+    let completed = items.iter().filter(|(_, _, done)| *done).count();
+    format!(
+        r#"{{"items":[{}],"total":{},"active":{},"completed":{}}}"#,
+        rows.join(","),
+        items.len(),
+        items.len() - completed,
+        completed
+    )
+}
+
+fn todos(items: &[(&str, &str, bool)]) -> Todos {
+    Todos::from_json(&todos_json(items)).expect("snapshot parses")
+}
+
+#[test]
+fn todos_from_json_parses_the_snapshot() {
+    let parsed = todos(&[("855b19206eb7a248", "write the panel", false)]);
+    assert_eq!(parsed.total, 1);
+    assert_eq!(parsed.active, 1);
+    assert_eq!(parsed.completed, 0);
+    assert_eq!(parsed.items[0].id, "855b19206eb7a248");
+    assert_eq!(parsed.items[0].title, "write the panel");
+    assert!(!parsed.items[0].completed);
+}
+
+#[test]
+fn todos_from_json_rejects_malformed_input() {
+    // A version skew must not look like an empty list, which would read as
+    // "the model has no plan".
+    assert!(Todos::from_json("not json").is_none());
+    assert!(Todos::from_json("{}").is_none());
+    assert!(Todos::from_json(r#"{"items":[{"id":"x"}]}"#).is_none());
+}
+
+#[test]
+fn ctrl_k_opens_the_todo_panel_only_when_there_are_todos() {
+    let mut app = App::new("t");
+    // Nothing to show yet: Ctrl-K is a no-op instead of opening an empty box.
+    assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
+    assert!(!app.todos_panel());
+
+    app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
+    assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
+    assert!(app.todos_panel());
+
+    // Ctrl-K toggles it back off.
+    assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
+    assert!(!app.todos_panel());
+}
+
+#[test]
+fn esc_closes_the_todo_panel() {
+    let mut app = App::new("t");
+    app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
+    app.handle_key(ctrl(KeyCode::Char('k')));
+    assert!(app.todos_panel());
+
+    assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
+    assert!(!app.todos_panel());
+}
+
+#[test]
+fn emptying_the_list_closes_the_panel() {
+    let mut app = App::new("t");
+    app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
+    app.handle_key(ctrl(KeyCode::Char('k')));
+    assert!(app.todos_panel());
+
+    // The model finished and cleared its list while the panel was open.
+    app.apply(Update::Todos(Todos::default()));
+    assert!(!app.todos_panel());
+}
+
+#[test]
+fn reset_clears_the_todo_list_for_a_new_session() {
+    let mut app = App::new("t");
+    app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
+    app.handle_key(ctrl(KeyCode::Char('k')));
+
+    app.reset("other session");
+    assert!(!app.todos_panel());
+    assert_eq!(app.todos().total, 0);
+}
+
+#[test]
+fn todo_panel_draws_items_ids_and_progress() {
+    let mut app = App::new("t");
+    app.apply(Update::Todos(todos(&[
+        ("aaaa1111", "done task", true),
+        ("bbbb2222", "open task", false),
+    ])));
+    app.handle_key(ctrl(KeyCode::Char('k')));
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+
+    assert!(rendered.contains("TODOs 1/2"), "{rendered}");
+    assert!(rendered.contains("[##########----------] 1/2 (50%)"), "{rendered}");
+    assert!(rendered.contains("☑ aaaa1111  done task"), "{rendered}");
+    assert!(rendered.contains("☐ bbbb2222  open task"), "{rendered}");
+    assert!(rendered.contains("Ctrl-K/Esc close"), "{rendered}");
+}
+
+#[test]
+fn todo_gauge_is_on_the_status_line_without_the_panel() {
+    let mut app = App::new("t");
+    app.apply(Update::Todos(todos(&[
+        ("aaaa1111", "done task", true),
+        ("bbbb2222", "open task", false),
+    ])));
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 120, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("todos 1/2"), "{rendered}");
+
+    // The panel itself stays closed until asked for.
+    assert!(!app.todos_panel());
+}
+
+#[test]
+fn overlay_state_tracks_the_todo_panel() {
+    let mut app = App::new("t");
+    assert!(!app.has_overlay());
+    app.apply(Update::Todos(todos(&[("aaaa1111", "task", false)])));
+    app.handle_key(ctrl(KeyCode::Char('k')));
+    assert!(app.has_overlay());
+}
+
+#[test]
+fn opening_a_picker_closes_the_todo_panel() {
+    let mut app = App::new("t");
+    app.apply(Update::Todos(todos(&[("aaaa1111", "task", false)])));
+    app.handle_key(ctrl(KeyCode::Char('k')));
+    assert!(app.todos_panel());
+
+    app.open_sessions(Vec::new());
+    assert!(!app.todos_panel());
+}
+
+#[test]
+fn todo_panel_has_no_selection_marker() {
+    // `draw_panel` clamps the selection with `min()`, so passing usize::MAX to
+    // mean "read-only" collapsed onto the last row and drew a ▸ there, making a
+    // static list look like it had a movable cursor.
+    let mut app = App::new("t");
+    app.apply(Update::Todos(todos(&[
+        ("aaaa1111", "first", false),
+        ("bbbb2222", "second", false),
+    ])));
+    app.handle_key(ctrl(KeyCode::Char('k')));
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(
+        !rendered.contains("▸ ☐ bbbb2222"),
+        "the TODO panel is read-only: {rendered}"
+    );
+}
+
+#[test]
+fn pickers_still_highlight_their_selection() {
+    // The no-selection sentinel must not leak into the interactive pickers.
+    let mut app = App::new("t");
+    app.open_sessions(vec![
+        SessionChoice {
+            id: "aaaa".to_string(),
+            title: "first".to_string(),
+            detail: String::new(),
+        },
+        SessionChoice {
+            id: "bbbb".to_string(),
+            title: "second".to_string(),
+            detail: String::new(),
+        },
+    ]);
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("▸"), "{rendered}");
 }

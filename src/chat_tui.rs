@@ -10,20 +10,36 @@ use std::time::Duration;
 use anyhow::Result;
 use agents::AgentStore;
 use chat::{
-    ChatMessage, ChatObserver, SessionOptions, complete, history_from_session, initial_history,
-    system_prompt,
+    ChatMessage, ChatObserver, SessionOptions, Steering, complete, history_from_session,
+    initial_history, system_prompt,
 };
-use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit, read_skill};
+use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit};
 use reqwest::Client;
-use store::{LoadedSession, Session, Store};
+use store::{LoadedSession, NewMessage, Session, Store};
 use tokio::sync::oneshot;
 use tui::{
     Action, App, CommandEntry, ContextLevel, ContextUsage, Event, EventReader, SessionChoice,
-    Terminal, Update,
+    Terminal, Todos, Update,
 };
 
 use crate::config::AgentsConfig;
-use crate::repl::{activate_agent, compact_history, run_once_with};
+use crate::models::fetch_models_timeout;
+use crate::repl::{activate_agent, compact_history, run_once_with, window_suffix};
+
+/// Bridge the `todo` crate's mutation listener to the TUI's update channel.
+///
+/// The listener runs inside whichever thread performs the mutation (a tool call
+/// runs on a blocking worker), so it only sends a snapshot: the UI parses it and
+/// repaints on its own thread, and a disconnected channel is ignored because
+/// the alternative is a panic on a thread that is merely finishing a tool call.
+fn publish_todos(updates_tx: Sender<Update>) {
+    let tx = updates_tx;
+    todo::todo_api().set_listener(Some(std::sync::Arc::new(move |snapshot| {
+        if let Some(todos) = Todos::from_json(&snapshot.to_json()) {
+            let _ = tx.send(Update::Todos(todos));
+        }
+    })));
+}
 
 struct TuiObserver {
     tx: Sender<Update>,
@@ -81,6 +97,12 @@ impl ChatObserver for TuiObserver {
 
     fn warning(&mut self, text: &str) {
         self.send(Update::Warning(text.to_string()));
+    }
+
+    fn steering(&mut self, text: &str) {
+        self.send(Update::Steered {
+            text: text.to_string(),
+        });
     }
 }
 
@@ -204,7 +226,14 @@ async fn auto_compact_on_threshold(
 #[derive(Default)]
 struct Polled {
     submit: Option<String>,
+    /// Text the user submitted while a turn was running; it has already been
+    /// cleared from the input. Delivered to the turn that is running.
+    steer: Option<String>,
+    /// Text this call removed from the shared steering queue (the turn ended
+    /// before reading it), so the caller owns it again.
+    steer_drained: Vec<String>,
     toggle_thinking: bool,
+    toggle_mouse_capture: bool,
     open_sessions: bool,
     pick_session: Option<String>,
     rewind: Option<i64>,
@@ -225,7 +254,12 @@ struct AgentGeneration {
 }
 
 /// Drains pending keyboard and chat events without blocking.
-fn poll_ui(events: &Receiver<Event>, updates: &Receiver<Update>, app: &mut App) -> Polled {
+fn poll_ui(
+    events: &Receiver<Event>,
+    updates: &Receiver<Update>,
+    app: &mut App,
+    steering: Option<&Steering>,
+) -> Polled {
     let mut polled = Polled::default();
 
     loop {
@@ -234,11 +268,16 @@ fn poll_ui(events: &Receiver<Event>, updates: &Receiver<Update>, app: &mut App) 
                 polled.changed = true;
                 match app.handle_event(event) {
                     Some(Action::Submit(text)) => polled.submit = Some(text),
+                    Some(Action::Steer(text)) => polled.steer = Some(text),
                     Some(Action::Quit) => {
                         polled.quit = true;
                         break;
                     }
                     Some(Action::ToggleThinking) => polled.toggle_thinking = true,
+                    Some(Action::ToggleMouseCapture) => {
+                        polled.toggle_mouse_capture = true;
+                        break;
+                    }
                     Some(Action::Interrupt) => {
                         polled.interrupt = true;
                         break;
@@ -273,6 +312,15 @@ fn poll_ui(events: &Receiver<Event>, updates: &Receiver<Update>, app: &mut App) 
                 polled.quit = true;
                 break;
             }
+        }
+    }
+
+    // Anything the turn did not get to read is the caller's again: it must be
+    // delivered to the next turn instead of lingering in the queue.
+    if let Some(steering) = steering {
+        polled.steer_drained = steering.drain();
+        if !polled.steer_drained.is_empty() {
+            polled.changed = true;
         }
     }
 
@@ -360,6 +408,13 @@ pub async fn run_chat(
             })
             .collect(),
     );
+    set_skill_entries(&mut app);
+    set_mention_entries(&mut app);
+    // Watch the model's TODO list so a plan is visible while it is worked on.
+    publish_todos(updates_tx.clone());
+    app.set_todos(
+        Todos::from_json(&todo::todo_api().snapshot_json()).unwrap_or_default(),
+    );
     seed_history(&mut app, &history);
     let mut context_alert = context::ContextAlert::default();
     if auto_compact_on_threshold(
@@ -384,13 +439,41 @@ pub async fn run_chat(
 
     let mut dirty = true;
     let mut generation: Option<AgentGeneration> = None;
+    let mut provider_flow: Option<ProviderFlow> = None;
+    let mut pending_skill_remove: Option<String> = None;
+    let mut pending_skill_edit: Option<String> = None;
+    // Steering messages typed while a turn is running. They are delivered into
+    // that turn; failed turns hand their undelivered text back here.
+    let mut steer_queue: Vec<String> = Vec::new();
+    // Shared with the running turn so Enter can hand it new instructions. It is
+    // created before the loop because `poll_ui` drains whatever a turn left
+    // behind (for example when it was cancelled or interrupted).
+    let steering = Steering::default();
     loop {
-        let polled = poll_ui(&events, &updates, &mut app);
+        let polled = poll_ui(&events, &updates, &mut app, Some(&steering));
         if polled.quit {
             break;
         }
         if polled.changed {
             dirty = true;
+        }
+
+        // Text the user submitted while a turn was running: it was cleared from
+        // the input and queued for the turn that is running.
+        let cleared_input = polled.steer;
+
+        for text in polled.steer_drained {
+            // The turn ended before reading it (for example the user pressed
+            // Esc, or the request finished first). Prefill the input so the
+            // words are visible and one Enter sends them, instead of losing
+            // what the user typed.
+            let existing = app.input().to_string();
+            let combined = if existing.trim().is_empty() {
+                text
+            } else {
+                format!("{}\n{}", existing, text)
+            };
+            app.set_input(combined);
         }
 
         if polled.toggle_thinking {
@@ -407,6 +490,26 @@ pub async fn run_chat(
         if polled.interrupt {
             app.apply(Update::Busy(false));
             app.apply(Update::Info("Interrupted.".to_string()));
+            dirty = true;
+        }
+
+        if polled.toggle_mouse_capture {
+            let enabled = app.mouse_capture();
+            match terminal.set_mouse_capture(enabled) {
+                Ok(()) => app.apply(Update::Info(if enabled {
+                    "Mouse capture ON: wheel scroll and click-to-collapse work; Ctrl-G releases the mouse for text selection.".to_string()
+                } else {
+                    "Mouse capture OFF: drag to select and copy text with the terminal; Ctrl-G restores wheel/click handling.".to_string()
+                })),
+                Err(error) => {
+                    // Keep the UI flag in sync if the terminal rejected the change.
+                    app.set_mouse_capture(!enabled);
+                    app.apply(Update::Error(format!(
+                        "Could not change mouse capture: {}",
+                        error
+                    )));
+                }
+            }
             dirty = true;
         }
 
@@ -507,11 +610,115 @@ pub async fn run_chat(
             dirty = true;
         }
 
-        if let Some(text) = polled.submit {
-            if is_exit(&text) {
-                break;
+        if let Some(name) = pending_skill_edit.take() {
+            match commands::edit_skill_command(&name) {
+                Ok((mut command, path)) => {
+                    // The editor needs the terminal (raw mode off) and stdin, so
+                    // stop the background reader from stealing its keystrokes.
+                    reader.pause();
+                    let result = terminal.run_external(&mut command);
+                    reader.resume();
+                    match result {
+                        Ok(true) => app.apply(Update::Info(format!("Edited {}.", path.display()))),
+                        Ok(false) => app.apply(Update::Warning(format!(
+                            "The editor exited with an error while editing {}.",
+                            path.display()
+                        ))),
+                        Err(error) => app.apply(Update::Error(format!(
+                            "Could not run the editor for skill '{}': {}",
+                            name, error
+                        ))),
+                    }
+                }
+                Err(error) => app.apply(Update::Error(format!(
+                    "Could not edit skill '{}': {:#}",
+                    name, error
+                ))),
             }
-            if is_command(&text) {
+            dirty = true;
+        }
+
+        // Enter clears the input, so a submission collected here and text
+        // removed from the running turn's queue are always distinct.
+        let submission = polled.submit.or_else(|| {
+            // Only start a new turn from the queue when nothing is running;
+            // otherwise the text belongs to the turn that will read it.
+            if app.busy() || steer_queue.is_empty() {
+                None
+            } else {
+                Some(std::mem::take(&mut steer_queue).join("\n\n"))
+            }
+        });
+        if let Some(text) = cleared_input {
+            steer_queue.push(text);
+            dirty = true;
+        }
+        if let Some(text) = submission {
+            if app.busy() {
+                // A turn is running, so this Enter means "steer". Delivering the
+                // message to that turn keeps its work; only once the model has
+                // started answering is it cut short, because waiting for a tool
+                // boundary could otherwise mean never.
+                if is_exit(&text) {
+                    break;
+                }
+                if is_command(&text) {
+                    app.apply(Update::Warning(
+                        "Commands cannot run while a turn is in progress. Press Esc to interrupt it first."
+                            .to_string(),
+                    ));
+                    dirty = true;
+                    continue;
+                }
+                steer_queue.push(text);
+                app.apply(Update::Info(if app.streaming_answer() {
+                    // Steering cannot rewrite an answer that is already being
+                    // written, so be honest about when it takes effect.
+                    "Steering: the model was already answering, so this message is read right after that answer."
+                } else {
+                    "Steering: this message is read at the model's next step. Esc interrupts the turn entirely."
+                }
+                .to_string()));
+                dirty = true;
+                continue;
+            }
+            if let Some(name) = pending_skill_remove.take() {
+                if text.trim().eq_ignore_ascii_case("y") {
+                    match commands::remove_skill(&name) {
+                        Ok(true) => app.apply(Update::Info(format!("Skill '{}' removed.", name))),
+                        Ok(false) => {
+                            app.apply(Update::Warning(format!("Skill '{}' not found.", name)))
+                        }
+                        Err(error) => app.apply(Update::Error(format!(
+                            "Could not remove skill '{}': {:#}",
+                            name, error
+                        ))),
+                    }
+                } else {
+                    app.apply(Update::Info(format!("Skill '{}' kept.", name)));
+                }
+            } else if let Some(flow) = provider_flow.take() {
+                let previous_session_id = session.id.clone();
+                provider_flow = advance_provider_flow(
+                    flow,
+                    &text,
+                    client,
+                    &mut session,
+                    &mut api_key,
+                    &options,
+                    &mut history,
+                    &mut next_seq,
+                    store,
+                    &mut app,
+                )
+                .await?;
+                if session.id != previous_session_id {
+                    // The chosen model may report a different context window.
+                    context_alert = context::ContextAlert::default();
+                }
+            } else if is_exit(&text) {
+                break;
+            } else if is_command(&text) {
                 let outcome = handle_command(
                     &text,
                     &mut options,
@@ -615,9 +822,48 @@ pub async fn run_chat(
                             ))),
                         }
                     }
+                    CommandOutcome::Provider => {
+                        provider_flow = start_provider_flow(&mut app)?;
+                    }
+                    CommandOutcome::Models => {
+                        show_models_tui(client, &session, &api_key, &mut app).await;
+                    }
+                    CommandOutcome::Review(path) => {
+                        let quit = run_ui_review(
+                            client,
+                            &session,
+                            &api_key,
+                            &mut options,
+                            &mut history,
+                            &mut next_seq,
+                            store,
+                            path.as_deref(),
+                            &updates_tx,
+                            &events,
+                            &updates,
+                            &mut app,
+                            &mut terminal,
+                        )
+                        .await?;
+                        if quit {
+                            break;
+                        }
+                    }
+                    CommandOutcome::SkillRemove(name) => {
+                        pending_skill_remove = Some(name);
+                    }
+                    CommandOutcome::SkillEdit(name) => {
+                        pending_skill_edit = Some(name);
+                    }
                     CommandOutcome::None => {}
                 }
             } else {
+                // Text queued after this submission was collected (for example
+                // by a steer whose turn had already ended) still belongs to
+                // this turn.
+                let mut parts = vec![text];
+                parts.append(&mut steer_queue);
+                let prompt = parts.join("\n\n");
                 let quit = run_ui_turn(
                     client,
                     &session,
@@ -626,7 +872,8 @@ pub async fn run_chat(
                     &mut history,
                     &mut next_seq,
                     store,
-                    &text,
+                    &prompt,
+                    &steering,
                     &updates_tx,
                     &events,
                     &updates,
@@ -634,7 +881,7 @@ pub async fn run_chat(
                     &mut terminal,
                 )
                 .await?;
-                if quit {
+                if matches!(quit, TurnOutcome::Quit) {
                     break;
                 }
                 if auto_compact_on_threshold(
@@ -655,8 +902,8 @@ pub async fn run_chat(
                 {
                     break;
                 }
+                dirty = true;
             }
-            dirty = true;
         }
 
         if polled.agent_form_done {
@@ -776,6 +1023,30 @@ fn session_title(session: &Session) -> String {
     )
 }
 
+/// Registers the installed skill names with the input palette so `/skill:<name>`
+/// can be completed instead of typed from a long list of long names.
+fn set_skill_entries(app: &mut App) {
+    let entries = match commands::list_skills() {
+        Ok(skills) => skills
+            .into_iter()
+            .map(|skill| CommandEntry {
+                name: skill.name,
+                arguments: String::new(),
+                description: skill.description,
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    app.set_skills(entries);
+}
+
+/// Seeds the `@` palette with every installed agent plus a bounded walk of the
+/// current project, so `@reviewer` and `@src/ma` can be picked instead of typed.
+/// Called at startup and after a session switch, like `set_skill_entries`.
+fn set_mention_entries(app: &mut App) {
+    app.set_mentions(crate::mentions::palette_entries_here());
+}
+
 fn open_session_picker(store: &Store, app: &mut App) {
     match store.list_sessions(100) {
         Ok(sessions) if sessions.is_empty() => {
@@ -842,6 +1113,9 @@ fn switch_session(
     app.reset(session_title(session));
     app.set_thinking(options.thinking);
     app.set_stream(options.stream);
+    // The working directory may differ between sessions, so the `@` palette's
+    // file list is rebuilt rather than kept from the previous session.
+    set_mention_entries(app);
     seed_history(app, history);
     app.apply(Update::Info(format!(
         "Switched to session {} ({} messages).",
@@ -894,6 +1168,14 @@ fn create_new_session(
     Ok(new_session)
 }
 
+/// How a turn ended.
+enum TurnOutcome {
+    /// The turn finished (or was interrupted) and was fully handled.
+    Ended,
+    /// The user quit the app.
+    Quit,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_ui_turn(
     client: &Client,
@@ -904,12 +1186,13 @@ async fn run_ui_turn(
     next_seq: &mut i64,
     store: &mut Store,
     text: &str,
+    steering: &Steering,
     updates_tx: &Sender<Update>,
     events: &Receiver<Event>,
     updates: &Receiver<Update>,
     app: &mut App,
     terminal: &mut Terminal,
-) -> Result<bool> {
+) -> Result<TurnOutcome> {
     app.apply(Update::User(text.to_string()));
     app.apply(Update::Busy(true));
     app.tick();
@@ -928,6 +1211,7 @@ async fn run_ui_turn(
         store,
         text,
         &mut observer,
+        steering,
     );
     tokio::pin!(turn);
 
@@ -948,7 +1232,7 @@ async fn run_ui_turn(
                             match app.handle_event(event) {
                                 Some(Action::Quit) => {
                                     app.apply(Update::Busy(false));
-                                    return Ok(true);
+                                    return Ok(TurnOutcome::Quit);
                                 }
                                 Some(Action::Interrupt) => {
                                     // User pressed ESC while a turn is in flight:
@@ -956,7 +1240,18 @@ async fn run_ui_turn(
                                     // cancelled, then fall through to cleanup.
                                     app.apply(Update::Busy(false));
                                     app.apply(Update::Info("Interrupted.".to_string()));
-                                    return Ok(false);
+                                    return Ok(TurnOutcome::Ended);
+                                }
+                                Some(Action::Steer(text)) => {
+                                    // Enter while busy: hand the text to the
+                                    // running turn so the model reads it at the
+                                    // next step instead of after the answer.
+                                    if steering.push(&text) {
+                                        app.apply(Update::Info(
+                                            "Steering: this message is read at the model's next step. Esc interrupts the turn entirely."
+                                                .to_string(),
+                                        ));
+                                    }
                                 }
                                 Some(Action::ToggleCollapse(index)) => {
                                     app.toggle_collapse(index);
@@ -968,7 +1263,7 @@ async fn run_ui_turn(
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
                             app.apply(Update::Busy(false));
-                            return Ok(true);
+                            return Ok(TurnOutcome::Quit);
                         }
                     }
                 }
@@ -987,7 +1282,7 @@ async fn run_ui_turn(
     }
     app.tick();
     terminal.draw(app)?;
-    Ok(false)
+    Ok(TurnOutcome::Ended)
 }
 
 /// Runs `/compact` while keeping the TUI responsive and cancellable with
@@ -1032,6 +1327,138 @@ async fn run_ui_compact(
             _ = &mut task => break false,
             _ = tokio::time::sleep(Duration::from_millis(33)) => {
                 drain_updates(updates, app);
+                let mut quit = false;
+                loop {
+                    match events.try_recv() {
+                        Ok(event) => {
+                            match app.handle_event(event) {
+                                Some(Action::Quit) => {
+                                    quit = true;
+                                    break;
+                                }
+                                Some(Action::ToggleCollapse(index)) => {
+                                    app.toggle_collapse(index);
+                                }
+                                _other => {}
+                            }
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            quit = true;
+                            break;
+                        }
+                    }
+                }
+                if quit {
+                    break true;
+                }
+                app.tick();
+                terminal.draw(app)?;
+            }
+        }
+    };
+
+    drain_updates(updates, app);
+    app.apply(Update::Busy(false));
+    app.tick();
+    terminal.draw(app)?;
+    Ok(quit)
+}
+
+/// Runs `/review` while keeping the TUI responsive and cancellable with
+/// Ctrl-C. Returns `true` when the user quit.
+#[allow(clippy::too_many_arguments)]
+async fn run_ui_review(
+    client: &Client,
+    session: &Session,
+    api_key: &str,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    target: Option<&str>,
+    updates_tx: &Sender<Update>,
+    events: &Receiver<Event>,
+    updates: &Receiver<Update>,
+    app: &mut App,
+    terminal: &mut Terminal,
+) -> Result<bool> {
+    let target = target.unwrap_or(".");
+    let cwd = std::env::current_dir()
+        .map(|d| d.to_string_lossy().to_string())
+        .unwrap_or_else(|_| ".".to_string());
+
+    let expanded = crate::mentions::expand_with_installed_agents(target, std::path::Path::new(&cwd));
+    if expanded.warnings.iter().any(|w| w.contains("could not read")) {
+        for warning in &expanded.warnings {
+            app.apply(Update::Warning(warning.clone()));
+        }
+        return Ok(false);
+    }
+
+    let file_block = if expanded.text.trim_end().ends_with(target) {
+        format!("<path>{}</path>", target)
+    } else {
+        expanded.text
+    };
+
+    let review_prompt = format!(
+        "Please review the following code from path `{}` in this project.\n\n\
+         For each issue you find, report:\n\
+         1. File and line (if known)\n\
+         2. Severity: minor / major / critical\n\
+         3. A clear description of the problem\n\
+         4. A suggested fix\n\n\
+         Be concise and focus on correctness, bugs, security, and maintainability.\
+         Do not just praise the code; look for real issues.\n\n{}",
+        target, file_block
+    );
+
+    app.apply(Update::Info(format!("Reviewing {}…", target)));
+    app.apply(Update::Busy(true));
+    app.tick();
+    terminal.draw(app)?;
+
+    history.push(ChatMessage {
+        role: "user".to_string(),
+        content: Some(review_prompt.clone()),
+        tool_call_id: None,
+        tool_calls: None,
+    });
+    store.append_message(&session.id, *next_seq, &NewMessage::user(&review_prompt))?;
+    *next_seq += 1;
+
+    let mut observer = TuiObserver {
+        tx: updates_tx.clone(),
+    };
+    // `/review` owns its input prompt, so nothing steers it mid-review.
+    let steering = Steering::default();
+    let turn = crate::repl::run_once_with(
+        client,
+        session,
+        api_key,
+        options,
+        history,
+        next_seq,
+        store,
+        &review_prompt,
+        &mut observer,
+        &steering,
+    );
+    tokio::pin!(turn);
+
+    let quit = loop {
+        tokio::select! {
+            result = &mut turn => {
+                if let Err(error) = result {
+                    app.apply(Update::Error(format!("{:#}", error)));
+                }
+                break false;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(33)) => {
+                if drain_updates(updates, app) {
+                    terminal.draw(app)?;
+                }
                 let mut quit = false;
                 loop {
                     match events.try_recv() {
@@ -1130,9 +1557,19 @@ fn handle_command(
     match command {
         Command::Compact => return Ok(CommandOutcome::Compact),
         Command::Rewind => open_rewind(store, &session.id, app),
-        Command::Init => app.apply(Update::Info(
-            "/init is not implemented yet.".to_string(),
-        )),
+        Command::Init => {
+            match crate::repl::init_project() {
+                Ok(path) => app.apply(Update::Info(format!(
+                    "Project instructions initialized at {}. Edit that file to describe the project for coding agents.",
+                    path.display()
+                ))),
+                Err(error) => app.apply(Update::Error(format!(
+                    "Could not initialize project: {}",
+                    error
+                ))),
+            }
+        }
+        Command::Review(path) => return Ok(CommandOutcome::Review(path)),
         Command::History => {
             app.apply(Update::Info(format!(
                 "{} messages in this session. Use ↑/↓, PgUp/PgDn, Shift-↑/↓, or Ctrl-Home/Ctrl-End to scroll. Ctrl-S or /sessions opens the session picker. Shift-Enter adds a newline to the input.",
@@ -1142,25 +1579,18 @@ fn handle_command(
         Command::Sessions => {
             open_session_picker(store, app);
         }
-        Command::Skill(name) => {
-            if name.is_empty() {
-                app.apply(Update::Error(
-                    "Usage: /skill:<skill-name> or /skill <skill-name>".to_string(),
-                ));
-            } else {
-                match read_skill(&name) {
-                    Ok(content) => {
-                        app.apply(Update::Info(format!("\n=== Skill: {} ===\n{}", name, content)));
-                    }
-                    Err(error) => {
-                        app.apply(Update::Error(format!(
-                            "Could not read skill '{}': {}",
-                            name, error
-                        )));
-                    }
-                }
+        Command::Skill(subcommand) => match commands::skill_report(&subcommand) {
+            commands::SkillReport::Info(text) => app.apply(Update::Info(text)),
+            commands::SkillReport::Error(text) => app.apply(Update::Error(text)),
+            commands::SkillReport::Edit(name) => return Ok(CommandOutcome::SkillEdit(name)),
+            commands::SkillReport::Remove(name) => {
+                app.apply(Update::Info(format!(
+                    "Remove skill '{}' and its directory? Type 'y' to confirm, anything else to cancel.",
+                    name
+                )));
+                return Ok(CommandOutcome::SkillRemove(name));
             }
-        }
+        },
         Command::Agent(subcommand) => match subcommand {
             commands::AgentSubcommand::List => {
                 match agent_store_list(app) {
@@ -1245,6 +1675,8 @@ fn handle_command(
                 value
             )));
         }
+        Command::Provider => return Ok(CommandOutcome::Provider),
+        Command::Models => return Ok(CommandOutcome::Models),
         Command::Unknown(name) => {
             app.apply(Update::Error(format!(
                 "Unknown command '{}'. Try /help.",
@@ -1254,6 +1686,280 @@ fn handle_command(
     }
 
     Ok(CommandOutcome::None)
+}
+
+/// Interactive state for `/provider` in the TUI. The steps reuse the plain chat
+/// input instead of adding another modal screen to the `tui` crate.
+enum ProviderFlow {
+    /// Choose a saved provider by index, or `N` to add one.
+    ChooseProvider(Vec<(String, String, String)>),
+    AddName,
+    AddBaseUrl { name: String },
+    AddKey { name: String, base_url: String },
+    /// Choose a model from the selected provider's `/models` response.
+    ChooseModel {
+        provider: String,
+        base_url: String,
+        api_key: String,
+        models: Vec<(String, Option<usize>)>,
+    },
+}
+
+/// Starts `/provider`: lists the saved providers, or prompts for the first one.
+fn start_provider_flow(app: &mut App) -> Result<Option<ProviderFlow>> {
+    let cfg = match crate::config::load_config() {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            app.apply(Update::Error(format!(
+                "Could not load ~/.agents/config.json: {}",
+                error
+            )));
+            return Ok(None);
+        }
+    };
+
+    if cfg.is_empty() {
+        app.apply(Update::Info(
+            "No saved providers found. Provider name (type 'cancel' to abort):".to_string(),
+        ));
+        return Ok(Some(ProviderFlow::AddName));
+    }
+
+    // HashMap order is unspecified; sort so indices stay stable.
+    let mut providers: Vec<(String, String, String)> = cfg
+        .into_iter()
+        .map(|(name, provider)| (name, provider.base_url, provider.key))
+        .collect();
+    providers.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut text = String::from("Available providers:\n");
+    for (index, (name, _, _)) in providers.iter().enumerate() {
+        text.push_str(&format!("  [{}] {}\n", index, name));
+    }
+    text.push_str("  [N] Add another provider\n\nType an index or N (type 'cancel' to abort):");
+    app.apply(Update::Info(text));
+    Ok(Some(ProviderFlow::ChooseProvider(providers)))
+}
+
+/// Consumes one line of input for the active `/provider` flow.
+#[allow(clippy::too_many_arguments)]
+async fn advance_provider_flow(
+    flow: ProviderFlow,
+    input: &str,
+    client: &Client,
+    session: &mut Session,
+    api_key: &mut String,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    app: &mut App,
+) -> Result<Option<ProviderFlow>> {
+    let text = input.trim();
+
+    if text.eq_ignore_ascii_case("cancel") || text == "/cancel" {
+        app.apply(Update::Info("Provider selection cancelled.".to_string()));
+        return Ok(None);
+    }
+
+    // An empty API key is valid; every other step cancels on a blank line.
+    if text.is_empty() && !matches!(&flow, ProviderFlow::AddKey { .. }) {
+        app.apply(Update::Info("Provider selection cancelled.".to_string()));
+        return Ok(None);
+    }
+
+    match flow {
+        ProviderFlow::ChooseProvider(providers) => {
+            if text.eq_ignore_ascii_case("n") || text.eq_ignore_ascii_case("new") {
+                app.apply(Update::Info(
+                    "Provider name (type 'cancel' to abort):".to_string(),
+                ));
+                return Ok(Some(ProviderFlow::AddName));
+            }
+
+            match text.parse::<usize>() {
+                Ok(index) => match providers.get(index) {
+                    Some((name, base_url, key)) => {
+                        fetch_models_flow(client, name, base_url, key, app).await
+                    }
+                    None => {
+                        app.apply(Update::Error(format!(
+                            "Invalid provider index {}.",
+                            index
+                        )));
+                        Ok(Some(ProviderFlow::ChooseProvider(providers)))
+                    }
+                },
+                Err(_) => {
+                    app.apply(Update::Error(format!(
+                        "Invalid option '{}'; enter an index or N.",
+                        text
+                    )));
+                    Ok(Some(ProviderFlow::ChooseProvider(providers)))
+                }
+            }
+        }
+        ProviderFlow::AddName => {
+            app.apply(Update::Info(format!(
+                "Base URL for provider '{}':",
+                text
+            )));
+            Ok(Some(ProviderFlow::AddBaseUrl {
+                name: text.to_string(),
+            }))
+        }
+        ProviderFlow::AddBaseUrl { name } => {
+            app.apply(Update::Info(format!(
+                "API key for provider '{}' ('-' for none, 'cancel' to abort):",
+                name
+            )));
+            Ok(Some(ProviderFlow::AddKey {
+                name,
+                base_url: text.to_string(),
+            }))
+        }
+        ProviderFlow::AddKey { name, base_url } => {
+            let key = if text == "-" { "" } else { text };
+            match crate::config::save_provider_config(&name, &base_url, key) {
+                Ok(path) => app.apply(Update::Info(format!(
+                    "Saved provider '{}' to {}.",
+                    name,
+                    path.display()
+                ))),
+                Err(error) => {
+                    app.apply(Update::Error(format!(
+                        "Could not save provider '{}': {}",
+                        name, error
+                    )));
+                    return Ok(None);
+                }
+            }
+            fetch_models_flow(client, &name, &base_url, key, app).await
+        }
+        ProviderFlow::ChooseModel {
+            provider,
+            base_url,
+            api_key: key,
+            models,
+        } => {
+            let index: usize = text.parse().unwrap_or(0);
+            let Some((model, context_window)) = models.get(index).cloned() else {
+                app.apply(Update::Error(format!(
+                    "Invalid model index {}.",
+                    index
+                )));
+                return Ok(Some(ProviderFlow::ChooseModel {
+                    provider,
+                    base_url,
+                    api_key: key,
+                    models,
+                }));
+            };
+
+            let new_session = store.create_session(store::NewSession {
+                provider: &provider,
+                base_url: &base_url,
+                model: &model,
+                cwd: &session.cwd,
+                system_prompt: &session.system_prompt,
+                options_json: &options.to_json(),
+                context_window: context_window.map_or(0, |window| window as i64),
+                // Keep the current tool policy across the switch.
+                permissions: &session.permissions,
+            })?;
+            *api_key = key;
+            *session = new_session;
+            *history = initial_history(session);
+            *next_seq = 1;
+            crate::remember_active(&session.provider, &session.base_url, &session.model);
+            app.reset(session_title(session));
+            app.set_thinking(options.thinking);
+            app.set_stream(options.stream);
+            seed_history(app, history);
+            let _ = update_context_gauge(app, history, session_context_window(session));
+            app.apply(Update::Info(format!(
+                "Switched to provider '{}', model '{}' (new session {}).",
+                session.provider,
+                session.model,
+                crate::short_session_id(&session.id)
+            )));
+            Ok(None)
+        }
+    }
+}
+
+/// Fetches a provider's models and starts the model-selection step.
+async fn fetch_models_flow(
+    client: &Client,
+    provider: &str,
+    base_url: &str,
+    api_key: &str,
+    app: &mut App,
+) -> Result<Option<ProviderFlow>> {
+    match fetch_models_timeout(client, base_url, api_key).await {
+        Ok(response) if response.data.is_empty() => {
+            app.apply(Update::Warning(format!(
+                "Provider '{}' reports no models.",
+                provider
+            )));
+            Ok(None)
+        }
+        Ok(response) => {
+            let mut text = format!("Available models for provider '{}':\n", provider);
+            let mut models = Vec::with_capacity(response.data.len());
+            for (index, model) in response.data.into_iter().enumerate() {
+                let window = model.context_window();
+                text.push_str(&format!(
+                    "  [{}] {}{}\n",
+                    index,
+                    model.id,
+                    window_suffix(window)
+                ));
+                models.push((model.id, window));
+            }
+            text.push_str("\nChoose model index to chat (default 0, 'cancel' to abort):");
+            app.apply(Update::Info(text));
+            Ok(Some(ProviderFlow::ChooseModel {
+                provider: provider.to_string(),
+                base_url: base_url.to_string(),
+                api_key: api_key.to_string(),
+                models,
+            }))
+        }
+        Err(error) => {
+            app.apply(Update::Error(format!(
+                "Could not fetch models for provider '{}': {}",
+                provider, error
+            )));
+            Ok(None)
+        }
+    }
+}
+
+/// Lists the current session provider's models without changing the session.
+async fn show_models_tui(client: &Client, session: &Session, api_key: &str, app: &mut App) {
+    match fetch_models_timeout(client, &session.base_url, api_key).await {
+        Ok(response) if response.data.is_empty() => app.apply(Update::Warning(format!(
+            "Provider '{}' reports no models.",
+            session.provider
+        ))),
+        Ok(response) => {
+            let mut text = format!("Available models for provider '{}':\n", session.provider);
+            for (index, model) in response.data.iter().enumerate() {
+                text.push_str(&format!(
+                    "  [{}] {}{}\n",
+                    index,
+                    model.id,
+                    window_suffix(model.context_window())
+                ));
+            }
+            app.apply(Update::Info(text));
+        }
+        Err(error) => app.apply(Update::Error(format!(
+            "Could not fetch models for provider '{}': {}",
+            session.provider, error
+        ))),
+    }
 }
 
 /// Lists all agents in the TUI via an info update.
@@ -1324,6 +2030,16 @@ enum CommandOutcome {
     New,
     /// Activate an agent; carries the agent name.
     AgentActivated(String),
+    /// Show the provider menu and switch when the user picks one.
+    Provider,
+    /// List the current provider's models.
+    Models,
+    /// Review code at the given path; carries the path (or None for cwd).
+    Review(Option<String>),
+    /// `/skill:<name> remove` is waiting for a `y` confirmation.
+    SkillRemove(String),
+    /// Open a skill's `SKILL.md` in `$EDITOR`; the caller owns the terminal.
+    SkillEdit(String),
 }
 
 /// Lists every stored user turn, including ones hidden by a compaction, and

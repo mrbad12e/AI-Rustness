@@ -9,17 +9,59 @@ fn parses_known_commands_and_toggle_values() {
     assert_eq!(Command::parse("/init"), Some(Command::Init));
     assert_eq!(Command::parse("/history"), Some(Command::History));
     assert_eq!(Command::parse("/sessions"), Some(Command::Sessions));
-    assert_eq!(Command::parse("/skill"), Some(Command::Skill("".to_string())));
+    assert_eq!(Command::parse("/review"), Some(Command::Review(None)));
+    assert_eq!(
+        Command::parse("/review src/main.rs"),
+        Some(Command::Review(Some("src/main.rs".to_string())))
+    );
+    assert_eq!(
+        Command::parse("/skill"),
+        Some(Command::Skill(SkillSubcommand::List))
+    );
+    assert_eq!(
+        Command::parse("/skill list"),
+        Some(Command::Skill(SkillSubcommand::List))
+    );
     assert_eq!(
         Command::parse("/skill find-skills"),
-        Some(Command::Skill("find-skills".to_string()))
+        Some(Command::Skill(SkillSubcommand::Show("find-skills".to_string())))
     );
     assert_eq!(
         Command::parse("/skill:find-skills"),
-        Some(Command::Skill("find-skills".to_string()))
+        Some(Command::Skill(SkillSubcommand::Show("find-skills".to_string())))
+    );
+    assert_eq!(
+        Command::parse("/skill:find-skills edit"),
+        Some(Command::Skill(SkillSubcommand::Edit("find-skills".to_string())))
+    );
+    assert_eq!(
+        Command::parse("/skill:find-skills remove"),
+        Some(Command::Skill(SkillSubcommand::Remove("find-skills".to_string())))
+    );
+    assert_eq!(
+        Command::parse("/skill find-skills edit"),
+        Some(Command::Skill(SkillSubcommand::Edit("find-skills".to_string())))
+    );
+    assert_eq!(
+        Command::parse("/skill:find-skills bogus"),
+        Some(Command::Skill(SkillSubcommand::Unknown(
+            "find-skills".to_string()
+        )))
+    );
+    // `/skill:list` also lists rather than looking for a skill named "list".
+    assert_eq!(
+        Command::parse("/skill:list"),
+        Some(Command::Skill(SkillSubcommand::List))
+    );
+    // `/skill list` with a trailing verb treats "list" as a skill name.
+    assert_eq!(
+        Command::parse("/skill list remove"),
+        Some(Command::Skill(SkillSubcommand::Remove("list".to_string())))
     );
     assert_eq!(Command::parse("/new"), Some(Command::New));
     assert_eq!(Command::parse("/help"), Some(Command::Help));
+    assert_eq!(Command::parse("/provider"), Some(Command::Provider));
+    assert_eq!(Command::parse("/models"), Some(Command::Models));
     assert_eq!(
         Command::parse("/stream"),
         Some(Command::Stream(ToggleArg::Toggle))
@@ -49,6 +91,50 @@ fn parses_known_commands_and_toggle_values() {
         Some(Command::Unknown("/nope".to_string()))
     );
     assert_eq!(Command::parse("hello"), None);
+}
+
+#[test]
+fn skill_names_must_not_escape_the_skills_directory() {
+    for bad in ["../etc", "a/b", "", "."] {
+        assert!(
+            skill_path(bad).is_err(),
+            "skill_path accepted unsafe name {bad:?}"
+        );
+    }
+    assert!(skill_path("find-skills").unwrap().ends_with("find-skills/SKILL.md"));
+}
+
+#[test]
+fn skill_description_reads_front_matter() {
+    let content = "---\nname: demo\ndescription: Does the thing\n---\n\n# Demo\n";
+    assert_eq!(skill_description(content), "Does the thing");
+    assert_eq!(
+        skill_description("---\ndescription: \"Quoted thing\"\n---\n"),
+        "Quoted thing"
+    );
+    assert_eq!(skill_description("# no front matter\n"), "");
+    assert_eq!(skill_description("---\nname: demo\n---\n"), "");
+}
+
+#[test]
+fn ambiguous_skill_names_are_reported_with_candidates() {
+    let report = skill_report(&SkillSubcommand::Unknown("thing".to_string()));
+    match report {
+        SkillReport::Error(text) => assert!(text.contains("edit|remove"), "{text}"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+#[test]
+fn skills_text_handles_an_empty_list() {
+    let text = skills_text(&[]);
+    assert!(text.contains("No skills installed"), "{text}");
+    let text = skills_text(&[SkillInfo {
+        name: "find-skills".to_string(),
+        description: "Discovers skills".to_string(),
+    }]);
+    assert!(text.contains("find-skills"));
+    assert!(text.contains("Discovers skills"));
 }
 
 #[test]
@@ -115,6 +201,47 @@ fn help_text_lists_every_command() {
         line.contains("/agents [<name>|add|remove|show|edit]")
             && line.contains("manage and switch assistant agents")
     }));
+}
+
+#[test]
+fn handle_returns_provider_and_models_for_the_binary() {
+    // `Store::open_in_memory` is only compiled for the store crate's own tests,
+    // so use a unique temp database instead.
+    let path = std::env::temp_dir().join(format!(
+        "my-rust-harness-commands-test-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut store = Store::open(&path).unwrap();
+    let session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: "http://localhost/v1",
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "You are a test.",
+            options_json: "{}",
+            context_window: 0,
+            permissions: &[],
+        })
+        .unwrap();
+    let mut options = SessionOptions::default();
+    let history = Vec::new();
+    assert_eq!(
+        handle("/provider", &mut options, &mut store, &session, &history).unwrap(),
+        Handled::Provider
+    );
+    assert_eq!(
+        handle("/models", &mut options, &mut store, &session, &history).unwrap(),
+        Handled::Models
+    );
+    drop(store);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+    }
 }
 
 #[test]

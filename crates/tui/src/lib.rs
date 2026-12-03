@@ -19,9 +19,10 @@ mod terminal;
 
 pub use app::{
     Action, AgentForm, AgentFormStep, App, CommandEntry, CommandMenu, ContextLevel, ContextUsage,
-    Entry, Picker, PickerKind, Role, SessionChoice, Update,
+    Entry, MentionMenu, MentionSuggestion, Picker, PickerKind, Role, SessionChoice, TodoRow, Todos,
+    Update,
 };
-pub use crossterm::event::Event;
+pub use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 pub use event::EventReader;
 pub use markdown::{Span, Style};
 pub use render::{Cursor, RenderedLine, draw, wrapped_lines};

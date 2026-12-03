@@ -2,7 +2,9 @@
 //!
 //! Unlike [`crate::run_turn`], this never streams, never calls tools, and never
 //! persists anything: it sends the given messages and returns the assistant
-//! text.
+//! text. Compaction itself goes through [`crate::complete_responses`], which
+//! posts to the Responses API; this stays for callers that already have a
+//! message list (the TUI's agent-system-prompt generation).
 
 use anyhow::{anyhow, Result};
 use chat_protocol::{ChatMessage, ChatObserver, ThinkingKwargs};
