@@ -35,6 +35,8 @@ pub(super) fn draw_agent_form(
     let title = match form.step {
         AgentFormStep::Name => " Create Agent — Name ",
         AgentFormStep::Description => " Create Agent — Description ",
+        AgentFormStep::Model => " Create Agent — Preferred Model ",
+        AgentFormStep::Provider => " Create Agent — Preferred Provider ",
         AgentFormStep::Generate => " Create Agent — System Prompt ",
         AgentFormStep::Review => " Create Agent — Review ",
         AgentFormStep::Permissions => " Create Agent — Permissions ",
@@ -50,7 +52,10 @@ pub(super) fn draw_agent_form(
     let margin = vec![Span::new(" ".repeat((width.saturating_sub(panel_width)) / 2), Style::default())];
 
     // Compute how many text rows we need for the body so we can center the box.
-    let body_rows = form_body_rows(form, inner);
+    // The text-editing steps draw `app.input()` at `inner - 4` (same as
+    // draw_text_rows), so we must measure at that width to keep the box
+    // aligned with what gets drawn.
+    let body_rows = form_body_rows(form, app, inner);
     let panel_height = body_rows + 4; // title + body + help + border
     let top = 1 + area.saturating_sub(panel_height) / 2;
     let left = (width - panel_width) / 2;
@@ -108,41 +113,72 @@ pub(super) fn draw_agent_form(
     Ok(())
 }
 
+/// Width used for wrapping text-editing rows (matches draw_text_rows).
+const TEXT_WRAP_PAD: usize = 4;
+
 /// How many rows the form body needs at the given inner width.
-fn form_body_rows(form: &AgentForm, inner: usize) -> usize {
+fn form_body_rows(form: &AgentForm, app: &crate::app::App, inner: usize) -> usize {
     use std::cmp::max;
+
+    // Text-editing width is inner - 4 because draw_text_rows wraps at
+    // `inner.saturating_sub(4)` (four columns of padding inside the box).
+    let text_width = inner.saturating_sub(TEXT_WRAP_PAD);
 
     match form.step {
         AgentFormStep::Name => {
             let label_rows = 1;
-            let value_rows = wrapped_count(&form.name, inner);
+            // Show whatever the user is typing (app.input), not just the
+            // stored form.name (which is only set on Enter).
+            let value_text = app.input();
+            let value_rows = wrapped_count(value_text, text_width);
             let error_rows = if form.error.is_some() { 1 } else { 0 };
             label_rows + max(value_rows, 1) + error_rows
         }
         AgentFormStep::Description => {
             let label_rows = 1;
-            let value_rows = wrapped_count(&form.description, inner);
+            let value_text = app.input();
+            let value_rows = wrapped_count(value_text, text_width);
+            let error_rows = if form.error.is_some() { 1 } else { 0 };
+            label_rows + max(value_rows, 1) + error_rows
+        }
+        AgentFormStep::Model => {
+            let label_rows = 1;
+            let value_text = app.input();
+            let value_rows = wrapped_count(value_text, text_width);
+            let error_rows = if form.error.is_some() { 1 } else { 0 };
+            label_rows + max(value_rows, 1) + error_rows
+        }
+        AgentFormStep::Provider => {
+            let label_rows = 1;
+            let value_text = app.input();
+            let value_rows = wrapped_count(value_text, text_width);
             let error_rows = if form.error.is_some() { 1 } else { 0 };
             label_rows + max(value_rows, 1) + error_rows
         }
         AgentFormStep::Generate => {
             let label_rows = 1;
-            let value_rows = wrapped_count(&form.system_prompt, inner);
+            let value_text = app.input();
+            let value_rows = wrapped_count(value_text, text_width);
             let gen_rows = if form.generating { 1 } else { 0 };
             let error_rows = if form.error.is_some() { 1 } else { 0 };
             label_rows + max(value_rows, 1) + gen_rows + error_rows
         }
         AgentFormStep::Review => {
-            let name_rows = wrapped_count(&form.name, inner);
-            let desc_rows = wrapped_count(&form.description, inner);
-            let prompt_rows = wrapped_count(&form.system_prompt, inner);
-            4 + name_rows + desc_rows + prompt_rows // 4 label lines
+            // Review draws labels clipped to one line each, so budget one row
+            // per label regardless of wrapping (wrapped rows are never drawn).
+            let name_rows = 1;
+            let desc_rows = 1;
+            let model_rows = if form.model.is_some() { 1 } else { 0 };
+            let provider_rows = if form.provider.is_some() { 1 } else { 0 };
+            let prompt_rows = 1;
+            // Hint line is always drawn.
+            name_rows + desc_rows + model_rows + provider_rows + prompt_rows + 1
         }
         AgentFormStep::Permissions => {
-            // Each permission rule is one row; plus header.
+            // Each permission rule is one row (or one "no rules" note); plus
+            // header and hint.
             let rule_rows = form.permissions.len().max(1);
-            let allow_all_row = if form.allow_all { 1 } else { 0 };
-            1 + rule_rows + allow_all_row
+            1 + rule_rows + 1
         }
         AgentFormStep::Done => 2,
     }
@@ -167,7 +203,7 @@ fn wrapped_count(text: &str, width: usize) -> usize {
 /// Draws the form body rows.
 fn draw_form_body(
     out: &mut impl Write,
-    _app: &crate::app::App,
+    app: &crate::app::App,
     form: &AgentForm,
     width: usize,
     left: usize,
@@ -181,8 +217,11 @@ fn draw_form_body(
         AgentFormStep::Name => {
             draw_label_row(out, *row, width, left, inner, border, "Agent name:")?;
             *row += 1;
-            draw_text_rows(out, *row, width, left, inner, border, &form.name)?;
-            *row += wrapped_count(&form.name, inner).max(1);
+            // Draw app.input() (what the user is typing) instead of only the
+            // stored form.name, which is only set on Enter. Wrap at inner - 4
+            // to match draw_text_rows so the measured height matches.
+            draw_text_rows(out, *row, width, left, inner, border, app.input())?;
+            *row += wrapped_count(app.input(), inner.saturating_sub(TEXT_WRAP_PAD)).max(1);
             if let Some(error) = &form.error {
                 draw_error_row(out, *row, width, left, inner, border, error)?;
                 *row += 1;
@@ -191,8 +230,28 @@ fn draw_form_body(
         AgentFormStep::Description => {
             draw_label_row(out, *row, width, left, inner, border, "Brief description:")?;
             *row += 1;
-            draw_text_rows(out, *row, width, left, inner, border, &form.description)?;
-            *row += wrapped_count(&form.description, inner).max(1);
+            draw_text_rows(out, *row, width, left, inner, border, app.input())?;
+            *row += wrapped_count(app.input(), inner.saturating_sub(TEXT_WRAP_PAD)).max(1);
+            if let Some(error) = &form.error {
+                draw_error_row(out, *row, width, left, inner, border, error)?;
+                *row += 1;
+            }
+        }
+        AgentFormStep::Model => {
+            draw_label_row(out, *row, width, left, inner, border, "Preferred model:")?;
+            *row += 1;
+            draw_text_rows(out, *row, width, left, inner, border, app.input())?;
+            *row += wrapped_count(app.input(), inner.saturating_sub(TEXT_WRAP_PAD)).max(1);
+            if let Some(error) = &form.error {
+                draw_error_row(out, *row, width, left, inner, border, error)?;
+                *row += 1;
+            }
+        }
+        AgentFormStep::Provider => {
+            draw_label_row(out, *row, width, left, inner, border, "Preferred provider:")?;
+            *row += 1;
+            draw_text_rows(out, *row, width, left, inner, border, app.input())?;
+            *row += wrapped_count(app.input(), inner.saturating_sub(TEXT_WRAP_PAD)).max(1);
             if let Some(error) = &form.error {
                 draw_error_row(out, *row, width, left, inner, border, error)?;
                 *row += 1;
@@ -201,8 +260,8 @@ fn draw_form_body(
         AgentFormStep::Generate => {
             draw_label_row(out, *row, width, left, inner, border, "AI-generated system prompt:")?;
             *row += 1;
-            draw_text_rows(out, *row, width, left, inner, border, &form.system_prompt)?;
-            *row += wrapped_count(&form.system_prompt, inner).max(1);
+            draw_text_rows(out, *row, width, left, inner, border, app.input())?;
+            *row += wrapped_count(app.input(), inner.saturating_sub(TEXT_WRAP_PAD)).max(1);
             if form.generating {
                 let generating = Span::new(
                     "  Generating… (the model is writing your system prompt)",
@@ -225,6 +284,8 @@ fn draw_form_body(
             }
         }
         AgentFormStep::Review => {
+            // Review draws labels clipped to one line each. Budget exactly one
+            // row per label (the wrapped rows are never drawn).
             draw_label_row(out, *row, width, left, inner, border, &format!("Name: {}", form.name))?;
             *row += 1;
             draw_label_row(
@@ -237,6 +298,30 @@ fn draw_form_body(
                 &format!("Description: {}", form.description),
             )?;
             *row += 1;
+            if let Some(model) = &form.model {
+                draw_label_row(
+                    out,
+                    *row,
+                    width,
+                    left,
+                    inner,
+                    border,
+                    &format!("Preferred model: {model}"),
+                )?;
+                *row += 1;
+            }
+            if let Some(provider) = &form.provider {
+                draw_label_row(
+                    out,
+                    *row,
+                    width,
+                    left,
+                    inner,
+                    border,
+                    &format!("Preferred provider: {provider}"),
+                )?;
+                *row += 1;
+            }
             draw_label_row(
                 out,
                 *row,
@@ -248,7 +333,7 @@ fn draw_form_body(
             )?;
             *row += 1;
             let hint = Span::new(
-                "  Press Enter to choose permissions, or Esc to cancel.",
+                "  ←/h back  ·  Enter choose permissions  ·  Esc cancel.",
                 Style {
                     fg: Some(Color::DarkGrey),
                     italic: true,
@@ -267,7 +352,7 @@ fn draw_form_body(
             *row += 1;
             if form.permissions.is_empty() {
                 let empty = Span::new(
-                    "  (no permission rules defined — agent runs with deny-by-default)",
+                    "  (no rules: every tool action is allowed)",
                     Style {
                         fg: Some(Color::DarkGrey),
                         italic: true,
@@ -291,11 +376,12 @@ fn draw_form_body(
                         permissions::ActionKind::RunCommand => "command",
                         permissions::ActionKind::Network => "network",
                     };
+                    // line already begins with marker, so don't prepend it again.
                     let line = format!(
                         "{}{} [{}] {}",
                         marker, allow, kind_label, rule.pattern
                     );
-                    let content = clip_to_width(&format!("{}{}", marker, line), inner);
+                    let content = clip_to_width(&line, inner);
                     let style = if is_selected {
                         Style {
                             bg: Some(Color::DarkGrey),
@@ -313,24 +399,8 @@ fn draw_form_body(
                     *row += 1;
                 }
             }
-            if form.allow_all {
-                let note = Span::new(
-                    "  (no specific rules granted — deny-by-default fallback applies)",
-                    Style {
-                        fg: Some(Color::DarkGrey),
-                        italic: true,
-                        ..Style::default()
-                    },
-                );
-                let mut spans = margin.clone();
-                push_span_merged(&mut spans, Span::new("│", border));
-                push_span_merged(&mut spans, Span::new(" ", Style::default()));
-                push_span_merged(&mut spans, note);
-                draw_spans(out, *row, width, &spans)?;
-                *row += 1;
-            }
             let hint = Span::new(
-                "  ↑/↓ move  ·  Space toggle allow/deny  ·  Enter save  ·  Esc cancel",
+                "  ↑/↓ move  ·  Space toggle allow/deny  ·  A toggle allow-all  ·  Enter save  ·  Esc cancel",
                 Style {
                     fg: Some(Color::DarkGrey),
                     italic: true,
@@ -346,7 +416,7 @@ fn draw_form_body(
         }
         AgentFormStep::Done => {
             let saved = Span::new(
-                "  Agent saved successfully.",
+                "  Ready to save — press any key to create the agent.",
                 Style {
                     fg: Some(Color::Green),
                     bold: true,
@@ -360,7 +430,7 @@ fn draw_form_body(
             draw_spans(out, *row, width, &spans)?;
             *row += 1;
             let hint = Span::new(
-                "  Press any key to return to chat.",
+                "  Enter/Esc saves and returns to chat.",
                 Style {
                     fg: Some(Color::DarkGrey),
                     italic: true,
@@ -420,10 +490,14 @@ fn draw_text_rows(
     text: &str,
 ) -> io::Result<()> {
     let margin = vec![Span::new(" ".repeat(left), Style::default())];
-    let available = inner.saturating_sub(4);
+    // Match form_body_rows: wrap at inner - 4 so the measured height matches
+    // what is actually drawn.
+    let available = inner.saturating_sub(TEXT_WRAP_PAD);
 
     let mut current_row = row;
+    let mut drew_any = false;
     for line in text.lines() {
+        drew_any = true;
         if line.is_empty() {
             let mut spans = margin.clone();
             push_span_merged(&mut spans, Span::new("│", border));
@@ -454,6 +528,17 @@ fn draw_text_rows(
             current_row += 1;
             remaining = rest;
         }
+    }
+    if !drew_any {
+        // `form_body_rows` budgets one row for an empty value; draw it so the
+        // panel has no unpainted gap and its borders stay closed.
+        let mut spans = margin.clone();
+        push_span_merged(&mut spans, Span::new("│", border));
+        push_span_merged(&mut spans, Span::new(" ", Style::default()));
+        push_span_merged(&mut spans, Span::new(" ".repeat(inner), Style::default()));
+        push_span_merged(&mut spans, Span::new(" ", Style::default()));
+        push_span_merged(&mut spans, Span::new("│", border));
+        draw_spans(out, current_row, width, &spans)?;
     }
     Ok(())
 }

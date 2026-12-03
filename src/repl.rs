@@ -198,6 +198,8 @@ pub async fn run_chat(
                         system_prompt: &system_prompt,
                         options_json: &options.to_json(),
                         context_window: current_session.context_window,
+                        // A fresh session has no active agent, so it starts unrestricted.
+                        permissions: &[],
                     })?;
                     let options_json = new_session.options_json.clone();
                     let options = SessionOptions::from_json(&options_json);
@@ -304,6 +306,8 @@ pub(crate) fn activate_agent(
             options_json: &options.to_json(),
             // The old window belongs to a different model/provider.
             context_window: 0,
+            // The agent's rules define the new session's policy.
+            permissions: &agent.permissions,
         })?;
         if let Some(key) = new_key {
             *api_key = key;
@@ -328,6 +332,10 @@ pub(crate) fn activate_agent(
 
     store.update_system_prompt(&current_session.id, &agent.system_prompt)?;
     current_session.system_prompt = agent.system_prompt.clone();
+    // The agent also defines the tool policy; an empty rule list means the
+    // agent places no restrictions on the session.
+    store.update_permissions(&current_session.id, &agent.permissions)?;
+    current_session.permissions = agent.permissions.clone();
     if let Some(first) = history.first_mut()
         && first.role == "system"
     {

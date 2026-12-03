@@ -70,6 +70,78 @@ fn stored_history_replays_tool_calls_and_drops_reasoning() {
 }
 
 #[test]
+fn tool_calls_map_to_permission_actions() {
+    use crate::turn::action_for_tool;
+    use permissions::Action;
+    use serde_json::json;
+
+    // Read-only tools resolve to the file/directory they touch.
+    let path = json!({"path": "src/main.rs"});
+    assert_eq!(
+        action_for_tool("read_file", &path),
+        Action::read_file("src/main.rs")
+    );
+    assert_eq!(
+        action_for_tool("read_lines", &path),
+        Action::read_file("src/main.rs")
+    );
+    assert_eq!(
+        action_for_tool("write_file", &path),
+        Action::write_file("src/main.rs")
+    );
+    assert_eq!(
+        action_for_tool("str_replace", &path),
+        Action::write_file("src/main.rs")
+    );
+
+    // Path-based search/list tools fall back to the working directory.
+    assert_eq!(
+        action_for_tool("list_dir", &json!({})),
+        Action::read_file(".")
+    );
+    assert_eq!(
+        action_for_tool("grep", &json!({"pattern": "x"})),
+        Action::read_file(".")
+    );
+    assert_eq!(
+        action_for_tool("grep", &json!({"pattern": "x", "path": "src"})),
+        Action::read_file("src")
+    );
+    assert_eq!(
+        action_for_tool("find_files", &json!({"pattern": "**/*.rs", "base": "src"})),
+        Action::read_file("src")
+    );
+    assert_eq!(
+        action_for_tool("find_files", &json!({"pattern": "**/*.rs"})),
+        Action::read_file(".")
+    );
+
+    // Command and network tools carry their target.
+    assert_eq!(
+        action_for_tool("bash", &json!({"command": "cargo test"})),
+        Action::run_command("cargo test")
+    );
+    assert_eq!(
+        action_for_tool("execute", &json!({"program": "rg", "args": ["x"]})),
+        Action::run_command("rg")
+    );
+    assert_eq!(
+        action_for_tool("web_fetch", &json!({"url": "https://example.com"})),
+        Action::network("https://example.com")
+    );
+    assert_eq!(
+        action_for_tool("web_search", &json!({"query": "rust"})),
+        Action::network("rust")
+    );
+
+    // A tool added later still goes through the policy.
+    assert_eq!(
+        action_for_tool("future_tool", &json!({})),
+        Action::run_command("future_tool")
+    );
+}
+
+#[test]
 fn resumed_history_replays_the_compaction_summary() {
     let session = store::Session {
         id: "s".to_string(),
@@ -83,6 +155,7 @@ fn resumed_history_replays_the_compaction_summary() {
         context_summary: "the user asked an old question".to_string(),
         compacted_until: 2,
         context_window: 0,
+        permissions: vec![],
         created_at: String::new(),
         updated_at: String::new(),
     };

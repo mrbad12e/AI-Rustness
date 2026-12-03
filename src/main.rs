@@ -565,6 +565,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         system_prompt: &system_prompt,
         options_json: &options_json,
         context_window: target.context_window.map_or(0, |window| window as i64),
+        permissions: &[],
     })?;
     remember_active(&target.provider, &target.base_url, &target.model);
 

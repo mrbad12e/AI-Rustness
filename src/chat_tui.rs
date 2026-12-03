@@ -16,9 +16,10 @@ use chat::{
 use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit, read_skill};
 use reqwest::Client;
 use store::{LoadedSession, Session, Store};
+use tokio::sync::oneshot;
 use tui::{
-    Action, AgentFormStep, App, CommandEntry, ContextLevel, ContextUsage, Event, EventReader,
-    SessionChoice, Terminal, Update,
+    Action, App, CommandEntry, ContextLevel, ContextUsage, Event, EventReader, SessionChoice,
+    Terminal, Update,
 };
 
 use crate::config::AgentsConfig;
@@ -209,9 +210,18 @@ struct Polled {
     rewind: Option<i64>,
     interrupt: bool,
     toggle_collapse: Option<usize>,
+    agent_form_done: bool,
     quit: bool,
     /// Any key event or chat update changed what should be on screen.
     changed: bool,
+}
+
+/// State for an in-flight agent-form system-prompt generation.
+struct AgentGeneration {
+    /// The background task producing the generated system prompt.
+    task: tokio::task::JoinHandle<()>,
+    /// Receiver for the result (or cancellation).
+    rx: oneshot::Receiver<anyhow::Result<String>>,
 }
 
 /// Drains pending keyboard and chat events without blocking.
@@ -249,6 +259,10 @@ fn poll_ui(events: &Receiver<Event>, updates: &Receiver<Update>, app: &mut App) 
                     }
                     Some(Action::PickRewind(seq)) => {
                         polled.rewind = Some(seq);
+                        break;
+                    }
+                    Some(Action::AgentFormDone) => {
+                        polled.agent_form_done = true;
                         break;
                     }
                     None => {}
@@ -369,6 +383,7 @@ pub async fn run_chat(
     }
 
     let mut dirty = true;
+    let mut generation: Option<AgentGeneration> = None;
     loop {
         let polled = poll_ui(&events, &updates, &mut app);
         if polled.quit {
@@ -644,36 +659,10 @@ pub async fn run_chat(
             dirty = true;
         }
 
-        // When the agent form is waiting on AI generation, generate the system
-        // prompt from the name + description and advance to Review.
-        if app.agent_form_needs_generation() {
-            let form = app.agent_form().unwrap().clone();
-            let prompt = format!(
-                "You are a helpful assistant. Write a concise system prompt for an agent named \"{}\".\n\nDescription: {}\n\nReturn only the system prompt text, nothing else.",
-                form.name, form.description
-            );
-            let history = vec![ChatMessage {
-                role: "user".to_string(),
-                content: Some(prompt),
-                tool_call_id: None,
-                tool_calls: None,
-            }];
-            match complete(client, &session, &api_key, &history).await {
-                Ok(system_prompt) => {
-                    app.set_agent_generated_prompt(system_prompt);
-                    dirty = true;
-                }
-                Err(error) => {
-                    let form = app.agent_form_mut().unwrap();
-                    form.generating = false;
-                    form.error = Some(format!("AI generation failed: {error:#}"));
-                    dirty = true;
-                }
-            }
-        }
-
-        // When the agent form is done, save the agent and inform the user.
-        if app.agent_form().is_some_and(|form| form.step == AgentFormStep::Done) {
+        if polled.agent_form_done {
+            // The user pressed a key on the Done screen: save the agent now so
+            // the "saved successfully" message is actually visible before the
+            // form is removed.
             if let Some(agent) = app.take_agent_form() {
                 match agent_store_save(&agent) {
                     Ok(()) => {
@@ -690,6 +679,75 @@ pub async fn run_chat(
                 }
             }
             dirty = true;
+        }
+
+        // When the agent form is waiting on AI generation, start (or keep
+        // running) a concurrent generation task so the UI stays responsive.
+        if app.agent_form_needs_generation() {
+            if generation.is_none() {
+                let form = app.agent_form().unwrap().clone();
+                let client = client.clone();
+                let session = session.clone();
+                let api_key = api_key.clone();
+                let (tx, rx) = oneshot::channel();
+                let task = tokio::spawn(async move {
+                    let prompt = format!(
+                        "You are a helpful assistant. Write a concise system prompt for an agent named \"{}\".\n\nDescription: {}\n\nReturn only the system prompt text, nothing else.",
+                        form.name, form.description
+                    );
+                    let history = vec![ChatMessage {
+                        role: "user".to_string(),
+                        content: Some(prompt),
+                        tool_call_id: None,
+                        tool_calls: None,
+                    }];
+                    let result = complete(&client, &session, &api_key, &history).await;
+                    let _ = tx.send(result);
+                });
+                generation = Some(AgentGeneration { task, rx });
+            }
+
+            if let Some(r#gen) = generation.as_mut() {
+                // Try to receive the generation result without blocking.
+                match r#gen.rx.try_recv() {
+                    Ok(result) => {
+                        match result {
+                            Ok(system_prompt) => {
+                                app.set_agent_generated_prompt(system_prompt);
+                                dirty = true;
+                            }
+                            Err(error) => {
+                                if let Some(form) = app.agent_form_mut() {
+                                    form.generating = false;
+                                    form.error = Some(format!("AI generation failed: {error:#}"));
+                                }
+                                dirty = true;
+                            }
+                        }
+                        generation = None;
+                    }
+                    Err(oneshot::error::TryRecvError::Empty) => {
+                        // Generation still in flight; keep the UI responsive.
+                        dirty = true;
+                    }
+                    Err(oneshot::error::TryRecvError::Closed) => {
+                        // The task vanished without sending a result. Clear the
+                        // flag so the form does not spin on "Generating…".
+                        if let Some(form) = app.agent_form_mut() {
+                            form.generating = false;
+                            form.error =
+                                Some("AI generation was interrupted.".to_string());
+                        }
+                        generation = None;
+                        dirty = true;
+                    }
+                }
+            }
+        } else {
+            // Not generating: drop any in-flight task (e.g. user cancelled).
+            if let Some(r#gen) = generation.take() {
+                r#gen.task.abort();
+            }
         }
 
         // Background shells change state and print without any chat update,
@@ -826,6 +884,8 @@ fn create_new_session(
         system_prompt: &system_prompt,
         options_json: &options_json,
         context_window: current.context_window,
+        // A fresh session has no active agent, so it starts unrestricted.
+        permissions: &[],
     })?;
     app.apply(Update::Info(format!(
         "Created new session {}.",

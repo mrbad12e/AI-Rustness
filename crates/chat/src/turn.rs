@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use chat_protocol::{ChatMessage, ChatObserver, SessionOptions, ThinkingKwargs};
+use permissions::{Action, Policy, Verdict};
 use reqwest::Client;
 use serde_json::Value;
 use store::{NewMessage, Session, Store};
@@ -123,6 +124,49 @@ pub async fn run_turn(
             observer.tool_call(&call.function.name, &call.function.arguments);
             let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
             let tool_name = call.function.name.clone();
+
+            // Permission check: a session with no stored rules stays
+            // unrestricted (the historical behavior), while a session whose
+            // rules came from an activated agent is evaluated deny-by-default.
+            let action = action_for_tool(&tool_name, &args);
+
+            let policy = if session.permissions.is_empty() {
+                Policy::allow_all()
+            } else {
+                session
+                    .permissions
+                    .iter()
+                    .cloned()
+                    .fold(Policy::new(), |policy, rule| policy.with_rule(rule))
+            };
+            let denial = match policy.allows(&action) {
+                Ok(Verdict::Allowed) => None,
+                Ok(Verdict::Denied) => Some(format!(
+                    "permission denied: {} {}",
+                    action.kind_label(),
+                    action.target
+                )),
+                Err(error) => Some(format!("permission check failed: {error}")),
+            };
+            if let Some(reason) = denial {
+                let result_str = format!("[tool error: {}]\n{}", call.function.name, reason);
+                let is_error = true;
+                observer.tool_result(&call.function.name, &result_str, is_error);
+                store.append_message(
+                    &session.id,
+                    *next_seq,
+                    &NewMessage::tool(&call.id, &call.function.name, &result_str, is_error),
+                )?;
+                *next_seq += 1;
+                history.push(ChatMessage {
+                    role: "tool".to_string(),
+                    content: Some(result_str),
+                    tool_call_id: Some(call.id),
+                    tool_calls: None,
+                });
+                continue;
+            }
+
             // Run blocking tool work off the async worker so the UI can paint
             // the request while a slow command runs.
             let result =
@@ -155,4 +199,29 @@ pub async fn run_turn(
     }
 
     Ok(())
+}
+
+/// Maps a tool call to the permission action it represents.
+///
+/// Path-based tools are checked against the path they touch (defaulting to the
+/// working directory when the argument is omitted). Tools added later fall
+/// through as commands, so they still go through the policy instead of
+/// bypassing it on restricted sessions or being denied on unrestricted ones.
+pub(crate) fn action_for_tool(tool_name: &str, args: &Value) -> Action {
+    let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
+    let path_or_cwd = |key: &str| match arg(key) {
+        "" => ".",
+        path => path,
+    };
+    match tool_name {
+        "read_file" | "read_lines" => Action::read_file(arg("path")),
+        "list_dir" | "grep" => Action::read_file(path_or_cwd("path")),
+        "find_files" => Action::read_file(path_or_cwd("base")),
+        "write_file" | "str_replace" => Action::write_file(arg("path")),
+        "bash" => Action::run_command(arg("command")),
+        "execute" => Action::run_command(arg("program")),
+        "web_fetch" => Action::network(arg("url")),
+        "web_search" => Action::network(arg("query")),
+        _ => Action::run_command(tool_name),
+    }
 }

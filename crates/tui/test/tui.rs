@@ -965,6 +965,19 @@ fn scroll_shortcuts_jump_and_render_the_picker() {
     assert!(rendered.contains("Sessions  ·"));
 }
 
+/// Fills name, description, model and provider, leaving the form at Generate
+/// so a test can simulate the AI response.
+fn drive_form_to_generate(app: &mut App, name: &str) {
+    app.set_input(name);
+    app.handle_key(key(KeyCode::Enter)); // name -> description
+    app.set_input("desc");
+    app.handle_key(key(KeyCode::Enter)); // description -> model
+    app.set_input("");
+    app.handle_key(key(KeyCode::Enter)); // model (blank) -> provider
+    app.set_input("");
+    app.handle_key(key(KeyCode::Enter)); // provider (blank) -> generate
+}
+
 #[test]
 fn agent_form_starts_at_name_and_steps_through() {
     let mut app = App::new("test");
@@ -985,8 +998,20 @@ fn agent_form_starts_at_name_and_steps_through() {
     app.set_input("reviews pull requests");
     assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
     let form = app.agent_form().unwrap();
-    assert_eq!(form.step, AgentFormStep::Generate);
+    assert_eq!(form.step, AgentFormStep::Model);
     assert_eq!(form.description, "reviews pull requests");
+    assert_eq!(app.input(), "");
+
+    // Preferred model and provider (both optional).
+    app.set_input("model-x");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Provider);
+    assert_eq!(form.model.as_deref(), Some("model-x"));
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None); // blank provider
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Generate);
+    assert_eq!(form.provider, None);
     assert!(form.generating);
     assert_eq!(app.input(), "");
 
@@ -1015,6 +1040,8 @@ fn agent_form_starts_at_name_and_steps_through() {
     assert_eq!(agent.name, "code-reviewer");
     assert_eq!(agent.description, "reviews pull requests");
     assert_eq!(agent.system_prompt, "You are a code reviewer.");
+    assert_eq!(agent.model.as_deref(), Some("model-x"));
+    assert_eq!(agent.provider, None);
     assert_eq!(agent.permissions.len(), 6);
     assert!(!agent.permissions[0].allow);
     assert!(app.agent_form().is_none());
@@ -1048,6 +1075,8 @@ fn agent_form_rendered_in_terminal() {
     app.handle_key(key(KeyCode::Enter));
     app.set_input("reviews code");
     app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Enter)); // blank model
+    app.handle_key(key(KeyCode::Enter)); // blank provider
     app.set_agent_generated_prompt("Review carefully.");
 
     let mut buffer = Vec::new();
@@ -1060,14 +1089,25 @@ fn agent_form_rendered_in_terminal() {
 }
 
 #[test]
+fn agent_form_back_navigation_keeps_the_prompt_editable() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    drive_form_to_generate(&mut app, "agent");
+    app.set_agent_generated_prompt("generated prompt");
+    app.handle_key(key(KeyCode::Enter)); // review -> permissions
+    app.handle_key(key(KeyCode::Left)); // permissions -> review
+    assert_eq!(app.agent_form().unwrap().step, AgentFormStep::Review);
+    app.handle_key(key(KeyCode::Left)); // review -> generate
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Generate);
+    assert_eq!(app.input(), "generated prompt");
+}
+
+#[test]
 fn agent_form_permissions_toggle_and_save() {
     let mut app = App::new("test");
     app.start_agent_form();
-    // Skip through name/description/generate to permissions quickly.
-    app.set_input("agent");
-    app.handle_key(key(KeyCode::Enter));
-    app.set_input("desc");
-    app.handle_key(key(KeyCode::Enter));
+    drive_form_to_generate(&mut app, "agent");
     app.set_agent_generated_prompt("prompt");
     app.handle_key(key(KeyCode::Enter)); // review -> permissions
 
@@ -1092,15 +1132,39 @@ fn agent_form_permissions_toggle_and_save() {
 }
 
 #[test]
+fn agent_form_allow_all_clears_rules_and_toggles_back() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    drive_form_to_generate(&mut app, "agent");
+    app.set_agent_generated_prompt("prompt");
+    app.handle_key(key(KeyCode::Enter)); // review -> permissions
+    assert!(!app.agent_form().unwrap().permissions.is_empty());
+
+    // "Allow all" stores no rules: the session policy then permits every tool.
+    app.handle_key(key(KeyCode::Char('a')));
+    let form = app.agent_form().unwrap();
+    assert!(form.allow_all);
+    assert!(form.permissions.is_empty());
+
+    // Toggling it off restores the default allowlist.
+    app.handle_key(key(KeyCode::Char('a')));
+    let form = app.agent_form().unwrap();
+    assert!(!form.allow_all);
+    assert_eq!(form.permissions.len(), 6);
+
+    app.handle_key(key(KeyCode::Char('a')));
+    app.handle_key(key(KeyCode::Enter)); // permissions -> done
+    let agent = app.take_agent_form().unwrap();
+    assert!(agent.permissions.is_empty());
+}
+
+#[test]
 fn agent_form_done_is_not_cancelled_by_a_stray_key() {
     // A second Enter can arrive in the same input batch as the one that
     // finished the form; it must not cancel the form before the caller saves.
     let mut app = App::new("test");
     app.start_agent_form();
-    app.set_input("agent");
-    app.handle_key(key(KeyCode::Enter));
-    app.set_input("desc");
-    app.handle_key(key(KeyCode::Enter));
+    drive_form_to_generate(&mut app, "agent");
     app.set_agent_generated_prompt("prompt");
     app.handle_key(key(KeyCode::Enter)); // review -> permissions
     app.handle_key(key(KeyCode::Enter)); // permissions -> done
@@ -1130,10 +1194,7 @@ fn agent_form_needs_generation_flag() {
     app.start_agent_form();
     assert!(!app.agent_form_needs_generation());
 
-    app.set_input("name");
-    app.handle_key(key(KeyCode::Enter));
-    app.set_input("desc");
-    app.handle_key(key(KeyCode::Enter));
+    drive_form_to_generate(&mut app, "name");
     assert!(app.agent_form_needs_generation());
 
     app.set_agent_generated_prompt("prompt");

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::messages::{derive_title, DEFAULT_TITLE_LEN};
+use permissions::Rule;
 use rusqlite::params;
 use std::fs;
 use std::path::PathBuf;
@@ -41,6 +42,7 @@ fn new_session(store: &mut Store, model: &str) -> Session {
 			system_prompt: "You are a test.",
 			options_json: r#"{"thinking":false}"#,
 			context_window: 0,
+			permissions: &[],
 		})
 		.unwrap()
 }
@@ -56,7 +58,7 @@ fn migrations_apply_once_and_survive_reopen() {
 			.conn
 			.pragma_query_value(None, "user_version", |row| row.get(0))
 			.unwrap();
-		assert_eq!(version, 3);
+		assert_eq!(version, 4);
 	}
 	{
 		let store = Store::open(tmp.db()).unwrap();
@@ -64,8 +66,46 @@ fn migrations_apply_once_and_survive_reopen() {
 			.conn
 			.pragma_query_value(None, "user_version", |row| row.get(0))
 			.unwrap();
-		assert_eq!(version, 3);
+		assert_eq!(version, 4);
 	}
+}
+
+#[test]
+fn permissions_round_trip_and_load_by_id() {
+	let mut store = Store::open_in_memory().unwrap();
+	let rules = vec![
+		Rule::allow_read("src/**"),
+		Rule::deny_write("*.secret"),
+		Rule::allow_command("cargo test"),
+	];
+	let session = store
+		.create_session(NewSession {
+			provider: "test",
+			base_url: "http://localhost/v1",
+			model: "model-a",
+			cwd: "/tmp",
+			system_prompt: "sys",
+			options_json: "{}",
+			context_window: 0,
+			permissions: &rules,
+		})
+		.unwrap();
+	assert_eq!(session.permissions, rules);
+
+	// `fetch_session` (used by resume, which has no prefix to resolve) must
+	// return the stored rules, not silently fall back to an empty list.
+	let loaded = store.load_session(&session.id).unwrap();
+	assert_eq!(loaded.session.permissions, rules);
+
+	store
+		.update_permissions(&session.id, &rules[..1])
+		.unwrap();
+	let loaded = store.load_session(&session.id).unwrap();
+	assert_eq!(loaded.session.permissions, rules[..1].to_vec());
+
+	// Sessions without a policy stay unrestricted (empty).
+	let plain = new_session(&mut store, "model-b");
+	assert!(plain.permissions.is_empty());
 }
 
 #[test]
@@ -165,6 +205,7 @@ fn context_window_round_trips() {
 			system_prompt: "sys",
 			options_json: "{}",
 			context_window: 200_000,
+			permissions: &[],
 		})
 		.unwrap();
 	assert_eq!(session.context_window, 200_000);

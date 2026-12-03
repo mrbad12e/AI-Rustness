@@ -82,7 +82,7 @@ impl SessionOptions {
 /// The REPL uses `PrintObserver` for plain stdout; the TUI forwards these
 /// calls into its transcript instead. Methods are no-ops by default so a
 /// caller only has to implement what it cares about.
-pub trait ChatObserver {
+pub trait ChatObserver: Send {
     /// A complete reasoning block (non-streaming responses).
     fn thinking(&mut self, _text: &str) {}
     /// Reasoning text received while a response streams.

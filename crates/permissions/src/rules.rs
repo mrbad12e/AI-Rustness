@@ -24,6 +24,16 @@ pub struct Action {
 }
 
 impl Action {
+	/// A human-readable label for the action kind, used in error messages.
+	pub fn kind_label(&self) -> &'static str {
+		match self.kind {
+			ActionKind::ReadFile => "read",
+			ActionKind::WriteFile => "write",
+			ActionKind::RunCommand => "command",
+			ActionKind::Network => "network",
+		}
+	}
+
 	/// Read a file at `path`.
 	pub fn read_file(path: impl Into<String>) -> Self {
 		Self {

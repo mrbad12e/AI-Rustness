@@ -149,26 +149,31 @@ pub struct ShellPicker {
 
 /// State for the interactive agent creation form (`/agents add` in the TUI).
 ///
-/// Flow: name → description → AI-generated system prompt → review → permissions
-/// → save. Each step is a separate screen with its own help line.
+/// Flow: name → description → preferred model → preferred provider →
+/// AI-generated system prompt → review → permissions → save. Each step is a
+/// separate screen with its own help line.
 #[derive(Debug, Clone, Default)]
 pub struct AgentForm {
     pub step: AgentFormStep,
     /// The agent name entered at step 1 (validated before proceeding).
     pub name: String,
-    /// The agent description entered at step 2.
+    /// The agent description entered at step 2 (may be empty).
     pub description: String,
-    /// The AI-generated system prompt at step 3 (user may edit before saving).
+    /// Preferred model (None = keep session default).
+    pub model: Option<String>,
+    /// Preferred provider (None = keep session default).
+    pub provider: Option<String>,
+    /// The AI-generated system prompt at step 5 (user may edit before saving).
     pub system_prompt: String,
     /// Whether AI generation of the system prompt is in flight.
     pub generating: bool,
-    /// Permission rules selected at step 5.
+    /// Permission rules selected at step 6.
     pub permissions: Vec<Rule>,
-    /// Index of the highlighted permission row in step 5.
+    /// Index of the highlighted permission row in step 6.
     pub permission_selected: usize,
     /// Error message shown at the top of the current step.
     pub error: Option<String>,
-    /// Whether step 5 used "allow all" defaults (deny-all fallback).
+    /// Whether "allow all" is selected at the permissions step.
     pub allow_all: bool,
 }
 
@@ -180,6 +185,10 @@ pub enum AgentFormStep {
     Name,
     /// Enter a brief description.
     Description,
+    /// Enter a preferred model (blank = none).
+    Model,
+    /// Enter a preferred provider (blank = none).
+    Provider,
     /// AI generates a system prompt from name + description; user reviews/edits.
     Generate,
     /// Review all fields before choosing permissions.
@@ -208,7 +217,15 @@ impl AgentForm {
                     .to_string()
             }
             AgentFormStep::Description => {
-                "Brief description of what this agent does. Enter next, Esc cancel, Backspace edit."
+                "Brief description of what this agent does (blank ok). Enter next, Esc cancel, Backspace edit."
+                    .to_string()
+            }
+            AgentFormStep::Model => {
+                "Preferred model (blank = keep session default). Enter next, Esc cancel."
+                    .to_string()
+            }
+            AgentFormStep::Provider => {
+                "Preferred provider (blank = keep session default). Enter next, Esc cancel."
                     .to_string()
             }
             AgentFormStep::Generate => {
@@ -220,10 +237,10 @@ impl AgentForm {
                     .to_string()
             }
             AgentFormStep::Permissions => {
-                "↑/↓ move, Space toggle, Enter save, Esc cancel."
+                "↑/↓ move, Space toggle allow/deny, A toggle allow-all, Enter save, Esc cancel."
                     .to_string()
             }
-            AgentFormStep::Done => "Agent created. Press any key to return.".to_string(),
+            AgentFormStep::Done => "Ready to save. Press a key to create the agent and return.".to_string(),
         }
     }
 }
@@ -296,6 +313,9 @@ pub enum Action {
     PickSession(String),
     /// The user chose a message to rewind to, identified by its `seq`.
     PickRewind(i64),
+    /// The agent creation form reached Done and the user pressed a key to
+    /// confirm saving. The caller saves the agent and clears the form.
+    AgentFormDone,
 }
 
 /// Keep memory bounded for very long sessions; the scrollback is best-effort.
@@ -462,10 +482,17 @@ impl App {
 
     /// Sets the AI-generated system prompt and advances the form to Review.
     pub fn set_agent_generated_prompt(&mut self, prompt: impl Into<String>) {
+        let prompt = prompt.into();
+        if self.agent_form.is_none() {
+            return;
+        }
+        // Keep the editable buffer in sync so back-navigating to the Generate
+        // step shows the generated text instead of an empty field.
+        self.set_input(prompt.clone());
         let Some(form) = self.agent_form.as_mut() else {
             return;
         };
-        form.system_prompt = prompt.into();
+        form.system_prompt = prompt;
         form.generating = false;
         form.step = AgentFormStep::Review;
     }
@@ -487,6 +514,8 @@ impl App {
                 return None;
             }
         };
+        agent.model = form.model.clone();
+        agent.provider = form.provider.clone();
         agent.permissions = form.permissions.clone();
         self.cancel_agent_form();
         Some(agent)
@@ -704,7 +733,11 @@ impl App {
     fn handle_agent_form_key(&mut self, key: KeyEvent) -> Option<Action> {
         let step = self.agent_form.as_ref()?.step;
         match step {
-            AgentFormStep::Name | AgentFormStep::Description | AgentFormStep::Generate => {
+            AgentFormStep::Name
+            | AgentFormStep::Description
+            | AgentFormStep::Model
+            | AgentFormStep::Provider
+            | AgentFormStep::Generate => {
                 let cancelled = self.handle_form_text_key(key);
                 if cancelled {
                     self.cancel_agent_form();
@@ -720,6 +753,16 @@ impl App {
                     let form = self.agent_form.as_mut()?;
                     form.step = AgentFormStep::Permissions;
                     form.permission_selected = 0;
+                    None
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    // Back-navigation: return to Generate step so the prompt
+                    // can be re-edited. Seed the buffer with the current prompt
+                    // so it is edited rather than silently blanked.
+                    let prompt = self.agent_form.as_ref()?.system_prompt.clone();
+                    let form = self.agent_form.as_mut()?;
+                    form.step = AgentFormStep::Generate;
+                    self.set_input(prompt);
                     None
                 }
                 _ => None,
@@ -752,18 +795,39 @@ impl App {
                     }
                     None
                 }
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    let form = self.agent_form.as_mut()?;
+                    form.allow_all = !form.allow_all;
+                    if form.allow_all {
+                        // When "allow all" is selected, clear individual rules.
+                        form.permissions.clear();
+                    } else {
+                        // Restore defaults when leaving allow-all.
+                        form.permissions = default_permissions();
+                    }
+                    None
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    // Back-navigation: return to Review.
+                    let form = self.agent_form.as_mut()?;
+                    form.step = AgentFormStep::Review;
+                    None
+                }
                 _ => None,
             },
-            AgentFormStep::Done => {
-                // The caller saves the agent during the frame that reaches
-                // Done. Swallow keys so a stray second Enter cannot cancel the
-                // form before that save runs (which would silently drop it).
-                None
-            }
+            AgentFormStep::Done => match key.code {
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char(_) => {
+                    // Signal the caller to save the agent. The caller saves
+                    // the agent and clears the form; the Done screen stays
+                    // visible until the user presses a key.
+                    Some(Action::AgentFormDone)
+                }
+                _ => None,
+            },
         }
     }
 
-    /// Handles text-entry keys (name, description, system prompt).
+    /// Handles text-entry keys (name, description, model, provider, system prompt).
     /// Returns `true` when the form was cancelled (Esc).
     fn handle_form_text_key(&mut self, key: KeyEvent) -> bool {
         match key.code {
@@ -774,13 +838,13 @@ impl App {
                     Some(form) => form.step,
                     None => return false,
                 };
-                if text.is_empty() {
-                    let form = self.agent_form.as_mut().unwrap();
-                    form.error = Some("This field must not be empty.".to_string());
-                    return false;
-                }
                 match step {
                     AgentFormStep::Name => {
+                        if text.is_empty() {
+                            let form = self.agent_form.as_mut().unwrap();
+                            form.error = Some("This field must not be empty.".to_string());
+                            return false;
+                        }
                         if agents::validate_name(&text).is_err() {
                             let form = self.agent_form.as_mut().unwrap();
                             form.error = Some(
@@ -796,14 +860,34 @@ impl App {
                         self.clear_input();
                     }
                     AgentFormStep::Description => {
+                        // Description may be empty (unlike name/system prompt).
                         let form = self.agent_form.as_mut().unwrap();
                         form.description = text.clone();
+                        form.step = AgentFormStep::Model;
+                        form.error = None;
+                        self.clear_input();
+                    }
+                    AgentFormStep::Model => {
+                        let form = self.agent_form.as_mut().unwrap();
+                        form.model = if text.is_empty() { None } else { Some(text.clone()) };
+                        form.step = AgentFormStep::Provider;
+                        form.error = None;
+                        self.clear_input();
+                    }
+                    AgentFormStep::Provider => {
+                        let form = self.agent_form.as_mut().unwrap();
+                        form.provider = if text.is_empty() { None } else { Some(text.clone()) };
                         form.step = AgentFormStep::Generate;
                         form.generating = true;
                         form.error = None;
                         self.clear_input();
                     }
                     AgentFormStep::Generate => {
+                        if text.is_empty() {
+                            let form = self.agent_form.as_mut().unwrap();
+                            form.error = Some("This field must not be empty.".to_string());
+                            return false;
+                        }
                         let form = self.agent_form.as_mut().unwrap();
                         form.system_prompt = text.clone();
                         form.step = AgentFormStep::Review;
@@ -816,6 +900,26 @@ impl App {
             }
             KeyCode::Backspace => {
                 self.backspace();
+                false
+            }
+            KeyCode::Delete => {
+                self.delete();
+                false
+            }
+            KeyCode::Left => {
+                self.move_left();
+                false
+            }
+            KeyCode::Right => {
+                self.move_right();
+                false
+            }
+            KeyCode::Home => {
+                self.move_home();
+                false
+            }
+            KeyCode::End => {
+                self.move_end();
                 false
             }
             KeyCode::Char(ch)
