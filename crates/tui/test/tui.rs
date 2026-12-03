@@ -202,16 +202,48 @@ fn palette_keeps_the_description_visible_with_a_long_argument_hint() {
 }
 
 #[test]
-fn partial_command_completes_before_submitting() {
+fn partial_command_runs_on_the_first_enter() {
     let mut app = commands_app();
     app.set_input("/his");
-    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
-    assert_eq!(app.input(), "/history");
-    assert!(app.command_menu().is_none());
     assert_eq!(
         app.handle_key(key(KeyCode::Enter)),
         Some(Action::Submit("/history".to_string()))
     );
+    assert_eq!(app.input(), "");
+    assert!(app.command_menu().is_none());
+}
+
+#[test]
+fn command_with_a_required_argument_completes_instead_of_running() {
+    let mut app = App::new("test");
+    app.set_commands(vec![CommandEntry {
+        name: "/skill".to_string(),
+        arguments: "<skill-name>".to_string(),
+        description: "read a skill".to_string(),
+    }]);
+    app.set_input("/sk");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    assert_eq!(app.input(), "/skill ");
+    assert!(app.command_menu().is_none());
+}
+
+#[test]
+fn command_with_optional_arguments_runs_on_enter() {
+    let mut app = commands_app();
+    app.set_input("/str");
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/stream".to_string()))
+    );
+}
+
+#[test]
+fn command_menu_does_not_submit_while_busy() {
+    let mut app = commands_app();
+    app.set_busy(true);
+    app.set_input("/h");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    assert_eq!(app.input(), "/h");
 }
 
 #[test]
@@ -242,7 +274,8 @@ fn command_menu_is_drawn_above_the_input() {
     let rendered = String::from_utf8_lossy(&buffer);
     assert!(rendered.contains("Commands 1/2"));
     assert!(rendered.contains("/history"));
-    assert!(rendered.contains("Tab/Enter complete"));
+    assert!(rendered.contains("Enter run"));
+    assert!(rendered.contains("▸ /history"));
 }
 
 #[test]
@@ -361,7 +394,7 @@ fn multi_line_input_wraps_and_keeps_the_cursor_visible() {
     assert!(rendered.contains("first"));
     assert!(rendered.contains("second"));
     // Height 10 reserves one status row: two input rows start at row 8.
-    assert_eq!(cursor, Cursor { x: 8, y: 9 });
+    assert_eq!(cursor, Cursor { x: 8, y: 9, visible: true });
 }
 
 #[test]
@@ -578,7 +611,7 @@ fn draw_writes_content_and_positions_cursor() {
     assert!(!rendered.contains("Assistant: "));
     assert!(rendered.contains("thinking:ON"));
     assert!(rendered.contains("next"));
-    assert_eq!(cursor, Cursor { x: 2, y: 9 });
+    assert_eq!(cursor, Cursor { x: 2, y: 9, visible: true });
 }
 
 #[test]
@@ -1173,6 +1206,32 @@ fn agent_form_rendered_in_terminal() {
 }
 
 #[test]
+fn agent_form_is_a_dedicated_screen_with_a_field_cursor() {
+    let mut app = App::new("test");
+    app.apply(Update::User("old chat message".to_string()));
+    app.start_agent_form();
+    for ch in "reviewer".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+
+    let mut buffer = Vec::new();
+    let cursor = draw(&mut buffer, &mut app, 80, 20).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+
+    // The form replaces the chat instead of sitting on top of it.
+    assert!(rendered.contains("Create Agent — Name"));
+    assert!(rendered.contains("❯"));
+    assert!(rendered.contains("reviewer"));
+    assert!(!rendered.contains("old chat message"));
+    assert!(!rendered.contains("thinking:ON"));
+    assert!(!rendered.contains("Type a message…"));
+
+    // Header row 0, top border 1, label 2, field 3; the `❯ ` prefix is two
+    // columns after the box border, so the cursor follows the typed name.
+    assert_eq!(cursor, Cursor { x: 12, y: 3, visible: true });
+}
+
+#[test]
 fn agent_form_description_accepts_shift_enter_newlines() {
     let mut app = App::new("test");
     app.start_agent_form();
@@ -1210,20 +1269,21 @@ fn agent_form_review_wraps_long_description_and_prompt() {
 
     let prompt =
         "You are a careful reviewer. Inspect the diff, run the tests, and report every \
-         problem you find in a concise list.";
+         problem you find in a concise list.\nEnd marker.";
     app.set_agent_generated_prompt(prompt);
 
     let mut buffer = Vec::new();
     draw(&mut buffer, &mut app, 60, 40).unwrap();
     let rendered = String::from_utf8_lossy(&buffer);
 
-    // The tails of both fields prove they were wrapped, not clipped.
+    // The tails of both fields prove they were wrapped, not clipped. The final
+    // prompt line starts after an explicit newline so it is not split mid-word.
     assert!(rendered.contains("right edge."));
-    assert!(rendered.contains("concise list."));
+    assert!(rendered.contains("End marker."));
 }
 
 #[test]
-fn agent_form_review_stays_above_the_status_line() {
+fn agent_form_review_owns_the_screen() {
     let mut app = App::new("test");
     app.start_agent_form();
     app.set_input("agent");
@@ -1237,8 +1297,12 @@ fn agent_form_review_stays_above_the_status_line() {
     draw(&mut buffer, &mut app, 60, 16).unwrap();
     let rendered = String::from_utf8_lossy(&buffer);
 
-    // The panel is capped above the status row, so the status line survives.
-    assert!(rendered.contains("thinking:ON"));
+    // The form owns the screen: its help row survives at the bottom and the
+    // chat status line/input are gone.
+    assert!(rendered.contains("Review everything."));
+    assert!(rendered.contains("Create Agent — Review"));
+    assert!(!rendered.contains("thinking:ON"));
+    assert!(!rendered.contains("Type a message…"));
 }
 
 #[test]

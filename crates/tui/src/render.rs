@@ -27,7 +27,6 @@ mod transcript;
 mod wrap;
 mod agent_form;
 
-use agent_form::draw_agent_form;
 use commands::draw_commands;
 use input::draw_input;
 use picker::draw_picker;
@@ -42,6 +41,27 @@ const SPINNER: [char; 4] = ['|', '/', '-', '\\'];
 pub struct Cursor {
     pub x: u16,
     pub y: u16,
+    /// `false` on screens with no editable field, so the terminal cursor is
+    /// hidden instead of blinking at the edge of a read-only panel.
+    pub visible: bool,
+}
+
+impl Cursor {
+    pub(crate) fn visible(x: u16, y: u16) -> Self {
+        Self {
+            x,
+            y,
+            visible: true,
+        }
+    }
+
+    pub(crate) fn hidden() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            visible: false,
+        }
+    }
 }
 
 /// One already-wrapped line of transcript.
@@ -71,6 +91,12 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
 
     queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
 
+    // The agent form owns the whole screen; the chat transcript, status line,
+    // and input are not drawn while it is open.
+    if app.agent_form().is_some() {
+        return agent_form::draw_agent_form(out, app, width, height);
+    }
+
     // Determine how many rows the multi-line chat input needs so we can wrap
     // long messages across several lines at the bottom of the screen. Keep at
     // least one row for the title and one for the status line.
@@ -79,7 +105,16 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     let desired_input_rows = input::layout(app.input(), available).rows.len();
     let max_input_rows = height.saturating_sub(2).max(1);
     let input_rows = desired_input_rows.min(max_input_rows);
-    let status_y = height.saturating_sub(input_rows + 1);
+
+    // Slash-command suggestions live in the composer: they occupy rows
+    // directly above the input instead of floating over the transcript.
+    let menu_capacity = height.saturating_sub(input_rows + 2);
+    let menu_rows = app
+        .command_menu()
+        .map(|menu| menu.items.len().min(commands::MAX_ROWS).min(menu_capacity))
+        .unwrap_or(0);
+    let status_y = height.saturating_sub(input_rows + 1 + menu_rows);
+    let menu_start_y = status_y + 1;
     let input_start_y = height.saturating_sub(input_rows);
 
     draw_text(
@@ -129,11 +164,8 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     if app.shell_picker().is_some() {
         draw_shells(out, app, width, status_y)?;
     }
-    if app.agent_form().is_some() {
-        draw_agent_form(out, app, width, status_y)?;
-    }
     // The menu hides itself while a picker or the shells panel is open.
-    draw_commands(out, app, width, status_y)?;
+    draw_commands(out, app, width, menu_start_y, menu_rows)?;
 
     draw_input(out, app, width, input_start_y, input_rows)
 }
@@ -211,10 +243,14 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
             base,
         )];
     }
-    if app.command_menu().is_some() {
+    if let Some(menu) = app.command_menu() {
         return vec![Span::new(
             clip_to_width(
-                "Commands  ·  ↑/↓ move  ·  Tab/Enter complete  ·  Esc close",
+                &format!(
+                    "Commands {}/{}  ·  ↑/↓ move  ·  Enter run  ·  Tab complete  ·  Esc close",
+                    menu.selected + 1,
+                    menu.items.len()
+                ),
                 width,
             ),
             base,

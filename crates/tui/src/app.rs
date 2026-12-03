@@ -233,11 +233,10 @@ impl AgentForm {
                     .to_string()
             }
             AgentFormStep::Review => {
-                "Review everything. Enter to choose permissions, Esc cancel."
-                    .to_string()
+                "Review everything. Enter choose permissions, ←/h back, Esc cancel.".to_string()
             }
             AgentFormStep::Permissions => {
-                "↑/↓ move, Space toggle allow/deny, A toggle allow-all, Enter save, Esc cancel."
+                "↑/↓ move, Space toggle allow/deny, A toggle allow-all, Enter save, ←/h back, Esc cancel."
                     .to_string()
             }
             AgentFormStep::Done => "Ready to save. Press a key to create the agent and return.".to_string(),
@@ -526,10 +525,11 @@ impl App {
         self.agent_form.is_some() || self.picker.is_some() || self.shells_panel.is_some()
     }
 
-    /// Starts the agent creation form.
+    /// Starts the agent creation form on its own screen.
     pub fn start_agent_form(&mut self) {
         self.shells_panel = None;
         self.picker = None;
+        self.clear_input();
         self.agent_form = Some(AgentForm::start());
     }
 
@@ -593,9 +593,17 @@ impl App {
         Some(CommandMenu { items, selected })
     }
 
-    fn complete_command(&mut self, name: &str) {
-        self.set_input(name);
-        // A completed exact name would otherwise keep the menu open.
+    fn complete_command(&mut self, name: &str, arguments: &str) {
+        // Commands that accept arguments get a trailing space so the user can
+        // type them without adding it manually. Argument-less commands are
+        // completed exactly and submitted with the next Enter.
+        let text = if arguments.trim().is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} ")
+        };
+        self.set_input(text);
+        // A completed name would otherwise keep the menu open.
         self.command_dismissed = true;
     }
 
@@ -1314,7 +1322,7 @@ impl App {
                 menu.selected,
                 menu.items
                     .get(menu.selected)
-                    .map(|entry| entry.name.clone()),
+                    .map(|entry| (entry.name.clone(), entry.arguments.clone())),
             )
         });
         if let Some((count, selected, chosen)) = menu {
@@ -1328,8 +1336,8 @@ impl App {
                     return None;
                 }
                 KeyCode::Tab => {
-                    if let Some(name) = chosen {
-                        self.complete_command(&name);
+                    if let Some((name, arguments)) = chosen {
+                        self.complete_command(&name, &arguments);
                     }
                     return None;
                 }
@@ -1338,18 +1346,24 @@ impl App {
                     return None;
                 }
                 KeyCode::Enter => {
-                    // A fully typed command submits on the first Enter; a
-                    // partial prefix accepts the highlighted completion.
-                    let exact = self
-                        .commands
-                        .iter()
-                        .any(|entry| entry.name.eq_ignore_ascii_case(self.input.trim()));
-                    if !exact {
-                        if let Some(name) = chosen {
-                            self.complete_command(&name);
+                    // Enter runs the highlighted command directly. Commands
+                    // with a required argument (such as /skill <name>) are
+                    // completed with a trailing space first so the user can
+                    // type the argument instead of running an incomplete one.
+                    if let Some((name, arguments)) = chosen {
+                        if requires_argument(&arguments) {
+                            self.complete_command(&name, &arguments);
+                            return None;
                         }
-                        return None;
+                        // A running turn blocks submission, just like the
+                        // normal input path.
+                        if self.busy {
+                            return None;
+                        }
+                        self.clear_input();
+                        return Some(Action::Submit(name));
                     }
+                    return None;
                 }
                 _ => {}
             }
@@ -1425,6 +1439,12 @@ impl App {
             .map(|(index, _)| index)
             .unwrap_or(self.input.len())
     }
+}
+
+/// Whether a command hint describes a required argument (as opposed to the
+/// optional `[on|off]` or `[<name>|add]` forms).
+fn requires_argument(arguments: &str) -> bool {
+    arguments.trim_start().starts_with('<')
 }
 
 /// Scores a case-insensitive subsequence match, or `None` when the needle does

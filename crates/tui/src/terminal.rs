@@ -54,7 +54,9 @@ impl Terminal {
         let (width, height) = size()?;
         queue!(self.out, Hide)?;
         let cursor = render::draw(&mut self.out, app, width, height)?;
-        queue!(self.out, MoveTo(cursor.x, cursor.y), Show)?;
+        if cursor.visible {
+            queue!(self.out, MoveTo(cursor.x, cursor.y), Show)?;
+        }
         io::Write::flush(&mut self.out)
     }
 }

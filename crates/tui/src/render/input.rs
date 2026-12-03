@@ -69,10 +69,7 @@ pub(super) fn draw_input(
         .min(layout.rows.len().saturating_sub(max_rows));
     let end = (start + max_rows).min(layout.rows.len());
 
-    let mut last_cursor = Cursor {
-        x: 0,
-        y: start_y as u16,
-    };
+    let mut last_cursor = Cursor::visible(0, start_y as u16);
     for (index, row_text) in layout.rows[start..end].iter().enumerate() {
         let input_row = start + index;
         let row = start_y + index;
@@ -101,7 +98,7 @@ pub(super) fn draw_input(
 
         if input_row == cursor_row {
             let x = (prefix_width + cursor_column).min(width.saturating_sub(1)) as u16;
-            last_cursor = Cursor { x, y: row as u16 };
+            last_cursor = Cursor::visible(x, row as u16);
         }
     }
 
