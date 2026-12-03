@@ -107,6 +107,8 @@ pub struct SessionChoice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandEntry {
     pub name: String,
+    /// Inline usage hint such as `[on|off]`; empty for zero-argument commands.
+    pub arguments: String,
     pub description: String,
 }
 
@@ -371,13 +373,21 @@ impl App {
             return None;
         }
         let query = self.command_query()?.to_ascii_lowercase();
-        let items: Vec<&CommandEntry> = self
+        // Rank exact/prefix matches above looser subsequence matches, keeping
+        // the catalog order as the tie-breaker so the list is stable.
+        let mut scored: Vec<(i32, usize, &CommandEntry)> = self
             .commands
             .iter()
-            .filter(|entry| {
+            .enumerate()
+            .filter_map(|(index, entry)| {
                 let name = entry.name.strip_prefix('/').unwrap_or(&entry.name);
-                name.to_ascii_lowercase().starts_with(&query)
+                fuzzy_score(name, &query).map(|score| (score, index, entry))
             })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let items: Vec<&CommandEntry> = scored
+            .into_iter()
+            .map(|(_, _, entry)| entry)
             .collect();
         if items.is_empty() {
             return None;
@@ -937,4 +947,44 @@ impl App {
             .map(|(index, _)| index)
             .unwrap_or(self.input.len())
     }
+}
+
+/// Scores a case-insensitive subsequence match, or `None` when the needle does
+/// not fit. Exact and prefix matches dominate; consecutive characters and an
+/// early first match improve the rest.
+fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let hay: Vec<char> = haystack.to_ascii_lowercase().chars().collect();
+    let needle: Vec<char> = needle.to_ascii_lowercase().chars().collect();
+    let mut positions = Vec::with_capacity(needle.len());
+    let mut from = 0;
+    for ch in &needle {
+        let pos = from + hay.get(from..)?.iter().position(|c| c == ch)?;
+        positions.push(pos);
+        from = pos + 1;
+    }
+
+    let mut score = 0;
+    let mut previous = None;
+    for (index, pos) in positions.iter().enumerate() {
+        score += if *pos == index { 8 } else { 2 };
+        if let Some(previous) = previous {
+            if *pos == previous + 1 {
+                score += 6;
+            } else {
+                score -= (*pos - previous - 1) as i32;
+            }
+        }
+        previous = Some(*pos);
+    }
+    if hay.starts_with(&needle) {
+        score += 40;
+    }
+    if hay == needle {
+        score += 100;
+    }
+    score -= positions.first().copied().unwrap_or(0) as i32;
+    Some(score)
 }

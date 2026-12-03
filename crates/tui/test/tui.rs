@@ -42,14 +42,27 @@ fn commands_app() -> App {
     app.set_commands(vec![
         CommandEntry {
             name: "/compact".to_string(),
+            arguments: String::new(),
             description: "summarize older messages".to_string(),
         },
         CommandEntry {
+            name: "/rewind".to_string(),
+            arguments: String::new(),
+            description: "jump back".to_string(),
+        },
+        CommandEntry {
+            name: "/stream".to_string(),
+            arguments: "[on|off]".to_string(),
+            description: "toggle streaming".to_string(),
+        },
+        CommandEntry {
             name: "/history".to_string(),
+            arguments: String::new(),
             description: "show recent turns".to_string(),
         },
         CommandEntry {
             name: "/help".to_string(),
+            arguments: String::new(),
             description: "list commands".to_string(),
         },
     ]);
@@ -81,6 +94,47 @@ fn command_menu_filters_navigates_and_completes() {
         app.handle_key(key(KeyCode::Enter)),
         Some(Action::Submit("/help".to_string()))
     );
+}
+
+#[test]
+fn fuzzy_matching_finds_subsequences_and_ranks_prefixes_first() {
+    let mut app = commands_app();
+
+    app.set_input("/hst");
+    assert_eq!(
+        app.command_menu()
+            .unwrap()
+            .items
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/history"]
+    );
+
+    app.set_input("/rwd");
+    assert_eq!(app.command_menu().unwrap().items[0].name, "/rewind");
+
+    // A prefix match outranks a looser subsequence match.
+    app.set_input("/st");
+    let names: Vec<&str> = app
+        .command_menu()
+        .unwrap()
+        .items
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["/stream", "/history"]);
+}
+
+#[test]
+fn palette_rows_show_argument_hints() {
+    let mut app = commands_app();
+    app.set_input("/str");
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 16).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("/stream"));
+    assert!(rendered.contains("[on|off]"));
 }
 
 #[test]

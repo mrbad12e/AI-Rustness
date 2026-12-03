@@ -16,10 +16,32 @@ pub(super) fn draw_commands(
         return Ok(());
     };
 
+    let name_width = menu
+        .items
+        .iter()
+        .map(|entry| entry.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(10);
+    let args_width = menu
+        .items
+        .iter()
+        .map(|entry| entry.arguments.chars().count())
+        .max()
+        .unwrap_or(0);
     let rows: Vec<String> = menu
         .items
         .iter()
-        .map(|entry| format!("{:<10} {}", entry.name, entry.description))
+        .map(|entry| {
+            if args_width == 0 {
+                format!("{:<name_width$}  {}", entry.name, entry.description)
+            } else {
+                format!(
+                    "{:<name_width$} {:<args_width$}  {}",
+                    entry.name, entry.arguments, entry.description
+                )
+            }
+        })
         .collect();
     let title = format!(" Commands {}/{} ", menu.selected + 1, menu.items.len());
 

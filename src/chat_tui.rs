@@ -308,6 +308,7 @@ pub async fn run_chat(
             .iter()
             .map(|spec| CommandEntry {
                 name: spec.name.to_string(),
+                arguments: spec.arguments.to_string(),
                 description: spec.description.to_string(),
             })
             .collect(),

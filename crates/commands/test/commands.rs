@@ -48,6 +48,7 @@ fn help_text_lists_every_command() {
         assert!(help.contains(spec.name), "{} missing from {}", spec.name, help);
     }
     assert!(help.contains("/init"));
+    assert!(help.contains("/stream [on|off]"));
 }
 
 #[test]

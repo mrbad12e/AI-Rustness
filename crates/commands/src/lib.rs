@@ -8,45 +8,56 @@ use store::{Session, Store};
 const HISTORY_LIMIT: usize = 20;
 const HISTORY_TEXT_LIMIT: usize = 400;
 
-/// One row in `/help` and the TUI command picker.
+/// One row in `/help` and the TUI command picker. `arguments` is the inline
+/// usage hint (for example `[on|off]`) and is empty for zero-argument commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandSpec {
     pub name: &'static str,
+    pub arguments: &'static str,
     pub description: &'static str,
 }
 
-/// Single source of truth for command names, help text, and the TUI picker.
+/// Single source of truth for command names, usage hints, help text, and the
+/// TUI picker.
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/compact",
+        arguments: "",
         description: "summarize older messages to free context",
     },
     CommandSpec {
         name: "/rewind",
+        arguments: "",
         description: "jump back to an earlier turn in the TUI",
     },
     CommandSpec {
         name: "/stream",
-        description: "streamed responses: on|off",
+        arguments: "[on|off]",
+        description: "toggle response streaming",
     },
     CommandSpec {
         name: "/history",
+        arguments: "",
         description: "show recent turns",
     },
     CommandSpec {
         name: "/sessions",
+        arguments: "",
         description: "switch sessions in the TUI",
     },
     CommandSpec {
         name: "/init",
+        arguments: "",
         description: "initialize project instructions (not implemented yet)",
     },
     CommandSpec {
         name: "/help",
+        arguments: "",
         description: "list commands",
     },
     CommandSpec {
         name: "/quit",
+        arguments: "",
         description: "exit the chat",
     },
 ];
@@ -54,7 +65,14 @@ pub const COMMANDS: &[CommandSpec] = &[
 pub fn help_text() -> String {
     let rows: Vec<String> = COMMANDS
         .iter()
-        .map(|spec| format!("{} ({})", spec.name, spec.description))
+        .map(|spec| {
+            let usage = if spec.arguments.is_empty() {
+                spec.name.to_string()
+            } else {
+                format!("{} {}", spec.name, spec.arguments)
+            };
+            format!("{} ({})", usage, spec.description)
+        })
         .collect();
     format!("Commands: {}", rows.join(", "))
 }
