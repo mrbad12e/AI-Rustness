@@ -2,7 +2,7 @@
 //! transcript summary shared with `--resume`.
 
 use anyhow::Result;
-use chat::{ChatMessage, SessionOptions};
+use chat_protocol::{ChatMessage, SessionOptions};
 use store::{Session, Store};
 
 const HISTORY_LIMIT: usize = 20;
