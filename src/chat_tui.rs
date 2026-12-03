@@ -1135,7 +1135,7 @@ fn handle_command(
         )),
         Command::History => {
             app.apply(Update::Info(format!(
-                "{} messages in this session. Use ↑/↓, PgUp/PgDn, Shift-↑/↓, or Ctrl-Home/Ctrl-End to scroll. Ctrl-S or /sessions opens the session picker.",
+                "{} messages in this session. Use ↑/↓, PgUp/PgDn, Shift-↑/↓, or Ctrl-Home/Ctrl-End to scroll. Ctrl-S or /sessions opens the session picker. Shift-Enter adds a newline to the input.",
                 history_len
             )));
         }
@@ -1226,7 +1226,7 @@ fn handle_command(
         }
         Command::Help => {
             app.apply(Update::Info(format!(
-                "{}\n\nTUI: Enter send · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-S sessions · Ctrl-T thinking · Ctrl-C quit · type / for commands",
+                "{}\n\nTUI: Enter send · Shift-Enter newline · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-S sessions · Ctrl-T thinking · Ctrl-C quit · type / for commands",
                 help_text()
             )));
         }

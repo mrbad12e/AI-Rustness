@@ -217,7 +217,7 @@ impl AgentForm {
                     .to_string()
             }
             AgentFormStep::Description => {
-                "Brief description of what this agent does (blank ok). Enter next, Esc cancel, Backspace edit."
+                "Brief description (blank ok). Enter next, Shift-Enter newline, Esc cancel."
                     .to_string()
             }
             AgentFormStep::Model => {
@@ -229,7 +229,7 @@ impl AgentForm {
                     .to_string()
             }
             AgentFormStep::Generate => {
-                "Review the AI-generated system prompt. Edit it directly. Enter next, Esc cancel."
+                "Edit the AI-generated prompt. Enter next, Shift-Enter newline, Esc cancel."
                     .to_string()
             }
             AgentFormStep::Review => {
@@ -833,6 +833,22 @@ impl App {
         match key.code {
             KeyCode::Esc => return true,
             KeyCode::Enter => {
+                // Shift+Enter (or Alt+Enter, which works in terminals without
+                // the kitty keyboard protocol) inserts a newline instead of
+                // advancing the step, for the multi-line form fields.
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                {
+                    let multiline = matches!(
+                        self.agent_form.as_ref().map(|form| form.step),
+                        Some(AgentFormStep::Description | AgentFormStep::Generate)
+                    );
+                    if multiline {
+                        self.insert_char('\n');
+                    }
+                    return false;
+                }
                 let text = self.input.trim().to_string();
                 let step = match self.agent_form.as_ref() {
                     Some(form) => form.step,
@@ -1225,11 +1241,10 @@ impl App {
             Event::Key(key) => self.handle_key(key),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Paste(text) => {
-                let sanitized: String = text
-                    .chars()
-                    .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
-                    .collect();
-                self.insert_str(&sanitized);
+                // The input supports multiple lines, so keep line breaks and
+                // only normalize Windows/Mac line endings.
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                self.insert_str(&normalized);
                 None
             }
             _ => None,
@@ -1355,6 +1370,17 @@ impl App {
             KeyCode::Char('u') if control => self.clear_input(),
             KeyCode::Char('w') if control => self.delete_word(),
             KeyCode::Enter => {
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                {
+                    // Shift+Enter inserts a newline for multi-line messages.
+                    // Alt+Enter is the fallback for terminals that do not
+                    // report modified Enter keys. This stays editable while a
+                    // turn is busy, matching the other editing keys.
+                    self.insert_char('\n');
+                    return None;
+                }
                 if self.busy {
                     return None;
                 }

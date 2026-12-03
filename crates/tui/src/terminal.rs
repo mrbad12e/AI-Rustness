@@ -5,6 +5,7 @@ use std::io::{self, Stdout};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, size,
@@ -34,6 +35,18 @@ impl Terminal {
             let _ = disable_raw_mode();
             return Err(error);
         }
+        // Make modified keys (notably Shift+Enter) distinguishable from their
+        // unmodified counterparts. Terminals that do not implement the kitty
+        // keyboard protocol ignore this, and Alt+Enter remains as a fallback.
+        #[cfg(not(windows))]
+        {
+            let _ = execute!(
+                out,
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                )
+            );
+        }
         Ok(Self { out })
     }
 
@@ -62,6 +75,8 @@ impl Drop for Terminal {
 /// sequence in its own function lets the enter error path reuse it and lets a
 /// test inspect it without a real terminal.
 pub(crate) fn restore_sequence(out: &mut impl io::Write) {
+    #[cfg(not(windows))]
+    let _ = execute!(out, PopKeyboardEnhancementFlags);
     let _ = execute!(
         out,
         DisableMouseCapture,

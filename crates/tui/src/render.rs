@@ -71,8 +71,16 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
 
     queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
 
-    let status_y = height.saturating_sub(2);
-    let input_y = height.saturating_sub(1);
+    // Determine how many rows the multi-line chat input needs so we can wrap
+    // long messages across several lines at the bottom of the screen. Keep at
+    // least one row for the title and one for the status line.
+    let prefix_width = text_width(INPUT_PREFIX);
+    let available = width.saturating_sub(prefix_width + 1).max(1);
+    let desired_input_rows = input::layout(app.input(), available).rows.len();
+    let max_input_rows = height.saturating_sub(2).max(1);
+    let input_rows = desired_input_rows.min(max_input_rows);
+    let status_y = height.saturating_sub(input_rows + 1);
+    let input_start_y = height.saturating_sub(input_rows);
 
     draw_text(
         out,
@@ -127,7 +135,7 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     // The menu hides itself while a picker or the shells panel is open.
     draw_commands(out, app, width, status_y)?;
 
-    draw_input(out, app, width, input_y)
+    draw_input(out, app, width, input_start_y, input_rows)
 }
 
 fn draw_text(
@@ -246,7 +254,7 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
 
     if !app.busy() {
         spans.push(Span::new(
-            "  Enter send  ↑↓ scroll  Ctrl-S sessions  Ctrl-T thinking  Ctrl-O tools  Ctrl-B shells  Ctrl-C quit",
+            "  Enter send  Shift-Enter newline  ↑↓ scroll  Ctrl-S sessions  Ctrl-T thinking  Ctrl-O tools  Ctrl-B shells  Ctrl-C quit",
             base,
         ));
     }

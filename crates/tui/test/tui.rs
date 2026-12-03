@@ -13,6 +13,14 @@ fn ctrl(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::CONTROL)
 }
 
+fn shift(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::SHIFT)
+}
+
+fn alt(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::ALT)
+}
+
 fn mouse(kind: MouseEventKind, row: u16) -> Event {
     Event::Mouse(MouseEvent {
         kind,
@@ -49,6 +57,11 @@ fn terminal_restore_disables_mouse_tracking() {
     assert!(
         sequence.contains("\x1b[?1049l"),
         "restore must leave the alternate screen: {sequence:?}"
+    );
+    #[cfg(not(windows))]
+    assert!(
+        sequence.contains("\x1b[<1u"),
+        "restore must pop keyboard enhancement flags: {sequence:?}"
     );
 }
 
@@ -300,10 +313,81 @@ fn control_keys_quit_and_toggle_thinking() {
 }
 
 #[test]
-fn paste_sanitizes_newlines() {
+fn shift_enter_inserts_a_newline_in_the_chat_input() {
+    let mut app = App::new("t");
+    for ch in "first".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    assert_eq!(app.handle_key(shift(KeyCode::Enter)), None);
+    for ch in "second".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    assert_eq!(app.input(), "first\nsecond");
+    assert_eq!(app.cursor(), 12);
+
+    // A plain Enter still submits the multi-line message.
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("first\nsecond".to_string()))
+    );
+}
+
+#[test]
+fn alt_enter_is_a_newline_fallback() {
+    let mut app = App::new("t");
+    app.set_input("a");
+    assert_eq!(app.handle_key(alt(KeyCode::Enter)), None);
+    assert_eq!(app.input(), "a\n");
+    app.handle_key(key(KeyCode::Char('b')));
+    assert_eq!(app.input(), "a\nb");
+}
+
+#[test]
+fn paste_preserves_multi_line_text() {
     let mut app = App::new("test");
-    app.handle_event(Event::Paste("first\nsecond\r\nthird".to_string()));
-    assert_eq!(app.input(), "first second  third");
+    app.handle_event(Event::Paste("first\nsecond\r\nthird\rfourth".to_string()));
+    assert_eq!(app.input(), "first\nsecond\nthird\nfourth");
+}
+
+#[test]
+fn multi_line_input_wraps_and_keeps_the_cursor_visible() {
+    let mut app = App::new("t");
+    app.set_input("first\nsecond");
+
+    let mut buffer = Vec::new();
+    let cursor = draw(&mut buffer, &mut app, 40, 10).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+
+    assert!(rendered.contains("first"));
+    assert!(rendered.contains("second"));
+    // Height 10 reserves one status row: two input rows start at row 8.
+    assert_eq!(cursor, Cursor { x: 8, y: 9 });
+}
+
+#[test]
+fn a_leading_newline_does_not_show_the_placeholder() {
+    let mut app = App::new("t");
+    app.set_input("\nhello");
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 40, 10).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+
+    assert!(!rendered.contains("Type a message"));
+    assert!(rendered.contains("hello"));
+}
+
+#[test]
+fn long_input_wraps_and_does_not_hide_the_status_line() {
+    let mut app = App::new("t");
+    app.set_input(&"x".repeat(200));
+
+    let mut buffer = Vec::new();
+    let cursor = draw(&mut buffer, &mut app, 20, 8).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+
+    assert!(rendered.contains("thinking:ON"));
+    assert_eq!(cursor.y, 7);
 }
 
 #[test]
@@ -1086,6 +1170,75 @@ fn agent_form_rendered_in_terminal() {
     assert!(rendered.contains("code-reviewer"));
     assert!(rendered.contains("reviews code"));
     assert!(rendered.contains("Review carefully."));
+}
+
+#[test]
+fn agent_form_description_accepts_shift_enter_newlines() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    app.set_input("agent");
+    app.handle_key(key(KeyCode::Enter)); // name -> description
+
+    app.set_input("first line");
+    assert_eq!(app.handle_key(shift(KeyCode::Enter)), None);
+    for ch in "second line".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    assert_eq!(app.agent_form().unwrap().step, AgentFormStep::Description);
+    assert_eq!(app.input(), "first line\nsecond line");
+
+    app.handle_key(key(KeyCode::Enter)); // description -> model
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Model);
+    assert_eq!(form.description, "first line\nsecond line");
+}
+
+#[test]
+fn agent_form_review_wraps_long_description_and_prompt() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    app.set_input("agent");
+    app.handle_key(key(KeyCode::Enter)); // name -> description
+
+    let description =
+        "This description is long enough that it must wrap across several rows inside \
+         the review panel instead of being clipped at the right edge.";
+    app.set_input(description);
+    app.handle_key(key(KeyCode::Enter)); // description -> model
+    app.handle_key(key(KeyCode::Enter)); // blank model -> provider
+    app.handle_key(key(KeyCode::Enter)); // blank provider -> generate
+
+    let prompt =
+        "You are a careful reviewer. Inspect the diff, run the tests, and report every \
+         problem you find in a concise list.";
+    app.set_agent_generated_prompt(prompt);
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 60, 40).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+
+    // The tails of both fields prove they were wrapped, not clipped.
+    assert!(rendered.contains("right edge."));
+    assert!(rendered.contains("concise list."));
+}
+
+#[test]
+fn agent_form_review_stays_above_the_status_line() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    app.set_input("agent");
+    app.handle_key(key(KeyCode::Enter)); // name -> description
+    app.handle_key(key(KeyCode::Enter)); // blank description -> model
+    app.handle_key(key(KeyCode::Enter)); // blank model -> provider
+    app.handle_key(key(KeyCode::Enter)); // blank provider -> generate
+    app.set_agent_generated_prompt("long prompt line\n".repeat(100));
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 60, 16).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+
+    // The panel is capped above the status row, so the status line survives.
+    assert!(rendered.contains("thinking:ON"));
 }
 
 #[test]
