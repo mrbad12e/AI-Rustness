@@ -34,7 +34,9 @@ pub struct Agent {
     pub provider: Option<String>,
     /// Human-readable description shown in `/agents`.
     pub description: String,
-    /// Permissions granted to this agent when it runs tools.
+    /// Permissions granted to this agent when it runs tools. Older agent files
+    /// predate this field, so it defaults to an empty (deny-by-default) list.
+    #[serde(default)]
     pub permissions: Vec<Rule>,
     pub created_at: String,
     pub updated_at: String,

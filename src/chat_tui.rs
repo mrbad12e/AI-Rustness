@@ -1123,14 +1123,24 @@ fn handle_command(
             commands::AgentSubcommand::Activate(name) => {
                 return Ok(CommandOutcome::AgentActivated(name));
             }
-            commands::AgentSubcommand::Add(name) => {
-                app.start_agent_form();
-                // Seed the name field with the name from the command line.
-                if let Some(form) = app.agent_form_mut() {
-                    form.name = name.clone();
-                    app.set_input(&name);
+            commands::AgentSubcommand::Add(name) => match agent_store_contains(&name) {
+                Ok(true) => app.apply(Update::Info(format!(
+                    "Agent '{}' already exists. Use /agents edit <name> in the REPL to change it.",
+                    name
+                ))),
+                Ok(false) => {
+                    app.start_agent_form();
+                    // Seed the name field with the name from the command line.
+                    if let Some(form) = app.agent_form_mut() {
+                        form.name = name.clone();
+                        app.set_input(&name);
+                    }
                 }
-            }
+                Err(error) => app.apply(Update::Error(format!(
+                    "Could not check for an existing agent named '{}': {:#}",
+                    name, error
+                ))),
+            },
             commands::AgentSubcommand::Remove(_name) => {
                 app.apply(Update::Info(
                     "Agent removal is not yet available in the TUI. Use /agents remove <name> in the REPL."
@@ -1231,10 +1241,19 @@ fn agent_store_show(name: &str, app: &mut App) -> Result<()> {
     Ok(())
 }
 
-/// Saves an agent definition to the agents directory.
+/// Saves a newly created agent definition, refusing to overwrite an existing
+/// one (the REPL has the same rule: `/agents edit` changes an agent).
 fn agent_store_save(agent: &agents::Agent) -> Result<()> {
     let agent_store = AgentStore::open()?;
+    if agent_store.get(&agent.name)?.is_some() {
+        anyhow::bail!("an agent named '{}' already exists", agent.name);
+    }
     agent_store.save(agent)
+}
+
+/// Returns whether an agent definition with this name already exists.
+fn agent_store_contains(name: &str) -> Result<bool> {
+    Ok(AgentStore::open()?.get(name)?.is_some())
 }
 
 /// Outcome of handling a slash command in the TUI.

@@ -1092,6 +1092,29 @@ fn agent_form_permissions_toggle_and_save() {
 }
 
 #[test]
+fn agent_form_done_is_not_cancelled_by_a_stray_key() {
+    // A second Enter can arrive in the same input batch as the one that
+    // finished the form; it must not cancel the form before the caller saves.
+    let mut app = App::new("test");
+    app.start_agent_form();
+    app.set_input("agent");
+    app.handle_key(key(KeyCode::Enter));
+    app.set_input("desc");
+    app.handle_key(key(KeyCode::Enter));
+    app.set_agent_generated_prompt("prompt");
+    app.handle_key(key(KeyCode::Enter)); // review -> permissions
+    app.handle_key(key(KeyCode::Enter)); // permissions -> done
+
+    let form = app.agent_form().expect("form should remain at Done");
+    assert_eq!(form.step, AgentFormStep::Done);
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.agent_form().is_some());
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.agent_form().is_some());
+    assert!(app.take_agent_form().is_some());
+}
+
+#[test]
 fn agent_form_esc_cancels() {
     let mut app = App::new("test");
     app.start_agent_form();

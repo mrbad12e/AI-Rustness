@@ -477,8 +477,16 @@ impl App {
         if form.step != AgentFormStep::Done {
             return None;
         }
-        let agent = agents::Agent::new(&form.name, &form.system_prompt, &form.description).ok()?;
-        let mut agent = agent;
+        let mut agent = match agents::Agent::new(&form.name, &form.system_prompt, &form.description) {
+            Ok(agent) => agent,
+            Err(_) => {
+                // The name is validated before the form can advance, so this is
+                // unreachable in practice. Drop the form anyway instead of
+                // leaving it stuck on Done with nothing left to save.
+                self.cancel_agent_form();
+                return None;
+            }
+        };
         agent.permissions = form.permissions.clone();
         self.cancel_agent_form();
         Some(agent)
@@ -493,16 +501,13 @@ impl App {
     pub fn start_agent_form(&mut self) {
         self.shells_panel = None;
         self.picker = None;
-        self.agent_form = Some(AgentForm {
-            step: AgentFormStep::Name,
-            permissions: default_permissions(),
-            ..Default::default()
-        });
+        self.agent_form = Some(AgentForm::start());
     }
 
-    /// Cancels the agent creation form.
+    /// Cancels the agent creation form and drops any text typed into it.
     pub fn cancel_agent_form(&mut self) {
         self.agent_form = None;
+        self.clear_input();
     }
 
     pub fn picker(&self) -> Option<&Picker> {
@@ -605,6 +610,7 @@ impl App {
         self.follow = true;
         self.picker = None;
         self.shells_panel = None;
+        self.agent_form = None;
         self.context_usage = None;
         self.command_selected = 0;
         self.command_dismissed = false;
@@ -749,7 +755,9 @@ impl App {
                 _ => None,
             },
             AgentFormStep::Done => {
-                self.cancel_agent_form();
+                // The caller saves the agent during the frame that reaches
+                // Done. Swallow keys so a stray second Enter cannot cancel the
+                // form before that save runs (which would silently drop it).
                 None
             }
         }
@@ -1138,9 +1146,9 @@ impl App {
             _ => return None,
         }
 
-        // Don't toggle entries behind a picker, the shells panel, or the
-        // command palette.
-        if self.picker.is_some() || self.shells_panel.is_some() || self.command_menu().is_some() {
+        // Don't toggle entries behind a picker, the shells panel, the agent
+        // form, or the command palette.
+        if self.has_overlay() || self.command_menu().is_some() {
             return None;
         }
 

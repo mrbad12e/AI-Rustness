@@ -118,6 +118,29 @@ fn list_rejects_a_file_whose_name_does_not_match() -> Result<()> {
 }
 
 #[test]
+fn loads_agents_saved_before_permissions_existed() -> Result<()> {
+    let temp = TempDir::new("legacy");
+    // Agent files written before the `permissions` field existed must keep
+    // loading instead of being reported as malformed.
+    let json = r#"{
+  "name": "legacy",
+  "system_prompt": "Old prompt.",
+  "model": null,
+  "provider": null,
+  "description": "Saved by an older build",
+  "created_at": "0",
+  "updated_at": "0"
+}
+"#;
+    fs::write(temp.0.join("legacy.json"), json)?;
+    let store = temp.store();
+    let agent = store.get("legacy")?.expect("legacy agent should load");
+    assert!(agent.permissions.is_empty());
+    assert_eq!(store.list()?.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn save_rejects_invalid_names() -> Result<()> {
     let temp = TempDir::new("invalid");
     let store = temp.store();
