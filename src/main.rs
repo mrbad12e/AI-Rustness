@@ -1,4 +1,5 @@
 mod config;
+mod mentions;
 mod models;
 mod prompt;
 mod repl;
@@ -8,11 +9,14 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::process;
 
-use crate::config::{load_config, save_provider_config};
+use crate::config::{
+    load_active, load_config, save_active, save_provider_config, ActiveModel, AgentsConfig,
+};
 use crate::models::fetch_models;
 use crate::prompt::prompt;
-use crate::repl::run_chat;
+use crate::repl::{run_chat, run_once};
 use chat::{history_from_stored, initial_history, system_prompt, SessionOptions};
+use reqwest::Client;
 use store::{NewSession, Store};
 
 #[derive(Default)]
@@ -23,6 +27,9 @@ struct Cli {
     rename: Option<(String, String)>,
     delete: Option<String>,
     thinking: Option<bool>,
+    provider: Option<String>,
+    prompt: Option<String>,
+    choose: bool,
 }
 
 fn usage() -> &'static str {
@@ -35,6 +42,9 @@ Options:
       --delete <ID>           Delete a session (and its messages) and exit
       --thinking              Enable extended thinking for this session
       --no-thinking           Disable extended thinking for this session
+      --provider <NAME>       Use a saved provider for a new session
+      --prompt <TEXT>         Send one prompt, save the turn, and exit
+      --choose                Show the provider/model menus even if a model is saved
       --db <PATH>             Database path (default: $HOME/.agents/harness.db)
   -h, --help                  Show this help"
 }
@@ -60,6 +70,19 @@ fn parse_args() -> Result<Cli, String> {
             "--list" | "-l" => cli.list = true,
             "--thinking" => cli.thinking = Some(true),
             "--no-thinking" => cli.thinking = Some(false),
+            "--choose" => cli.choose = true,
+            "--provider" => {
+                cli.provider = Some(
+                    args.next()
+                        .ok_or_else(|| "--provider requires a name".to_string())?,
+                );
+            }
+            "--prompt" => {
+                cli.prompt = Some(
+                    args.next()
+                        .ok_or_else(|| "--prompt requires text".to_string())?,
+                );
+            }
             "--rename" => {
                 let target = args
                     .next()
@@ -88,6 +111,12 @@ fn parse_args() -> Result<Cli, String> {
             _ if arg.starts_with("--delete=") => {
                 cli.delete = Some(arg["--delete=".len()..].to_string());
             }
+            _ if arg.starts_with("--provider=") => {
+                cli.provider = Some(arg["--provider=".len()..].to_string());
+            }
+            _ if arg.starts_with("--prompt=") => {
+                cli.prompt = Some(arg["--prompt=".len()..].to_string());
+            }
             other => return Err(format!("unknown argument: {}", other)),
         }
     }
@@ -103,6 +132,20 @@ fn parse_args() -> Result<Cli, String> {
     .count();
     if actions > 1 {
         return Err("choose only one of --list, --resume, --rename, --delete".to_string());
+    }
+    if cli.resume.is_some() && (cli.provider.is_some() || cli.choose) {
+        return Err(
+            "--provider and --choose only apply to new sessions, not --resume".to_string(),
+        );
+    }
+    if cli.prompt.is_some() && (cli.list || cli.rename.is_some() || cli.delete.is_some()) {
+        return Err("--prompt cannot be combined with --list, --rename, or --delete".to_string());
+    }
+    if cli.provider.as_deref().is_some_and(str::is_empty) {
+        return Err("--provider must not be empty".to_string());
+    }
+    if cli.prompt.as_deref().is_some_and(|text| text.trim().is_empty()) {
+        return Err("--prompt must not be empty".to_string());
     }
     Ok(cli)
 }
@@ -168,6 +211,148 @@ fn prompt_provider_details() -> Result<(String, String, String), Box<dyn Error>>
     let base_url = prompt("Input base url:")?;
     let api_key = prompt("Input api key:")?;
     Ok((provider_name, base_url, api_key))
+}
+
+fn choose_provider(cfg: &AgentsConfig) -> Result<(String, String, String), Box<dyn Error>> {
+    if cfg.is_empty() {
+        println!("No saved providers found. Please enter provider details:");
+        let (provider_name, base_url, api_key) = prompt_provider_details()?;
+        let saved_path = save_provider_config(&provider_name, &base_url, &api_key)?;
+        println!("Saved config to {}", saved_path.display());
+        return Ok((provider_name, base_url, api_key));
+    }
+
+    println!("\nAvailable providers:");
+    for (idx, name) in cfg.keys().enumerate() {
+        println!("[{}] {}", idx, name);
+    }
+    println!("[N] Add another provider");
+
+    let choice = prompt("\nChoose an option (index or 'N' for new):")?;
+    if choice.eq_ignore_ascii_case("n") || choice.eq_ignore_ascii_case("new") {
+        let (provider_name, base_url, api_key) = prompt_provider_details()?;
+        let saved_path = save_provider_config(&provider_name, &base_url, &api_key)?;
+        println!("Saved config to {}", saved_path.display());
+        Ok((provider_name, base_url, api_key))
+    } else {
+        let idx: usize = choice.parse().map_err(|_| "Invalid option")?;
+        let (name, provider) = cfg.iter().nth(idx).ok_or("Invalid provider index")?;
+        Ok((name.clone(), provider.base_url.clone(), provider.key.clone()))
+    }
+}
+
+async fn choose_model(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+) -> Result<String, Box<dyn Error>> {
+    let models_res = fetch_models(client, base_url, api_key).await?;
+
+    println!("\nAvailable models:");
+    for (idx, model) in models_res.data.iter().enumerate() {
+        println!("[{}] {}", idx, model.id);
+    }
+
+    let chosen_idx_str = prompt("\nChoose model index to chat (default 0):")?;
+    let chosen_idx: usize = chosen_idx_str.parse().unwrap_or(0);
+    Ok(models_res
+        .data
+        .get(chosen_idx)
+        .ok_or("Invalid model index")?
+        .id
+        .clone())
+}
+
+struct NewTarget {
+    provider: String,
+    base_url: String,
+    api_key: String,
+    model: String,
+}
+
+/// Resolves the provider/model for a new session, preferring `active.json` so
+/// startup is non-interactive once a model has been used.
+async fn choose_new_target(
+    client: &Client,
+    cfg: &AgentsConfig,
+    cli: &Cli,
+) -> Result<NewTarget, Box<dyn Error>> {
+    let active = if cli.choose { None } else { load_active()? };
+
+    let explicit_provider = match &cli.provider {
+        Some(name) => {
+            let provider = cfg.get(name).ok_or_else(|| {
+                format!(
+                    "provider '{}' is not in ~/.agents/config.json; run with --choose to add it",
+                    name
+                )
+            })?;
+            let saved_model = active
+                .as_ref()
+                .filter(|active| active.provider == *name)
+                .map(|active| active.model.clone());
+            Some((
+                name.clone(),
+                provider.base_url.clone(),
+                provider.key.clone(),
+                saved_model,
+            ))
+        }
+        None => None,
+    };
+
+    let (provider, base_url, api_key, active_model) = if let Some((
+        provider,
+        base_url,
+        api_key,
+        saved_model,
+    )) = explicit_provider
+    {
+        (provider, base_url, api_key, saved_model)
+    } else if let Some(active) = active
+        .as_ref()
+        .filter(|active| cfg.contains_key(&active.provider))
+    {
+        let provider = &cfg[&active.provider];
+        (
+            active.provider.clone(),
+            provider.base_url.clone(),
+            provider.key.clone(),
+            Some(active.model.clone()),
+        )
+    } else {
+        let (provider, base_url, api_key) = choose_provider(cfg)?;
+        (provider, base_url, api_key, None)
+    };
+
+    let model = if let Some(model) = active_model.filter(|model| !model.is_empty()) {
+        println!(
+            "Using saved model '{}' from provider '{}' (--choose to pick another).",
+            model, provider
+        );
+        model
+    } else {
+        choose_model(client, &base_url, &api_key).await?
+    };
+
+    Ok(NewTarget {
+        provider,
+        base_url,
+        api_key,
+        model,
+    })
+}
+
+/// Records the model for the next new session without failing the current one.
+fn remember_active(provider: &str, base_url: &str, model: &str) {
+    let active = ActiveModel {
+        provider: provider.to_string(),
+        base_url: base_url.to_string(),
+        model: model.to_string(),
+    };
+    if let Err(error) = save_active(&active) {
+        eprintln!("warning: could not save ~/.agents/active.json: {}", error);
+    }
 }
 
 #[tokio::main]
@@ -245,61 +430,44 @@ async fn main() -> Result<(), Box<dyn Error>> {
             println!("Title: {}", loaded.session.title);
         }
 
-        let (history, next_seq) = history_from_stored(&loaded.messages)?;
-        run_chat(
-            &client,
-            &loaded.session,
-            &api_key,
-            &mut store,
-            options,
-            history,
-            next_seq,
-        )
-        .await?;
+        remember_active(
+            &loaded.session.provider,
+            &loaded.session.base_url,
+            &loaded.session.model,
+        );
+
+        let (mut history, mut next_seq) = history_from_stored(&loaded.messages)?;
+        match &cli.prompt {
+            Some(text) => {
+                run_once(
+                    &client,
+                    &loaded.session,
+                    &api_key,
+                    &options,
+                    &mut history,
+                    &mut next_seq,
+                    &mut store,
+                    text,
+                )
+                .await?;
+            }
+            None => {
+                run_chat(
+                    &client,
+                    &loaded.session,
+                    &api_key,
+                    &mut store,
+                    options,
+                    history,
+                    next_seq,
+                )
+                .await?;
+            }
+        }
         return Ok(());
     }
 
-    let (provider_name, base_url, api_key) = if cfg.is_empty() {
-        println!("No saved providers found. Please enter provider details:");
-        prompt_provider_details()?
-    } else {
-        println!("\nAvailable providers:");
-        for (idx, name) in cfg.keys().enumerate() {
-            println!("[{}] {}", idx, name);
-        }
-        println!("[N] Add another provider");
-
-        let choice = prompt("\nChoose an option (index or 'N' for new):")?;
-        if choice.eq_ignore_ascii_case("n") || choice.eq_ignore_ascii_case("new") {
-            prompt_provider_details()?
-        } else {
-            let idx: usize = choice.parse().map_err(|_| "Invalid option")?;
-            let (name, provider) = cfg
-                .into_iter()
-                .nth(idx)
-                .ok_or("Invalid provider index")?;
-            (name, provider.base_url, provider.key)
-        }
-    };
-
-    let models_res = fetch_models(&client, &base_url, &api_key).await?;
-
-    println!("\nModels for provider '{}':", provider_name);
-    for (idx, m) in models_res.data.iter().enumerate() {
-        println!("[{}] {}", idx, m.id);
-    }
-
-    let saved_path = save_provider_config(&provider_name, &base_url, &api_key)?;
-    println!("\nSaved config to {}", saved_path.display());
-
-    let chosen_idx_str = prompt("\nChoose model index to chat (default 0):")?;
-    let chosen_idx: usize = chosen_idx_str.parse().unwrap_or(0);
-    let model_id = models_res
-        .data
-        .get(chosen_idx)
-        .ok_or("Invalid model index")?
-        .id
-        .clone();
+    let target = choose_new_target(&client, &cfg, &cli).await?;
 
     let system_prompt = system_prompt();
     let options = SessionOptions {
@@ -309,30 +477,54 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let options_json = options.to_json();
     let cwd = env::current_dir()?.canonicalize()?.display().to_string();
     let session = store.create_session(NewSession {
-        provider: &provider_name,
-        base_url: &base_url,
-        model: &model_id,
+        provider: &target.provider,
+        base_url: &target.base_url,
+        model: &target.model,
         cwd: &cwd,
         system_prompt: &system_prompt,
         options_json: &options_json,
     })?;
+    remember_active(&target.provider, &target.base_url, &target.model);
+
     let short_id = short_session_id(&session.id);
     println!(
         "\nSaved session {} (resume with --resume {}).",
         session.id, short_id
     );
 
-    let history = initial_history(&session);
-    run_chat(
-        &client,
-        &session,
-        &api_key,
-        &mut store,
-        options,
-        history,
-        1,
-    )
-    .await?;
+    let mut history = initial_history(&session);
+    let mut next_seq = 1;
+    match &cli.prompt {
+        Some(text) => {
+            run_once(
+                &client,
+                &session,
+                &target.api_key,
+                &options,
+                &mut history,
+                &mut next_seq,
+                &mut store,
+                text,
+            )
+            .await?;
+        }
+        None => {
+            run_chat(
+                &client,
+                &session,
+                &target.api_key,
+                &mut store,
+                options,
+                history,
+                next_seq,
+            )
+            .await?;
+        }
+    }
 
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../test/active.rs"]
+mod tests;

@@ -7,7 +7,38 @@ use commands::{handle, is_command, is_exit, print_history};
 use reqwest::Client;
 use store::{NewMessage, Session, Store};
 
+use crate::mentions::expand_mentions;
 use crate::prompt::prompt;
+
+/// Appends one user message and runs the tool loop. Shared by the REPL and the
+/// `--prompt` one-shot mode.
+pub async fn run_once(
+    client: &Client,
+    session: &Session,
+    api_key: &str,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    text: &str,
+) -> Result<()> {
+    let expanded = expand_mentions(text);
+    for warning in &expanded.warnings {
+        eprintln!("warning: {}", warning);
+    }
+    let text = expanded.text;
+
+    history.push(ChatMessage {
+        role: "user".to_string(),
+        content: Some(text.clone()),
+        tool_call_id: None,
+        tool_calls: None,
+    });
+    store.append_message(&session.id, *next_seq, &NewMessage::user(&text))?;
+    *next_seq += 1;
+
+    run_turn(client, session, api_key, options, history, next_seq, store).await
+}
 
 pub async fn run_chat(
     client: &Client,
@@ -40,16 +71,7 @@ pub async fn run_chat(
             continue;
         }
 
-        history.push(ChatMessage {
-            role: "user".to_string(),
-            content: Some(user_msg.clone()),
-            tool_call_id: None,
-            tool_calls: None,
-        });
-        store.append_message(&session.id, next_seq, &NewMessage::user(&user_msg))?;
-        next_seq += 1;
-
-        run_turn(
+        run_once(
             client,
             session,
             api_key,
@@ -57,6 +79,7 @@ pub async fn run_chat(
             &mut history,
             &mut next_seq,
             store,
+            &user_msg,
         )
         .await?;
     }
