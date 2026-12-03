@@ -407,18 +407,42 @@ fn todo_ambiguous_id_lists_candidates() {
 	)
 	.expect("reset");
 
-	// A prefix shared by both ids is ambiguous, and the message must name the
+	// A prefix that both ids start with is ambiguous, and the message must name the
 	// candidates and say what to do next.
-	let shared: String = shorts[0]
-		.chars()
-		.zip(shorts[1].chars())
-		.take_while(|(x, y)| x == y)
-		.map(|(x, _)| x)
-		.collect();
-	assert!(
-		!shared.is_empty(),
-		"the two short ids should share at least one leading char"
-	);
+	//
+	// Two UUIDv7 short handles may differ in their very first character: the handle
+	// is the trailing random hex, not the timestamp. Deriving the shared prefix from
+	// just these two items therefore flaked ~1 run in 16 ("the two short ids should
+	// share at least one leading char"). Keep adding items stamped with the same
+	// title until two handles do share a first character; 32 handles over 16
+	// possible characters must collide.
+	let mut shorts = shorts;
+	let mut shared: Option<String> = None;
+	for index in 0..32 {
+		if shared.is_some() {
+			break;
+		}
+		let added = execute_tool(
+			"todo_add",
+			&serde_json::json!({"title": format!("{stamp} extra {index}")}),
+		)
+		.expect("add");
+		let rest = added.strip_prefix("Added TODO ").expect("prefix");
+		let (short, _) = rest.split_once(": ").expect("id and title");
+		shorts.push(short.to_string());
+
+		let mut by_first: std::collections::HashMap<char, usize> = Default::default();
+		for handle in &shorts {
+			if let Some(first) = handle.chars().next() {
+				*by_first.entry(first).or_default() += 1;
+			}
+		}
+		shared = by_first
+			.iter()
+			.find(|(_, count)| **count >= 2)
+			.map(|(first, _)| first.to_string());
+	}
+	let shared = shared.expect("32 handles over 16 first characters must collide");
 
 	let error = execute_tool(
 		"todo_toggle",
@@ -481,4 +505,115 @@ fn read_lines_description_names_the_shell_commands_it_replaces() {
 		"{}",
 		read_lines.description
 	);
+}
+
+/// The knowledge tools share one process-wide database (a `OnceLock`), so the
+/// tests below point it at one temp file and then cooperate on its contents.
+fn knowledge_db() -> &'static std::path::Path {
+	static DB: OnceLock<PathBuf> = OnceLock::new();
+	DB.get_or_init(|| {
+		let dir = std::env::temp_dir().join(format!("harness-knowledge-{}", process::id()));
+		let _ = fs::create_dir_all(&dir);
+		let path = dir.join("k.db");
+		set_knowledge_db(&path);
+		path
+	})
+}
+
+#[test]
+fn recall_tool_reports_when_nothing_is_indexed() {
+	knowledge_db();
+	let out = execute_tool("recall", &serde_json::json!({"query": "anything at all"}))
+		.expect("recall should succeed");
+	assert!(
+		out.contains("No stored message matches") || out.contains("No messages are indexed"),
+		"{}",
+		out
+	);
+}
+
+#[test]
+fn note_tools_round_trip_through_the_database() {
+	knowledge_db();
+	let out = execute_tool(
+		"note_add",
+		&serde_json::json!({
+			"body": "bwrap gives each bash call a private /tmp",
+			"kind": "gotcha",
+			"subject": "crates/tools/src/sandbox.rs"
+		}),
+	)
+	.expect("note_add");
+	assert!(out.contains("Recorded note"), "{}", out);
+	assert!(out.contains("not injected"), "{}", out);
+
+	let found = execute_tool("note_search", &serde_json::json!({"query": "bwrap private"}))
+		.expect("note_search");
+	assert!(found.contains("private /tmp"), "{}", found);
+	assert!(found.contains("gotcha"), "{}", found);
+}
+
+#[test]
+fn note_search_distinguishes_no_match_from_an_empty_store() {
+	knowledge_db();
+	let out = execute_tool("note_search", &serde_json::json!({"query": "nonexistentterm"}))
+		.expect("note_search");
+	assert!(out.contains("No note matches"), "{}", out);
+	assert!(out.contains("notes stored"), "{}", out);
+}
+
+#[test]
+fn memory_add_rejects_a_duplicate_and_names_the_scope() {
+	knowledge_db();
+	let body = "the workspace builds without warnings";
+	execute_tool("memory_add", &serde_json::json!({"body": body, "kind": "fact"}))
+		.expect("first memory_add");
+
+	let error = execute_tool("memory_add", &serde_json::json!({"body": body}))
+		.expect_err("a duplicate must be refused, not silently inserted");
+	assert!(error.contains("identical"), "{}", error);
+}
+
+#[test]
+fn project_scoped_memory_records_the_launch_directory() {
+	knowledge_db();
+	let out = execute_tool(
+		"memory_add",
+		&serde_json::json!({"body": "this project uses tabs in store", "scope": "project"}),
+	)
+	.expect("memory_add project");
+	assert!(out.contains("project memory"), "{}", out);
+	// The directory is the one the tools resolve against, so it must be absolute.
+	let cwd = std::env::current_dir().unwrap().to_string_lossy().to_string();
+	assert!(out.contains(&cwd), "{} does not mention {}", out, cwd);
+}
+
+#[test]
+fn memory_search_finds_what_was_added() {
+	knowledge_db();
+	execute_tool(
+		"memory_add",
+		&serde_json::json!({"body": "str_replace needs an exact single match"}),
+	)
+	.expect("memory_add");
+	let out = execute_tool("memory_search", &serde_json::json!({"query": "str_replace exact"}))
+		.expect("memory_search");
+	assert!(out.contains("str_replace needs an exact"), "{}", out);
+}
+
+#[test]
+fn knowledge_tools_registered_with_descriptions_the_model_can_use() {
+	for name in ["recall", "note_add", "note_search", "memory_add", "memory_search"] {
+		let spec = tools()
+			.iter()
+			.find(|spec| spec.name == name)
+			.unwrap_or_else(|| panic!("{name} spec missing"));
+		assert!(spec.description.len() > 60, "{name} needs a real description");
+	}
+	// The cost distinction has to be in the text or the model will default to the
+	// strongest option.
+	let memory = tools().iter().find(|s| s.name == "memory_add").unwrap();
+	assert!(memory.description.contains("costs context"), "{}", memory.description);
+	let note = tools().iter().find(|s| s.name == "note_add").unwrap();
+	assert!(note.description.contains("NOT shown"), "{}", note.description);
 }

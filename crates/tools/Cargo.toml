@@ -8,4 +8,5 @@ glob.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 serde.workspace = true
 serde_json.workspace = true
+store = { path = "../store" }
 todo = { path = "../todo" }

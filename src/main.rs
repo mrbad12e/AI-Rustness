@@ -1,9 +1,11 @@
 mod chat_tui;
 mod config;
+mod dream;
 mod mentions;
 mod models;
 mod prompt;
 mod repl;
+mod schedule;
 
 use std::env;
 use std::error::Error;
@@ -17,7 +19,7 @@ use crate::config::{
 use crate::models::fetch_models;
 use crate::prompt::prompt;
 use crate::repl::{run_chat, run_once};
-use chat::{SessionOptions, history_from_session, initial_history, launch_dir, system_prompt};
+use chat::{SessionOptions, history_from_session, initial_history, system_prompt};
 use reqwest::Client;
 use store::{NewSession, Store};
 
@@ -34,6 +36,18 @@ struct Cli {
     prompt: Option<String>,
     choose: bool,
     tui: bool,
+    /// `--schedules` lists jobs; `--schedule-add <name>` defines one.
+    schedules: bool,
+    schedule_add: Option<String>,
+    schedule_mode: Option<String>,
+    schedule_every: Option<i64>,
+    schedule_task: Option<String>,
+    schedule_enable: Option<String>,
+    schedule_disable: Option<String>,
+    schedule_delete: Option<String>,
+    /// `--run-schedules` executes whatever is due, then exits. The intended caller
+    /// is an external scheduler (cron, systemd timer, launchd).
+    run_schedules: bool,
 }
 
 fn usage() -> &'static str {
@@ -53,6 +67,16 @@ Options:
       --tui                   Use the full-screen terminal UI
       --choose                Show the provider/model menus even if a model is saved
       --db <PATH>             Database path (default: $HOME/.agents/harness.db)
+      --schedules             List scheduled jobs and their last runs
+      --schedule-add <NAME>   Define a job (reads task, mode, interval from stdin
+                              or the flags below) and exit
+      --schedule-mode <MODE>  'propose' (default) or 'apply' for --schedule-add.
+                              'apply' requires --schedule-rules or --schedule-interval
+                              with an explicit permission set.
+      --schedule-every <MIN>  Minutes between runs for --schedule-add (default 1440)
+      --schedule-task <TEXT>  Task for --schedule-add (default: the dream pass)
+      --schedule-enable <NAME> / --schedule-disable <NAME> / --schedule-delete <NAME>
+      --run-schedules         Run every due job and exit (for cron/systemd)
   -h, --help                  Show this help"
 }
 
@@ -75,6 +99,50 @@ fn parse_args() -> Result<Cli, String> {
                     })?);
             }
             "--list" | "-l" => cli.list = true,
+            "--schedules" => cli.schedules = true,
+            "--schedule-enable" => {
+                cli.schedule_enable =
+                    Some(args.next().ok_or_else(|| {
+                        "--schedule-enable requires a name".to_string()
+                    })?);
+            }
+            "--schedule-disable" => {
+                cli.schedule_disable =
+                    Some(args.next().ok_or_else(|| {
+                        "--schedule-disable requires a name".to_string()
+                    })?);
+            }
+            "--schedule-delete" => {
+                cli.schedule_delete =
+                    Some(args.next().ok_or_else(|| {
+                        "--schedule-delete requires a name".to_string()
+                    })?);
+            }
+            "--run-schedules" => cli.run_schedules = true,
+            "--schedule-add" => {
+                cli.schedule_add =
+                    Some(args.next().ok_or_else(|| {
+                        "--schedule-add requires a name".to_string()
+                    })?);
+            }
+            "--schedule-mode" => {
+                cli.schedule_mode = Some(args.next().ok_or_else(|| {
+                    "--schedule-mode requires 'propose' or 'apply'".to_string()
+                })?);
+            }
+            "--schedule-every" => {
+                cli.schedule_every = Some(
+                    args.next()
+                        .ok_or_else(|| "--schedule-every requires minutes".to_string())?
+                        .parse()
+                        .map_err(|_| "--schedule-every must be a number of minutes".to_string())?,
+                );
+            }
+            "--schedule-task" => {
+                cli.schedule_task = Some(args.next().ok_or_else(|| {
+                    "--schedule-task requires text".to_string()
+                })?);
+            }
             "--thinking" => cli.thinking = Some(true),
             "--no-thinking" => cli.thinking = Some(false),
             "--stream" => cli.stream = Some(true),
@@ -197,6 +265,148 @@ fn clip(text: &str, max: usize) -> String {
 /// timestamp plus version/random bits to keep ids distinct in `--list`.
 fn short_session_id(id: &str) -> &str {
     id.get(..16).unwrap_or(id)
+}
+
+/// Resolve a schedule by exact name (names are unique), for the management flags.
+fn find_schedule(store: &Store, name: &str) -> Result<store::Schedule, Box<dyn Error>> {
+    let schedules = store.list_schedules()?;
+    schedules
+        .into_iter()
+        .find(|schedule| schedule.name == name)
+        .ok_or_else(|| format!("no schedule named '{name}'; run --schedules to list them").into())
+}
+
+/// Build a schedule from the CLI flags.
+///
+/// Defaults are the safe ones: `propose` mode and the built-in dream pass, which
+/// cannot modify the working tree. `apply` mode with no rules is refused by the
+/// store, and this function does not paper over that error.
+fn create_schedule(
+    store: &Store,
+    cli: &Cli,
+    name: &str,
+) -> Result<store::Schedule, Box<dyn Error>> {
+    let mode = store::Mode::parse(cli.schedule_mode.as_deref().unwrap_or("propose"))?;
+    let every_minutes = cli.schedule_every.unwrap_or(24 * 60);
+    let (kind, task) = match &cli.schedule_task {
+        Some(task) => (store::Kind::Task, task.clone()),
+        None => (
+            store::Kind::Dream,
+            "Curate old notes into long-term memory.".to_string(),
+        ),
+    };
+    // An `apply` job needs rules. There is no flag to pass a rule set yet, so rather
+    // than inventing a permissive default this refuses and explains.
+    let rules_json = if mode == store::Mode::Apply {
+        return Err(format!(
+            "--schedule-mode apply needs an explicit permission rule set, and there is no flag              for one yet. Use the default 'propose' mode (it cannot change the working tree),              or create the job with rules through the store API."
+        )
+        .into());
+    } else {
+        "[]"
+    };
+    let schedule = store.add_schedule(&store::NewSchedule {
+        name,
+        task: &task,
+        kind,
+        mode,
+        cwd: &chat::launch_dir(),
+        every_minutes,
+        rules_json,
+        first_run_in_minutes: 0,
+    })?;
+    Ok(schedule)
+}
+
+fn print_schedules(store: &Store) -> Result<(), Box<dyn Error>> {
+    let schedules = store.list_schedules()?;
+    if schedules.is_empty() {
+        println!(
+            "No scheduled jobs. Add one with --schedule-add <NAME>: the default is the dream \
+             pass, propose-only, running daily."
+        );
+        return Ok(());
+    }
+    for schedule in schedules {
+        println!(
+            "{:<24} {:<8} {:<9} every {:>5}m  next {}  {}",
+            schedule.name,
+            schedule.kind.as_str(),
+            schedule.mode.as_str(),
+            schedule.every_minutes,
+            schedule.next_run_at,
+            if schedule.enabled { "enabled" } else { "disabled" }
+        );
+        if !schedule.is_safe_unattended() {
+            println!("    warning: apply mode with no permission rules");
+        }
+        for run in store.list_runs(&schedule.id, 3)? {
+            let detail = if !run.error.is_empty() {
+                run.error.replace('\n', " ")
+            } else {
+                run.summary.replace('\n', " ")
+            };
+            println!(
+                "    {} {:<9} {}",
+                run.started_at,
+                run.status,
+                clip(&detail, 90)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Run every due job, as an external scheduler would.
+async fn run_due_schedules(
+    client: &reqwest::Client,
+    store: &mut Store,
+) -> Result<(), Box<dyn Error>> {
+    let now = store.now_iso()?;
+    let due = store.due_schedules(&now)?;
+    if due.is_empty() {
+        return Ok(());
+    }
+    let active = config::load_active()
+        .map_err(|error| format!("reading the last-used model: {error}"))?
+        .ok_or_else(|| {
+            "no last-used model is recorded; run the harness once interactively first".to_string()
+        })?;
+    let api_key = load_config()?
+        .get(&active.provider)
+        .map(|provider| provider.key.clone())
+        .ok_or_else(|| {
+            format!(
+                "provider '{}' is not in ~/.agents/config.json",
+                active.provider
+            )
+        })?;
+    let mut outcomes = Vec::new();
+    for schedule in due {
+        let outcome = crate::schedule::run_schedule(client, store, &schedule, &api_key).await;
+        outcomes.push((schedule, outcome));
+    }
+    for line in crate::schedule::summarize(&outcomes) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// Build the generated part of the system prompt for this run: the launch
+/// directory the tools resolve against, and the memory that applies to it.
+///
+/// Memory is read fresh from the database each time a history is built, so
+/// `memory_add` during a session is visible to the next one without a restart,
+/// and a `--resume` elsewhere picks up that project's entries. A database that
+/// cannot be read degrades to "no memory" rather than failing the session: recall
+/// is an enhancement, not a prerequisite.
+fn prompt_parts(store: &Store) -> (String, String) {
+    let launch_dir = chat::launch_dir();
+    let memory = store
+        .memories_for(&launch_dir)
+        .map(|memories| store::render_memory_block(&memories))
+        .unwrap_or_default();
+    (launch_dir, memory)
 }
 
 fn print_sessions(store: &Store) -> Result<(), Box<dyn Error>> {
@@ -424,10 +634,58 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let client = reqwest::Client::new();
     let db_path = database_path(&cli)?;
     let mut store = Store::open(&db_path)?;
+    // The model's knowledge tools (`recall`, `note_*`, `memory_*`) reach the same
+    // database. Set before any session runs; a second call is a no-op.
+    tools::set_knowledge_db(&db_path);
 
     if cli.list {
         print_sessions(&store)?;
         return Ok(());
+    }
+
+    // Scheduling is handled before any provider/model resolution: these are
+    // management actions, and `--run-schedules` is meant to be called by cron with
+    // no terminal attached.
+    if let Some(name) = &cli.schedule_delete {
+        let schedule = find_schedule(&store, name)?;
+        store.delete_schedule(&schedule.id)?;
+        println!("Deleted schedule '{}' and its run history.", schedule.name);
+        return Ok(());
+    }
+    if let Some(name) = &cli.schedule_enable {
+        let schedule = find_schedule(&store, name)?;
+        store.set_schedule_enabled(&schedule.id, true)?;
+        println!("Enabled schedule '{}'.", schedule.name);
+        return Ok(());
+    }
+    if let Some(name) = &cli.schedule_disable {
+        let schedule = find_schedule(&store, name)?;
+        store.set_schedule_enabled(&schedule.id, false)?;
+        println!("Disabled schedule '{}'.", schedule.name);
+        return Ok(());
+    }
+    if let Some(name) = &cli.schedule_add {
+        let schedule = create_schedule(&store, &cli, name)?;
+        println!(
+            "Added schedule '{}' (mode {}, every {} min, first run {}).",
+            schedule.name,
+            schedule.mode.as_str(),
+            schedule.every_minutes,
+            schedule.next_run_at
+        );
+        if !schedule.is_safe_unattended() {
+            println!(
+                "warning: this job can change the working tree and has no permission rules."
+            );
+        }
+        return Ok(());
+    }
+    if cli.schedules {
+        print_schedules(&store)?;
+        return Ok(());
+    }
+    if cli.run_schedules {
+        return run_due_schedules(&client, &mut store).await;
     }
 
     if let Some((target, title)) = &cli.rename {
@@ -502,8 +760,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             &loaded.session.model,
         );
 
+        let (launch, memory) = prompt_parts(&store);
+        let parts = chat::PromptParts {
+            launch_dir: &launch,
+            memory: &memory,
+        };
         let (mut history, mut next_seq) =
-            history_from_session(&loaded.session, &loaded.messages, &launch_dir())?;
+            history_from_session(&loaded.session, &loaded.messages, &parts)?;
         match &cli.prompt {
             Some(text) => {
                 run_once(
@@ -577,7 +840,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         session.id, short_id
     );
 
-    let mut history = initial_history(&session, &launch_dir());
+    let (launch, memory) = prompt_parts(&store);
+    let parts = chat::PromptParts {
+        launch_dir: &launch,
+        memory: &memory,
+    };
+    let mut history = initial_history(&session, &parts);
     let mut next_seq = 1;
     match &cli.prompt {
         Some(text) => {
@@ -632,3 +900,11 @@ mod tests;
 #[cfg(test)]
 #[path = "../test/mention_adapter.rs"]
 mod mention_adapter_tests;
+
+#[cfg(test)]
+#[path = "../test/memory.rs"]
+mod memory_tests;
+
+#[cfg(test)]
+#[path = "../test/schedule_cli.rs"]
+mod schedule_cli_tests;

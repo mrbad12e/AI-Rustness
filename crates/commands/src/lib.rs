@@ -30,6 +30,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "summarize older messages to free context",
     },
     CommandSpec {
+        name: "/memory",
+        arguments: "[list|remove <id>]",
+        description: "show or prune the curated memory injected into every session",
+    },
+    CommandSpec {
+        name: "/dream",
+        arguments: "",
+        description: "curate old notes into memory (one model request)",
+    },
+    CommandSpec {
         name: "/rewind",
         arguments: "",
         description: "jump back to an earlier turn in the TUI",
@@ -136,9 +146,19 @@ pub enum AgentSubcommand {
     Unknown(String),
 }
 
+/// What `/memory` should do. Parsed here so the REPL and the TUI share the rules
+/// without either owning the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryAction {
+    List,
+    Remove(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Compact,
+    Memory(MemoryAction),
+    Dream,
     Rewind,
     Init,
     Review(Option<String>),
@@ -176,6 +196,11 @@ pub enum SkillSubcommand {
 pub enum Handled {
     Done,
     Compact,
+    /// Curate stale notes into memory; the caller owns the model request and the
+    /// store, `commands` owns only the parsing.
+    Dream,
+    /// Show or prune curated memory; the caller owns the store.
+    Memory(MemoryAction),
     New,
     /// Activate an agent; the caller applies its system prompt (and possibly
     /// recreates the session if model/provider differ). Carries the agent name.
@@ -207,6 +232,8 @@ impl Command {
         let name = parts.next()?;
         let command = match name {
             "/compact" => Command::Compact,
+            "/dream" => Command::Dream,
+            "/memory" => Command::Memory(parse_memory_action(parts.next(), parts.next())),
             "/rewind" => Command::Rewind,
             "/init" => Command::Init,
             "/review" => Command::Review(parts.next().map(|p| p.to_string())),
@@ -334,6 +361,16 @@ fn parse_agent(mut parts: std::str::SplitWhitespace<'_>) -> AgentSubcommand {
             None => AgentSubcommand::Unknown("/agents edit <name>".to_string()),
         },
         Some(name) => AgentSubcommand::Activate(name.to_string()),
+    }
+}
+
+/// Parse `/memory`'s optional argument. `Done`-style errors are avoided by
+/// returning an explicit `List` for an unknown word: printing help is friendlier
+/// than failing a command whose only real argument is an id.
+fn parse_memory_action(sub: Option<&str>, id: Option<&str>) -> MemoryAction {
+    match (sub, id) {
+        (Some("remove"), Some(id)) => MemoryAction::Remove(id.to_string()),
+        _ => MemoryAction::List,
     }
 }
 
@@ -657,6 +694,8 @@ pub fn handle(
 ) -> Result<Handled> {
     match Command::parse(input) {
         Some(Command::Compact) => Ok(Handled::Compact),
+        Some(Command::Dream) => Ok(Handled::Dream),
+        Some(Command::Memory(action)) => Ok(Handled::Memory(action)),
         Some(Command::Rewind) => {
             println!("Rewind is available in the TUI (/rewind).");
             Ok(Handled::Done)

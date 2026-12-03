@@ -1,0 +1,318 @@
+//! Tests for the dreaming (curation) pass.
+
+use crate::{
+	Candidate, Memory, Note, Store, Verdict, apply, build_prompt, parse_verdicts,
+	select_candidates,
+};
+
+fn note(id: &str, subject: &str, body: &str) -> Note {
+	Note {
+		id: id.to_string(),
+		session_id: None,
+		kind: "fact".to_string(),
+		body: body.to_string(),
+		subject: subject.to_string(),
+		created_at: "2026-01-01T00:00:00.000Z".to_string(),
+		hits: 0,
+		superseded_by: None,
+	}
+}
+
+fn candidate(id: &str, subject: &str, body: &str, related: Vec<Memory>) -> Candidate {
+	Candidate {
+		note: note(id, subject, body),
+		related,
+	}
+}
+
+fn candidates() -> Vec<Candidate> {
+	vec![
+		candidate("n1", "", "cargo test takes 40s", vec![]),
+		candidate("n2", "crates/tools", "bash runs under bwrap", vec![]),
+		candidate("n3", "", "was debugging the parser", vec![]),
+	]
+}
+
+#[test]
+fn promote_merge_and_discard_are_parsed() {
+	let reply = "\
+PROMOTE 1 | fact | cargo test takes about 40 seconds on this machine
+MERGE 2 INTO memory-abc | gotcha | bash runs under bwrap, so its /tmp is private
+DISCARD 3 | task-local progress note
+";
+	let verdicts = parse_verdicts(reply, &candidates());
+	assert_eq!(verdicts.len(), 3, "{verdicts:?}");
+	assert_eq!(
+		verdicts[0],
+		Verdict::Promote {
+			note_id: "n1".to_string(),
+			body: "cargo test takes about 40 seconds on this machine".to_string(),
+			kind: "fact".to_string(),
+			merge_into: None,
+		}
+	);
+	assert_eq!(
+		verdicts[1],
+		Verdict::Promote {
+			note_id: "n2".to_string(),
+			body: "bash runs under bwrap, so its /tmp is private".to_string(),
+			kind: "gotcha".to_string(),
+			merge_into: Some("memory-abc".to_string()),
+		}
+	);
+	assert!(matches!(verdicts[2], Verdict::Discard { ref note_id, .. } if note_id == "n3"));
+}
+
+#[test]
+fn markdown_bullets_and_lowercase_are_tolerated() {
+	// Models wrap answers in lists regardless of instructions; rejecting those
+	// would make the pass silently do nothing.
+	let reply = "- promote 1 | fact | the build is quiet\n* DISCARD 3 | noise\n";
+	let verdicts = parse_verdicts(reply, &candidates());
+	assert_eq!(verdicts.len(), 2, "{verdicts:?}");
+}
+
+#[test]
+fn malformed_lines_are_skipped_rather_than_guessed() {
+	// A garbled reply must not become permanent memory.
+	let reply = "\
+PROMOTE 1
+PROMOTE x | fact | not a number
+PROMOTE 9 | fact | out of range
+PROMOTE 2 | fact |
+PROMOTE 2 | | missing kind falls back to fact
+I think note 3 is fine.
+";
+	let verdicts = parse_verdicts(reply, &candidates());
+	assert_eq!(verdicts.len(), 1, "{verdicts:?}");
+	assert_eq!(
+		verdicts[0],
+		Verdict::Promote {
+			note_id: "n2".to_string(),
+			body: "missing kind falls back to fact".to_string(),
+			kind: "fact".to_string(),
+			merge_into: None,
+		}
+	);
+}
+
+#[test]
+fn only_the_first_verdict_for_a_note_is_used() {
+	let reply = "DISCARD 1 | first\nPROMOTE 1 | fact | second\n";
+	let verdicts = parse_verdicts(reply, &candidates());
+	assert_eq!(verdicts.len(), 1);
+	assert!(matches!(verdicts[0], Verdict::Discard { .. }));
+}
+
+#[test]
+fn prompt_numbers_notes_and_shows_related_memory() {
+	let prompt = build_prompt(&candidates());
+	assert!(prompt.contains("[1]"), "{prompt}");
+	assert!(prompt.contains("[3]"), "{prompt}");
+	assert!(prompt.contains("cargo test takes 40s"), "{prompt}");
+	// Without the existing memory the model cannot choose MERGE over a duplicate.
+	let with_related = build_prompt(&[candidate(
+		"n1",
+		"",
+		"cargo test takes 40s",
+		vec![Memory {
+			id: "m1".to_string(),
+			scope: "global".to_string(),
+			project: String::new(),
+			kind: "fact".to_string(),
+			body: "cargo test takes 40 seconds".to_string(),
+			subject: String::new(),
+			source_note: None,
+			created_at: String::new(),
+			hits: 0,
+		}],
+	)]);
+	assert!(with_related.contains("related memory"), "{with_related}");
+	assert!(with_related.contains("m1"), "{with_related}");
+}
+
+#[test]
+fn promotion_creates_memory_and_supersedes_the_note() {
+	let store = Store::open_in_memory().unwrap();
+	let note = store
+		.add_note(None, "fact", "cargo test takes 40s", "")
+		.unwrap();
+	let candidates = vec![Candidate {
+		note: note.clone(),
+		related: vec![],
+	}];
+	let verdicts = vec![Verdict::Promote {
+		note_id: note.id.clone(),
+		body: "cargo test takes about 40s".to_string(),
+		kind: "fact".to_string(),
+		merge_into: None,
+	}];
+
+	let applied = apply(&store, "/work/a", &candidates, &verdicts).unwrap();
+	assert_eq!(applied.promoted, 1, "{applied:?}");
+	assert!(applied.failed.is_empty(), "{applied:?}");
+
+	let memory = store.memories_for("/work/a").unwrap();
+	assert_eq!(memory.len(), 1);
+	assert_eq!(memory[0].body, "cargo test takes about 40s");
+	assert_eq!(memory[0].source_note.as_deref(), Some(note.id.as_str()));
+	// The note is gone from search so a later pass cannot promote it twice.
+	assert!(store.search_notes("cargo", 5).unwrap().is_empty());
+	assert_eq!(
+		store.get_note(&note.id).unwrap().unwrap().superseded_by,
+		Some(memory[0].id.clone())
+	);
+}
+
+#[test]
+fn a_note_with_a_subject_scope_is_project_scoped() {
+	let store = Store::open_in_memory().unwrap();
+	let note = store
+		.add_note(None, "gotcha", "bash has no network", "crates/tools/src/sandbox.rs")
+		.unwrap();
+	let candidates = vec![Candidate {
+		note: note.clone(),
+		related: vec![],
+	}];
+	let verdicts = vec![Verdict::Promote {
+		note_id: note.id.clone(),
+		body: "bash runs without network access".to_string(),
+		kind: "gotcha".to_string(),
+		merge_into: None,
+	}];
+	apply(&store, "/work/a", &candidates, &verdicts).unwrap();
+
+	// Correct in one project, not necessarily in the next.
+	assert_eq!(store.memories_for("/work/a").unwrap().len(), 1);
+	assert_eq!(store.memories_for("/work/b").unwrap().len(), 0);
+}
+
+#[test]
+fn merge_updates_the_target_instead_of_adding_a_row() {
+	let store = Store::open_in_memory().unwrap();
+	let existing = store
+		.add_memory("global", "", "fact", "the port is 8080", "", None, None)
+		.unwrap();
+	let note = store.add_note(None, "fact", "the port moved to 9090", "").unwrap();
+	let candidates = vec![Candidate {
+		note: note.clone(),
+		related: vec![existing.clone()],
+	}];
+	let verdicts = vec![Verdict::Promote {
+		note_id: note.id.clone(),
+		body: "the port is 9090".to_string(),
+		kind: "fact".to_string(),
+		merge_into: Some(existing.id.clone()),
+	}];
+
+	let applied = apply(&store, "/work/a", &candidates, &verdicts).unwrap();
+	assert_eq!(applied.merged, 1, "{applied:?}");
+	let memory = store.memories_for("/work/a").unwrap();
+	assert_eq!(memory.len(), 1, "a merge must not leave the old value behind");
+	assert_eq!(memory[0].body, "the port is 9090");
+}
+
+#[test]
+fn discard_leaves_the_note_available() {
+	let store = Store::open_in_memory().unwrap();
+	let note = store.add_note(None, "fact", "was debugging the parser", "").unwrap();
+	let candidates = vec![Candidate {
+		note: note.clone(),
+		related: vec![],
+	}];
+	let verdicts = vec![Verdict::Discard {
+		note_id: note.id.clone(),
+		reason: "task-local".to_string(),
+	}];
+
+	let applied = apply(&store, "/work/a", &candidates, &verdicts).unwrap();
+	assert_eq!(applied.discarded, 1);
+	assert_eq!(store.memories_for("/work/a").unwrap().len(), 0);
+	// Not deleted: a later pass or a human can still reconsider it.
+	assert_eq!(store.search_notes("parser", 5).unwrap().len(), 1);
+}
+
+#[test]
+fn failures_are_reported_not_swallowed() {
+	let store = Store::open_in_memory().unwrap();
+	let note = store.add_note(None, "fact", "something", "").unwrap();
+	let candidates = vec![Candidate {
+		note: note.clone(),
+		related: vec![],
+	}];
+	// Merging into a memory that does not exist must not look like success.
+	let verdicts = vec![Verdict::Promote {
+		note_id: note.id.clone(),
+		body: "x".to_string(),
+		kind: "fact".to_string(),
+		merge_into: Some("missing-memory".to_string()),
+	}];
+	let applied = apply(&store, "/work/a", &candidates, &verdicts).unwrap();
+	assert_eq!(applied.merged, 0);
+	assert_eq!(applied.failed.len(), 1, "{applied:?}");
+	assert!(applied.failed[0].contains("no memory"), "{applied:?}");
+}
+
+#[test]
+fn a_duplicate_promotion_is_reported_and_the_note_is_kept() {
+	let store = Store::open_in_memory().unwrap();
+	store
+		.add_memory("global", "", "fact", "same fact", "", None, None)
+		.unwrap();
+	let note = store.add_note(None, "fact", "same fact", "").unwrap();
+	let candidates = vec![Candidate {
+		note: note.clone(),
+		related: vec![],
+	}];
+	let verdicts = vec![Verdict::Promote {
+		note_id: note.id.clone(),
+		body: "same fact".to_string(),
+		kind: "fact".to_string(),
+		merge_into: None,
+	}];
+	let applied = apply(&store, "/work/a", &candidates, &verdicts).unwrap();
+	assert_eq!(applied.promoted, 0);
+	assert_eq!(applied.failed.len(), 1, "{applied:?}");
+	// Still live, so the model can be asked to merge next time.
+	assert_eq!(store.search_notes("same fact", 5).unwrap().len(), 1);
+}
+
+#[test]
+fn selection_respects_the_settle_window() {
+	let store = Store::open_in_memory().unwrap();
+	store
+		.add_note(None, "fact", "written just now", "")
+		.unwrap();
+	// A cutoff in the past excludes a note written now.
+	let cutoff = store.settle_cutoff_iso(12).unwrap();
+	assert!(
+		select_candidates(&store, &cutoff, 10).unwrap().is_empty(),
+		"a fresh note must not be curated before its session has settled"
+	);
+	// A cutoff at the start of time includes it, which is what a manual run uses.
+	let future = store.settle_cutoff_iso(-1).unwrap();
+	assert_eq!(select_candidates(&store, &future, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn selection_attaches_related_memory_for_merging() {
+	let store = Store::open_in_memory().unwrap();
+	store
+		.add_memory("global", "", "fact", "cargo build takes 30s", "", None, None)
+		.unwrap();
+	store
+		.add_note(None, "fact", "cargo build measured at 30s again", "")
+		.unwrap();
+	let cutoff = store.settle_cutoff_iso(-1).unwrap();
+	let candidates = select_candidates(&store, &cutoff, 10).unwrap();
+	assert_eq!(candidates.len(), 1);
+	assert_eq!(candidates[0].related.len(), 1, "{:?}", candidates[0].related);
+}
+
+#[test]
+fn settlement_cutoff_is_an_iso_timestamp() {
+	let store = Store::open_in_memory().unwrap();
+	let cutoff = store.settle_cutoff_iso(12).unwrap();
+	assert!(cutoff.ends_with('Z'), "{cutoff}");
+	assert!(cutoff.len() >= 20, "{cutoff}");
+}

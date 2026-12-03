@@ -38,6 +38,7 @@ serde_json.workspace = true
 store = { path = "crates/store" }
 tokio.workspace = true
 todo = { path = "crates/todo" }
+tools = { path = "crates/tools" }
 tui = { path = "crates/tui" }
 
 [profile.release]

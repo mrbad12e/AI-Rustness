@@ -1,13 +1,16 @@
 //! Append-only schema migrations.
 
 use anyhow::{bail, Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 const MIGRATIONS: &[(i64, &str)] = &[
 	(1, include_str!("migrations/001_init.sql")),
 	(2, include_str!("migrations/002_compaction.sql")),
 	(3, include_str!("migrations/003_context_window.sql")),
 	(4, include_str!("migrations/004_permissions.sql")),
+	(5, include_str!("migrations/005_recall_notes_memory.sql")),
+	(6, include_str!("migrations/006_message_fts_triggers.sql")),
+	(7, include_str!("migrations/007_schedule.sql")),
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
@@ -22,11 +25,25 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
 	}
 
 	for &(target, sql) in MIGRATIONS.iter().filter(|entry| entry.0 > version) {
-		let tx = conn.transaction()?;
+		// `BEGIN IMMEDIATE` takes the write lock up front, so two processes (or two
+		// connections) opening the same database cannot both decide to apply the
+		// same migration. Without it, the version read above and the batch below are
+		// not atomic: the loser of the race re-runs an already-applied migration and
+		// dies on a duplicate column or table. The version is therefore re-read
+		// inside the lock and the migration skipped if someone else applied it.
+		let tx = conn
+			.transaction_with_behavior(TransactionBehavior::Immediate)
+			.context("starting migration transaction")?;
+		let current: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+		if current >= target {
+			tx.commit()?;
+			continue;
+		}
 		tx.execute_batch(sql)
 			.with_context(|| format!("applying migration {}", target))?;
 		tx.pragma_update(None, "user_version", target)?;
-		tx.commit()?;
+		tx.commit()
+			.with_context(|| format!("committing migration {}", target))?;
 	}
 	Ok(())
 }

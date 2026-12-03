@@ -264,3 +264,43 @@ fn identifies_commands_and_quit() {
     assert!(!is_exit("exit"));
     assert!(!is_exit("/exit"));
 }
+
+#[test]
+fn memory_command_parses_list_and_remove() {
+    assert_eq!(
+        Command::parse("/memory"),
+        Some(Command::Memory(MemoryAction::List))
+    );
+    assert_eq!(
+        Command::parse("/memory list"),
+        Some(Command::Memory(MemoryAction::List))
+    );
+    assert_eq!(
+        Command::parse("/memory remove abc123"),
+        Some(Command::Memory(MemoryAction::Remove("abc123".to_string())))
+    );
+    // `remove` without an id is not a removal: show the list instead of failing,
+    // because the user almost certainly wanted to see the ids.
+    assert_eq!(
+        Command::parse("/memory remove"),
+        Some(Command::Memory(MemoryAction::List))
+    );
+}
+
+#[test]
+fn dream_command_parses() {
+    assert_eq!(Command::parse("/dream"), Some(Command::Dream));
+}
+
+#[test]
+fn new_commands_appear_in_help_and_the_palette() {
+    // `COMMANDS` feeds both `/help` and the TUI palette, so a spec that is missing
+    // means a command nobody can discover.
+    for name in ["/memory", "/dream"] {
+        assert!(
+            COMMANDS.iter().any(|spec| spec.name == name),
+            "{name} is missing from COMMANDS"
+        );
+        assert!(help_text().contains(name), "{name} is missing from /help");
+    }
+}

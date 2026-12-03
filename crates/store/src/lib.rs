@@ -8,19 +8,52 @@
 //!
 //! Layout:
 //! - `connection`: opens the database, sets pragmas, runs migrations.
+//! - `dream`: the offline curation pass that promotes notes into memory.
 //! - `sessions`: session rows, lookup by id/prefix/`latest`, options, rename/delete.
 //! - `messages`: message rows, title derivation, interrupted-tool repair.
+//! - `memory`: curated, prompt-injected knowledge (plus its renderer).
+//! - `notes`: uncurated, append-only notes (the inbox memory is promoted from).
+//! - `recall`: full-text search over the stored transcript.
+//! - `schedule`: scheduled jobs and their run log.
 //! - `migrate`: append-only schema versions.
 
 mod connection;
+mod dream;
 mod messages;
+mod memory;
 mod migrate;
+mod notes;
+mod recall;
+mod schedule;
 mod sessions;
 
 pub use connection::Store;
 pub use messages::{NewMessage, RewindPoint, StoredMessage};
+pub use dream::{
+	DREAM_SYSTEM_PROMPT, MAX_CANDIDATES, SETTLE_HOURS, Applied, Candidate, Verdict, apply,
+	build_prompt, parse_verdicts, select_candidates, settle_cutoff,
+};
+pub use memory::{MEMORY_INJECT_MAX_CHARS, Memory, MemoryHit, render_memory_block};
+pub use notes::{NOTE_MAX_CHARS, Note, NoteHit};
+pub use recall::RecallHit;
+pub use schedule::{Kind, Mode, NewSchedule, Run, Schedule};
 pub use sessions::{LoadedSession, NewSession, Session, SessionSummary};
 
 #[cfg(test)]
 #[path = "../test/store.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "../test/memory.rs"]
+mod memory_tests;
+
+#[cfg(test)]
+#[path = "../test/notes.rs"]
+mod notes_tests;
+
+#[cfg(test)]
+#[path = "../test/dream.rs"]
+mod dream_tests;
+
+#[cfg(test)]
+#[path = "../test/schedule.rs"]
+mod schedule_tests;

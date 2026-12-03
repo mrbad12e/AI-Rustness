@@ -90,6 +90,90 @@ pub async fn run_once_with(
 /// the context window. The store keeps the raw rows; only the compaction point
 /// and summary are persisted, and the summary is replayed on resume.
 #[allow(clippy::too_many_arguments)]
+/// Outcome of one `/dream` curation pass, for either front end to report.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DreamReport {
+    pub considered: usize,
+    pub promoted: usize,
+    pub merged: usize,
+    pub discarded: usize,
+    /// Verdicts that could not be applied, with the reason.
+    pub failed: Vec<String>,
+}
+
+/// Render the curated-memory list plus its budget usage.
+///
+/// The budget is shown because it is the real constraint: memory competes with the
+/// transcript for the same window, so "38 entries, 1.9k/2.0k chars" is the
+/// information a user needs to decide what to prune.
+pub fn memory_report(store: &Store, project: &str) -> Result<Vec<String>> {
+    let memories = store.memories_for(project)?;
+    if memories.is_empty() {
+        return Ok(vec![
+            "No curated memory. The model can add some with memory_add, or `/dream` can promote old notes."
+                .to_string(),
+        ]);
+    }
+    let block = store::render_memory_block(&memories);
+    let chars = block.chars().count();
+    let mut lines = vec![format!(
+        "{} memor{} for this directory ({}/{} chars of the prompt budget):",
+        memories.len(),
+        if memories.len() == 1 { "y" } else { "ies" },
+        chars,
+        store::MEMORY_INJECT_MAX_CHARS
+    )];
+    for memory in &memories {
+        lines.push(format!(
+            "  {} [{}]{} {}",
+            short_id(&memory.id),
+            memory.scope,
+            if memory.subject.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", memory.subject)
+            },
+            memory.body
+        ));
+    }
+    Ok(lines)
+}
+
+/// Remove a memory by unique id prefix, so a user can act on the short handle
+/// `/memory` prints without copying the whole UUID. An ambiguous prefix is an
+/// error that names the candidates, matching the TODO tools' behaviour.
+pub fn remove_memory_by_prefix(store: &Store, prefix: &str) -> Result<String> {
+    let prefix = prefix.trim();
+    if prefix.is_empty() {
+        anyhow::bail!("empty memory id; run /memory to see the ids");
+    }
+    let all = store.memories_for(&chat::launch_dir())?;
+    let matches: Vec<&store::Memory> = all
+        .iter()
+        .filter(|memory| memory.id.starts_with(prefix))
+        .collect();
+    let id = match matches.as_slice() {
+        [single] => single.id.clone(),
+        [] => anyhow::bail!("no memory matches '{prefix}'; run /memory to see the ids"),
+        many => anyhow::bail!(
+            "'{prefix}' is ambiguous ({} memories match): {}; use more characters",
+            many.len(),
+            many.iter()
+                .map(|memory| short_id(&memory.id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    store.remove_memory(&id)?;
+    Ok(id)
+}
+
+/// First 8 hex characters, matching how sessions and notes are shown.
+pub fn short_id(id: &str) -> String {
+    let digits: String = id.chars().filter(|c| c.is_ascii_hexdigit()).take(8).collect();
+    if digits.is_empty() { id.to_string() } else { digits }
+}
+
 pub async fn compact_history(
     client: &Client,
     session: &Session,
@@ -180,6 +264,43 @@ pub async fn run_chat(
                     )
                     .await?;
                 }
+                Handled::Memory(commands::MemoryAction::List) => {
+                    for line in memory_report(store, &chat::launch_dir())? {
+                        PrintObserver::default().info(&line);
+                    }
+                }
+                Handled::Memory(commands::MemoryAction::Remove(id)) => {
+                    match remove_memory_by_prefix(store, &id) {
+                        Ok(removed) => PrintObserver::default().info(&format!(
+                            "Removed memory {}.",
+                            short_id(&removed)
+                        )),
+                        Err(error) => PrintObserver::default()
+                            .error(&format!("Could not remove memory: {:#}", error)),
+                    }
+                }
+                Handled::Dream => {
+                    let mut observer = PrintObserver::default();
+                    match crate::dream::run_dream(
+                        client,
+                        &current_session,
+                        api_key.as_str(),
+                        store,
+                        &chat::launch_dir(),
+                        0,
+                        &mut observer,
+                    )
+                    .await
+                    {
+                        Ok(report) => {
+                            for line in crate::dream::report_lines(&report) {
+                                observer.info(&line);
+                            }
+                        }
+                        Err(error) => observer
+                            .error(&format!("Dreaming failed: {:#}", error)),
+                    }
+                }
                 Handled::AgentActivated(agent_name) => {
                     activate_agent(
                         &agent_name,
@@ -257,7 +378,7 @@ pub async fn run_chat(
                         new_session.id, short_id
                     );
                     current_session = new_session;
-                    history = initial_history(&current_session, &chat::launch_dir());
+                    history = initial_history(&current_session, &chat::PromptParts { launch_dir: &chat::launch_dir(), memory: "" });
                     next_seq = 1;
                     println!(
                         "Chatting with model '{}' (session {}, thinking: {}, stream: {}, native tools: ON). Type /help for commands, /quit to exit.",
@@ -381,7 +502,7 @@ pub(crate) fn activate_agent(
             new_session.provider
         ));
         *current_session = new_session;
-        *history = initial_history(current_session, &chat::launch_dir());
+        *history = initial_history(current_session, &chat::PromptParts { launch_dir: &chat::launch_dir(), memory: "" });
         *next_seq = 1;
         return Ok(true);
     }
@@ -665,7 +786,7 @@ async fn handle_provider_command(
     })?;
     *api_key = new_key;
     *session = new_session;
-    *history = initial_history(session, &chat::launch_dir());
+    *history = initial_history(session, &chat::PromptParts { launch_dir: &chat::launch_dir(), memory: "" });
     *next_seq = 1;
     crate::remember_active(&session.provider, &session.base_url, &session.model);
     observer.info(&format!(

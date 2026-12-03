@@ -1,0 +1,135 @@
+//! Tests for uncurated notes.
+
+use crate::{NewSession, Store};
+
+fn store() -> Store {
+	Store::open_in_memory().unwrap()
+}
+
+#[test]
+fn notes_round_trip_and_search() {
+	let store = store();
+	let note = store
+		.add_note(None, "gotcha", "bwrap makes /tmp private per bash call", "crates/tools")
+		.unwrap();
+	assert_eq!(note.kind, "gotcha");
+	assert_eq!(note.subject, "crates/tools");
+	assert_eq!(note.hits, 0);
+	assert_eq!(store.get_note(&note.id).unwrap(), Some(note));
+
+	let hits = store.search_notes("bwrap private", 5).unwrap();
+	assert_eq!(hits.len(), 1);
+	assert!(hits[0].note.body.contains("bwrap"));
+}
+
+#[test]
+fn blank_note_body_is_rejected() {
+	let store = store();
+	let error = store.add_note(None, "fact", "   ", "").unwrap_err().to_string();
+	assert!(error.contains("must not be empty"), "{error}");
+}
+
+#[test]
+fn a_note_cannot_be_a_transcript() {
+	// Notes are durable facts, not a copy of the conversation. Without a bound, a
+	// runaway loop can dump an entire turn into the store.
+	let store = store();
+	let huge = "x".repeat(5_000);
+	let error = store.add_note(None, "fact", &huge, "").unwrap_err().to_string();
+	assert!(error.contains("limit is 4000"), "{error}");
+	assert!(error.contains("not a transcript"), "{error}");
+}
+
+#[test]
+fn an_empty_kind_defaults_to_fact() {
+	let store = store();
+	let note = store.add_note(None, "", "something durable", "").unwrap();
+	assert_eq!(note.kind, "fact");
+}
+
+#[test]
+fn superseded_notes_hide_from_search_but_survive_in_the_log() {
+	// Promotion is a soft delete so a wrong promotion stays auditable.
+	let store = store();
+	let note = store
+		.add_note(None, "fact", "the port is 8080", "")
+		.unwrap();
+	store.supersede_note(&note.id, "memory-1").unwrap();
+
+	assert!(store.search_notes("port", 5).unwrap().is_empty());
+	assert_eq!(store.count_notes().unwrap(), 0);
+	// Still readable directly, and still linked to what replaced it.
+	let stored = store.get_note(&note.id).unwrap().unwrap();
+	assert_eq!(stored.superseded_by.as_deref(), Some("memory-1"));
+}
+
+#[test]
+fn superseding_a_missing_note_errors() {
+	let store = store();
+	let error = store.supersede_note("nope", "memory-1").unwrap_err().to_string();
+	assert!(error.contains("no note"), "{error}");
+}
+
+#[test]
+fn note_search_is_literal_for_code_queries() {
+	let store = store();
+	store
+		.add_note(None, "gotcha", "fn main() must return Result", "")
+		.unwrap();
+	// Terms are ANDed, and operator characters are quoted away, so these are
+	// literal multi-term searches rather than FTS5 expressions.
+	for query in ["fn main()", "main() - Result", "fn Result"] {
+		assert_eq!(store.search_notes(query, 5).unwrap().len(), 1, "query {query:?}");
+	}
+	// Only punctuation: nothing searchable, so an empty result rather than an error.
+	assert!(store.search_notes("()", 5).unwrap().is_empty());
+}
+
+#[test]
+fn hits_are_counted_so_unused_notes_can_be_retired_on_evidence() {
+	let store = store();
+	let note = store.add_note(None, "fact", "reusable fact", "").unwrap();
+	store.bump_note_hits(std::slice::from_ref(&note.id)).unwrap();
+	store.bump_note_hits(std::slice::from_ref(&note.id)).unwrap();
+	assert_eq!(store.get_note(&note.id).unwrap().unwrap().hits, 2);
+}
+
+#[test]
+fn list_notes_is_newest_first_and_hides_superseded() {
+	let store = store();
+	let first = store.add_note(None, "fact", "first", "").unwrap();
+	let second = store.add_note(None, "fact", "second", "").unwrap();
+	store.supersede_note(&first.id, "memory-1").unwrap();
+
+	let listed = store.list_notes(10).unwrap();
+	assert_eq!(listed.len(), 1);
+	assert_eq!(listed[0].id, second.id);
+}
+
+#[test]
+fn notes_are_free_of_a_session_to_survive_it() {
+	// `session_id` is not a foreign key: deleting the session must not delete the
+	// knowledge that came out of it.
+	let mut store = store();
+	let session = store
+		.create_session(NewSession {
+			provider: "test",
+			base_url: "http://localhost/v1",
+			model: "model-a",
+			cwd: "/work/a",
+			system_prompt: "You are a test.",
+			options_json: "{}",
+			context_window: 0,
+			permissions: &[],
+		})
+		.unwrap()
+		.id;
+	let note = store
+		.add_note(Some(&session), "fact", "outlives its session", "")
+		.unwrap();
+
+	store.delete_session(&session).unwrap();
+
+	let surviving = store.get_note(&note.id).unwrap().expect("note survives");
+	assert_eq!(surviving.session_id.as_deref(), Some(session.as_str()));
+}

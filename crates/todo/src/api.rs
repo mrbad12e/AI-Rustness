@@ -255,12 +255,34 @@ mod todo_api_tests {
         assert!(api.resolve("").unwrap_err().to_string().contains("empty TODO id"));
 
         api.add("one".to_string()).unwrap();
-        let two = api.add("two".to_string()).unwrap();
-        // A single character shared by both ids is ambiguous and names them.
-        let shared = &two.id.short()[..1];
-        let error = api.resolve(shared).unwrap_err().to_string();
+        api.add("two".to_string()).unwrap();
+        // A short handle is the *trailing* 16 hex digits — random bits — so two ids
+        // share a first character only by chance (1/16). Picking one id's first
+        // character and assuming the other matches made this test flaky: when they
+        // differed the lookup resolved to a single id and `unwrap_err` panicked.
+        // 32 handles into 16 possible first characters must collide, and the
+        // collision is what makes the prefix ambiguous.
+        for index in 0..32 {
+            api.add(format!("filler {index}")).unwrap();
+        }
+        let mut buckets: std::collections::HashMap<char, Vec<String>> =
+            std::collections::HashMap::new();
+        for todo in api.list(crate::todos::TodoFilter::All) {
+            let short = todo.id.short();
+            let first = short.chars().next().expect("handles are not empty");
+            buckets.entry(first).or_default().push(short);
+        }
+        let shared = buckets
+            .iter()
+            .find(|(_, handles)| handles.len() >= 2)
+            .map(|(first, _)| *first)
+            .expect("32 handles over 16 first characters must collide");
+        let error = api
+            .resolve(&shared.to_string())
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("ambiguous"), "{error}");
-        assert!(error.contains("one") || error.contains("two"), "{error}");
+        assert!(error.contains(&shared.to_string()), "{error}");
 
         assert!(api.resolve("zzzzzzzz").unwrap_err().to_string().contains("no TODO matches"));
     }

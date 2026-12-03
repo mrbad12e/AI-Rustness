@@ -207,7 +207,15 @@ fn resumed_history_replays_the_compaction_summary() {
         stored(3, "user", Some("new question")),
     ];
 
-    let (history, next_seq) = history_from_session(&session, &messages, "/tmp").unwrap();
+    let (history, next_seq) = history_from_session(
+        &session,
+        &messages,
+        &PromptParts {
+            launch_dir: "/tmp",
+            memory: "",
+        },
+    )
+    .unwrap();
 
     assert_eq!(next_seq, 4);
     assert_eq!(history.len(), 3);
@@ -280,7 +288,7 @@ fn launch_dir_note_is_omitted_without_a_directory() {
 #[test]
 fn initial_history_carries_the_launch_dir_note() {
     let session = session_at("/work/project", "You are a test.");
-    let history = initial_history(&session, "/work/project");
+    let history = initial_history(&session, &PromptParts { launch_dir: "/work/project", memory: "" });
     let system = history[0].content.as_deref().unwrap();
     assert!(system.contains("/work/project"), "{}", system);
 }
@@ -292,7 +300,15 @@ fn resumed_history_replaces_a_disagreeing_stored_note() {
     let session = session_at("/new/place", "You are a test.");
     let stale = with_launch_dir("You are a test.", "/old/place");
     let messages = vec![stored(0, "system", Some(&stale))];
-    let (history, _) = history_from_session(&session, &messages, "/new/place").unwrap();
+    let (history, _) = history_from_session(
+        &session,
+        &messages,
+        &PromptParts {
+            launch_dir: "/new/place",
+            memory: "",
+        },
+    )
+    .unwrap();
     let system = history[0].content.as_deref().unwrap();
     assert!(!system.contains("/old/place"), "{}", system);
     assert_eq!(system.matches("harness:launch-dir").count(), 1, "{}", system);

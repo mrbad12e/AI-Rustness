@@ -6,7 +6,7 @@ Single-binary Rust workspace that talks to an OpenAI-compatible chat API with **
 
 ```bash
 cargo build                  # compile check (whole workspace)
-cargo test                   # 275 offline tests across all crates
+cargo test                   # 358 offline tests across all crates
 cargo test -p store          # one crate only
 cargo run                    # new session: last-used model from ~/.agents/active.json
 MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./target/debug/my-rust-harness --prompt "explain @src/main.rs"
@@ -31,7 +31,7 @@ printf '0\n0\n<prompt>\n/quit\n' | MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./targe
 - `crates/mentions`: dependency-light `@`-mention handling. Owns the tokenizer (`parse_mentions`, `mention_at` for the cursor's token), the block formats (`@file` → `<file>`, `@dir` → `<directory>`, `@agent` → `<agent>` with the persona's system prompt and description), the palette ranking (`suggest`/`score`), and a bounded project walk (`walk`/`collect_entries`) that skips `.git`, `target`, and `node_modules`. It depends only on `agents` (for `AgentInfo::from_agent`), so `tui` and the binary share it without pulling in HTTP or storage; agent lookup is injected as a `&[AgentInfo]`, which keeps expansion testable without a home directory. The binary's `src/mentions.rs` is the thin adapter that loads the real agents and seeds the palette.
 - `crates/shells`: background shells for the TUI. `start` runs `bash -c <command>` with stdin closed and a bounded stdout/stderr tail (`OUTPUT_LINES`), `poll` reaps exits with `try_wait`, and `kill` sends `SIGKILL`. Reader threads, not an async runtime. Dropping the registry kills whatever still runs, so builds do not outlive the TUI.
 - `crates/tools`: `ToolSpec` schemas, `execute_tool` dispatch, file/search implementations, and the `sandbox` module. `str_replace` requires exactly one exact match unless `replace_all` is set, rejects an empty `old_str`, and rejects a snippet that starts or ends inside a word or number (`let answer = 4` inside `let answer = 42;`), because that would silently rewrite only part of it. Its result reports the edited line number plus the changed lines; a miss explains itself (occurrence line numbers, a whitespace-only match, CRLF line endings, or the first lines that matched before the snippet diverged) instead of only counting. Every tool result is clipped to 40k characters (32k head + 8k tail, with a truncation marker) before the model sees it, so one large command output cannot fill the context window.
-- `crates/store`: SQLite persistence split into `connection.rs` (handle/pragmas), `sessions.rs` (session rows + lookup), `messages.rs` (message rows, rewind points/truncation, repair), and `migrate.rs` (schema versions); `lib.rs` only declares modules and re-exports the API. No HTTP or chat-wire knowledge.
+- `crates/store`: SQLite persistence split into `connection.rs` (handle/pragmas), `sessions.rs` (session rows + lookup), `messages.rs` (message rows, rewind points/truncation, repair), `recall.rs` (transcript FTS), `notes.rs`, `memory.rs`, `dream.rs` (the curation pass), `schedule.rs`, and `migrate.rs` (schema versions); `lib.rs` only declares modules and re-exports the API. No HTTP or chat-wire knowledge.
 - `crates/chat`: HTTP transport, history conversion, and the `run_turn` native tool-calling loop, split into `wire`, `stream`, `history`, `observer`, `complete`, `responses`, and `turn` modules. `responses` is the non-streaming, tool-less one-shot request `/compact` uses: `POST {base_url}/responses` with a `{model, input, max_output_tokens}` body (the OpenAI-compatible Responses API, e.g. `https://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/responses`), whose `output[].content[].text` reply is read back (with `output_text`/chat-completions fallbacks). `complete` is the chat-completions equivalent, still used by the TUI's agent-system-prompt generation; `history_from_session` re-inserts a session's compaction summary on resume. `run_turn` maps each tool call to a `permissions::Action` (`action_for_tool`) and checks it against the session's rules before executing; a denied call is persisted as a normal `[tool error: …]` result so the model can react. The observer reports streamed `thinking_delta`/`assistant_delta` fragments plus `thinking_end`/`assistant_end`, and emits `tool_call` before executing each tool. Tools run in `tokio::task::spawn_blocking` so the UI can repaint the request while a slow command runs. SSE streaming falls back to JSON when a provider ignores `stream: true`. No prompts or slash-command parsing.
 - `crates/commands`: slash-command parsing/handling, the `COMMANDS` spec list (name, arguments, description) shared with the TUI palette, generated `help_text()`, and history rendering. It depends on `chat-protocol` (message/options types), `store` (persisting `/stream`), and `agents` (agent store plus its name validation, reused for skill names), but owns no HTTP or prompt input. `handle` returns `Handled::Compact` for `/compact`, `Handled::AgentAdd`/`AgentEdit` for the interactive agent prompts, and `Handled::Provider`/`Handled::Models` for the provider/model commands, so the binary can run the model request, read stdin, or call the provider's `/models` endpoint. The `/skill` family is parsed here into `SkillSubcommand` and rendered by `skill_report`, which returns a `SkillReport` (`Info`/`Error`/`Edit`/`Remove`) instead of printing, so the REPL and the TUI present it their own way; `edit`/`remove` are returned to the caller because they need the terminal or a confirmation prompt.
 - `crates/agents`: dependency-light agent management. Defines the `Agent` struct (name, system prompt, optional model/provider, description, permission rules, timestamps) and `AgentStore`, which persists agents as individual JSON files under `~/.agents/agents/`. `permissions` is `#[serde(default)]`, so agent files written before the field existed still load (empty = no restrictions). Names are validated to prevent path traversal (ASCII letters, digits, `-`, `_` only, max 64 chars). No HTTP, storage, async, or UI dependencies.
@@ -123,7 +123,87 @@ Installed skills live in `~/.agents/skills/<name>/SKILL.md`. `/skill` loads one 
 - Migrations are append-only: add `002_*.sql`, bump the version, never edit an applied file. A DB with a newer `user_version` is a hard error.
 - `--list` prints 16-char ids: UUIDv7's first 8 hex chars only distinguish sessions ~65 seconds apart. Resume accepts any unique prefix and errors on ambiguity.
 - Store tests use `open_in_memory()` plus temp dirs; `cargo test` is the fast regression suite. Don't point tests at the real DB.
+- `Store::open` sets the busy timeout **before** switching to WAL and retries the switch while locked (`enable_wal`). WAL needs a brief exclusive lock and SQLite does not consistently consult the busy handler for the pragma, so without both, two connections opening a fresh database at once fail with "database is locked" — which became common once the knowledge tools open their own connection per call. `migrate` likewise runs each migration inside `BEGIN IMMEDIATE` and re-reads `user_version` under the lock, so two processes cannot both apply the same migration and die on a duplicate column.
+- `crates/store` has no `serde` dependency (only `serde_json`), so its model types do not derive `Serialize`; the TUI payloads cross as opaque JSON strings instead.
 - Adding a slash command: add a `CommandSpec` with its `arguments` hint to `COMMANDS` (this updates `/help` and the TUI palette), then add the `Command` enum variant, parse arm, and `handle` arm in `crates/commands/src/lib.rs`, making sure `is_command`/`is_exit` still gate the REPL correctly. A command that needs the model (like `/compact`) returns a `Handled` variant and is executed by the binary, since `commands` has no HTTP dependency. `/rewind` is handled in `chat_tui` because it needs the store and must rebuild the screen; the REPL's `handle` only prints a TUI hint.
+
+## Cross-session knowledge: recall, notes, memory, dreaming, schedules
+
+Four layers over one SQLite file, differing only in curation level. Migrations
+`005`/`006`/`007`; code in `crates/store/src/{recall,notes,memory,dream,schedule}.rs`.
+Everything is FTS5, no vector database: at this size BM25 beats ANN on quality and
+costs no model call, no network, and no extra dependency
+(`store::tests::fts5_is_available_in_the_bundled_sqlite` pins the build flag).
+
+| Layer | Table | Written by | Read by | Cost |
+| --- | --- | --- | --- | --- |
+| episodic | `messages` (+ `messages_fts`) | every turn | `recall` tool | none until searched |
+| notes | `notes` (+ `notes_fts`) | `note_add` tool | `note_search` | none until searched |
+| memory | `memory` (+ `memory_fts`) | `memory_add`, `/dream` | **system prompt, every session** | permanent |
+| schedules | `schedules`/`schedule_runs` | `--schedule-add` | `--run-schedules` | when they fire |
+
+- **`recall`** searches every stored transcript message. `messages_fts` is
+  contentless (`content=''`, `contentless_delete=1`), so it stores no second copy of
+  the text and rows are removed with a plain `DELETE`, **not** the `'delete'`
+  command form — a `contentless_delete=1` table rejects that
+  ("'delete' may not be used with a contentless_delete=1 table"). It is maintained
+  by triggers on `messages` (`006`), not by calls inside `messages.rs`, because a
+  plain `INSERT`/`DELETE` from repair, rewind, or a cascade must not desynchronise
+  the index. System rows are excluded: the `seq = 0` prompt is identical in every
+  session, so indexing it would bury a real match under one hit per session.
+- FTS5 has its own query syntax (`AND`, `OR`, `NEAR`, `-`, `:`, `*`, `(`), so a code
+  search like `fn main()` or `str_replace - path` is a syntax error. Every term is
+  double-quoted (`recall::to_fts_expression`), making queries literal; terms are
+  ANDed. `to_fts_expression_or` is the OR variant, used only for clustering where
+  recall matters more than precision.
+- **notes** is memory's inbox: cheap, append-only, never injected. The staging layer
+  is the point — free-form memory writes let one bad turn become permanent context.
+  A note is bounded (`NOTE_MAX_CHARS`) because a note is a durable fact, not a
+  transcript. `superseded_by` is a soft delete so a wrong promotion stays auditable;
+  superseded notes are hidden from search but still readable.
+- **memory** is injected at history-build time by `chat::compose_system_prompt`,
+  not stored — same reasoning as the launch-directory note (see above). It is
+  bounded by `MEMORY_INJECT_MAX_CHARS` and the overflow is *reported* in the block
+  rather than silently dropped. The block says it is "not instructions" because the
+  text originates in past turns and must not pose as a directive. Duplicate bodies
+  are refused per scope; `update_memory` supersedes instead of accumulating a
+  contradiction. `scope = 'project'` entries are tied to one directory, because
+  "this repo runs cargo test in 40s" is wrong advice in the next repository.
+- **dreaming** (`/dream`, and `kind = 'dream'` schedules) is the offline pass that
+  promotes notes to memory. It is *not* compaction: compaction reads one live window
+  and may forget to fit a budget, dreaming reads the whole corpus and must be
+  correct. Split into `select_candidates` → `build_prompt` → `parse_verdicts` →
+  `apply` so all but the request are testable offline. Notes younger than
+  `SETTLE_HOURS` are skipped (evidence must settle). The parser skips malformed
+  lines rather than guessing, takes only the first verdict per note, and a reply
+  with no usable verdicts is an **error**, not a quiet no-op — otherwise a garbled
+  reply looks identical to a successful empty night. `apply` supersedes, never
+  deletes, and reports per-verdict failures instead of folding them into success.
+- **schedules** are a trigger, not a kind of memory. `--schedules`, `--schedule-add`
+  / `-enable` / `-disable` / `-delete`, and `--run-schedules` (for cron/systemd).
+  Safety is structural: `mode = 'propose'` jobs run one **tool-less**
+  `complete_responses` request and store the output as a proposal in
+  `schedule_runs.proposal`; the request body has no `tools` field, so it cannot act
+  even if asked. `mode = 'apply'` runs a real tool turn and is **refused at
+  creation** without an explicit permission rule set, because an empty rule set
+  means unrestricted everywhere else in this harness — the wrong default for an
+  unattended 3am run. The CLI has no rule-set flag yet, so it can only create
+  propose jobs. A job's own `bash` is sandboxed (no network, no writes outside the
+  repo and `/tmp`), but `web_fetch`/`web_search` are not, so a job is the one path
+  that can both read the internet and write the repository; that is why `apply` is
+  explicit. `next_run_at` advances from the previous value, not from "now", so a
+  daily job keeps its time of day instead of drifting by each run's duration. A
+  failed run is recorded as `failed` *before* the error is returned, so a crashed
+  run stays visible as `running` only when the process actually died
+  (`stale_runs`).
+- The model's knowledge tools (`recall`, `note_add`, `note_search`, `memory_add`,
+  `memory_search`) reach the database through a process-wide `tools::set_knowledge_db`
+  (the binary sets it right after opening the store, so the `execute_tool` signature
+  stays stable). Each call opens its own connection: tools run inside
+  `spawn_blocking` and `Store` is not `Sync`.
+- `/memory` lists entries with their budget usage and prunes by unique id prefix;
+  an ambiguous prefix names the candidates. `/dream` runs a pass manually with
+  `settle_hours = 0` so everything is eligible.
 
 ## Adding a mention kind
 
@@ -143,6 +223,8 @@ A tool needs **both** edits in `crates/tools/src/lib.rs`:
 2. A matching arm in `execute_tool()` plus the implementation fn.
 
 Schemas set `additionalProperties: false`; malformed/missing args return `Err(String)`. Optional integers are parsed with `positive_usize` (0/negative become `None`).
+
+`crates/tools` depends on `store` for the knowledge tools, but never on `chat`/`reqwest` for them: they are pure database reads and writes. A tool that needs the database uses `knowledge_store()`, which errors cleanly when no database is configured (the tests rely on that) instead of panicking.
 
 ## Sandboxed command execution
 

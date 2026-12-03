@@ -26,7 +26,8 @@ pub use chat_protocol::{
 };
 pub use complete::complete;
 pub use history::{
-    history_from_session, history_from_stored, initial_history, launch_dir, with_launch_dir,
+    PromptParts, compose_system_prompt, history_from_session, history_from_stored, initial_history,
+    launch_dir, with_launch_dir,
 };
 pub use observer::PrintObserver;
 pub use responses::complete_responses;

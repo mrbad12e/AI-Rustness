@@ -754,6 +754,64 @@ pub async fn run_chat(
                             session_context_window(&session),
                         );
                     }
+                    CommandOutcome::Memory(action) => {
+                        match action {
+                            commands::MemoryAction::List => {
+                                match crate::repl::memory_report(store, &chat::launch_dir()) {
+                                    Ok(lines) => {
+                                        for line in lines {
+                                            app.apply(Update::Info(line));
+                                        }
+                                    }
+                                    Err(error) => app.apply(Update::Error(format!(
+                                        "Could not read memory: {:#}",
+                                        error
+                                    ))),
+                                }
+                            }
+                            commands::MemoryAction::Remove(id) => {
+                                match crate::repl::remove_memory_by_prefix(store, &id) {
+                                    Ok(removed) => app.apply(Update::Info(format!(
+                                        "Removed memory {}. It will not be injected into the next session.",
+                                        crate::repl::short_id(&removed)
+                                    ))),
+                                    Err(error) => app.apply(Update::Error(format!(
+                                        "Could not remove memory: {:#}",
+                                        error
+                                    ))),
+                                }
+                            }
+                        }
+                    }
+                    CommandOutcome::Dream => {
+                        // The pass reports progress through the same observer the chat
+                        // turn uses, so its "reviewing N notes" line lands in the
+                        // transcript instead of stdout.
+                        let mut observer = TuiObserver {
+                            tx: updates_tx.clone(),
+                        };
+                        match crate::dream::run_dream(
+                            client,
+                            &session,
+                            &api_key,
+                            store,
+                            &chat::launch_dir(),
+                            0,
+                            &mut observer,
+                        )
+                        .await
+                        {
+                            Ok(report) => {
+                                for line in crate::dream::report_lines(&report) {
+                                    app.apply(Update::Info(line));
+                                }
+                            }
+                            Err(error) => app.apply(Update::Error(format!(
+                                "Dreaming failed: {:#}",
+                                error
+                            ))),
+                        }
+                    }
                     CommandOutcome::New => {
                         // Create a new session and reset the TUI state.
                         let new_session = create_new_session(
@@ -774,7 +832,7 @@ pub async fn run_chat(
                         session = new_session;
                         api_key = provider.key.clone();
                         options = SessionOptions::from_json(&session.options_json);
-                        history = initial_history(&session, &chat::launch_dir());
+                        history = initial_history(&session, &chat::PromptParts { launch_dir: &chat::launch_dir(), memory: "" });
                         next_seq = 1;
                         app.reset(session_title(&session));
                         app.set_thinking(options.thinking);
@@ -1102,7 +1160,7 @@ fn switch_session(
         )
     })?;
     let (loaded_history, loaded_seq) =
-        history_from_session(&loaded, &messages, &chat::launch_dir())?;
+        history_from_session(&loaded, &messages, &chat::PromptParts { launch_dir: &chat::launch_dir(), memory: "" })?;
 
     *api_key = provider.key.clone();
     *options = SessionOptions::from_json(&loaded.options_json);
@@ -1557,6 +1615,8 @@ fn handle_command(
 
     match command {
         Command::Compact => return Ok(CommandOutcome::Compact),
+        Command::Dream => return Ok(CommandOutcome::Dream),
+        Command::Memory(action) => return Ok(CommandOutcome::Memory(action)),
         Command::Rewind => open_rewind(store, &session.id, app),
         Command::Init => {
             match crate::repl::init_project() {
@@ -1870,7 +1930,7 @@ async fn advance_provider_flow(
             })?;
             *api_key = key;
             *session = new_session;
-            *history = initial_history(session, &chat::launch_dir());
+            *history = initial_history(session, &chat::PromptParts { launch_dir: &chat::launch_dir(), memory: "" });
             *next_seq = 1;
             crate::remember_active(&session.provider, &session.base_url, &session.model);
             app.reset(session_title(session));
@@ -2028,6 +2088,10 @@ fn agent_store_contains(name: &str) -> Result<bool> {
 enum CommandOutcome {
     None,
     Compact,
+    /// Curate notes into memory; the caller owns the model request.
+    Dream,
+    /// Show or prune curated memory; the caller owns the store.
+    Memory(commands::MemoryAction),
     New,
     /// Activate an agent; carries the agent name.
     AgentActivated(String),
@@ -2083,7 +2147,7 @@ fn rewind_chat(
     store.rewind_session(&session.id, seq)?;
     let loaded = store.load_session(&session.id)?;
     let (rewound, seq_after) =
-        history_from_session(&loaded.session, &loaded.messages, &chat::launch_dir())?;
+        history_from_session(&loaded.session, &loaded.messages, &chat::PromptParts { launch_dir: &chat::launch_dir(), memory: "" })?;
     *session = loaded.session;
     *history = rewound;
     *next_seq = seq_after;
