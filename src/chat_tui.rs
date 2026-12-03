@@ -287,6 +287,12 @@ pub async fn run_chat(
             dirty = true;
         }
 
+        // Background shells change state and print without any chat update,
+        // so keep repainting while one runs or the panel is open.
+        if app.running_shells() > 0 || app.shell_picker().is_some() {
+            dirty = true;
+        }
+
         if dirty {
             app.tick();
             terminal.draw(&mut app)?;

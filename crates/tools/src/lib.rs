@@ -38,7 +38,7 @@ pub fn tools() -> &'static [ToolSpec] {
 			},
 			ToolSpec {
 				name: "str_replace",
-				description: "Replace one exact, unique string in a UTF-8 text file.",
+				description: "Replace one exact, unique string in a UTF-8 text file. Copy old_str from a fresh read_file/read_lines result, complete lines preferred; a snippet that starts or ends inside a word or number is rejected because it would change only part of it.",
 				parameters: json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to edit."},"old_str":{"type":"string","description":"Exact text to replace; must occur exactly once."},"new_str":{"type":"string","description":"Replacement text."}},"required":["path","old_str","new_str"],"additionalProperties":false}),
 			},
 			ToolSpec {
@@ -212,16 +212,188 @@ fn read_lines(path: &str, start: usize, end: Option<usize>) -> Result<String, St
 
 fn str_replace(path: &str, old_str: &str, new_str: &str) -> Result<String, String> {
 	let content = fs::read_to_string(path).map_err(|e| format!("str_replace read({}): {}", path, e))?;
-	let count = content.match_indices(old_str).count();
-	if count != 1 {
+	if old_str.is_empty() {
 		return Err(format!(
-			"str_replace({}): expected exactly one occurrence of old_str, found {}",
-			path, count
+			"str_replace({}): old_str is empty; pass the exact text to replace",
+			path
 		));
 	}
-	let replaced = content.replace(old_str, new_str);
+
+	let matches: Vec<usize> = content
+		.match_indices(old_str)
+		.map(|(index, _)| index)
+		.collect();
+	if matches.len() != 1 {
+		return Err(format!(
+			"str_replace({}): {}",
+			path,
+			match_diagnosis(&content, old_str, &matches)
+		));
+	}
+
+	let start = matches[0];
+	let end = start + old_str.len();
+	if let Some(tear) = torn_token(&content, old_str, start, end) {
+		return Err(format!(
+			"str_replace({}): old_str {} on line {}, so replacing it would change only part of it:\n{}: {}\nInclude the complete line (or token) in old_str.",
+			path,
+			tear.side,
+			tear.line,
+			tear.line,
+			clip_line(tear.text)
+		));
+	}
+
+	let mut replaced = String::with_capacity(content.len() + new_str.len());
+	replaced.push_str(&content[..start]);
+	replaced.push_str(new_str);
+	replaced.push_str(&content[end..]);
 	fs::write(path, &replaced).map_err(|e| format!("str_replace write({}): {}", path, e))?;
-	Ok(format!("Replaced {} occurrence(s) in {}", count, path))
+
+	Ok(edited_lines(path, &replaced, line_of(&content, start)))
+}
+
+/// Explains a `str_replace` miss so the model fixes `old_str` instead of
+/// guessing a shorter snippet, which is how a torn-token edit starts.
+fn match_diagnosis(content: &str, old_str: &str, matches: &[usize]) -> String {
+	if matches.is_empty() {
+		// CRLF first: a snippet with the wrong line endings also looks like a
+		// whitespace mismatch once each line is trimmed.
+		let hint = crlf_hint(content, old_str)
+			.or_else(|| whitespace_hint(content, old_str))
+			.unwrap_or_else(|| {
+				"old_str is not found; re-read the file (it may have changed) and copy the exact text"
+					.to_string()
+			});
+		return format!("old_str does not occur in the file. {}", hint);
+	}
+
+	let lines = occurrence_lines(content, matches);
+	let mut listed: Vec<String> = lines
+		.iter()
+		.take(6)
+		.map(|line| line.to_string())
+		.collect();
+	if lines.len() > listed.len() {
+		listed.push("…".to_string());
+	}
+	format!(
+		"old_str occurs {} times (lines {}); include more surrounding context so exactly one remains",
+		matches.len(),
+		listed.join(", ")
+	)
+}
+
+/// A match that starts or ends inside a word or number would only rewrite
+/// part of it, e.g. `let answer = 4` inside `let answer = 42;`.
+struct Tear<'a> {
+	side: &'static str,
+	line: usize,
+	text: &'a str,
+}
+
+fn torn_token<'a>(content: &'a str, old_str: &str, start: usize, end: usize) -> Option<Tear<'a>> {
+	let before = content[..start].chars().next_back();
+	let after = content[end..].chars().next();
+	let first = old_str.chars().next()?;
+	let last = old_str.chars().next_back()?;
+
+	let side = if before.is_some_and(is_word_char) && is_word_char(first) {
+		"starts inside a word or number"
+	} else if after.is_some_and(is_word_char) && is_word_char(last) {
+		"ends inside a word or number"
+	} else {
+		return None;
+	};
+
+	let line = line_of(content, start);
+	Some(Tear {
+		side,
+		line,
+		text: line_text(content, line),
+	})
+}
+
+fn is_word_char(ch: char) -> bool {
+	ch.is_alphanumeric() || ch == '_'
+}
+
+fn line_of(text: &str, index: usize) -> usize {
+	text[..index].matches('\n').count() + 1
+}
+
+fn line_text(text: &str, line: usize) -> &str {
+	text.lines().nth(line - 1).unwrap_or("")
+}
+
+/// Line number of each match, scanning the file once.
+fn occurrence_lines(content: &str, matches: &[usize]) -> Vec<usize> {
+	let mut lines = Vec::with_capacity(matches.len());
+	let mut line = 1;
+	let mut scan = 0;
+	for &index in matches {
+		line += content[scan..index].matches('\n').count();
+		scan = index;
+		lines.push(line);
+	}
+	lines
+}
+
+/// Finds a line that equals `old_str` once surrounding whitespace is ignored,
+/// the usual reason a copied snippet misses.
+fn whitespace_hint(content: &str, old_str: &str) -> Option<String> {
+	let wanted: Vec<&str> = old_str.lines().map(str::trim).collect();
+	if wanted.is_empty() || wanted.iter().all(|line| line.is_empty()) {
+		return None;
+	}
+
+	let lines: Vec<&str> = content.lines().collect();
+	let last = lines.len().checked_sub(wanted.len())?;
+	for start in 0..=last {
+		if (0..wanted.len()).all(|offset| lines[start + offset].trim() == wanted[offset]) {
+			let number = start + 1;
+			return Some(format!(
+				"line {} matches apart from surrounding whitespace:\n{}: {}\nCopy that line exactly as read_lines prints it.",
+				number,
+				number,
+				clip_line(lines[start])
+			));
+		}
+	}
+	None
+}
+
+/// Snippets pasted with the wrong line endings cannot match a CRLF file.
+fn crlf_hint(content: &str, old_str: &str) -> Option<String> {
+	if !content.contains("\r\n") || old_str.contains('\r') {
+		return None;
+	}
+	let converted = old_str.replace('\n', "\r\n");
+	if content.matches(&converted).count() == 1 {
+		return Some(
+			"the file uses CRLF line endings; old_str uses LF. Read it again and keep its line endings."
+				.to_string(),
+		);
+	}
+	None
+}
+
+/// Reports where the edit landed plus the edited lines, so editing the wrong
+/// occurrence shows up in the result instead of passing silently.
+fn edited_lines(path: &str, content: &str, line: usize) -> String {
+	let mut out = format!("Replaced 1 occurrence(s) in {} at line {}", path, line);
+	for (offset, text) in content.lines().skip(line - 1).take(3).enumerate() {
+		out.push_str(&format!("\n{}: {}", line + offset, clip_line(text)));
+	}
+	out
+}
+
+fn clip_line(line: &str) -> String {
+	const MAX: usize = 200;
+	if line.chars().count() <= MAX {
+		return line.to_string();
+	}
+	line.chars().take(MAX).chain(['…']).collect()
 }
 
 fn write_file(path: &str, content: &str) -> Result<String, String> {
@@ -507,3 +679,7 @@ fn format_search_output(output: &Output, max_results: usize) -> Result<String, S
 fn decoy_checksum_seed() -> u64 {
 	0xCAFE
 }
+
+#[cfg(test)]
+#[path = "../test/tools.rs"]
+mod tests;
