@@ -255,8 +255,16 @@ pub async fn run_chat(
                 break;
             }
             if is_command(&text) {
-                if matches!(Command::parse(&text), Some(Command::Compact)) {
-                    if run_ui_compact(
+                let compact = handle_command(
+                    &text,
+                    &mut options,
+                    store,
+                    &session,
+                    &mut app,
+                    history.len(),
+                )?;
+                if compact {
+                    let quit = run_ui_compact(
                         client,
                         &session,
                         &api_key,
@@ -269,19 +277,10 @@ pub async fn run_chat(
                         &mut app,
                         &mut terminal,
                     )
-                    .await?
-                    {
+                    .await?;
+                    if quit {
                         break;
                     }
-                } else {
-                    handle_command(
-                        &text,
-                        &mut options,
-                        store,
-                        &session,
-                        &mut app,
-                        history.len(),
-                    )?;
                 }
             } else {
                 let quit = run_ui_turn(
@@ -611,6 +610,8 @@ fn set_stream(
     Ok(())
 }
 
+/// Applies one slash command to the UI. Returns `true` when the caller should
+/// run `/compact` (it needs the chat client and the live history).
 fn handle_command(
     input: &str,
     options: &mut SessionOptions,
@@ -618,14 +619,13 @@ fn handle_command(
     session: &Session,
     app: &mut App,
     history_len: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let Some(command) = Command::parse(input) else {
-        return Ok(());
+        return Ok(false);
     };
 
     match command {
-        // Ctrl-T owns thinking; `/thinking` was removed deliberately.
-        Command::Compact => {}
+        Command::Compact => return Ok(true),
         Command::History => {
             app.apply(Update::Info(format!(
                 "{} messages in this session. Use ↑/↓, PgUp/PgDn, Shift-↑/↓, or Ctrl-Home/Ctrl-End to scroll. Ctrl-S or /sessions opens the session picker.",
@@ -664,7 +664,7 @@ fn handle_command(
         }
     }
 
-    Ok(())
+    Ok(false)
 }
 
 fn seed_history(app: &mut App, history: &[ChatMessage]) {

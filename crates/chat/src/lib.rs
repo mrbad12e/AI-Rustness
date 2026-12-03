@@ -5,6 +5,7 @@
 //! rendering live in the binary crate.
 //!
 //! Layout:
+//! - `complete`: a one-shot, tool-less request for background work (compaction).
 //! - `history`: persisted rows <-> API-shaped messages.
 //! - `observer`: plain-stdout output.
 //! - `stream`: HTTP send plus JSON/SSE decoding.

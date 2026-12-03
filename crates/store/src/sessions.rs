@@ -94,7 +94,8 @@ impl Store {
 	pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>> {
 		let mut stmt = self.conn.prepare(
 			"SELECT s.id, s.title, s.updated_at, s.model,
-			        COALESCE(SUM(CASE WHEN m.role <> 'system' THEN 1 ELSE 0 END), 0)
+			        COALESCE(SUM(CASE WHEN m.role <> 'system' AND m.seq > s.compacted_until
+			                          THEN 1 ELSE 0 END), 0)
 			 FROM sessions s
 			 LEFT JOIN messages m ON m.session_id = s.id
 			 GROUP BY s.id
