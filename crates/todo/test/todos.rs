@@ -1,0 +1,95 @@
+//! Unit tests for `todo`.
+
+use super::*;
+
+#[test]
+fn add_toggle_rename_remove_round_trip() {
+	let store = MemoryTodoStore::new();
+	let todo = store.add(NewTodo::new("learn rust".to_string())).unwrap();
+	assert!(!todo.completed);
+	assert_eq!(todo.title, "learn rust");
+
+	let toggled = store.toggle(todo.id, true).unwrap();
+	assert!(toggled.completed);
+
+	let renamed = store.rename(todo.id, "learn rust deeply".to_string()).unwrap();
+	assert_eq!(renamed.title, "learn rust deeply");
+
+	let got = store.get(todo.id).unwrap();
+	assert_eq!(got.title, "learn rust deeply");
+	assert!(got.completed);
+
+	store.remove(todo.id).unwrap();
+	assert!(store.get(todo.id).is_err());
+	assert_eq!(store.stats().total, 0);
+}
+
+#[test]
+fn list_filters_and_orders_newest_first() {
+	let store = MemoryTodoStore::new();
+	let a = store.add(NewTodo::new("a".to_string())).unwrap();
+	let b = store.add(NewTodo::new("b".to_string())).unwrap();
+	store.toggle(b.id, true).unwrap();
+
+	let all = store.list(TodoFilter::All);
+	assert_eq!(all.iter().map(|t| t.id).collect::<Vec<_>>(), vec![b.id, a.id]);
+
+	let active = store.list(TodoFilter::Active);
+	assert_eq!(active.len(), 1);
+	assert_eq!(active[0].id, a.id);
+
+	let completed = store.list(TodoFilter::Completed);
+	assert_eq!(completed.len(), 1);
+	assert_eq!(completed[0].id, b.id);
+}
+
+#[test]
+fn stats_counts() {
+	let store = MemoryTodoStore::new();
+	let _a = store.add(NewTodo::new("a".to_string())).unwrap();
+	let b = store.add(NewTodo::new("b".to_string())).unwrap();
+	store.toggle(b.id, true).unwrap();
+
+	let stats = store.stats();
+	assert_eq!(stats.total, 2);
+	assert_eq!(stats.active, 1);
+	assert_eq!(stats.completed, 1);
+}
+
+#[test]
+fn empty_title_is_rejected() {
+	let store = MemoryTodoStore::new();
+	assert!(store.add(NewTodo::new("   ".to_string())).is_err());
+	let todo = store.add(NewTodo::new("ok".to_string())).unwrap();
+	assert!(store.rename(todo.id, "".to_string()).is_err());
+}
+
+#[test]
+fn unknown_id_errors() {
+	let store = MemoryTodoStore::new();
+	let missing = TodoId::new();
+	assert!(store.get(missing).is_err());
+	assert!(store.toggle(missing, true).is_err());
+	assert!(store.rename(missing, "x".to_string()).is_err());
+	assert!(store.remove(missing).is_err());
+}
+
+#[test]
+fn todo_short_id_is_16_chars() {
+	let todo = Todo::new("buy milk".to_string());
+	assert_eq!(todo.id.short().len(), 16);
+}
+
+#[test]
+fn todo_display_shows_box_and_title() {
+	let todo = Todo::new("hello".to_string());
+	let s = format!("{}", todo);
+	assert!(s.contains("☐"));
+	assert!(s.contains("hello"));
+}
+
+#[test]
+fn new_todo_starts_incomplete() {
+	let todo = Todo::new("task".to_string());
+	assert!(!todo.completed);
+}
