@@ -39,7 +39,7 @@ pub struct FunctionCall {
 /// Persisted per-session request options. Old rows default missing fields.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SessionOptions {
-    #[serde(default)]
+    #[serde(default = "default_thinking")]
     pub thinking: bool,
     #[serde(default)]
     pub stream: bool,
@@ -51,10 +51,15 @@ fn default_tool_choice() -> String {
     "auto".to_string()
 }
 
+/// Extended thinking is the default mode; `--no-thinking` or Ctrl-T turns it off.
+fn default_thinking() -> bool {
+    true
+}
+
 impl Default for SessionOptions {
     fn default() -> Self {
         Self {
-            thinking: false,
+            thinking: default_thinking(),
             stream: true,
             tool_choice: default_tool_choice(),
         }
@@ -95,4 +100,6 @@ pub trait ChatObserver {
     fn tool_result(&mut self, _name: &str, _text: &str, _is_error: bool) {}
     fn error(&mut self, _text: &str) {}
     fn warning(&mut self, _text: &str) {}
+    /// A neutral status note (e.g. the result of `/compact`).
+    fn info(&mut self, _text: &str) {}
 }

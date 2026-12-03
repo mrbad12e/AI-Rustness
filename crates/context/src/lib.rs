@@ -5,12 +5,6 @@
 //! caller-supplied summarization callback, so this crate depends only on the
 //! shared wire types; the binary wires the callback to the chat client and
 //! persists the result.
-//!
-//! Layout:
-//! - splitting: choose a user-turn boundary that leaves tool calls paired with
-//!   their results.
-//! - rendering: turn messages into the text the summarizer reads.
-//! - orchestration: fold the old messages into a summary in bounded chunks.
 
 use std::future::Future;
 
