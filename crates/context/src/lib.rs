@@ -16,7 +16,11 @@ pub const DEFAULT_KEEP_RECENT: usize = 8;
 
 /// Fallback context window, in tokens, when the provider's model metadata does
 /// not report one (or for sessions created before detection existed).
-pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
+///
+/// Kept deliberately conservative: providers that omit limits usually support
+/// at least a few hundred thousand tokens, and underestimating forces an
+/// unnecessarily early compaction.
+pub const DEFAULT_CONTEXT_WINDOW: usize = 512_000;
 
 /// Usage at or above this percentage is a warning.
 pub const WARN_PERCENT: usize = 80;
@@ -95,7 +99,7 @@ impl ContextUsage {
         }
     }
 
-    /// Compact status text, e.g. `12.3k/128k 10%`.
+    /// Compact status text, e.g. `12.3k/512k 2%`.
     pub fn label(&self) -> String {
         format!(
             "{}/{} {}%",

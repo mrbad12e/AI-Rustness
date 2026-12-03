@@ -100,12 +100,12 @@ fn apply_keeps_the_system_prompt_and_summary() {
 #[test]
 fn usage_formats_tokens_and_percent() {
     let usage = ContextUsage::new(12_345, DEFAULT_CONTEXT_WINDOW);
-    assert_eq!(usage.percent(), 10);
-    assert_eq!(usage.label(), "12.3k/128k 10%");
+    assert_eq!(usage.percent(), 2);
+    assert_eq!(usage.label(), "12.3k/512k 2%");
     assert_eq!(usage.level(), ContextLevel::Normal);
 
     let small = ContextUsage::new(842, DEFAULT_CONTEXT_WINDOW);
-    assert_eq!(small.label(), "842/128k 1%");
+    assert_eq!(small.label(), "842/512k 0%");
 
     let million = ContextUsage::new(1_000_000, 1_000_000);
     assert_eq!(million.label(), "1m/1m 100%");
