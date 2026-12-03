@@ -37,6 +37,96 @@ fn typing_submits_and_clears_input() {
     assert_eq!(app.cursor(), 0);
 }
 
+fn commands_app() -> App {
+    let mut app = App::new("test");
+    app.set_commands(vec![
+        CommandEntry {
+            name: "/compact".to_string(),
+            description: "summarize older messages".to_string(),
+        },
+        CommandEntry {
+            name: "/history".to_string(),
+            description: "show recent turns".to_string(),
+        },
+        CommandEntry {
+            name: "/help".to_string(),
+            description: "list commands".to_string(),
+        },
+    ]);
+    app
+}
+
+#[test]
+fn command_menu_filters_navigates_and_completes() {
+    let mut app = commands_app();
+    app.set_input("/h");
+    let menu = app.command_menu().unwrap();
+    assert_eq!(
+        menu.items
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/history", "/help"]
+    );
+    assert_eq!(menu.selected, 0);
+
+    assert_eq!(app.handle_key(key(KeyCode::Down)), None);
+    assert_eq!(app.command_menu().unwrap().selected, 1);
+
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), None);
+    assert_eq!(app.input(), "/help");
+    assert!(app.command_menu().is_none());
+
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/help".to_string()))
+    );
+}
+
+#[test]
+fn partial_command_completes_before_submitting() {
+    let mut app = commands_app();
+    app.set_input("/his");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    assert_eq!(app.input(), "/history");
+    assert!(app.command_menu().is_none());
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/history".to_string()))
+    );
+}
+
+#[test]
+fn esc_dismisses_the_command_menu_until_the_input_changes() {
+    let mut app = commands_app();
+    app.set_input("/c");
+    assert!(app.command_menu().is_some());
+
+    assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
+    assert!(app.command_menu().is_none());
+
+    app.handle_key(key(KeyCode::Char('o')));
+    assert_eq!(app.input(), "/co");
+    let menu = app.command_menu().unwrap();
+    assert_eq!(menu.items[0].name, "/compact");
+
+    // Arguments end the command-name query.
+    app.set_input("/compact now");
+    assert!(app.command_menu().is_none());
+}
+
+#[test]
+fn command_menu_is_drawn_above_the_input() {
+    let mut app = commands_app();
+    app.set_input("/h");
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 16).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("Commands 1/2"));
+    assert!(rendered.contains("/history"));
+    assert!(rendered.contains("Tab/Enter complete"));
+}
+
 #[test]
 fn empty_input_does_not_submit() {
     let mut app = App::new("test");

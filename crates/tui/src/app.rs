@@ -102,6 +102,20 @@ pub struct SessionChoice {
     pub detail: String,
 }
 
+/// One command offered by the input autocomplete. Names include the leading
+/// slash; descriptions come from the `commands` crate via the binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandEntry {
+    pub name: String,
+    pub description: String,
+}
+
+/// The filtered command list shown above the input while the user types `/...`.
+pub struct CommandMenu<'a> {
+    pub items: Vec<&'a CommandEntry>,
+    pub selected: usize,
+}
+
 /// Which list the picker is showing. Rewind reuses `SessionChoice` with the
 /// message `seq` in `id` so the UI crate stays store-agnostic.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -217,6 +231,11 @@ pub struct App {
     shells_panel: Option<ShellPicker>,
     tick: u64,
     picker: Option<Picker>,
+    /// Commands available to the input autocomplete, set by the binary.
+    commands: Vec<CommandEntry>,
+    command_selected: usize,
+    /// Set by Esc so the menu stays closed until the input is edited again.
+    command_dismissed: bool,
     /// Bumped whenever transcript content changes. The renderer uses this to
     /// distinguish new output from a resize when anchoring a scrolled view.
     revision: u64,
@@ -242,6 +261,9 @@ impl App {
             shells_panel: None,
             tick: 0,
             picker: None,
+            commands: Vec::new(),
+            command_selected: 0,
+            command_dismissed: false,
             revision: 0,
             last_revision: 0,
             last_max_scroll: 0,
@@ -326,6 +348,56 @@ impl App {
         self.tick
     }
 
+    /// Supplies the slash commands shown by the input autocomplete.
+    pub fn set_commands(&mut self, commands: Vec<CommandEntry>) {
+        self.commands = commands;
+        self.command_selected = 0;
+        self.command_dismissed = false;
+    }
+
+    /// The current `/prefix` query, if the cursor is in the command name.
+    fn command_query(&self) -> Option<&str> {
+        let rest = self.input.trim_start().strip_prefix('/')?;
+        if rest.chars().any(char::is_whitespace) {
+            return None;
+        }
+        Some(rest)
+    }
+
+    /// Filters the command list for the current input. `None` hides the menu
+    /// when the input is not a command, no command matches, or Esc dismissed it.
+    pub fn command_menu(&self) -> Option<CommandMenu<'_>> {
+        if self.command_dismissed || self.picker.is_some() || self.shells_panel.is_some() {
+            return None;
+        }
+        let query = self.command_query()?.to_ascii_lowercase();
+        let items: Vec<&CommandEntry> = self
+            .commands
+            .iter()
+            .filter(|entry| {
+                let name = entry.name.strip_prefix('/').unwrap_or(&entry.name);
+                name.to_ascii_lowercase().starts_with(&query)
+            })
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        let selected = self.command_selected.min(items.len() - 1);
+        Some(CommandMenu { items, selected })
+    }
+
+    fn complete_command(&mut self, name: &str) {
+        self.set_input(name);
+        // A completed exact name would otherwise keep the menu open.
+        self.command_dismissed = true;
+    }
+
+    /// Editing the input re-arms the menu and selects the top match again.
+    fn input_changed(&mut self) {
+        self.command_selected = 0;
+        self.command_dismissed = false;
+    }
+
     pub fn set_busy(&mut self, busy: bool) {
         self.busy = busy;
         if busy {
@@ -351,6 +423,8 @@ impl App {
         self.picker = None;
         self.shells_panel = None;
         self.context_usage = None;
+        self.command_selected = 0;
+        self.command_dismissed = false;
     }
     /// Toggles tool output. Bumps `revision` so a scrolled reader keeps the
     /// same lines on screen when the transcript grows under them.
@@ -556,23 +630,27 @@ impl App {
     pub fn set_input(&mut self, text: impl Into<String>) {
         self.input = text.into();
         self.cursor = self.input.chars().count();
+        self.input_changed();
     }
 
     pub fn clear_input(&mut self) {
         self.input.clear();
         self.cursor = 0;
+        self.input_changed();
     }
 
     pub fn insert_char(&mut self, ch: char) {
         let index = self.byte_index(self.cursor);
         self.input.insert(index, ch);
         self.cursor += 1;
+        self.input_changed();
     }
 
     pub fn insert_str(&mut self, text: &str) {
         let index = self.byte_index(self.cursor);
         self.input.insert_str(index, text);
         self.cursor += text.chars().count();
+        self.input_changed();
     }
 
     pub fn backspace(&mut self) {
@@ -583,6 +661,7 @@ impl App {
         let end = self.byte_index(self.cursor);
         self.input.replace_range(start..end, "");
         self.cursor -= 1;
+        self.input_changed();
     }
 
     pub fn delete(&mut self) {
@@ -592,6 +671,7 @@ impl App {
         let start = self.byte_index(self.cursor);
         let end = self.byte_index(self.cursor + 1);
         self.input.replace_range(start..end, "");
+        self.input_changed();
     }
 
     pub fn move_left(&mut self) {
@@ -629,6 +709,7 @@ impl App {
         let end_byte = self.byte_index(self.cursor);
         self.input.replace_range(start_byte..end_byte, "");
         self.cursor = start;
+        self.input_changed();
     }
 
     /// Scrolls the transcript view up by `lines`, away from the bottom.
@@ -747,6 +828,55 @@ impl App {
         }
         if self.shells_panel.is_some() {
             return self.handle_shells_key(key);
+        }
+
+        // Copy what the menu needs before mutating the app, since the menu
+        // borrows the command list.
+        let menu = self.command_menu().map(|menu| {
+            (
+                menu.items.len(),
+                menu.selected,
+                menu.items
+                    .get(menu.selected)
+                    .map(|entry| entry.name.clone()),
+            )
+        });
+        if let Some((count, selected, chosen)) = menu {
+            match key.code {
+                KeyCode::Up => {
+                    self.command_selected = selected.saturating_sub(1);
+                    return None;
+                }
+                KeyCode::Down => {
+                    self.command_selected = (selected + 1).min(count - 1);
+                    return None;
+                }
+                KeyCode::Tab => {
+                    if let Some(name) = chosen {
+                        self.complete_command(&name);
+                    }
+                    return None;
+                }
+                KeyCode::Esc => {
+                    self.command_dismissed = true;
+                    return None;
+                }
+                KeyCode::Enter => {
+                    // A fully typed command submits on the first Enter; a
+                    // partial prefix accepts the highlighted completion.
+                    let exact = self
+                        .commands
+                        .iter()
+                        .any(|entry| entry.name.eq_ignore_ascii_case(self.input.trim()));
+                    if !exact {
+                        if let Some(name) = chosen {
+                            self.complete_command(&name);
+                        }
+                        return None;
+                    }
+                }
+                _ => {}
+            }
         }
 
         match key.code {

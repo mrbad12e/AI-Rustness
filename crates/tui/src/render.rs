@@ -17,6 +17,7 @@ use crossterm::terminal::{Clear, ClearType};
 use crate::app::{App, ContextLevel, PickerKind};
 use crate::markdown::{Span, Style};
 
+mod commands;
 mod input;
 mod panel;
 mod picker;
@@ -25,6 +26,7 @@ mod table;
 mod transcript;
 mod wrap;
 
+use commands::draw_commands;
 use input::draw_input;
 use picker::draw_picker;
 use shells::draw_shells;
@@ -115,6 +117,8 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     if app.shell_picker().is_some() {
         draw_shells(out, app, width, status_y)?;
     }
+    // The menu hides itself while a picker or the shells panel is open.
+    draw_commands(out, app, width, status_y)?;
 
     draw_input(out, app, width, input_y)
 }
@@ -187,6 +191,15 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
         return vec![Span::new(
             clip_to_width(
                 "Shells  ·  ↑/↓ move  ·  Ctrl-D kill  ·  Ctrl-B/Esc close",
+                width,
+            ),
+            base,
+        )];
+    }
+    if app.command_menu().is_some() {
+        return vec![Span::new(
+            clip_to_width(
+                "Commands  ·  ↑/↓ move  ·  Tab/Enter complete  ·  Esc close",
                 width,
             ),
             base,

@@ -9,11 +9,12 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chat::{ChatMessage, ChatObserver, SessionOptions, history_from_session};
-use commands::{Command, HELP, ToggleArg, is_command, is_exit};
+use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit};
 use reqwest::Client;
 use store::{LoadedSession, Session, Store};
 use tui::{
-    Action, App, ContextLevel, ContextUsage, Event, EventReader, SessionChoice, Terminal, Update,
+    Action, App, CommandEntry, ContextLevel, ContextUsage, Event, EventReader, SessionChoice,
+    Terminal, Update,
 };
 
 use crate::repl::{compact_history, run_once_with};
@@ -302,6 +303,15 @@ pub async fn run_chat(
     let mut app = App::new(session_title(&session));
     app.set_thinking(options.thinking);
     app.set_stream(options.stream);
+    app.set_commands(
+        COMMANDS
+            .iter()
+            .map(|spec| CommandEntry {
+                name: spec.name.to_string(),
+                description: spec.description.to_string(),
+            })
+            .collect(),
+    );
     seed_history(&mut app, &history);
     let mut context_alert = context::ContextAlert::default();
     if auto_compact_on_threshold(
@@ -839,6 +849,9 @@ fn handle_command(
     match command {
         Command::Compact => return Ok(true),
         Command::Rewind => open_rewind(store, &session.id, app),
+        Command::Init => app.apply(Update::Info(
+            "/init is not implemented yet.".to_string(),
+        )),
         Command::History => {
             app.apply(Update::Info(format!(
                 "{} messages in this session. Use ↑/↓, PgUp/PgDn, Shift-↑/↓, or Ctrl-Home/Ctrl-End to scroll. Ctrl-S or /sessions opens the session picker.",
@@ -850,8 +863,8 @@ fn handle_command(
         }
         Command::Help => {
             app.apply(Update::Info(format!(
-                "{}\nTUI: Enter send · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-S sessions · Ctrl-T thinking · Ctrl-C quit",
-                HELP
+                "{}\nTUI: Enter send · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-S sessions · Ctrl-T thinking · Ctrl-C quit · type / for commands",
+                help_text()
             )));
         }
         Command::Stream(ToggleArg::Toggle) => {

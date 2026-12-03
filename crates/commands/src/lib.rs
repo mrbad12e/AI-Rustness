@@ -8,7 +8,56 @@ use store::{Session, Store};
 const HISTORY_LIMIT: usize = 20;
 const HISTORY_TEXT_LIMIT: usize = 400;
 
-pub const HELP: &str = "Commands: /compact (summarize older messages to free context), /rewind (jump back to an earlier turn in the TUI), /stream [on|off] (streamed responses), /history (show recent turns), /sessions (switch sessions in the TUI), /help, /quit";
+/// One row in `/help` and the TUI command picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+/// Single source of truth for command names, help text, and the TUI picker.
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "/compact",
+        description: "summarize older messages to free context",
+    },
+    CommandSpec {
+        name: "/rewind",
+        description: "jump back to an earlier turn in the TUI",
+    },
+    CommandSpec {
+        name: "/stream",
+        description: "streamed responses: on|off",
+    },
+    CommandSpec {
+        name: "/history",
+        description: "show recent turns",
+    },
+    CommandSpec {
+        name: "/sessions",
+        description: "switch sessions in the TUI",
+    },
+    CommandSpec {
+        name: "/init",
+        description: "initialize project instructions (not implemented yet)",
+    },
+    CommandSpec {
+        name: "/help",
+        description: "list commands",
+    },
+    CommandSpec {
+        name: "/quit",
+        description: "exit the chat",
+    },
+];
+
+pub fn help_text() -> String {
+    let rows: Vec<String> = COMMANDS
+        .iter()
+        .map(|spec| format!("{} ({})", spec.name, spec.description))
+        .collect();
+    format!("Commands: {}", rows.join(", "))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToggleArg {
@@ -22,6 +71,7 @@ pub enum ToggleArg {
 pub enum Command {
     Compact,
     Rewind,
+    Init,
     Stream(ToggleArg),
     History,
     Sessions,
@@ -48,6 +98,7 @@ impl Command {
         let command = match name {
             "/compact" => Command::Compact,
             "/rewind" => Command::Rewind,
+            "/init" => Command::Init,
             "/stream" => Command::Stream(parse_toggle(parts.next())),
             "/history" => Command::History,
             "/sessions" => Command::Sessions,
@@ -170,6 +221,10 @@ pub fn handle(
             println!("Rewind is available in the TUI (/rewind).");
             Ok(Handled::Done)
         }
+        Some(Command::Init) => {
+            println!("/init is not implemented yet.");
+            Ok(Handled::Done)
+        }
         Some(Command::Stream(ToggleArg::Toggle)) => {
             let desired = !options.stream;
             set_stream(desired, options, store, session)?;
@@ -198,7 +253,7 @@ pub fn handle(
             Ok(Handled::Done)
         }
         Some(Command::Help) => {
-            println!("{}", HELP);
+            println!("{}", help_text());
             Ok(Handled::Done)
         }
         Some(Command::Unknown(name)) => {

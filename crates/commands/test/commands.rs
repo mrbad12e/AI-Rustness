@@ -6,6 +6,7 @@ use super::*;
 fn parses_known_commands_and_toggle_values() {
     assert_eq!(Command::parse("/compact"), Some(Command::Compact));
     assert_eq!(Command::parse("/rewind"), Some(Command::Rewind));
+    assert_eq!(Command::parse("/init"), Some(Command::Init));
     assert_eq!(Command::parse("/history"), Some(Command::History));
     assert_eq!(Command::parse("/sessions"), Some(Command::Sessions));
     assert_eq!(Command::parse("/help"), Some(Command::Help));
@@ -38,6 +39,15 @@ fn parses_known_commands_and_toggle_values() {
         Some(Command::Unknown("/nope".to_string()))
     );
     assert_eq!(Command::parse("hello"), None);
+}
+
+#[test]
+fn help_text_lists_every_command() {
+    let help = help_text();
+    for spec in COMMANDS {
+        assert!(help.contains(spec.name), "{} missing from {}", spec.name, help);
+    }
+    assert!(help.contains("/init"));
 }
 
 #[test]
