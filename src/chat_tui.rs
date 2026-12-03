@@ -782,14 +782,20 @@ async fn run_ui_turn(
     );
     tokio::pin!(turn);
 
+    let mut dirty = false;
     let outcome = loop {
         tokio::select! {
             result = &mut turn => break result,
             _ = tokio::time::sleep(Duration::from_millis(33)) => {
-                drain_updates(updates, app);
+                if drain_updates(updates, app) {
+                    dirty = true;
+                }
                 loop {
                     match events.try_recv() {
                         Ok(event) => {
+                            // Any event can change scroll position or input
+                            // even when it returns no `Action`, so repaint.
+                            dirty = true;
                             match app.handle_event(event) {
                                 Some(Action::Quit) => {
                                     app.apply(Update::Busy(false));
@@ -803,6 +809,10 @@ async fn run_ui_turn(
                                     app.apply(Update::Info("Interrupted.".to_string()));
                                     return Ok(false);
                                 }
+                                Some(Action::ToggleCollapse(index)) => {
+                                    app.toggle_collapse(index);
+                                    dirty = true;
+                                }
                                 _other => {}
                             }
                         }
@@ -813,8 +823,11 @@ async fn run_ui_turn(
                         }
                     }
                 }
-                app.tick();
-                terminal.draw(app)?;
+                if dirty {
+                    app.tick();
+                    terminal.draw(app)?;
+                    dirty = false;
+                }
             }
         }
     };
@@ -874,9 +887,15 @@ async fn run_ui_compact(
                 loop {
                     match events.try_recv() {
                         Ok(event) => {
-                            if let Some(Action::Quit) = app.handle_event(event) {
-                                quit = true;
-                                break;
+                            match app.handle_event(event) {
+                                Some(Action::Quit) => {
+                                    quit = true;
+                                    break;
+                                }
+                                Some(Action::ToggleCollapse(index)) => {
+                                    app.toggle_collapse(index);
+                                }
+                                _other => {}
                             }
                         }
                         Err(TryRecvError::Empty) => break,

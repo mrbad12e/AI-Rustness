@@ -34,15 +34,29 @@ pub fn wrapped_lines(
         if entry.role == Role::Tool && !show_tool_output {
             continue;
         }
-        if entry.role == Role::Thinking && entry.collapsed {
-            continue;
-        }
 
         let gap = !lines.is_empty()
             && (entry.role == Role::User
                 || (entry.role == Role::Assistant
                     && matches!(previous, Some(Role::Tool | Role::ToolCall | Role::Thinking)))
                 || (entry.role == Role::ToolCall && previous == Some(Role::Assistant)));
+
+        if entry.role == Role::Thinking && entry.collapsed {
+            if gap {
+                lines.push(RenderedLine::blank());
+                entry_indices.push(entry_index);
+            }
+            lines.push(RenderedLine {
+                spans: vec![Span::new(
+                    "│ (thinking collapsed — click to expand)".to_string(),
+                    role_style(Role::Thinking),
+                )],
+            });
+            entry_indices.push(entry_index);
+            previous = Some(entry.role);
+            continue;
+        }
+
         if gap {
             lines.push(RenderedLine::blank());
             entry_indices.push(entry_index);

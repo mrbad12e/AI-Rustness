@@ -85,7 +85,6 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     )?;
 
     let (lines, entry_indices) = wrapped_lines(app.entries(), width, app.shows_tool_output());
-    app.row_to_entry = entry_indices;
     let transcript_rows = status_y.saturating_sub(1);
     let max_scroll = lines.len().saturating_sub(transcript_rows);
 
@@ -104,6 +103,8 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     app.set_rendered_scroll(scroll);
     let end = lines.len().saturating_sub(scroll);
     let start = end.saturating_sub(transcript_rows);
+    debug_assert_eq!(entry_indices.len(), lines.len());
+    app.row_to_entry = entry_indices[start..end].to_vec();
     for (row, line) in lines[start..end].iter().enumerate() {
         draw_spans(out, 1 + row, width, &line.spans)?;
     }

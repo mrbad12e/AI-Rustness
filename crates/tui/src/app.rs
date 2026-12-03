@@ -6,6 +6,7 @@
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use shells::Shells;
 
@@ -252,8 +253,9 @@ pub struct App {
     revision: u64,
     last_revision: u64,
     last_max_scroll: usize,
-    /// Maps rendered screen row -> entry index, populated by the renderer so
-    /// mouse clicks can toggle collapse on thinking entries.
+    /// Maps each visible transcript row (0 = the first row under the title) to
+    /// the entry it came from, so mouse clicks can toggle collapse on thinking
+    /// entries. Populated by the renderer after the scroll offset is applied.
     pub(crate) row_to_entry: Vec<usize>,
 }
 
@@ -849,20 +851,36 @@ impl App {
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<Action> {
-        // Only left-click on the transcript area (rows 1..status_y) can
-        // toggle collapse on thinking entries. The row-to-entry mapping is
-        // populated by the renderer during draw.
-        if matches!(
-            mouse.kind,
-            crossterm::event::MouseEventKind::Down(MouseButton::Left)
-        ) {
-            let row = mouse.row as usize;
-            // Row 0 is the title; transcript starts at row 1.
-            if row > 0 && row - 1 < self.row_to_entry.len() {
-                let entry_index = self.row_to_entry[row - 1];
-                if self.entries.get(entry_index).is_some_and(|e| e.role == Role::Thinking) {
-                    return Some(Action::ToggleCollapse(entry_index));
-                }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                self.scroll_up(3);
+                return None;
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll_down(3);
+                return None;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return None,
+        }
+
+        // Don't toggle entries behind a picker, the shells panel, or the
+        // command palette.
+        if self.picker.is_some() || self.shells_panel.is_some() || self.command_menu().is_some() {
+            return None;
+        }
+
+        // Row 0 is the title; transcript rows start at 1. `row_to_entry` holds
+        // only the rows currently visible, so this also works when scrolled.
+        let row = mouse.row as usize;
+        if row > 0 && row - 1 < self.row_to_entry.len() {
+            let entry_index = self.row_to_entry[row - 1];
+            if self
+                .entries
+                .get(entry_index)
+                .is_some_and(|entry| entry.role == Role::Thinking)
+            {
+                return Some(Action::ToggleCollapse(entry_index));
             }
         }
         None

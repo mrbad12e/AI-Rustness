@@ -1,7 +1,9 @@
 //! Unit tests for the `tui` crate. These never touch a real terminal.
 
 use super::*;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -9,6 +11,15 @@ fn key(code: KeyCode) -> KeyEvent {
 
 fn ctrl(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::CONTROL)
+}
+
+fn mouse(kind: MouseEventKind, row: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind,
+        column: 0,
+        row,
+        modifiers: KeyModifiers::NONE,
+    })
 }
 
 /// The transcript as drawn, honoring the current tool-output toggle.
@@ -251,6 +262,45 @@ fn scrolling_moves_away_from_and_back_to_bottom() {
     assert_eq!(app.scroll(), 2);
     app.scroll_down(10);
     assert_eq!(app.scroll(), 0);
+}
+
+#[test]
+fn mouse_wheel_scrolls_the_transcript() {
+    let mut app = App::new("test");
+    app.handle_event(mouse(MouseEventKind::ScrollUp, 5));
+    assert_eq!(app.scroll(), 3);
+    app.handle_event(mouse(MouseEventKind::ScrollDown, 5));
+    assert_eq!(app.scroll(), 0);
+}
+
+#[test]
+fn clicking_a_scrolled_row_toggles_the_visible_thinking_entry() {
+    let mut app = App::new("test");
+    for index in 0..20 {
+        app.apply(Update::Thinking(format!("thinking {index}")));
+    }
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 40, 10).unwrap();
+    app.scroll_up(5);
+    draw(&mut buffer, &mut app, 40, 10).unwrap();
+
+    let visible_entry = app.row_to_entry[0];
+    assert_eq!(
+        app.handle_event(mouse(MouseEventKind::Down(MouseButton::Left), 1)),
+        Some(Action::ToggleCollapse(visible_entry))
+    );
+}
+
+#[test]
+fn collapsed_thinking_entries_show_a_placeholder() {
+    let mut app = App::new("test");
+    app.apply(Update::Thinking("secret reasoning".to_string()));
+    app.toggle_collapse(0);
+
+    let rendered = rendered(&app);
+    assert!(rendered.contains("thinking collapsed"), "{}", rendered);
+    assert!(!rendered.contains("secret reasoning"), "{}", rendered);
 }
 
 #[test]
