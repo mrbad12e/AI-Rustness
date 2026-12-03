@@ -8,7 +8,9 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
 use anyhow::Result;
-use chat::{ChatMessage, ChatObserver, SessionOptions, history_from_session};
+use chat::{
+    ChatMessage, ChatObserver, SessionOptions, history_from_session, initial_history, system_prompt,
+};
 use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit, read_skill};
 use reqwest::Client;
 use store::{LoadedSession, Session, Store};
@@ -453,7 +455,7 @@ pub async fn run_chat(
                 break;
             }
             if is_command(&text) {
-                let compact = handle_command(
+                let outcome = handle_command(
                     &text,
                     &mut options,
                     store,
@@ -461,31 +463,65 @@ pub async fn run_chat(
                     &mut app,
                     history.len(),
                 )?;
-                if compact {
-                    let quit = run_ui_compact(
-                        client,
-                        &session,
-                        &api_key,
-                        store,
-                        &mut history,
-                        next_seq,
-                        &updates_tx,
-                        &events,
-                        &updates,
-                        &mut app,
-                        &mut terminal,
-                    )
-                    .await?;
-                    if quit {
-                        break;
+                match outcome {
+                    CommandOutcome::Compact => {
+                        let quit = run_ui_compact(
+                            client,
+                            &session,
+                            &api_key,
+                            store,
+                            &mut history,
+                            next_seq,
+                            &updates_tx,
+                            &events,
+                            &updates,
+                            &mut app,
+                            &mut terminal,
+                        )
+                        .await?;
+                        if quit {
+                            break;
+                        }
+                        // A manual compaction never immediately triggers a second one.
+                        refresh_context_usage(
+                            &mut app,
+                            &history,
+                            &mut context_alert,
+                            session_context_window(&session),
+                        );
                     }
-                    // A manual compaction never immediately triggers a second one.
-                    refresh_context_usage(
-                        &mut app,
-                        &history,
-                        &mut context_alert,
-                        session_context_window(&session),
-                    );
+                    CommandOutcome::New => {
+                        // Create a new session and reset the TUI state.
+                        let new_session = create_new_session(
+                            store,
+                            &session,
+                            &options,
+                            &mut app,
+                        )?;
+                        let config = crate::config::load_config().map_err(|error| {
+                            anyhow::anyhow!("{}", error)
+                        })?;
+                        let provider = config.get(&new_session.provider).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "provider '{}' is not in ~/.agents/config.json",
+                                new_session.provider
+                            )
+                        })?;
+                        session = new_session;
+                        api_key = provider.key.clone();
+                        options = SessionOptions::from_json(&session.options_json);
+                        history = initial_history(&session);
+                        next_seq = 1;
+                        app.reset(session_title(&session));
+                        app.set_thinking(options.thinking);
+                        app.set_stream(options.stream);
+                        seed_history(&mut app, &history);
+                        app.apply(Update::Info(format!(
+                            "Started new session {}.",
+                            crate::short_session_id(&session.id)
+                        )));
+                    }
+                    CommandOutcome::None => {}
                 }
             } else {
                 let quit = run_ui_turn(
@@ -642,6 +678,33 @@ fn switch_session(
     }
 
     Ok(())
+}
+
+fn create_new_session(
+    store: &mut Store,
+    current: &Session,
+    options: &SessionOptions,
+    app: &mut App,
+) -> Result<Session> {
+    let system_prompt = system_prompt();
+    let options_json = options.to_json();
+    let cwd = std::env::current_dir()
+        .map(|cwd| cwd.canonicalize().unwrap_or(cwd).display().to_string())
+        .unwrap_or_else(|_| ".".to_string());
+    let new_session = store.create_session(store::NewSession {
+        provider: &current.provider,
+        base_url: &current.base_url,
+        model: &current.model,
+        cwd: &cwd,
+        system_prompt: &system_prompt,
+        options_json: &options_json,
+        context_window: current.context_window,
+    })?;
+    app.apply(Update::Info(format!(
+        "Created new session {}.",
+        crate::short_session_id(&new_session.id)
+    )));
+    Ok(new_session)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -842,13 +905,13 @@ fn handle_command(
     session: &Session,
     app: &mut App,
     history_len: usize,
-) -> Result<bool> {
+) -> Result<CommandOutcome> {
     let Some(command) = Command::parse(input) else {
-        return Ok(false);
+        return Ok(CommandOutcome::None);
     };
 
     match command {
-        Command::Compact => return Ok(true),
+        Command::Compact => return Ok(CommandOutcome::Compact),
         Command::Rewind => open_rewind(store, &session.id, app),
         Command::Init => app.apply(Update::Info(
             "/init is not implemented yet.".to_string(),
@@ -881,6 +944,10 @@ fn handle_command(
                 }
             }
         }
+        Command::New => {
+            app.apply(Update::Info("Starting a new conversation session...".to_string()));
+            return Ok(CommandOutcome::New);
+        }
         Command::Help => {
             app.apply(Update::Info(format!(
                 "{}\nTUI: Enter send · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-S sessions · Ctrl-T thinking · Ctrl-C quit · type / for commands",
@@ -910,7 +977,15 @@ fn handle_command(
         }
     }
 
-    Ok(false)
+    Ok(CommandOutcome::None)
+}
+
+/// Outcome of handling a slash command in the TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandOutcome {
+    None,
+    Compact,
+    New,
 }
 
 /// Lists every stored user turn, including ones hidden by a compaction, and

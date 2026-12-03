@@ -56,6 +56,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "read a skill from ~/.agents/skills/<skill-name>/SKILL.md",
     },
     CommandSpec {
+        name: "/new",
+        arguments: "",
+        description: "start a fresh conversation session",
+    },
+    CommandSpec {
         name: "/help",
         arguments: "",
         description: "list commands",
@@ -99,6 +104,7 @@ pub enum Command {
     History,
     Sessions,
     Skill(String),
+    New,
     Help,
     Unknown(String),
 }
@@ -109,6 +115,7 @@ pub enum Command {
 pub enum Handled {
     Done,
     Compact,
+    New,
 }
 
 impl Command {
@@ -134,6 +141,7 @@ impl Command {
                     .unwrap_or_else(|| n.strip_prefix("/skill:").unwrap_or("").to_string());
                 Command::Skill(skill)
             }
+            "/new" => Command::New,
             "/help" => Command::Help,
             other => Command::Unknown(other.to_string()),
         };
@@ -312,6 +320,10 @@ pub fn handle(
                 }
             }
             Ok(Handled::Done)
+        }
+        Some(Command::New) => {
+            println!("Starting a new conversation session.");
+            Ok(Handled::New)
         }
         Some(Command::Help) => {
             println!("{}", help_text());

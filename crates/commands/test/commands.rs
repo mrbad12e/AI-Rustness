@@ -18,6 +18,7 @@ fn parses_known_commands_and_toggle_values() {
         Command::parse("/skill:find-skills"),
         Some(Command::Skill("find-skills".to_string()))
     );
+    assert_eq!(Command::parse("/new"), Some(Command::New));
     assert_eq!(Command::parse("/help"), Some(Command::Help));
     assert_eq!(
         Command::parse("/stream"),

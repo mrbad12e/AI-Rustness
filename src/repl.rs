@@ -2,13 +2,17 @@
 //! chat turn at a time. All conversation logic lives in the `chat` crate.
 
 use anyhow::Result;
-use chat::{ChatMessage, ChatObserver, PrintObserver, SessionOptions, run_turn};
+use chat::{ChatMessage, ChatObserver, PrintObserver, SessionOptions, initial_history, run_turn};
 use commands::{Handled, handle, is_command, is_exit, print_history};
 use reqwest::Client;
-use store::{NewMessage, Session, Store};
+use store::{NewMessage, NewSession, Session, Store};
 
 use crate::mentions::expand_mentions;
 use crate::prompt::prompt;
+
+fn short_session_id(id: &str) -> &str {
+    id.get(..16).unwrap_or(id)
+}
 
 /// Appends one user message and runs the tool loop with plain stdout output.
 /// Shared by the REPL and the `--prompt` one-shot mode.
@@ -129,11 +133,12 @@ pub async fn run_chat(
     mut history: Vec<ChatMessage>,
     mut next_seq: i64,
 ) -> Result<()> {
+    let mut current_session = session.clone();
     print_history(&history);
     println!(
         "Chatting with model '{}' (session {}, thinking: {}, stream: {}, native tools: ON). Type /help for commands, /quit to exit.",
-        session.model,
-        session.id,
+        current_session.model,
+        current_session.id,
         if options.thinking { "ON" } else { "OFF" },
         if options.stream { "ON" } else { "OFF" }
     );
@@ -147,24 +152,57 @@ pub async fn run_chat(
             continue;
         }
         if is_command(&user_msg) {
-            if handle(&user_msg, &mut options, store, session, &history)? == Handled::Compact {
-                compact_history(
-                    client,
-                    session,
-                    api_key,
-                    &mut history,
-                    next_seq,
-                    store,
-                    &mut PrintObserver::default(),
-                )
-                .await?;
+            match handle(&user_msg, &mut options, store, &current_session, &history)? {
+                Handled::Compact => {
+                    compact_history(
+                        client,
+                        &current_session,
+                        api_key,
+                        &mut history,
+                        next_seq,
+                        store,
+                        &mut PrintObserver::default(),
+                    )
+                    .await?;
+                }
+                Handled::New => {
+                    let system_prompt = chat::system_prompt();
+                    let new_session = store.create_session(NewSession {
+                        provider: &current_session.provider,
+                        base_url: &current_session.base_url,
+                        model: &current_session.model,
+                        cwd: &current_session.cwd,
+                        system_prompt: &system_prompt,
+                        options_json: &options.to_json(),
+                        context_window: current_session.context_window,
+                    })?;
+                    let options_json = new_session.options_json.clone();
+                    let options = SessionOptions::from_json(&options_json);
+                    let model = new_session.model.clone();
+                    let short_id = short_session_id(&new_session.id);
+                    println!(
+                        "\nStarted new session {} (resume with --resume {}).",
+                        new_session.id, short_id
+                    );
+                    current_session = new_session;
+                    history = initial_history(&current_session);
+                    next_seq = 1;
+                    println!(
+                        "Chatting with model '{}' (session {}, thinking: {}, stream: {}, native tools: ON). Type /help for commands, /quit to exit.",
+                        model,
+                        current_session.id,
+                        if options.thinking { "ON" } else { "OFF" },
+                        if options.stream { "ON" } else { "OFF" }
+                    );
+                }
+                Handled::Done => {}
             }
             continue;
         }
 
         run_once(
             client,
-            session,
+            &current_session,
             api_key,
             &options,
             &mut history,
