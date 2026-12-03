@@ -155,12 +155,51 @@ pub fn history_from_stored(messages: &[StoredMessage]) -> Result<(Vec<ChatMessag
     Ok((history, next_seq))
 }
 
+/// Receives human-visible output while a turn runs.
+///
+/// The REPL uses [`PrintObserver`] for plain stdout; the TUI forwards these
+/// calls into its transcript instead. Methods are no-ops by default so a
+/// caller only has to implement what it cares about.
+pub trait ChatObserver {
+    fn thinking(&mut self, _text: &str) {}
+    fn assistant(&mut self, _text: &str) {}
+    fn tool_result(&mut self, _name: &str, _text: &str, _is_error: bool) {}
+    fn error(&mut self, _text: &str) {}
+    fn warning(&mut self, _text: &str) {}
+}
+
+/// Preserves the CLI's existing output format.
+pub struct PrintObserver;
+
+impl ChatObserver for PrintObserver {
+    fn thinking(&mut self, text: &str) {
+        println!("\n[thinking]\n{}\n[/thinking]", text);
+    }
+
+    fn assistant(&mut self, text: &str) {
+        println!("Assistant: {}", text);
+    }
+
+    fn tool_result(&mut self, _name: &str, text: &str, _is_error: bool) {
+        println!("{}", text);
+    }
+
+    fn error(&mut self, text: &str) {
+        eprintln!("{}", text);
+    }
+
+    fn warning(&mut self, text: &str) {
+        eprintln!("warning: {}", text);
+    }
+}
+
 /// Runs one user turn: sends the current history, executes any tool calls, and
 /// appends every assistant/tool message to both `history` and the store.
 ///
 /// The caller is responsible for appending the user message first. The function
-/// prints thinking blocks, tool output, and the final assistant text; the REPL
-/// layer owns prompts and slash commands.
+/// reports thinking blocks, tool output, and the final assistant text through
+/// `observer`; the REPL layer owns prompts and slash commands.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_turn(
     client: &Client,
     session: &Session,
@@ -169,6 +208,7 @@ pub async fn run_turn(
     history: &mut Vec<ChatMessage>,
     next_seq: &mut i64,
     store: &mut Store,
+    observer: &mut dyn ChatObserver,
 ) -> Result<()> {
     let clean_base = session.base_url.trim_end_matches('/');
     let chat_url = format!("{}/chat/completions", clean_base);
@@ -203,37 +243,39 @@ pub async fn run_turn(
                 let status = resp.status();
                 let body = resp.text().await?;
                 if !status.is_success() {
-                    eprintln!("HTTP error {}: {}", status, body);
+                    observer.error(&format!("HTTP error {}: {}", status, body));
                     break 'tool_round;
                 }
                 match serde_json::from_str::<ChatResponse>(&body) {
                     Ok(chat_res) => chat_res.choices.into_iter().next().map(|c| c.message),
                     Err(e) => {
-                        eprintln!("Failed to parse JSON response: {}\nRaw body: {}", e, body);
+                        observer.error(&format!(
+                            "Failed to parse JSON response: {}\nRaw body: {}",
+                            e, body
+                        ));
                         break 'tool_round;
                     }
                 }
             }
             Err(e) => {
-                eprintln!("Failed to send chat request: {}", e);
+                observer.error(&format!("Failed to send chat request: {}", e));
                 break 'tool_round;
             }
         };
 
         let Some(msg) = msg else {
-            eprintln!("Assistant: (response has no choice)");
+            observer.error("Assistant: (response has no choice)");
             break 'tool_round;
         };
 
-        if options.thinking {
-            if let Some(reasoning) = msg
+        if options.thinking
+            && let Some(reasoning) = msg
                 .reasoning_content
                 .as_deref()
                 .map(str::trim)
                 .filter(|reasoning| !reasoning.is_empty())
-            {
-                println!("\n[thinking]\n{}\n[/thinking]", reasoning);
-            }
+        {
+            observer.thinking(reasoning);
         }
 
         // Persist the assistant message exactly as it will be replayed.
@@ -265,8 +307,8 @@ pub async fn run_turn(
 
         if msg.tool_calls.is_empty() {
             match &msg.content {
-                Some(c) if !c.is_empty() => println!("Assistant: {}", c),
-                _ => println!("Assistant: (no content)"),
+                Some(c) if !c.is_empty() => observer.assistant(c),
+                _ => observer.assistant("(no content)"),
             }
             break 'tool_round;
         }
@@ -280,7 +322,7 @@ pub async fn run_turn(
                 Ok(text) => format!("[tool result: {}]\n{}", call.function.name, text),
                 Err(e) => format!("[tool error: {}]\n{}", call.function.name, e),
             };
-            println!("{}", result_str);
+            observer.tool_result(&call.function.name, &result_str, is_error);
 
             store.append_message(
                 &session.id,

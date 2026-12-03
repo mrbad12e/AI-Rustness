@@ -1,0 +1,27 @@
+//! Small crossterm-based terminal UI layer.
+//!
+//! This crate is deliberately UI-only: it owns terminal setup/restore, key
+//! handling, wrapping, and drawing, but it does not know about chat, HTTP, or
+//! SQLite. The binary translates `chat` events into [`Update`]s and feeds them
+//! into [`App`].
+//!
+//! Layout:
+//! - `app`: transcript/input state and key handling.
+//! - `render`: pure drawing code, also usable against an in-memory buffer.
+//! - `terminal`: alternate-screen/raw-mode guard.
+//! - `event`: a background crossterm event reader.
+
+mod app;
+mod event;
+mod render;
+mod terminal;
+
+pub use app::{Action, App, Entry, Role, Update};
+pub use crossterm::event::Event;
+pub use event::EventReader;
+pub use render::{Cursor, RenderedLine, draw, wrapped_lines};
+pub use terminal::Terminal;
+
+#[cfg(test)]
+#[path = "../test/tui.rs"]
+mod tests;

@@ -1,3 +1,4 @@
+mod chat_tui;
 mod config;
 mod mentions;
 mod models;
@@ -30,6 +31,7 @@ struct Cli {
     provider: Option<String>,
     prompt: Option<String>,
     choose: bool,
+    tui: bool,
 }
 
 fn usage() -> &'static str {
@@ -44,6 +46,7 @@ Options:
       --no-thinking           Disable extended thinking for this session
       --provider <NAME>       Use a saved provider for a new session
       --prompt <TEXT>         Send one prompt, save the turn, and exit
+      --tui                   Use the full-screen terminal UI
       --choose                Show the provider/model menus even if a model is saved
       --db <PATH>             Database path (default: $HOME/.agents/harness.db)
   -h, --help                  Show this help"
@@ -71,6 +74,7 @@ fn parse_args() -> Result<Cli, String> {
             "--thinking" => cli.thinking = Some(true),
             "--no-thinking" => cli.thinking = Some(false),
             "--choose" => cli.choose = true,
+            "--tui" => cli.tui = true,
             "--provider" => {
                 cli.provider = Some(
                     args.next()
@@ -140,6 +144,12 @@ fn parse_args() -> Result<Cli, String> {
     }
     if cli.prompt.is_some() && (cli.list || cli.rename.is_some() || cli.delete.is_some()) {
         return Err("--prompt cannot be combined with --list, --rename, or --delete".to_string());
+    }
+    if cli.tui && cli.prompt.is_some() {
+        return Err("choose one of --tui or --prompt".to_string());
+    }
+    if cli.tui && (cli.list || cli.rename.is_some() || cli.delete.is_some()) {
+        return Err("--tui cannot be combined with --list, --rename, or --delete".to_string());
     }
     if cli.provider.as_deref().is_some_and(str::is_empty) {
         return Err("--provider must not be empty".to_string());
@@ -452,16 +462,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .await?;
             }
             None => {
-                run_chat(
-                    &client,
-                    &loaded.session,
-                    &api_key,
-                    &mut store,
-                    options,
-                    history,
-                    next_seq,
-                )
-                .await?;
+                if cli.tui {
+                    chat_tui::run_chat(
+                        &client,
+                        &loaded.session,
+                        &api_key,
+                        &mut store,
+                        options,
+                        history,
+                        next_seq,
+                    )
+                    .await?;
+                } else {
+                    run_chat(
+                        &client,
+                        &loaded.session,
+                        &api_key,
+                        &mut store,
+                        options,
+                        history,
+                        next_seq,
+                    )
+                    .await?;
+                }
             }
         }
         return Ok(());
@@ -509,16 +532,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .await?;
         }
         None => {
-            run_chat(
-                &client,
-                &session,
-                &target.api_key,
-                &mut store,
-                options,
-                history,
-                next_seq,
-            )
-            .await?;
+            if cli.tui {
+                chat_tui::run_chat(
+                    &client,
+                    &session,
+                    &target.api_key,
+                    &mut store,
+                    options,
+                    history,
+                    next_seq,
+                )
+                .await?;
+            } else {
+                run_chat(
+                    &client,
+                    &session,
+                    &target.api_key,
+                    &mut store,
+                    options,
+                    history,
+                    next_seq,
+                )
+                .await?;
+            }
         }
     }
 
