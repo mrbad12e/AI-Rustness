@@ -296,6 +296,13 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
             "  Enter send  Shift-Enter newline  ↑↓ scroll  Ctrl-S sessions  Ctrl-T thinking  Ctrl-O tools  Ctrl-B shells  Ctrl-G select  Ctrl-C quit",
             base,
         ));
+    } else {
+        // While working, Enter means something different, so say so: the text
+        // joins the running turn instead of waiting for the next one.
+        spans.push(Span::new(
+            "  Enter steer  Esc stop",
+            base,
+        ));
     }
     if app.scroll() > 0 {
         spans.push(Span::new("  ↑ scrolled (Ctrl-End bottom)", base));

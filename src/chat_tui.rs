@@ -10,8 +10,8 @@ use std::time::Duration;
 use anyhow::Result;
 use agents::AgentStore;
 use chat::{
-    ChatMessage, ChatObserver, SessionOptions, complete, history_from_session, initial_history,
-    system_prompt,
+    ChatMessage, ChatObserver, SessionOptions, Steering, complete, history_from_session,
+    initial_history, system_prompt,
 };
 use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit};
 use reqwest::Client;
@@ -82,6 +82,12 @@ impl ChatObserver for TuiObserver {
 
     fn warning(&mut self, text: &str) {
         self.send(Update::Warning(text.to_string()));
+    }
+
+    fn steering(&mut self, text: &str) {
+        self.send(Update::Steered {
+            text: text.to_string(),
+        });
     }
 }
 
@@ -205,6 +211,12 @@ async fn auto_compact_on_threshold(
 #[derive(Default)]
 struct Polled {
     submit: Option<String>,
+    /// Text the user submitted while a turn was running; it has already been
+    /// cleared from the input. Delivered to the turn that is running.
+    steer: Option<String>,
+    /// Text this call removed from the shared steering queue (the turn ended
+    /// before reading it), so the caller owns it again.
+    steer_drained: Vec<String>,
     toggle_thinking: bool,
     toggle_mouse_capture: bool,
     open_sessions: bool,
@@ -227,7 +239,12 @@ struct AgentGeneration {
 }
 
 /// Drains pending keyboard and chat events without blocking.
-fn poll_ui(events: &Receiver<Event>, updates: &Receiver<Update>, app: &mut App) -> Polled {
+fn poll_ui(
+    events: &Receiver<Event>,
+    updates: &Receiver<Update>,
+    app: &mut App,
+    steering: Option<&Steering>,
+) -> Polled {
     let mut polled = Polled::default();
 
     loop {
@@ -236,6 +253,7 @@ fn poll_ui(events: &Receiver<Event>, updates: &Receiver<Update>, app: &mut App) 
                 polled.changed = true;
                 match app.handle_event(event) {
                     Some(Action::Submit(text)) => polled.submit = Some(text),
+                    Some(Action::Steer(text)) => polled.steer = Some(text),
                     Some(Action::Quit) => {
                         polled.quit = true;
                         break;
@@ -279,6 +297,15 @@ fn poll_ui(events: &Receiver<Event>, updates: &Receiver<Update>, app: &mut App) 
                 polled.quit = true;
                 break;
             }
+        }
+    }
+
+    // Anything the turn did not get to read is the caller's again: it must be
+    // delivered to the next turn instead of lingering in the queue.
+    if let Some(steering) = steering {
+        polled.steer_drained = steering.drain();
+        if !polled.steer_drained.is_empty() {
+            polled.changed = true;
         }
     }
 
@@ -394,13 +421,38 @@ pub async fn run_chat(
     let mut provider_flow: Option<ProviderFlow> = None;
     let mut pending_skill_remove: Option<String> = None;
     let mut pending_skill_edit: Option<String> = None;
+    // Steering messages typed while a turn is running. They are delivered into
+    // that turn; failed turns hand their undelivered text back here.
+    let mut steer_queue: Vec<String> = Vec::new();
+    // Shared with the running turn so Enter can hand it new instructions. It is
+    // created before the loop because `poll_ui` drains whatever a turn left
+    // behind (for example when it was cancelled or interrupted).
+    let steering = Steering::default();
     loop {
-        let polled = poll_ui(&events, &updates, &mut app);
+        let polled = poll_ui(&events, &updates, &mut app, Some(&steering));
         if polled.quit {
             break;
         }
         if polled.changed {
             dirty = true;
+        }
+
+        // Text the user submitted while a turn was running: it was cleared from
+        // the input and queued for the turn that is running.
+        let cleared_input = polled.steer;
+
+        for text in polled.steer_drained {
+            // The turn ended before reading it (for example the user pressed
+            // Esc, or the request finished first). Prefill the input so the
+            // words are visible and one Enter sends them, instead of losing
+            // what the user typed.
+            let existing = app.input().to_string();
+            let combined = if existing.trim().is_empty() {
+                text
+            } else {
+                format!("{}\n{}", existing, text)
+            };
+            app.set_input(combined);
         }
 
         if polled.toggle_thinking {
@@ -565,7 +617,50 @@ pub async fn run_chat(
             dirty = true;
         }
 
-        if let Some(text) = polled.submit {
+        // Enter clears the input, so a submission collected here and text
+        // removed from the running turn's queue are always distinct.
+        let submission = polled.submit.or_else(|| {
+            // Only start a new turn from the queue when nothing is running;
+            // otherwise the text belongs to the turn that will read it.
+            if app.busy() || steer_queue.is_empty() {
+                None
+            } else {
+                Some(std::mem::take(&mut steer_queue).join("\n\n"))
+            }
+        });
+        if let Some(text) = cleared_input {
+            steer_queue.push(text);
+            dirty = true;
+        }
+        if let Some(text) = submission {
+            if app.busy() {
+                // A turn is running, so this Enter means "steer". Delivering the
+                // message to that turn keeps its work; only once the model has
+                // started answering is it cut short, because waiting for a tool
+                // boundary could otherwise mean never.
+                if is_exit(&text) {
+                    break;
+                }
+                if is_command(&text) {
+                    app.apply(Update::Warning(
+                        "Commands cannot run while a turn is in progress. Press Esc to interrupt it first."
+                            .to_string(),
+                    ));
+                    dirty = true;
+                    continue;
+                }
+                steer_queue.push(text);
+                app.apply(Update::Info(if app.streaming_answer() {
+                    // Steering cannot rewrite an answer that is already being
+                    // written, so be honest about when it takes effect.
+                    "Steering: the model was already answering, so this message is read right after that answer."
+                } else {
+                    "Steering: this message is read at the model's next step. Esc interrupts the turn entirely."
+                }
+                .to_string()));
+                dirty = true;
+                continue;
+            }
             if let Some(name) = pending_skill_remove.take() {
                 if text.trim().eq_ignore_ascii_case("y") {
                     match commands::remove_skill(&name) {
@@ -742,6 +837,12 @@ pub async fn run_chat(
                     CommandOutcome::None => {}
                 }
             } else {
+                // Text queued after this submission was collected (for example
+                // by a steer whose turn had already ended) still belongs to
+                // this turn.
+                let mut parts = vec![text];
+                parts.append(&mut steer_queue);
+                let prompt = parts.join("\n\n");
                 let quit = run_ui_turn(
                     client,
                     &session,
@@ -750,7 +851,8 @@ pub async fn run_chat(
                     &mut history,
                     &mut next_seq,
                     store,
-                    &text,
+                    &prompt,
+                    &steering,
                     &updates_tx,
                     &events,
                     &updates,
@@ -758,7 +860,7 @@ pub async fn run_chat(
                     &mut terminal,
                 )
                 .await?;
-                if quit {
+                if matches!(quit, TurnOutcome::Quit) {
                     break;
                 }
                 if auto_compact_on_threshold(
@@ -779,8 +881,8 @@ pub async fn run_chat(
                 {
                     break;
                 }
+                dirty = true;
             }
-            dirty = true;
         }
 
         if polled.agent_form_done {
@@ -1035,6 +1137,14 @@ fn create_new_session(
     Ok(new_session)
 }
 
+/// How a turn ended.
+enum TurnOutcome {
+    /// The turn finished (or was interrupted) and was fully handled.
+    Ended,
+    /// The user quit the app.
+    Quit,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_ui_turn(
     client: &Client,
@@ -1045,12 +1155,13 @@ async fn run_ui_turn(
     next_seq: &mut i64,
     store: &mut Store,
     text: &str,
+    steering: &Steering,
     updates_tx: &Sender<Update>,
     events: &Receiver<Event>,
     updates: &Receiver<Update>,
     app: &mut App,
     terminal: &mut Terminal,
-) -> Result<bool> {
+) -> Result<TurnOutcome> {
     app.apply(Update::User(text.to_string()));
     app.apply(Update::Busy(true));
     app.tick();
@@ -1069,6 +1180,7 @@ async fn run_ui_turn(
         store,
         text,
         &mut observer,
+        steering,
     );
     tokio::pin!(turn);
 
@@ -1089,7 +1201,7 @@ async fn run_ui_turn(
                             match app.handle_event(event) {
                                 Some(Action::Quit) => {
                                     app.apply(Update::Busy(false));
-                                    return Ok(true);
+                                    return Ok(TurnOutcome::Quit);
                                 }
                                 Some(Action::Interrupt) => {
                                     // User pressed ESC while a turn is in flight:
@@ -1097,7 +1209,18 @@ async fn run_ui_turn(
                                     // cancelled, then fall through to cleanup.
                                     app.apply(Update::Busy(false));
                                     app.apply(Update::Info("Interrupted.".to_string()));
-                                    return Ok(false);
+                                    return Ok(TurnOutcome::Ended);
+                                }
+                                Some(Action::Steer(text)) => {
+                                    // Enter while busy: hand the text to the
+                                    // running turn so the model reads it at the
+                                    // next step instead of after the answer.
+                                    if steering.push(&text) {
+                                        app.apply(Update::Info(
+                                            "Steering: this message is read at the model's next step. Esc interrupts the turn entirely."
+                                                .to_string(),
+                                        ));
+                                    }
                                 }
                                 Some(Action::ToggleCollapse(index)) => {
                                     app.toggle_collapse(index);
@@ -1109,7 +1232,7 @@ async fn run_ui_turn(
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
                             app.apply(Update::Busy(false));
-                            return Ok(true);
+                            return Ok(TurnOutcome::Quit);
                         }
                     }
                 }
@@ -1128,7 +1251,7 @@ async fn run_ui_turn(
     }
     app.tick();
     terminal.draw(app)?;
-    Ok(false)
+    Ok(TurnOutcome::Ended)
 }
 
 /// Runs `/compact` while keeping the TUI responsive and cancellable with
@@ -1277,6 +1400,8 @@ async fn run_ui_review(
     let mut observer = TuiObserver {
         tx: updates_tx.clone(),
     };
+    // `/review` owns its input prompt, so nothing steers it mid-review.
+    let steering = Steering::default();
     let turn = crate::repl::run_once_with(
         client,
         session,
@@ -1287,6 +1412,7 @@ async fn run_ui_review(
         store,
         &review_prompt,
         &mut observer,
+        &steering,
     );
     tokio::pin!(turn);
 

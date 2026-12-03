@@ -461,15 +461,78 @@ fn empty_input_does_not_submit() {
 }
 
 #[test]
-fn busy_input_stays_editable_but_does_not_submit() {
+fn busy_input_stays_editable_and_enter_steers_the_running_turn() {
     let mut app = App::new("test");
     app.set_input("hello");
     app.set_busy(true);
-    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
-    assert_eq!(app.input(), "hello");
+    // Enter while busy no longer silently swallows the text: it becomes a
+    // steering message, and the input is cleared so the next message can be typed.
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Steer("hello".to_string()))
+    );
+    assert_eq!(app.input(), "");
 
+    // Editing still works while busy.
+    app.set_input("abc");
     app.handle_key(key(KeyCode::Backspace));
-    assert_eq!(app.input(), "hell");
+    assert_eq!(app.input(), "ab");
+    app.handle_key(key(KeyCode::Char('d')));
+    assert_eq!(app.input(), "abd");
+}
+
+#[test]
+fn empty_input_does_not_steer_a_busy_turn() {
+    let mut app = App::new("test");
+    app.set_busy(true);
+    app.set_input("   ");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    assert_eq!(app.input(), "   ");
+}
+
+#[test]
+fn answer_started_tracks_whether_the_model_is_writing() {
+    let mut app = App::new("test");
+    app.apply(Update::Busy(true));
+    assert!(!app.streaming_answer());
+
+    // Thinking and tool rows are not answers: steering them can wait for the
+    // next tool boundary instead of cancelling the turn.
+    app.apply(Update::ThinkingDelta("considering…".to_string()));
+    assert!(!app.streaming_answer());
+    app.apply(Update::ToolCall {
+        name: "read_file".to_string(),
+        arguments: "{}".to_string(),
+    });
+    assert!(!app.streaming_answer());
+
+    app.apply(Update::AssistantDelta("Here is".to_string()));
+    assert!(app.streaming_answer());
+
+    // A new turn resets the flag.
+    app.apply(Update::Busy(false));
+    app.apply(Update::Busy(true));
+    assert!(!app.streaming_answer());
+}
+
+#[test]
+fn steered_messages_render_where_they_reached_the_model() {
+    let mut app = App::new("test");
+    app.apply(Update::User("do the thing".to_string()));
+    app.apply(Update::ToolCall {
+        name: "read_file".to_string(),
+        arguments: "{}".to_string(),
+    });
+    app.apply(Update::Steered {
+        text: "also check the tests".to_string(),
+    });
+    let rendered = rendered(&app);
+    assert!(rendered.contains("also check the tests"), "{rendered}");
+    assert!(rendered.contains("(steering)"), "{rendered}");
+    // It lands after the tool call it steered, not at the top.
+    let user = rendered.find("do the thing").unwrap();
+    let steer = rendered.find("also check the tests").unwrap();
+    assert!(user < steer, "{rendered}");
 }
 
 #[test]

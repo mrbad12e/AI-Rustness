@@ -3,7 +3,10 @@
 
 use agents::{Agent, AgentStore};
 use anyhow::Result;
-use chat::{ChatMessage, ChatObserver, PrintObserver, SessionOptions, initial_history, run_turn};
+use chat::{
+    ChatMessage, ChatObserver, PrintObserver, SessionOptions, Steering, initial_history,
+    run_turn,
+};
 use commands::{Handled, handle, is_command, is_exit, print_history};
 use reqwest::Client;
 use store::{NewMessage, NewSession, Session, Store};
@@ -42,6 +45,7 @@ pub async fn run_once(
         store,
         text,
         &mut PrintObserver::default(),
+        &Steering::default(),
     )
     .await
 }
@@ -59,6 +63,7 @@ pub async fn run_once_with(
     store: &mut Store,
     text: &str,
     observer: &mut dyn ChatObserver,
+    steering: &Steering,
 ) -> Result<()> {
     let expanded = expand_mentions(text);
     for warning in &expanded.warnings {
@@ -76,7 +81,7 @@ pub async fn run_once_with(
     *next_seq += 1;
 
     run_turn(
-        client, session, api_key, options, history, next_seq, store, observer,
+        client, session, api_key, options, history, next_seq, store, observer, steering,
     )
     .await
 }
@@ -752,7 +757,15 @@ async fn review_code(
     *next_seq += 1;
 
     run_turn(
-        client, session, api_key, options, history, next_seq, store, observer,
+        client,
+        session,
+        api_key,
+        options,
+        history,
+        next_seq,
+        store,
+        observer,
+        &Steering::default(),
     )
     .await
 }

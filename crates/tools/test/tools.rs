@@ -201,6 +201,18 @@ fn execute_tool_caps_a_large_bash_result() {
 	assert!(result.chars().count() < MAX_TOOL_OUTPUT_CHARS + 200);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn sandboxed_commands_get_a_writable_tmp() {
+	// `--ro-bind / /` makes the host `/tmp` read-only too, which breaks cargo
+	// test and mktemp. The sandbox mounts a private tmpfs on /tmp to prevent it.
+	let name = format!("my-rust-harness-tmp-probe-{}", process::id());
+	let command =
+		format!("echo probe > /tmp/{name} && cat /tmp/{name} && rm -f /tmp/{name}");
+	let output = sandbox::run_command("sh", &["-c", command.as_str()]).expect("writable /tmp");
+	assert_eq!(output.trim(), "probe");
+}
+
 #[test]
 fn url_encode_encodes_special_characters() {
 	assert_eq!(url_encode("hello world"), "hello+world");

@@ -102,4 +102,9 @@ pub trait ChatObserver: Send {
     fn warning(&mut self, _text: &str) {}
     /// A neutral status note (e.g. the result of `/compact`).
     fn info(&mut self, _text: &str) {}
+
+    /// A message the user typed while the model was already working. It was
+    /// inserted into the running turn, so the UI can show it where the model
+    /// actually read it instead of at the bottom of the transcript.
+    fn steering(&mut self, _text: &str) {}
 }

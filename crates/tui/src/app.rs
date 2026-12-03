@@ -293,6 +293,9 @@ pub enum Update {
     Rewind(Vec<SessionChoice>),
     CloseSessions,
     Busy(bool),
+    /// A steering message actually reached the model; rendered where it landed
+    /// in the transcript.
+    Steered { text: String },
 }
 
 /// What the caller should do after a key event.
@@ -300,6 +303,9 @@ pub enum Update {
 pub enum Action {
     /// The user pressed Enter on non-empty input. The input has been cleared.
     Submit(String),
+    /// The user pressed Enter while a turn was running. The input has been
+    /// cleared and the text should be handed to the running turn.
+    Steer(String),
     Quit,
     ToggleThinking,
     /// Open the session picker; the caller supplies `Update::Sessions`.
@@ -334,6 +340,10 @@ pub struct App {
     /// Whether new entries should keep the view pinned to the bottom.
     follow: bool,
     busy: bool,
+    /// Whether the current turn has started writing its answer. Reset when a
+    /// turn begins so "answer started" is precise even when the transcript
+    /// does not start with a user entry.
+    answer_started: bool,
     thinking: bool,
     stream: bool,
     /// Whether the terminal reports mouse events. Disabled temporarily with
@@ -379,6 +389,7 @@ impl App {
             scroll: 0,
             follow: true,
             busy: false,
+            answer_started: false,
             thinking: true,
             stream: true,
             mouse_capture: true,
@@ -438,6 +449,13 @@ impl App {
 
     pub fn busy(&self) -> bool {
         self.busy
+    }
+
+    /// Whether the current busy turn has started writing its answer (as opposed
+    /// to still thinking or calling tools). Used to decide whether a steering
+    /// message should cut the answer short.
+    pub fn streaming_answer(&self) -> bool {
+        self.answer_started
     }
 
     pub fn thinking(&self) -> bool {
@@ -698,6 +716,7 @@ impl App {
     pub fn set_busy(&mut self, busy: bool) {
         self.busy = busy;
         if busy {
+            self.answer_started = false;
             self.close_picker();
             self.scroll_to_bottom();
         }
@@ -1113,8 +1132,14 @@ impl App {
     pub fn apply(&mut self, update: Update) {
         match update {
             Update::User(text) => self.push(Role::User, text),
-            Update::Assistant(text) => self.push(Role::Assistant, text),
-            Update::AssistantDelta(text) => self.append_stream(Role::Assistant, &text),
+            Update::Assistant(text) => {
+                self.answer_started = true;
+                self.push(Role::Assistant, text);
+            }
+            Update::AssistantDelta(text) => {
+                self.answer_started = true;
+                self.append_stream(Role::Assistant, &text);
+            }
             Update::AssistantEnd => self.end_stream(Role::Assistant),
             Update::Thinking(text) => self.push(Role::Thinking, text),
             Update::ThinkingDelta(text) => self.append_stream(Role::Thinking, &text),
@@ -1150,6 +1175,9 @@ impl App {
             Update::Rewind(items) => self.open_rewind(items),
             Update::CloseSessions => self.close_picker(),
             Update::Busy(busy) => self.set_busy(busy),
+            Update::Steered { text } => {
+                self.push(Role::User, format!("(steering)\n{}", text));
+            }
         }
     }
 
@@ -1505,7 +1533,15 @@ impl App {
                     return None;
                 }
                 if self.busy {
-                    return None;
+                    // A turn is already running: hand the text to it instead of
+                    // ignoring Enter, so the user can redirect the model without
+                    // waiting for it to finish.
+                    let text = self.input.trim().to_string();
+                    if text.is_empty() {
+                        return None;
+                    }
+                    self.clear_input();
+                    return Some(Action::Steer(text));
                 }
                 let text = self.input.trim().to_string();
                 if text.is_empty() {
