@@ -153,6 +153,11 @@ pub struct App {
     stream: bool,
     tick: u64,
     picker: Option<Picker>,
+    /// Bumped whenever transcript content changes. The renderer uses this to
+    /// distinguish new output from a resize when anchoring a scrolled view.
+    revision: u64,
+    last_revision: u64,
+    last_max_scroll: usize,
 }
 
 impl App {
@@ -169,6 +174,9 @@ impl App {
             stream: true,
             tick: 0,
             picker: None,
+            revision: 0,
+            last_revision: 0,
+            last_max_scroll: 0,
         }
     }
 
@@ -190,6 +198,22 @@ impl App {
 
     pub fn scroll(&self) -> usize {
         self.scroll
+    }
+
+    pub fn follow(&self) -> bool {
+        self.follow
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn last_revision(&self) -> u64 {
+        self.last_revision
+    }
+
+    pub fn last_max_scroll(&self) -> usize {
+        self.last_max_scroll
     }
 
     pub fn busy(&self) -> bool {
@@ -255,6 +279,7 @@ impl App {
 
     fn push_entry(&mut self, entry: Entry) {
         self.entries.push(entry);
+        self.revision = self.revision.wrapping_add(1);
         if self.entries.len() > MAX_ENTRIES {
             let overflow = self.entries.len() - MAX_ENTRIES;
             self.entries.drain(..overflow);
@@ -270,6 +295,7 @@ impl App {
             && last.streaming
         {
             last.append(text);
+            self.revision = self.revision.wrapping_add(1);
             if self.follow {
                 self.scroll = 0;
             }
@@ -430,6 +456,13 @@ impl App {
     pub(crate) fn set_rendered_scroll(&mut self, scroll: usize) {
         self.scroll = scroll;
         self.follow = scroll == 0;
+    }
+
+    /// Records what the renderer saw so it can detect transcript growth without
+    /// confusing it with a terminal resize.
+    pub(crate) fn set_render_state(&mut self, revision: u64, max_scroll: usize) {
+        self.last_revision = revision;
+        self.last_max_scroll = max_scroll;
     }
 
     fn handle_picker_key(&mut self, key: KeyEvent) -> Option<Action> {

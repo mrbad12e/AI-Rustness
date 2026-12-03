@@ -72,6 +72,18 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     let lines = wrapped_lines(app.entries(), width);
     let transcript_rows = status_y.saturating_sub(1);
     let max_scroll = lines.len().saturating_sub(transcript_rows);
+
+    // When the reader is scrolled up and new output arrives below, grow the
+    // offset by the same number of lines so the visible region stays put.
+    // `revision` avoids doing this for a pure terminal resize.
+    if !app.follow() && app.revision() != app.last_revision() {
+        let growth = max_scroll.saturating_sub(app.last_max_scroll());
+        if growth > 0 {
+            app.set_rendered_scroll(app.scroll().saturating_add(growth));
+        }
+    }
+    app.set_render_state(app.revision(), max_scroll);
+
     let scroll = app.scroll().min(max_scroll);
     app.set_rendered_scroll(scroll);
     let end = lines.len().saturating_sub(scroll);

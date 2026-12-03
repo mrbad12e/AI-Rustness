@@ -239,6 +239,54 @@ fn draw_writes_content_and_positions_cursor() {
 }
 
 #[test]
+fn streaming_keeps_a_scrolled_view_anchored() {
+    let mut app = App::new("t");
+    for index in 0..40 {
+        app.apply(Update::User(format!("line {index}")));
+    }
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 40, 10).unwrap();
+    app.scroll_up(5);
+    draw(&mut buffer, &mut app, 40, 10).unwrap();
+    let anchored = app.scroll();
+    assert!(anchored > 0);
+
+    // Height 10 leaves 7 transcript rows (title, status, input).
+    let transcript_rows = 7;
+    let before_lines = wrapped_lines(app.entries(), 40);
+    let before = before_lines.len().saturating_sub(transcript_rows);
+    let visible_before: Vec<String> = before_lines
+        [before_lines.len() - anchored - transcript_rows..before_lines.len() - anchored]
+        .iter()
+        .map(RenderedLine::text)
+        .collect();
+
+    app.apply(Update::AssistantDelta(
+        "\n\n# Heading\n\nbody text\n\n- one\n- two\n- three\n".to_string(),
+    ));
+    let after_lines = wrapped_lines(app.entries(), 40);
+    let after = after_lines.len().saturating_sub(transcript_rows);
+    assert!(after > before);
+
+    draw(&mut buffer, &mut app, 40, 10).unwrap();
+    assert_eq!(app.scroll(), anchored + (after - before));
+
+    let visible_after: Vec<String> = after_lines
+        [after_lines.len() - app.scroll() - transcript_rows..after_lines.len() - app.scroll()]
+        .iter()
+        .map(RenderedLine::text)
+        .collect();
+    assert_eq!(visible_before, visible_after);
+
+    // Following still pins the view to the newest lines.
+    app.scroll_to_bottom();
+    app.apply(Update::AssistantDelta("\n\nmore content\n".to_string()));
+    draw(&mut buffer, &mut app, 40, 10).unwrap();
+    assert_eq!(app.scroll(), 0);
+}
+
+#[test]
 fn draw_uses_the_last_lines_when_scrolled_to_bottom() {
     let mut app = App::new("t");
     for index in 0..20 {
