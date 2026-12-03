@@ -5,6 +5,7 @@
 //! without a terminal.
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use shells::Shells;
 
 use crate::markdown::{self, Block};
 
@@ -31,6 +32,16 @@ pub struct Entry {
     /// Set while streamed deltas are still being appended. Lets `apply` extend
     /// the current entry instead of starting a new one.
     pub(crate) streaming: bool,
+    /// The tool behind a request or result row. Kept so the transcript can
+    /// render tool-specific views instead of a clipped JSON argument dump.
+    pub(crate) tool: Option<Tool>,
+}
+
+/// A tool request (`arguments` is the raw JSON) or result (empty arguments).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tool {
+    pub(crate) name: String,
+    pub(crate) arguments: String,
 }
 
 impl Entry {
@@ -46,7 +57,13 @@ impl Entry {
             text,
             blocks,
             streaming: false,
+            tool: None,
         }
+    }
+
+    fn with_tool(mut self, name: String, arguments: String) -> Self {
+        self.tool = Some(Tool { name, arguments });
+        self
     }
 
     /// Appends streamed text and reparses the Markdown for the current width.
@@ -72,6 +89,13 @@ pub struct SessionChoice {
 #[derive(Debug, Clone, Default)]
 pub struct Picker {
     pub items: Vec<SessionChoice>,
+    pub selected: usize,
+}
+
+/// Selection state for the background shells panel. The shells themselves
+/// live in [`App::shells`], which outlives chat turns.
+#[derive(Debug, Clone, Default)]
+pub struct ShellPicker {
     pub selected: usize,
 }
 
@@ -151,6 +175,12 @@ pub struct App {
     busy: bool,
     thinking: bool,
     stream: bool,
+    /// Whether successful tool output is drawn under its request row.
+    show_tool_output: bool,
+    /// Background shells started with `Ctrl-B`; they outlive chat turns.
+    shells: Shells,
+    /// Set while the shells panel is open.
+    shells_panel: Option<ShellPicker>,
     tick: u64,
     picker: Option<Picker>,
     /// Bumped whenever transcript content changes. The renderer uses this to
@@ -172,6 +202,9 @@ impl App {
             busy: false,
             thinking: false,
             stream: true,
+            show_tool_output: false,
+            shells: Shells::new(),
+            shells_panel: None,
             tick: 0,
             picker: None,
             revision: 0,
@@ -228,6 +261,24 @@ impl App {
         self.stream
     }
 
+    /// Whether `Ctrl-O` has expanded tool output.
+    pub fn shows_tool_output(&self) -> bool {
+        self.show_tool_output
+    }
+
+    pub fn shells(&self) -> &Shells {
+        &self.shells
+    }
+
+    /// How many background shells are still running.
+    pub fn running_shells(&self) -> usize {
+        self.shells.running()
+    }
+
+    pub fn shell_picker(&self) -> Option<&ShellPicker> {
+        self.shells_panel.as_ref()
+    }
+
     pub fn picker(&self) -> Option<&Picker> {
         self.picker.as_ref()
     }
@@ -259,9 +310,95 @@ impl App {
         self.scroll = 0;
         self.follow = true;
         self.picker = None;
+        self.shells_panel = None;
+    }
+    /// Toggles tool output. Bumps `revision` so a scrolled reader keeps the
+    /// same lines on screen when the transcript grows under them.
+    fn toggle_tool_output(&mut self) {
+        self.show_tool_output = !self.show_tool_output;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// `Ctrl-B`: runs the input line in the background, so a long build does
+    /// not block the chat, or toggles the shells panel when the input is
+    /// empty. The panel opens on the shell just started.
+    fn background(&mut self) {
+        let command = self.input.trim().to_string();
+        if command.is_empty() {
+            self.toggle_shells_panel();
+            return;
+        }
+
+        match self.shells.start(&command) {
+            Ok(_) => {
+                self.clear_input();
+                self.picker = None;
+                self.shells_panel = Some(ShellPicker {
+                    selected: self.shells.shells().len().saturating_sub(1),
+                });
+            }
+            Err(error) => self.push(Role::Warning, error),
+        }
+    }
+
+    fn toggle_shells_panel(&mut self) {
+        if self.shells_panel.is_some() {
+            self.shells_panel = None;
+            return;
+        }
+        self.shells.poll();
+        self.picker = None;
+        self.shells_panel = Some(ShellPicker {
+            selected: self.shells.shells().len().saturating_sub(1),
+        });
+    }
+
+    fn move_shell(&mut self, delta: isize) {
+        let count = self.shells.shells().len();
+        if count == 0 {
+            return;
+        }
+        if let Some(picker) = self.shells_panel.as_mut() {
+            let selected = picker.selected as isize + delta;
+            picker.selected = selected.clamp(0, count as isize - 1) as usize;
+        }
+    }
+
+    fn select_shell(&mut self, index: usize) {
+        if let Some(picker) = self.shells_panel.as_mut() {
+            picker.selected = index;
+        }
+    }
+
+    fn handle_shells_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.shells_panel = None,
+            KeyCode::Char('b') if control => self.shells_panel = None,
+            KeyCode::Char('d') if control => {
+                let id = self.shells_panel.as_ref().and_then(|picker| {
+                    self.shells
+                        .shells()
+                        .get(picker.selected)
+                        .map(|shell| shell.id())
+                });
+                if let Some(id) = id {
+                    self.shells.kill(id);
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.move_shell(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_shell(1),
+            KeyCode::PageUp => self.move_shell(-10),
+            KeyCode::PageDown => self.move_shell(10),
+            KeyCode::Home => self.select_shell(0),
+            KeyCode::End => self.select_shell(self.shells.shells().len().saturating_sub(1)),
+            _ => {}
+        }
+        None
     }
 
     pub fn open_sessions(&mut self, items: Vec<SessionChoice>) {
+        self.shells_panel = None;
         self.picker = Some(Picker { items, selected: 0 });
     }
 
@@ -271,6 +408,8 @@ impl App {
 
     pub fn tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        // Reaps finished background shells without needing a chat update.
+        self.shells.poll();
     }
 
     pub fn push(&mut self, role: Role, text: impl Into<String>) {
@@ -329,16 +468,22 @@ impl App {
                 } else {
                     format!("{}({})", name, arguments)
                 };
-                self.push(Role::ToolCall, text);
+                let entry = Entry::new(Role::ToolCall, text).with_tool(name, arguments);
+                self.push_entry(entry);
             }
             Update::Tool {
                 name,
                 text,
                 is_error,
             } => {
-                let text = if text.is_empty() { name } else { text };
+                let text = if text.is_empty() {
+                    name.clone()
+                } else {
+                    text
+                };
                 let role = if is_error { Role::Error } else { Role::Tool };
-                self.push(role, text);
+                let entry = Entry::new(role, text).with_tool(name, String::new());
+                self.push_entry(entry);
             }
             Update::Error(text) => self.push(Role::Error, text),
             Update::Warning(text) => self.push(Role::Warning, text),
@@ -537,14 +682,19 @@ impl App {
         if self.picker.is_some() {
             return self.handle_picker_key(key);
         }
+        if self.shells_panel.is_some() {
+            return self.handle_shells_key(key);
+        }
 
         match key.code {
             KeyCode::Char('t') if control => return Some(Action::ToggleThinking),
+            KeyCode::Char('b') if control => self.background(),
             KeyCode::Char('s') if control => {
                 if !self.busy {
                     return Some(Action::OpenSessions);
                 }
             }
+            KeyCode::Char('o') if control => self.toggle_tool_output(),
             KeyCode::Char('a') if control => self.move_home(),
             KeyCode::Char('e') if control => self.move_end(),
             KeyCode::Char('u') if control => self.clear_input(),

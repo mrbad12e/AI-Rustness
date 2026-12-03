@@ -1,0 +1,4 @@
+[package]
+name = "shells"
+version.workspace = true
+edition.workspace = true

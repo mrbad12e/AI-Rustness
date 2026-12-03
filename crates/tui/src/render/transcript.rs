@@ -10,12 +10,26 @@ use super::wrap::{
 use super::RenderedLine;
 
 /// Wraps transcript entries to `width` display cells.
-pub fn wrapped_lines(entries: &[Entry], width: usize) -> Vec<RenderedLine> {
+///
+/// Successful tool output (file contents, directory listings, grep hits) would
+/// swamp the transcript, so it stays hidden until `Ctrl-O` expands it. Failures
+/// always show, and the full output is still sent to the model and printed by
+/// the line CLI. `str_replace` requests are drawn as a diff instead of their
+/// JSON arguments; its result, which names the edited line, still expands.
+pub fn wrapped_lines(
+    entries: &[Entry],
+    width: usize,
+    show_tool_output: bool,
+) -> Vec<RenderedLine> {
     let width = width.max(1);
     let mut lines = Vec::new();
     let mut previous: Option<Role> = None;
 
     for entry in entries {
+        if entry.role == Role::Tool && !show_tool_output {
+            continue;
+        }
+
         let gap = !lines.is_empty()
             && (entry.role == Role::User
                 || (entry.role == Role::Assistant
@@ -26,7 +40,9 @@ pub fn wrapped_lines(entries: &[Entry], width: usize) -> Vec<RenderedLine> {
         }
 
         let base = role_style(entry.role);
-        render_blocks(&entry.blocks, entry.role, base, width, &mut lines);
+        if entry.role != Role::ToolCall || !render_str_replace(entry, width, &mut lines) {
+            render_blocks(&entry.blocks, entry.role, base, width, &mut lines);
+        }
         previous = Some(entry.role);
     }
 
@@ -75,12 +91,12 @@ fn render_blocks(
                 wrap_spans(spans, width, &first, &rest, style, out);
             }
             Block::Preformatted { lines } => {
-                render_hard_lines(lines, width, base, base, out);
+                render_hard_lines(lines, width, "│ ", base, base, out);
             }
             Block::Code { lines, .. } => {
                 let content = base.merge(Style::fg(Color::Green));
                 let gutter = base.merge(Style::fg(Color::DarkGrey));
-                render_hard_lines(lines, width, content, gutter, out);
+                render_hard_lines(lines, width, "│ ", content, gutter, out);
             }
             Block::Quote(spans) => {
                 let style = base.merge(Style {
@@ -172,11 +188,12 @@ fn prefix_padding(prefix: &[Span], style: Style) -> Vec<Span> {
 fn render_hard_lines(
     lines: &[String],
     width: usize,
+    prefix_text: &str,
     content_style: Style,
     gutter_style: Style,
     out: &mut Vec<RenderedLine>,
 ) {
-    let prefix = limit_prefix("│ ", gutter_style, width);
+    let prefix = limit_prefix(prefix_text, gutter_style, width);
     let prefix_width = spans_width(&prefix);
     let available = width.saturating_sub(prefix_width).max(1);
 
@@ -223,6 +240,67 @@ fn role_style(role: Role) -> Style {
         Role::Error => Style::fg(Color::Red),
         Role::Warning => Style::fg(Color::Yellow),
         Role::Info => Style::fg(Color::DarkCyan),
+    }
+}
+
+/// Lines drawn from each side of a `str_replace`. Whole-file arguments would
+/// otherwise push the rest of the turn off screen.
+const DIFF_LINES: usize = 8;
+
+/// Draws `str_replace` as its path plus `-`/`+` lines. Returns false when the
+/// arguments are not the expected JSON, so the caller falls back to the raw
+/// `→ name(args)` paragraph.
+fn render_str_replace(entry: &Entry, width: usize, out: &mut Vec<RenderedLine>) -> bool {
+    let Some(tool) = entry.tool.as_ref() else {
+        return false;
+    };
+    let Some((path, removed, added)) = parse_str_replace(&tool.arguments) else {
+        return false;
+    };
+
+    let header = format!("→ str_replace {}", path);
+    out.push(RenderedLine {
+        spans: vec![Span::new(
+            clip_to_width(&header, width),
+            role_style(Role::ToolCall),
+        )],
+    });
+
+    // The model sends one old/new pair rather than a contextual diff, so the
+    // removed block comes first and the added block after it.
+    render_diff_side("- ", Style::fg(Color::Red), &removed, width, out);
+    render_diff_side("+ ", Style::fg(Color::Green), &added, width, out);
+    true
+}
+
+fn parse_str_replace(arguments: &str) -> Option<(String, Vec<String>, Vec<String>)> {
+    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let field = |key: &str| value.get(key)?.as_str().map(str::to_string);
+    let lines = |text: String| text.lines().map(str::to_string).collect();
+    Some((
+        field("path")?,
+        lines(field("old_str")?),
+        lines(field("new_str")?),
+    ))
+}
+
+fn render_diff_side(
+    marker: &str,
+    style: Style,
+    lines: &[String],
+    width: usize,
+    out: &mut Vec<RenderedLine>,
+) {
+    let shown = lines.len().min(DIFF_LINES);
+    render_hard_lines(&lines[..shown], width, marker, style, style, out);
+    if shown < lines.len() {
+        let note = format!("  … {} more lines", lines.len() - shown);
+        out.push(RenderedLine {
+            spans: vec![Span::new(
+                clip_to_width(&note, width),
+                Style::fg(Color::DarkGrey),
+            )],
+        });
     }
 }
 

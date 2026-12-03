@@ -11,6 +11,15 @@ fn ctrl(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::CONTROL)
 }
 
+/// The transcript as drawn, honoring the current tool-output toggle.
+fn rendered(app: &App) -> String {
+    wrapped_lines(app.entries(), 40, app.shows_tool_output())
+        .iter()
+        .map(RenderedLine::text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn typing_submits_and_clears_input() {
     let mut app = App::new("test");
@@ -132,13 +141,13 @@ fn updates_are_applied_to_the_transcript() {
 #[test]
 fn wrapping_is_word_aware_and_reflows_on_resize() {
     let entries = vec![Entry::new(Role::Assistant, "hello thinking world")];
-    let lines = wrapped_lines(&entries, 12);
+    let lines = wrapped_lines(&entries, 12, false);
     let texts: Vec<String> = lines.iter().map(RenderedLine::text).collect();
     assert_eq!(texts, vec!["hello", "thinking", "world"]);
     assert!(lines.iter().all(|line| line.width() <= 12));
 
-    let wide = wrapped_lines(&entries, 40);
-    let narrow = wrapped_lines(&entries, 8);
+    let wide = wrapped_lines(&entries, 40, false);
+    let narrow = wrapped_lines(&entries, 8, false);
     assert!(wide.iter().all(|line| line.width() <= 40));
     assert!(narrow.iter().all(|line| line.width() <= 8));
     assert!(
@@ -149,7 +158,7 @@ fn wrapping_is_word_aware_and_reflows_on_resize() {
     // Regression: a word that does not fit is moved whole to the next line
     // instead of being split at the boundary.
     let entries = vec![Entry::new(Role::Assistant, "aa thinking")];
-    let lines = wrapped_lines(&entries, 10);
+    let lines = wrapped_lines(&entries, 10, false);
     let texts: Vec<String> = lines.iter().map(RenderedLine::text).collect();
     assert_eq!(texts, vec!["aa", "thinking"]);
 }
@@ -157,7 +166,7 @@ fn wrapping_is_word_aware_and_reflows_on_resize() {
 #[test]
 fn long_unbreakable_words_are_split_only_when_needed() {
     let entries = vec![Entry::new(Role::User, "abcdefghijklmnop")];
-    let lines = wrapped_lines(&entries, 10);
+    let lines = wrapped_lines(&entries, 10, false);
     assert!(lines.iter().all(|line| line.width() <= 10));
     assert_eq!(lines[0].text(), "▌ abcdefgh");
     assert_eq!(lines[1].text(), "  ijklmnop");
@@ -167,7 +176,7 @@ fn long_unbreakable_words_are_split_only_when_needed() {
 fn assistant_markdown_is_rendered_without_syntax_markers() {
     let markdown = "# Heading\n\nThis is **bold**, *italic*, and `code`.\n\n| Name | Value |\n|:-----|------:|\n| one  | 1     |\n| two  | 2     |";
     let entries = vec![Entry::new(Role::Assistant, markdown)];
-    let lines = wrapped_lines(&entries, 50);
+    let lines = wrapped_lines(&entries, 50, false);
     let text = lines
         .iter()
         .map(RenderedLine::text)
@@ -199,7 +208,7 @@ fn assistant_markdown_is_rendered_without_syntax_markers() {
 #[test]
 fn code_blocks_do_not_apply_inline_markdown() {
     let entries = vec![Entry::new(Role::Assistant, "```text\n**not bold**\n```")];
-    let lines = wrapped_lines(&entries, 40);
+    let lines = wrapped_lines(&entries, 40, false);
     let text = lines
         .iter()
         .map(RenderedLine::text)
@@ -254,7 +263,7 @@ fn streaming_keeps_a_scrolled_view_anchored() {
 
     // Height 10 leaves 7 transcript rows (title, status, input).
     let transcript_rows = 7;
-    let before_lines = wrapped_lines(app.entries(), 40);
+    let before_lines = wrapped_lines(app.entries(), 40, false);
     let before = before_lines.len().saturating_sub(transcript_rows);
     let visible_before: Vec<String> = before_lines
         [before_lines.len() - anchored - transcript_rows..before_lines.len() - anchored]
@@ -265,7 +274,7 @@ fn streaming_keeps_a_scrolled_view_anchored() {
     app.apply(Update::AssistantDelta(
         "\n\n# Heading\n\nbody text\n\n- one\n- two\n- three\n".to_string(),
     ));
-    let after_lines = wrapped_lines(app.entries(), 40);
+    let after_lines = wrapped_lines(app.entries(), 40, false);
     let after = after_lines.len().saturating_sub(transcript_rows);
     assert!(after > before);
 
@@ -344,6 +353,133 @@ fn tool_calls_are_visible_before_results() {
     assert_eq!(app.entries()[0].role, Role::ToolCall);
     assert_eq!(app.entries()[0].text, r#"read_file({"path":"x"})"#);
     assert_eq!(app.entries()[1].role, Role::Tool);
+}
+
+#[test]
+fn tool_output_is_hidden_until_ctrl_o_and_errors_always_show() {
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "grep".to_string(),
+        arguments: r#"{"pattern":"foo"}"#.to_string(),
+    });
+    app.apply(Update::Tool {
+        name: "grep".to_string(),
+        text: "[tool result: grep]\nnoisy match output".to_string(),
+        is_error: false,
+    });
+    app.apply(Update::Assistant("done".to_string()));
+
+    let text = rendered(&app);
+    assert!(text.contains(r#"grep({"pattern":"foo"})"#));
+    assert!(text.contains("done"));
+    assert!(!text.contains("noisy match output"));
+
+    // Ctrl-O expands, and a second press collapses again.
+    assert_eq!(app.handle_key(ctrl(KeyCode::Char('o'))), None);
+    assert!(app.shows_tool_output());
+    assert!(rendered(&app).contains("noisy match output"));
+    app.handle_key(ctrl(KeyCode::Char('o')));
+    assert!(!app.shows_tool_output());
+
+    // Errors are never behind the toggle.
+    app.apply(Update::Tool {
+        name: "read_file".to_string(),
+        text: "[tool error: read_file]\nmissing".to_string(),
+        is_error: true,
+    });
+    assert!(rendered(&app).contains("missing"));
+}
+
+#[test]
+fn str_replace_is_drawn_as_a_diff_instead_of_json() {
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "str_replace".to_string(),
+        arguments:
+            r#"{"path":"src/lib.rs","old_str":"let a = 1;","new_str":"let a = 2;"}"#
+                .to_string(),
+    });
+    app.apply(Update::Tool {
+        name: "str_replace".to_string(),
+        text: "[tool result: str_replace]\nReplaced 1 occurrence(s) in src/lib.rs".to_string(),
+        is_error: false,
+    });
+
+    let text = rendered(&app);
+    assert!(text.contains("→ str_replace src/lib.rs"));
+    assert!(text.contains("- let a = 1;"));
+    assert!(text.contains("+ let a = 2;"));
+    assert!(!text.contains("old_str"));
+    assert!(!text.contains("Replaced 1 occurrence(s)"));
+
+    // The result names the line the edit landed on, so Ctrl-O shows it.
+    app.handle_key(ctrl(KeyCode::Char('o')));
+    assert!(rendered(&app).contains("Replaced 1 occurrence(s)"));
+}
+
+#[test]
+fn whole_file_diff_arguments_are_capped() {
+    let mut app = App::new("t");
+    let old_str = (0..12)
+        .map(|index| format!("old {}", index))
+        .collect::<Vec<_>>()
+        .join("\\n");
+    app.apply(Update::ToolCall {
+        name: "str_replace".to_string(),
+        arguments: format!(
+            r#"{{"path":"x.rs","old_str":"{}","new_str":"new"}}"#,
+            old_str
+        ),
+    });
+
+    let text = rendered(&app);
+    assert!(text.contains("- old 0"));
+    assert!(text.contains("- old 7"));
+    assert!(!text.contains("- old 8"));
+    assert!(text.contains("… 4 more lines"));
+}
+
+#[test]
+fn ctrl_b_starts_a_background_shell_and_ctrl_d_kills_it() {
+    let mut app = App::new("t");
+
+    // Ctrl-B with no input opens the (empty) shells panel.
+    app.handle_key(ctrl(KeyCode::Char('b')));
+    assert!(app.shell_picker().is_some());
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 60, 12).unwrap();
+    assert!(String::from_utf8_lossy(&buffer).contains("No background shells"));
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.shell_picker().is_none());
+
+    // With input, Ctrl-B runs it in the background instead of submitting.
+    app.set_input("sleep 5");
+    assert_eq!(app.handle_key(ctrl(KeyCode::Char('b'))), None);
+    assert_eq!(app.input(), "");
+    assert_eq!(app.shells().shells().len(), 1);
+    assert_eq!(app.running_shells(), 1);
+    assert!(app.shell_picker().is_some());
+
+    // With the panel closed the status line still shows the running count.
+    app.handle_key(key(KeyCode::Esc));
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 60, 12).unwrap();
+    assert!(String::from_utf8_lossy(&buffer).contains("1 shell running"));
+    app.handle_key(ctrl(KeyCode::Char('b')));
+    assert!(app.shell_picker().is_some());
+
+    // Ctrl-D kills the selected shell.
+    app.handle_key(ctrl(KeyCode::Char('d')));
+    assert_eq!(app.running_shells(), 0);
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 60, 12).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer).to_string();
+    assert!(rendered.contains("killed"));
+    assert!(rendered.contains("sleep 5"));
+
+    // Ctrl-B toggles the panel closed again.
+    app.handle_key(ctrl(KeyCode::Char('b')));
+    assert!(app.shell_picker().is_none());
 }
 
 #[test]

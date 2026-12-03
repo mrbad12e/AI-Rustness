@@ -18,13 +18,16 @@ use crate::app::App;
 use crate::markdown::{Span, Style};
 
 mod input;
+mod panel;
 mod picker;
+mod shells;
 mod table;
 mod transcript;
 mod wrap;
 
 use input::draw_input;
 use picker::draw_picker;
+use shells::draw_shells;
 pub use transcript::wrapped_lines;
 use wrap::{clip_to_width, spans_width, text_width};
 
@@ -79,7 +82,7 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
         app.title(),
     )?;
 
-    let lines = wrapped_lines(app.entries(), width);
+    let lines = wrapped_lines(app.entries(), width, app.shows_tool_output());
     let transcript_rows = status_y.saturating_sub(1);
     let max_scroll = lines.len().saturating_sub(transcript_rows);
 
@@ -117,6 +120,9 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
 
     if let Some(picker) = app.picker() {
         draw_picker(out, picker, width, status_y)?;
+    }
+    if app.shell_picker().is_some() {
+        draw_shells(out, app, width, status_y)?;
     }
 
     draw_input(out, app, width, input_y)
@@ -178,18 +184,37 @@ fn status_line(app: &App, width: usize) -> String {
     if app.picker().is_some() {
         return clip_to_width("Sessions  ·  ↑/↓ move  ·  Enter open  ·  Esc close", width);
     }
+    if app.shell_picker().is_some() {
+        return clip_to_width(
+            "Shells  ·  ↑/↓ move  ·  Ctrl-D kill  ·  Ctrl-B/Esc close",
+            width,
+        );
+    }
 
-    let modes = format!(
-        "thinking:{}  stream:{}",
+    // Mode flags and the background-shell count come first: the hint list is
+    // longer than most terminals, so anything after it is clipped away.
+    let mut modes = format!(
+        "thinking:{}  stream:{}  tools:{}",
         if app.thinking() { "ON" } else { "OFF" },
-        if app.stream() { "ON" } else { "OFF" }
+        if app.stream() { "ON" } else { "OFF" },
+        if app.shows_tool_output() {
+            "shown"
+        } else {
+            "hidden"
+        }
     );
+    let running = app.running_shells();
+    if running > 0 {
+        let shells = if running == 1 { "shell" } else { "shells" };
+        modes = format!("{}  {} {} running", modes, running, shells);
+    }
+
     let state = if app.busy() {
         let spinner = SPINNER[(app.tick_count() as usize) % SPINNER.len()];
         format!("{} working…  {}", spinner, modes)
     } else {
         format!(
-            "{}  Enter send  ↑↓/PgUp/PgDn scroll  Ctrl-S sessions  Ctrl-T thinking  Ctrl-C quit",
+            "{}  Enter send  ↑↓ scroll  Ctrl-S sessions  Ctrl-T thinking  Ctrl-O tools  Ctrl-B shells  Ctrl-C quit",
             modes
         )
     };
