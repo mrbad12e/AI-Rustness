@@ -1,0 +1,257 @@
+//! Context-window management: estimating transcript size and compacting old
+//! turns into a summary so a long session keeps fitting in the model's window.
+//!
+//! The crate is deliberately transport-agnostic. [`compact`] takes a
+//! caller-supplied summarization callback, so this crate depends only on the
+//! shared wire types; the binary wires the callback to the chat client and
+//! persists the result.
+//!
+//! Layout:
+//! - splitting: choose a user-turn boundary that leaves tool calls paired with
+//!   their results.
+//! - rendering: turn messages into the text the summarizer reads.
+//! - orchestration: fold the old messages into a summary in bounded chunks.
+
+use std::future::Future;
+
+use anyhow::{anyhow, Result};
+use chat_protocol::ChatMessage;
+
+/// Messages kept verbatim after a compaction; everything older becomes summary.
+pub const DEFAULT_KEEP_RECENT: usize = 8;
+
+/// Roughly four characters per token, the usual English/code estimate.
+const CHARS_PER_TOKEN: usize = 4;
+/// Input budget for a single summarization request (keeps one request inside
+/// most context windows even when the whole transcript is much larger).
+const SUMMARY_INPUT_CHARS: usize = 48_000;
+/// Per-message clip inside a summarization transcript.
+const MESSAGE_CHARS: usize = 8_000;
+
+pub const SUMMARY_SYSTEM_PROMPT: &str = "You compress conversation history. Summarize the transcript \
+    so a coding assistant can continue the work from the summary alone. Keep concrete details: \
+    file paths, commands, decisions, errors, and unfinished tasks. Drop pleasantries and repeated \
+    output. Reply with the summary only.";
+
+/// Result of a successful compaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Compacted {
+    /// Replacement history: system prompt, summary message, then kept messages.
+    pub history: Vec<ChatMessage>,
+    /// The final summary text.
+    pub summary: String,
+    /// How many leading messages were replaced by the summary.
+    pub summarized: usize,
+    /// How many trailing messages were kept verbatim.
+    pub kept: usize,
+}
+
+/// Approximate token count, used for user-facing reporting rather than billing.
+pub fn estimate_tokens(history: &[ChatMessage]) -> usize {
+    history
+        .iter()
+        .map(|message| {
+            let content = message.content.as_deref().unwrap_or("").chars().count();
+            let calls: usize = message
+                .tool_calls
+                .as_ref()
+                .map(|calls| {
+                    calls
+                        .iter()
+                        .map(|call| {
+                            call.function.name.chars().count()
+                                + call.function.arguments.chars().count()
+                        })
+                        .sum()
+                })
+                .unwrap_or(0);
+            (content + calls) / CHARS_PER_TOKEN + 4
+        })
+        .sum()
+}
+
+/// Index where the retained suffix starts, or `None` when there is nothing
+/// worth compacting.
+///
+/// The suffix always begins at a user turn so the API never sees a tool result
+/// separated from the assistant call that produced it.
+pub fn split_index(history: &[ChatMessage], keep_recent: usize) -> Option<usize> {
+    let start = usize::from(history.first().is_some_and(|message| message.role == "system"));
+    let body = &history[start..];
+    let candidate = body.len().saturating_sub(keep_recent);
+    let split = (candidate..body.len()).find(|&index| body[index].role == "user")?;
+    let split = start + split;
+    (split > start).then_some(split)
+}
+
+/// Splits history into the part that becomes a summary and the part kept
+/// verbatim. Returns `None` when [`split_index`] finds nothing to do.
+pub fn plan(
+    history: &[ChatMessage],
+    keep_recent: usize,
+) -> Option<(Vec<ChatMessage>, Vec<ChatMessage>)> {
+    let split = split_index(history, keep_recent)?;
+    Some((history[..split].to_vec(), history[split..].to_vec()))
+}
+
+/// Canonical summary message inserted into history (and replayed on resume).
+pub fn summary_message(summary: &str) -> ChatMessage {
+    ChatMessage {
+        role: "system".to_string(),
+        content: Some(format!(
+            "Summary of the conversation so far (older messages were compacted):\n{}",
+            summary.trim()
+        )),
+        tool_call_id: None,
+        tool_calls: None,
+    }
+}
+
+/// Applies a summary to the transcript: the leading system prompt, the summary,
+/// then the kept suffix.
+pub fn apply(history: &[ChatMessage], summary: &str, split: usize) -> Vec<ChatMessage> {
+    let mut compacted = Vec::with_capacity(history.len().saturating_sub(split) + 2);
+    if let Some(system) = history.first().filter(|message| message.role == "system") {
+        compacted.push(system.clone());
+    }
+    compacted.push(summary_message(summary));
+    compacted.extend_from_slice(&history[split.min(history.len())..]);
+    compacted
+}
+
+/// Builds the messages for one summarization request. When `previous` is set it
+/// is folded into the new summary instead of being restated from scratch.
+pub fn summary_request(previous: Option<&str>, messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut prompt = String::new();
+    if let Some(previous) = previous.map(str::trim).filter(|text| !text.is_empty()) {
+        prompt.push_str("Summary so far:\n");
+        prompt.push_str(previous);
+        prompt.push_str("\n\nFold these older messages into that summary:\n\n");
+    } else {
+        prompt.push_str("Conversation transcript to summarize:\n\n");
+    }
+    prompt.push_str(&transcript(messages));
+
+    vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: Some(SUMMARY_SYSTEM_PROMPT.to_string()),
+            tool_call_id: None,
+            tool_calls: None,
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: Some(prompt),
+            tool_call_id: None,
+            tool_calls: None,
+        },
+    ]
+}
+
+/// Renders messages as plain text for the summarizer.
+pub fn transcript(messages: &[ChatMessage]) -> String {
+    let mut out = String::new();
+    for message in messages {
+        let line = render_message(message);
+        if !line.trim().is_empty() {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn render_message(message: &ChatMessage) -> String {
+    let content = clip(message.content.as_deref().unwrap_or(""), MESSAGE_CHARS);
+    match message.role.as_str() {
+        "user" => format!("USER: {}", content),
+        "assistant" => {
+            let mut rendered = format!("ASSISTANT: {}", content);
+            if let Some(calls) = &message.tool_calls {
+                for call in calls {
+                    rendered.push_str(&format!(
+                        "\n[tool call: {}({})]",
+                        call.function.name,
+                        clip(&call.function.arguments, 500)
+                    ));
+                }
+            }
+            rendered
+        }
+        "tool" => format!("TOOL RESULT: {}", content),
+        other => format!("{}: {}", other.to_uppercase(), content),
+    }
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(max.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// Groups messages into summarization requests under the input budget.
+fn chunks(messages: &[ChatMessage]) -> Vec<Vec<ChatMessage>> {
+    let mut chunks = Vec::new();
+    let mut current: Vec<ChatMessage> = Vec::new();
+    let mut size = 0;
+
+    for message in messages {
+        let length = render_message(message).chars().count() + 1;
+        if !current.is_empty() && size + length > SUMMARY_INPUT_CHARS {
+            chunks.push(std::mem::take(&mut current));
+            size = 0;
+        }
+        current.push(message.clone());
+        size += length;
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Replaces older turns with a summary produced by `summarize`.
+///
+/// Returns `Ok(None)` when the transcript is already short enough to keep
+/// verbatim (or the only safe boundary would not drop anything).
+pub async fn compact<F, Fut>(
+    history: &[ChatMessage],
+    keep_recent: usize,
+    mut summarize: F,
+) -> Result<Option<Compacted>>
+where
+    F: FnMut(Vec<ChatMessage>) -> Fut,
+    Fut: Future<Output = Result<String>>,
+{
+    let Some(split) = split_index(history, keep_recent) else {
+        return Ok(None);
+    };
+
+    // Fold large prefixes in several requests so the summarizer itself does not
+    // overflow the window it is trying to free.
+    let mut carried: Option<String> = None;
+    for chunk in chunks(&history[..split]) {
+        let request = summary_request(carried.as_deref(), &chunk);
+        let summary = summarize(request).await?;
+        let summary = summary.trim().to_string();
+        if summary.is_empty() {
+            return Err(anyhow!("the summarizer returned an empty summary"));
+        }
+        carried = Some(summary);
+    }
+    let summary = carried.ok_or_else(|| anyhow!("nothing to summarize"))?;
+
+    Ok(Some(Compacted {
+        history: apply(history, &summary, split),
+        summary,
+        summarized: split,
+        kept: history.len() - split,
+    }))
+}
+
+#[cfg(test)]
+#[path = "../test/context.rs"]
+mod tests;
