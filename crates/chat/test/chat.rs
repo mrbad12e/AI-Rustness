@@ -1,6 +1,7 @@
 //! Unit tests for `chat`.
 
 use super::*;
+use store::StoredMessage;
 
 fn stored(seq: i64, role: &str, content: Option<&str>) -> StoredMessage {
     StoredMessage {
