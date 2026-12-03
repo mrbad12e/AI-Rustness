@@ -257,7 +257,7 @@ pub async fn run_chat(
                         new_session.id, short_id
                     );
                     current_session = new_session;
-                    history = initial_history(&current_session);
+                    history = initial_history(&current_session, &chat::launch_dir());
                     next_seq = 1;
                     println!(
                         "Chatting with model '{}' (session {}, thinking: {}, stream: {}, native tools: ON). Type /help for commands, /quit to exit.",
@@ -381,7 +381,7 @@ pub(crate) fn activate_agent(
             new_session.provider
         ));
         *current_session = new_session;
-        *history = initial_history(current_session);
+        *history = initial_history(current_session, &chat::launch_dir());
         *next_seq = 1;
         return Ok(true);
     }
@@ -665,7 +665,7 @@ async fn handle_provider_command(
     })?;
     *api_key = new_key;
     *session = new_session;
-    *history = initial_history(session);
+    *history = initial_history(session, &chat::launch_dir());
     *next_seq = 1;
     crate::remember_active(&session.provider, &session.base_url, &session.model);
     observer.info(&format!(

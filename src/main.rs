@@ -17,7 +17,7 @@ use crate::config::{
 use crate::models::fetch_models;
 use crate::prompt::prompt;
 use crate::repl::{run_chat, run_once};
-use chat::{SessionOptions, history_from_session, initial_history, system_prompt};
+use chat::{SessionOptions, history_from_session, initial_history, launch_dir, system_prompt};
 use reqwest::Client;
 use store::{NewSession, Store};
 
@@ -503,7 +503,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
 
         let (mut history, mut next_seq) =
-            history_from_session(&loaded.session, &loaded.messages)?;
+            history_from_session(&loaded.session, &loaded.messages, &launch_dir())?;
         match &cli.prompt {
             Some(text) => {
                 run_once(
@@ -577,7 +577,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         session.id, short_id
     );
 
-    let mut history = initial_history(&session);
+    let mut history = initial_history(&session, &launch_dir());
     let mut next_seq = 1;
     match &cli.prompt {
         Some(text) => {

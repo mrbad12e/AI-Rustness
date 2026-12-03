@@ -41,7 +41,7 @@ pub fn tools() -> &'static [ToolSpec] {
 			},
 			ToolSpec {
 				name: "read_lines",
-				description: "Read a range of lines from a UTF-8 text file, like `sed -n 'START,ENDp'`. Line numbers are 1-based and inclusive.",
+				description: "Read a range of lines from a UTF-8 text file. Line numbers are 1-based and inclusive, so this replaces `sed -n 'START,ENDp'` and `head`/`tail`. Prefer it over bash for reading a slice of a file.",
 				parameters: json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to read."},"start":{"type":"integer","description":"First line to return (1-based). Defaults to 1."},"end":{"type":"integer","description":"Last line to return (inclusive). Defaults to end of file."}},"required":["path"],"additionalProperties":false}),
 			},
 			ToolSpec {
@@ -71,7 +71,7 @@ pub fn tools() -> &'static [ToolSpec] {
 			},
 			ToolSpec {
 				name: "bash",
-				description: "Run a shell command in the configured working directory.",
+				description: "Run a shell command in the launch working directory. Each call starts a fresh shell, so a `cd` does not persist to the next bash call and the file tools never see it; change directory inside the same command (`cd sub && cargo test`) instead of relying on state. Use the dedicated file tools for reading and editing.",
 				parameters: json!({"type":"object","properties":{"command":{"type":"string","description":"Command line passed to bash -c."}},"required":["command"],"additionalProperties":false}),
 			},
 			ToolSpec {

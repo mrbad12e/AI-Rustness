@@ -53,6 +53,16 @@ fn system_prompt_discourages_over_thinking() {
 }
 
 #[test]
+fn system_prompt_explains_that_bash_state_does_not_persist() {
+    // Observed in ~/.agents/harness.db: bash calls overwhelmingly started with
+    // `cd <dir> && ...`, because the model assumed the change carried over to the
+    // file tools. The prompt has to state that each call is a fresh shell.
+    let prompt = system_prompt();
+    assert!(prompt.contains("do not share state"), "{}", prompt);
+    assert!(prompt.contains("repo-root-relative"), "{}", prompt);
+}
+
+#[test]
 fn stored_history_replays_tool_calls_and_drops_reasoning() {
     let calls = r#"[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"x\"}"}}]"#;
 
@@ -197,11 +207,20 @@ fn resumed_history_replays_the_compaction_summary() {
         stored(3, "user", Some("new question")),
     ];
 
-    let (history, next_seq) = history_from_session(&session, &messages).unwrap();
+    let (history, next_seq) = history_from_session(&session, &messages, "/tmp").unwrap();
 
     assert_eq!(next_seq, 4);
     assert_eq!(history.len(), 3);
-    assert_eq!(history[0].content.as_deref(), Some("You are a test."));
+    // The stored prompt is kept; the generated note is appended after it.
+    assert!(
+        history[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .starts_with("You are a test."),
+        "{:?}",
+        history[0].content
+    );
     assert!(
         history[1]
             .content
@@ -210,6 +229,73 @@ fn resumed_history_replays_the_compaction_summary() {
             .contains("the user asked an old question")
     );
     assert_eq!(history[2].content.as_deref(), Some("new question"));
+}
+
+fn session_at(cwd: &str, system_prompt: &str) -> store::Session {
+    store::Session {
+        id: "s".to_string(),
+        title: String::new(),
+        provider: "test".to_string(),
+        base_url: "http://localhost/v1".to_string(),
+        model: "model-a".to_string(),
+        cwd: cwd.to_string(),
+        system_prompt: system_prompt.to_string(),
+        options_json: "{}".to_string(),
+        context_summary: String::new(),
+        compacted_until: -1,
+        context_window: 0,
+        permissions: vec![],
+        created_at: String::new(),
+        updated_at: String::new(),
+    }
+}
+
+#[test]
+fn launch_dir_note_is_appended_and_idempotent() {
+    let once = with_launch_dir("You are a test.", "/work/project");
+    assert!(once.starts_with("You are a test."), "{}", once);
+    assert!(once.contains("/work/project"), "{}", once);
+    // Re-applying must replace the note instead of stacking a second copy, so a
+    // resumed session that rebuilds history does not grow the prompt each time.
+    let twice = with_launch_dir(&once, "/work/project");
+    assert_eq!(once, twice);
+    assert_eq!(twice.matches("harness:launch-dir").count(), 1, "{}", twice);
+}
+
+#[test]
+fn launch_dir_note_rewrites_a_stale_directory() {
+    // `--resume` from another directory: the note must describe where the tools
+    // actually resolve paths, never the directory the session was created in.
+    let stale = with_launch_dir("You are a test.", "/old/place");
+    let fresh = with_launch_dir(&stale, "/new/place");
+    assert!(fresh.contains("/new/place"), "{}", fresh);
+    assert!(!fresh.contains("/old/place"), "{}", fresh);
+}
+
+#[test]
+fn launch_dir_note_is_omitted_without_a_directory() {
+    assert_eq!(with_launch_dir("You are a test.", ""), "You are a test.");
+}
+
+#[test]
+fn initial_history_carries_the_launch_dir_note() {
+    let session = session_at("/work/project", "You are a test.");
+    let history = initial_history(&session, "/work/project");
+    let system = history[0].content.as_deref().unwrap();
+    assert!(system.contains("/work/project"), "{}", system);
+}
+
+#[test]
+fn resumed_history_replaces_a_disagreeing_stored_note() {
+    // A stored system row can hold a note from another directory (an old prompt,
+    // or a session resumed elsewhere). The rebuilt history must not trust it.
+    let session = session_at("/new/place", "You are a test.");
+    let stale = with_launch_dir("You are a test.", "/old/place");
+    let messages = vec![stored(0, "system", Some(&stale))];
+    let (history, _) = history_from_session(&session, &messages, "/new/place").unwrap();
+    let system = history[0].content.as_deref().unwrap();
+    assert!(!system.contains("/old/place"), "{}", system);
+    assert_eq!(system.matches("harness:launch-dir").count(), 1, "{}", system);
 }
 
 #[derive(Default)]

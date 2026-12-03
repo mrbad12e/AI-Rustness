@@ -774,7 +774,7 @@ pub async fn run_chat(
                         session = new_session;
                         api_key = provider.key.clone();
                         options = SessionOptions::from_json(&session.options_json);
-                        history = initial_history(&session);
+                        history = initial_history(&session, &chat::launch_dir());
                         next_seq = 1;
                         app.reset(session_title(&session));
                         app.set_thinking(options.thinking);
@@ -1101,7 +1101,8 @@ fn switch_session(
             loaded.provider
         )
     })?;
-    let (loaded_history, loaded_seq) = history_from_session(&loaded, &messages)?;
+    let (loaded_history, loaded_seq) =
+        history_from_session(&loaded, &messages, &chat::launch_dir())?;
 
     *api_key = provider.key.clone();
     *options = SessionOptions::from_json(&loaded.options_json);
@@ -1869,7 +1870,7 @@ async fn advance_provider_flow(
             })?;
             *api_key = key;
             *session = new_session;
-            *history = initial_history(session);
+            *history = initial_history(session, &chat::launch_dir());
             *next_seq = 1;
             crate::remember_active(&session.provider, &session.base_url, &session.model);
             app.reset(session_title(session));
@@ -2081,7 +2082,8 @@ fn rewind_chat(
 ) -> Result<()> {
     store.rewind_session(&session.id, seq)?;
     let loaded = store.load_session(&session.id)?;
-    let (rewound, seq_after) = history_from_session(&loaded.session, &loaded.messages)?;
+    let (rewound, seq_after) =
+        history_from_session(&loaded.session, &loaded.messages, &chat::launch_dir())?;
     *session = loaded.session;
     *history = rewound;
     *next_seq = seq_after;
