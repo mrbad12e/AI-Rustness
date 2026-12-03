@@ -1,6 +1,7 @@
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::time::Duration;
 
 #[derive(Deserialize)]
@@ -24,6 +25,10 @@ pub struct ModelItem {
     /// OpenRouter also exposes a provider-specific limit here.
     #[serde(default)]
     top_provider: Option<TopProvider>,
+    /// Filled in from a provider's management API when its compatible
+    /// `/models` response omits a limit.
+    #[serde(skip)]
+    context_window_hint: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -57,6 +62,7 @@ impl ModelItem {
         .into_iter()
         .flatten()
         .filter_map(tokens)
+        .chain(self.context_window_hint)
         .min()
     }
 }
@@ -76,6 +82,120 @@ fn tokens(value: &Value) -> Option<usize> {
 #[derive(Deserialize)]
 pub struct ModelsResponse {
     pub data: Vec<ModelItem>,
+}
+
+/// Some providers expose per-model limits on a management API, not on the
+/// OpenAI-compatible `/models` endpoint. The management root is the base URL
+/// without the `/compatible-mode/v1` suffix.
+fn management_root(base_url: &str) -> Option<String> {
+    base_url
+        .trim_end_matches('/')
+        .strip_suffix("/compatible-mode/v1")
+        .map(str::to_string)
+}
+
+#[derive(Deserialize)]
+struct ManagementResponse {
+    output: ManagementOutput,
+}
+
+#[derive(Deserialize)]
+struct ManagementOutput {
+    total: usize,
+    page_no: usize,
+    page_size: usize,
+    #[serde(default)]
+    models: Vec<ManagementModel>,
+}
+
+#[derive(Deserialize)]
+struct ManagementModel {
+    model: String,
+    #[serde(default)]
+    model_info: Option<ManagementInfo>,
+}
+
+#[derive(Deserialize)]
+struct ManagementInfo {
+    #[serde(default)]
+    context_window: Option<Value>,
+    #[serde(default)]
+    max_input_tokens: Option<Value>,
+}
+
+/// Copies the management API's limits onto the matching model entries.
+fn apply_management_limits(models: &mut ModelsResponse, response: &ManagementResponse) {
+    let limits: HashMap<&str, usize> = response
+        .output
+        .models
+        .iter()
+        .filter_map(|model| {
+            let info = model.model_info.as_ref()?;
+            let window = info
+                .context_window
+                .as_ref()
+                .and_then(tokens)
+                .or_else(|| info.max_input_tokens.as_ref().and_then(tokens))?;
+            Some((model.model.as_str(), window))
+        })
+        .collect();
+
+    for model in &mut models.data {
+        if let Some(window) = limits.get(model.id.as_str()) {
+            model.context_window_hint = Some(*window);
+        }
+    }
+}
+
+/// Best-effort enrichment when the compatible `/models` response omits limits.
+///
+/// Some providers still report the real window per model on a management API;
+/// paginate it and merge the values. Any failure is ignored: a provider that
+/// does not expose this API simply keeps whatever the compatible response
+/// advertised.
+async fn enrich_context_windows(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+    models: &mut ModelsResponse,
+) {
+    let Some(root) = management_root(base_url) else {
+        return;
+    };
+    if models
+        .data
+        .iter()
+        .all(|model| model.context_window().is_some())
+    {
+        return;
+    }
+
+    let budget = Duration::from_secs(4);
+    let _ = tokio::time::timeout(budget, async {
+        let mut page = 1usize;
+        loop {
+            let url = format!("{}/api/v1/models?page_no={}&page_size=100", root, page);
+            let mut request = client.get(&url);
+            if !api_key.is_empty() {
+                request = request.bearer_auth(api_key);
+            }
+            let response = match request.send().await {
+                Ok(response) if response.status().is_success() => response,
+                _ => break,
+            };
+            let parsed = match response.json::<ManagementResponse>().await {
+                Ok(parsed) => parsed,
+                Err(_) => break,
+            };
+            apply_management_limits(models, &parsed);
+            let fetched = parsed.output.page_no.saturating_mul(parsed.output.page_size);
+            if parsed.output.models.is_empty() || fetched >= parsed.output.total || page >= 10 {
+                break;
+            }
+            page += 1;
+        }
+    })
+    .await;
 }
 
 /// How many times a models request is attempted before giving up.
@@ -139,7 +259,10 @@ pub async fn fetch_models(
         }
 
         return match response.json::<ModelsResponse>().await {
-            Ok(models) => Ok(models),
+            Ok(mut models) => {
+                enrich_context_windows(client, clean_base, api_key, &mut models).await;
+                Ok(models)
+            }
             Err(error) => Err(format!("failed to parse models response: {}", error).into()),
         };
     }

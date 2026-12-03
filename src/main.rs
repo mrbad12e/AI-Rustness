@@ -302,8 +302,10 @@ async fn lookup_context_window(
     api_key: &str,
     model: &str,
 ) -> Option<usize> {
+    // `fetch_models` may also query the provider's management API for limits,
+    // so allow it the same 10s budget as the interactive `/models` command.
     let response = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(10),
         fetch_models(client, base_url, api_key),
     )
     .await

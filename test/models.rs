@@ -56,6 +56,97 @@ fn ignores_unknown_fields() {
 }
 
 #[test]
+fn management_root_strips_the_compatible_mode_suffix() {
+    assert_eq!(
+        management_root("https://ws.example.com/compatible-mode/v1").as_deref(),
+        Some("https://ws.example.com")
+    );
+    assert_eq!(
+        management_root("https://ws.example.com/compatible-mode/v1/").as_deref(),
+        Some("https://ws.example.com")
+    );
+    assert_eq!(management_root("https://api.example.com/v1"), None);
+}
+
+#[test]
+fn management_limits_fill_missing_context_windows() {
+    let mut models = parse(
+        r#"{"data":[{"id":"m1"},{"id":"m2"},{"id":"m3"},{"id":"m4","context_window":8192}]}"#,
+    );
+    let response: ManagementResponse = serde_json::from_str(
+        r#"{"output":{"total":4,"page_no":1,"page_size":100,"models":[
+            {"model":"m1","model_info":{"context_window":1000000,"max_input_tokens":991808}},
+            {"model":"m2","model_info":{"max_input_tokens":262144}},
+            {"model":"m3","model_info":null},
+            {"model":"m4","model_info":{"context_window":1048576}}
+        ]}}"#,
+    )
+    .unwrap();
+
+    apply_management_limits(&mut models, &response);
+
+    assert_eq!(models.data[0].context_window(), Some(1_000_000));
+    assert_eq!(models.data[1].context_window(), Some(262_144));
+    assert_eq!(models.data[2].context_window(), None);
+    // The compatible endpoint's smaller value still wins.
+    assert_eq!(models.data[3].context_window(), Some(8_192));
+}
+
+#[tokio::test]
+async fn fetches_management_limits_when_compatible_list_omits_them() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut accepted = 0;
+        while accepted < 2 && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buffer = [0u8; 4096];
+                    let read = stream.read(&mut buffer).unwrap();
+                    let request = String::from_utf8_lossy(&buffer[..read]);
+                    let body = if request.starts_with("GET /compatible-mode/v1/models ") {
+                        r#"{"data":[{"id":"m1"},{"id":"m2"}]}"#
+                    } else if request.starts_with("GET /api/v1/models?page_no=1") {
+                        r#"{"output":{"total":2,"page_no":1,"page_size":100,"models":[{"model":"m1","model_info":{"context_window":1000000}},{"model":"m2","model_info":{"max_input_tokens":262144}}]}}"#
+                    } else {
+                        r#"{"data":[]}"#
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    accepted += 1;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let models = fetch_models(
+        &client,
+        &format!("http://{}/compatible-mode/v1", address),
+        "",
+    )
+    .await
+    .unwrap();
+    assert_eq!(models.data[0].context_window(), Some(1_000_000));
+    assert_eq!(models.data[1].context_window(), Some(262_144));
+    server.join().unwrap();
+}
+
+#[test]
 fn retries_only_transient_or_rate_limited_statuses() {
     use reqwest::StatusCode;
 
