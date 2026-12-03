@@ -13,7 +13,7 @@ use chat::{
     ChatMessage, ChatObserver, SessionOptions, complete, history_from_session, initial_history,
     system_prompt,
 };
-use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit, read_skill};
+use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit};
 use reqwest::Client;
 use store::{LoadedSession, NewMessage, Session, Store};
 use tokio::sync::oneshot;
@@ -366,6 +366,7 @@ pub async fn run_chat(
             })
             .collect(),
     );
+    set_skill_entries(&mut app);
     seed_history(&mut app, &history);
     let mut context_alert = context::ContextAlert::default();
     if auto_compact_on_threshold(
@@ -391,6 +392,8 @@ pub async fn run_chat(
     let mut dirty = true;
     let mut generation: Option<AgentGeneration> = None;
     let mut provider_flow: Option<ProviderFlow> = None;
+    let mut pending_skill_remove: Option<String> = None;
+    let mut pending_skill_edit: Option<String> = None;
     loop {
         let polled = poll_ui(&events, &updates, &mut app);
         if polled.quit {
@@ -534,8 +537,51 @@ pub async fn run_chat(
             dirty = true;
         }
 
+        if let Some(name) = pending_skill_edit.take() {
+            match commands::edit_skill_command(&name) {
+                Ok((mut command, path)) => {
+                    // The editor needs the terminal (raw mode off) and stdin, so
+                    // stop the background reader from stealing its keystrokes.
+                    reader.pause();
+                    let result = terminal.run_external(&mut command);
+                    reader.resume();
+                    match result {
+                        Ok(true) => app.apply(Update::Info(format!("Edited {}.", path.display()))),
+                        Ok(false) => app.apply(Update::Warning(format!(
+                            "The editor exited with an error while editing {}.",
+                            path.display()
+                        ))),
+                        Err(error) => app.apply(Update::Error(format!(
+                            "Could not run the editor for skill '{}': {}",
+                            name, error
+                        ))),
+                    }
+                }
+                Err(error) => app.apply(Update::Error(format!(
+                    "Could not edit skill '{}': {:#}",
+                    name, error
+                ))),
+            }
+            dirty = true;
+        }
+
         if let Some(text) = polled.submit {
-            if let Some(flow) = provider_flow.take() {
+            if let Some(name) = pending_skill_remove.take() {
+                if text.trim().eq_ignore_ascii_case("y") {
+                    match commands::remove_skill(&name) {
+                        Ok(true) => app.apply(Update::Info(format!("Skill '{}' removed.", name))),
+                        Ok(false) => {
+                            app.apply(Update::Warning(format!("Skill '{}' not found.", name)))
+                        }
+                        Err(error) => app.apply(Update::Error(format!(
+                            "Could not remove skill '{}': {:#}",
+                            name, error
+                        ))),
+                    }
+                } else {
+                    app.apply(Update::Info(format!("Skill '{}' kept.", name)));
+                }
+            } else if let Some(flow) = provider_flow.take() {
                 let previous_session_id = session.id.clone();
                 provider_flow = advance_provider_flow(
                     flow,
@@ -686,6 +732,12 @@ pub async fn run_chat(
                         if quit {
                             break;
                         }
+                    }
+                    CommandOutcome::SkillRemove(name) => {
+                        pending_skill_remove = Some(name);
+                    }
+                    CommandOutcome::SkillEdit(name) => {
+                        pending_skill_edit = Some(name);
                     }
                     CommandOutcome::None => {}
                 }
@@ -846,6 +898,23 @@ fn session_title(session: &Session) -> String {
         session.model,
         crate::short_session_id(&session.id)
     )
+}
+
+/// Registers the installed skill names with the input palette so `/skill:<name>`
+/// can be completed instead of typed from a long list of long names.
+fn set_skill_entries(app: &mut App) {
+    let entries = match commands::list_skills() {
+        Ok(skills) => skills
+            .into_iter()
+            .map(|skill| CommandEntry {
+                name: skill.name,
+                arguments: String::new(),
+                description: skill.description,
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    app.set_skills(entries);
 }
 
 fn open_session_picker(store: &Store, app: &mut App) {
@@ -1353,25 +1422,18 @@ fn handle_command(
         Command::Sessions => {
             open_session_picker(store, app);
         }
-        Command::Skill(name) => {
-            if name.is_empty() {
-                app.apply(Update::Error(
-                    "Usage: /skill:<skill-name> or /skill <skill-name>".to_string(),
-                ));
-            } else {
-                match read_skill(&name) {
-                    Ok(content) => {
-                        app.apply(Update::Info(format!("\n=== Skill: {} ===\n{}", name, content)));
-                    }
-                    Err(error) => {
-                        app.apply(Update::Error(format!(
-                            "Could not read skill '{}': {}",
-                            name, error
-                        )));
-                    }
-                }
+        Command::Skill(subcommand) => match commands::skill_report(&subcommand) {
+            commands::SkillReport::Info(text) => app.apply(Update::Info(text)),
+            commands::SkillReport::Error(text) => app.apply(Update::Error(text)),
+            commands::SkillReport::Edit(name) => return Ok(CommandOutcome::SkillEdit(name)),
+            commands::SkillReport::Remove(name) => {
+                app.apply(Update::Info(format!(
+                    "Remove skill '{}' and its directory? Type 'y' to confirm, anything else to cancel.",
+                    name
+                )));
+                return Ok(CommandOutcome::SkillRemove(name));
             }
-        }
+        },
         Command::Agent(subcommand) => match subcommand {
             commands::AgentSubcommand::List => {
                 match agent_store_list(app) {
@@ -1817,6 +1879,10 @@ enum CommandOutcome {
     Models,
     /// Review code at the given path; carries the path (or None for cwd).
     Review(Option<String>),
+    /// `/skill:<name> remove` is waiting for a `y` confirmation.
+    SkillRemove(String),
+    /// Open a skill's `SKILL.md` in `$EDITOR`; the caller owns the terminal.
+    SkillEdit(String),
 }
 
 /// Lists every stored user turn, including ones hidden by a compaction, and

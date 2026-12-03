@@ -287,6 +287,77 @@ fn command_with_a_required_argument_completes_instead_of_running() {
 }
 
 #[test]
+fn skill_palette_offers_installed_names_and_completes_to_the_colon_form() {
+    let mut app = commands_app();
+    app.set_skills(vec![
+        CommandEntry {
+            name: "find-skills".to_string(),
+            arguments: String::new(),
+            description: "discovers skills".to_string(),
+        },
+        CommandEntry {
+            name: "reverse-engineer-anything".to_string(),
+            arguments: String::new(),
+            description: "reverse engineering".to_string(),
+        },
+    ]);
+
+    app.set_input("/skill:rev");
+    let menu = app.command_menu().unwrap();
+    assert_eq!(menu.items[0].name, "reverse-engineer-anything");
+
+    // Enter picks the highlighted skill instead of submitting a partial name.
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    assert_eq!(app.input(), "/skill:reverse-engineer-anything");
+
+    // The completed form is submitted by the next Enter.
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/skill:reverse-engineer-anything".to_string()))
+    );
+}
+
+#[test]
+fn typing_a_skill_name_survives_enter_without_the_palette() {
+    // With no installed skills the palette is empty, so a typed name must still
+    // reach the command handler instead of being replaced by `/skill `.
+    let mut app = App::new("test");
+    app.set_commands(vec![CommandEntry {
+        name: "/skill".to_string(),
+        arguments: "<skill-name>|list".to_string(),
+        description: "load a skill".to_string(),
+    }]);
+    app.set_input("/skill:find-skills");
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/skill:find-skills".to_string()))
+    );
+}
+
+#[test]
+fn completing_the_skill_command_reveals_installed_skills() {
+    // Tab on `/skill` must leave the palette open on the skill list, otherwise
+    // the user has to type one more character to discover the names.
+    let mut app = App::new("test");
+    app.set_commands(vec![CommandEntry {
+        name: "/skill".to_string(),
+        arguments: "<skill-name>|list".to_string(),
+        description: "load a skill".to_string(),
+    }]);
+    app.set_skills(vec![CommandEntry {
+        name: "find-skills".to_string(),
+        arguments: String::new(),
+        description: "discovers skills".to_string(),
+    }]);
+
+    app.set_input("/sk");
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), None);
+    assert_eq!(app.input(), "/skill ");
+    let menu = app.command_menu().expect("skill list should stay open");
+    assert_eq!(menu.items[0].name, "find-skills");
+}
+
+#[test]
 fn command_with_optional_arguments_runs_on_enter() {
     let mut app = commands_app();
     app.set_input("/str");
@@ -335,6 +406,36 @@ fn command_menu_is_drawn_above_the_input() {
     assert!(rendered.contains("/history"));
     assert!(rendered.contains("Enter run"));
     assert!(rendered.contains("▸ /history"));
+}
+
+#[test]
+fn skill_menu_renders_skill_names_above_the_input() {
+    let mut app = App::new("test");
+    app.set_skills(vec![
+        CommandEntry {
+            name: "find-skills".to_string(),
+            arguments: String::new(),
+            description: "discovers skills".to_string(),
+        },
+        CommandEntry {
+            name: "reverse-engineer-anything".to_string(),
+            arguments: String::new(),
+            description: "reverse engineering".to_string(),
+        },
+    ]);
+    app.set_input("/skill:rev");
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 16).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("reverse-engineer-anything"), "{rendered}");
+    assert!(rendered.contains("reverse engineering"), "{rendered}");
+    assert!(!rendered.contains("find-skills"), "{rendered}");
+    // The long name must not push the description off the row.
+    let row = rendered
+        .lines()
+        .find(|line| line.contains("reverse-engineer-anything"))
+        .unwrap();
+    assert!(row.contains("reverse engineering"), "{row}");
 }
 
 #[test]

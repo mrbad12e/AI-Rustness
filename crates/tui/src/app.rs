@@ -353,6 +353,8 @@ pub struct App {
     picker: Option<Picker>,
     /// Commands available to the input autocomplete, set by the binary.
     commands: Vec<CommandEntry>,
+    /// Installed skills offered after `/skill:` in the autocomplete.
+    skills: Vec<CommandEntry>,
     command_selected: usize,
     /// Set by Esc so the menu stays closed until the input is edited again.
     command_dismissed: bool,
@@ -388,6 +390,7 @@ impl App {
             tick: 0,
             picker: None,
             commands: Vec::new(),
+            skills: Vec::new(),
             command_selected: 0,
             command_dismissed: false,
             revision: 0,
@@ -571,6 +574,11 @@ impl App {
         self.command_dismissed = false;
     }
 
+    /// Supplies the installed skill names offered while typing `/skill:<name>`.
+    pub fn set_skills(&mut self, skills: Vec<CommandEntry>) {
+        self.skills = skills;
+    }
+
     /// The current `/prefix` query, if the cursor is in the command name.
     fn command_query(&self) -> Option<&str> {
         let rest = self.input.trim_start().strip_prefix('/')?;
@@ -580,11 +588,32 @@ impl App {
         Some(rest)
     }
 
+    /// The partial skill name while the user types `/skill:<name>` or
+    /// `/skill <name>`, so installed skills can be picked from the palette
+    /// instead of typed from memory.
+    fn skill_query(&self) -> Option<&str> {
+        let rest = self.input.trim_start().strip_prefix("/skill")?;
+        let rest = match rest.strip_prefix(':') {
+            Some(after) => after,
+            None if rest.is_empty() => return None,
+            None => rest.strip_prefix(' ')?,
+        };
+        if rest.chars().any(char::is_whitespace) {
+            return None;
+        }
+        Some(rest)
+    }
+
     /// Filters the command list for the current input. `None` hides the menu
     /// when the input is not a command, no command matches, or Esc dismissed it.
+    /// While a `/skill:` argument is being typed, the list switches to the
+    /// installed skill names so the user can pick instead of typing them.
     pub fn command_menu(&self) -> Option<CommandMenu<'_>> {
         if self.command_dismissed || self.picker.is_some() || self.shells_panel.is_some() || self.agent_form.is_some() {
             return None;
+        }
+        if let Some(query) = self.skill_query() {
+            return self.skill_menu(query);
         }
         let query = self.command_query()?.to_ascii_lowercase();
         // Rank exact/prefix matches above looser subsequence matches, keeping
@@ -610,6 +639,30 @@ impl App {
         Some(CommandMenu { items, selected })
     }
 
+    /// The `/skill:` picker rows: installed skill names with their descriptions.
+    /// A name starting with the typed text ranks first, then substring matches.
+    fn skill_menu(&self, query: &str) -> Option<CommandMenu<'_>> {
+        let query = query.to_ascii_lowercase();
+        let mut scored: Vec<(i32, usize, &CommandEntry)> = self
+            .skills
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                fuzzy_score(&entry.name, &query).map(|score| (score, index, entry))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let items: Vec<&CommandEntry> = scored
+            .into_iter()
+            .map(|(_, _, entry)| entry)
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        let selected = self.command_selected.min(items.len() - 1);
+        Some(CommandMenu { items, selected })
+    }
+
     fn complete_command(&mut self, name: &str, arguments: &str) {
         // Commands that accept arguments get a trailing space so the user can
         // type them without adding it manually. Argument-less commands are
@@ -620,7 +673,19 @@ impl App {
             format!("{name} ")
         };
         self.set_input(text);
-        // A completed name would otherwise keep the menu open.
+        // A completed command keeps its own list open (so `/skill ` immediately
+        // shows the installed skills), but a completed command name must not
+        // keep matching itself: the query is reset instead of dismissing.
+        self.command_selected = 0;
+        if !self.input.trim_start().starts_with("/skill") {
+            self.command_dismissed = true;
+        }
+    }
+
+    /// Replaces the partial skill name with the selected one, keeping the
+    /// `/skill:` form and closing the palette.
+    fn complete_skill(&mut self, name: &str) {
+        self.set_input(format!("/skill:{}", name));
         self.command_dismissed = true;
     }
 
@@ -1365,7 +1430,11 @@ impl App {
                 }
                 KeyCode::Tab => {
                     if let Some((name, arguments)) = chosen {
-                        self.complete_command(&name, &arguments);
+                        if self.skill_query().is_some() {
+                            self.complete_skill(&name);
+                        } else {
+                            self.complete_command(&name, &arguments);
+                        }
                     }
                     return None;
                 }
@@ -1374,12 +1443,23 @@ impl App {
                     return None;
                 }
                 KeyCode::Enter => {
-                    // Enter runs the highlighted command directly. Commands
-                    // with a required argument (such as /skill <name>) are
-                    // completed with a trailing space first so the user can
-                    // type the argument instead of running an incomplete one.
+                    // Enter runs the highlighted command directly. A command
+                    // whose hint requires an argument (such as /skill <name>)
+                    // is only completed with a trailing space when the user has
+                    // not started typing that argument (for example
+                    // `/skill:find-...`), so a partial skill name is not
+                    // silently replaced by the bare command.
                     if let Some((name, arguments)) = chosen {
-                        if requires_argument(&arguments) {
+                        if self.skill_query().is_some() {
+                            self.complete_skill(&name);
+                            return None;
+                        }
+                        let typed = self.input.trim().to_string();
+                        // Anything past the command name (such as
+                        // `/skill:find-…`) is an argument the user is typing;
+                        // Enter submits it instead of replacing it.
+                        let argument_started = typed.len() > name.len();
+                        if requires_argument(&arguments) && !argument_started {
                             self.complete_command(&name, &arguments);
                             return None;
                         }
@@ -1389,7 +1469,8 @@ impl App {
                             return None;
                         }
                         self.clear_input();
-                        return Some(Action::Submit(name));
+                        let submit = if argument_started { typed } else { name };
+                        return Some(Action::Submit(submit));
                     }
                     return None;
                 }

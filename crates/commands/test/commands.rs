@@ -14,14 +14,49 @@ fn parses_known_commands_and_toggle_values() {
         Command::parse("/review src/main.rs"),
         Some(Command::Review(Some("src/main.rs".to_string())))
     );
-    assert_eq!(Command::parse("/skill"), Some(Command::Skill("".to_string())));
+    assert_eq!(
+        Command::parse("/skill"),
+        Some(Command::Skill(SkillSubcommand::List))
+    );
+    assert_eq!(
+        Command::parse("/skill list"),
+        Some(Command::Skill(SkillSubcommand::List))
+    );
     assert_eq!(
         Command::parse("/skill find-skills"),
-        Some(Command::Skill("find-skills".to_string()))
+        Some(Command::Skill(SkillSubcommand::Show("find-skills".to_string())))
     );
     assert_eq!(
         Command::parse("/skill:find-skills"),
-        Some(Command::Skill("find-skills".to_string()))
+        Some(Command::Skill(SkillSubcommand::Show("find-skills".to_string())))
+    );
+    assert_eq!(
+        Command::parse("/skill:find-skills edit"),
+        Some(Command::Skill(SkillSubcommand::Edit("find-skills".to_string())))
+    );
+    assert_eq!(
+        Command::parse("/skill:find-skills remove"),
+        Some(Command::Skill(SkillSubcommand::Remove("find-skills".to_string())))
+    );
+    assert_eq!(
+        Command::parse("/skill find-skills edit"),
+        Some(Command::Skill(SkillSubcommand::Edit("find-skills".to_string())))
+    );
+    assert_eq!(
+        Command::parse("/skill:find-skills bogus"),
+        Some(Command::Skill(SkillSubcommand::Unknown(
+            "find-skills".to_string()
+        )))
+    );
+    // `/skill:list` also lists rather than looking for a skill named "list".
+    assert_eq!(
+        Command::parse("/skill:list"),
+        Some(Command::Skill(SkillSubcommand::List))
+    );
+    // `/skill list` with a trailing verb treats "list" as a skill name.
+    assert_eq!(
+        Command::parse("/skill list remove"),
+        Some(Command::Skill(SkillSubcommand::Remove("list".to_string())))
     );
     assert_eq!(Command::parse("/new"), Some(Command::New));
     assert_eq!(Command::parse("/help"), Some(Command::Help));
@@ -56,6 +91,50 @@ fn parses_known_commands_and_toggle_values() {
         Some(Command::Unknown("/nope".to_string()))
     );
     assert_eq!(Command::parse("hello"), None);
+}
+
+#[test]
+fn skill_names_must_not_escape_the_skills_directory() {
+    for bad in ["../etc", "a/b", "", "."] {
+        assert!(
+            skill_path(bad).is_err(),
+            "skill_path accepted unsafe name {bad:?}"
+        );
+    }
+    assert!(skill_path("find-skills").unwrap().ends_with("find-skills/SKILL.md"));
+}
+
+#[test]
+fn skill_description_reads_front_matter() {
+    let content = "---\nname: demo\ndescription: Does the thing\n---\n\n# Demo\n";
+    assert_eq!(skill_description(content), "Does the thing");
+    assert_eq!(
+        skill_description("---\ndescription: \"Quoted thing\"\n---\n"),
+        "Quoted thing"
+    );
+    assert_eq!(skill_description("# no front matter\n"), "");
+    assert_eq!(skill_description("---\nname: demo\n---\n"), "");
+}
+
+#[test]
+fn ambiguous_skill_names_are_reported_with_candidates() {
+    let report = skill_report(&SkillSubcommand::Unknown("thing".to_string()));
+    match report {
+        SkillReport::Error(text) => assert!(text.contains("edit|remove"), "{text}"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+#[test]
+fn skills_text_handles_an_empty_list() {
+    let text = skills_text(&[]);
+    assert!(text.contains("No skills installed"), "{text}");
+    let text = skills_text(&[SkillInfo {
+        name: "find-skills".to_string(),
+        description: "Discovers skills".to_string(),
+    }]);
+    assert!(text.contains("find-skills"));
+    assert!(text.contains("Discovers skills"));
 }
 
 #[test]

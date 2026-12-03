@@ -1,8 +1,11 @@
 //! Slash commands available inside the chat REPL, plus the human-readable
 //! transcript summary shared with `--resume`.
 
+use std::fs;
+use std::path::PathBuf;
+
 use agents::AgentStore;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chat_protocol::{ChatMessage, SessionOptions};
 use store::{Session, Store};
 
@@ -58,8 +61,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/skill",
-        arguments: "<skill-name>",
-        description: "read a skill from ~/.agents/skills/<skill-name>/SKILL.md",
+        arguments: "<skill-name>|list",
+        description: "load a skill; /skill list, /skill:<name> edit|remove",
     },
     CommandSpec {
         name: "/agents",
@@ -142,12 +145,28 @@ pub enum Command {
     Stream(ToggleArg),
     History,
     Sessions,
-    Skill(String),
+    Skill(SkillSubcommand),
     Agent(AgentSubcommand),
     New,
     Help,
     Provider,
     Models,
+    Unknown(String),
+}
+
+/// A subcommand of `/skill`. The canonical form is `/skill:<name>`, with an
+/// optional trailing `edit`/`remove`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillSubcommand {
+    /// `/skill list` — every installed skill.
+    List,
+    /// `/skill:<name>` — read a skill's `SKILL.md`.
+    Show(String),
+    /// `/skill:<name> edit` — open it in `$EDITOR`.
+    Edit(String),
+    /// `/skill:<name> remove` — delete it after confirmation.
+    Remove(String),
+    /// `/skill:<name> <other>` — an unknown trailing word.
     Unknown(String),
 }
 
@@ -194,13 +213,8 @@ impl Command {
             "/stream" => Command::Stream(parse_toggle(parts.next())),
             "/history" => Command::History,
             "/sessions" => Command::Sessions,
-            n if n.starts_with("/skill") => {
-                // Support both `/skill <name>` and `/skill:<name>`
-                let skill = parts
-                    .next()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| n.strip_prefix("/skill:").unwrap_or("").to_string());
-                Command::Skill(skill)
+            n if n == "/skill" || n.starts_with("/skill:") => {
+                Command::Skill(parse_skill(n, parts))
             }
             "/new" => Command::New,
             "/help" => Command::Help,
@@ -210,6 +224,93 @@ impl Command {
             other => Command::Unknown(other.to_string()),
         };
         Some(command)
+    }
+}
+
+/// Parses the `/skill` family. The name may be attached (`/skill:name`) or
+/// passed as a separate word (`/skill name`), and `edit`/`remove` may follow it.
+fn parse_skill(head: &str, mut parts: std::str::SplitWhitespace<'_>) -> SkillSubcommand {
+    let first = parts.next();
+    // `/skill:name` puts the name in the command word itself, so the first
+    // separate word is then the optional verb.
+    let (name, verb) = match head.strip_prefix("/skill:") {
+        Some(attached) if !attached.is_empty() => (Some(attached.to_string()), first),
+        _ => (first.map(str::to_string), parts.next()),
+    };
+
+    match name {
+        // Bare `/skill` and `/skill list` both list installed skills.
+        None => SkillSubcommand::List,
+        Some(name) if name.eq_ignore_ascii_case("list") && verb.is_none() => SkillSubcommand::List,
+        Some(name) => match verb {
+            None => SkillSubcommand::Show(name),
+            Some("edit") => SkillSubcommand::Edit(name),
+            Some("remove") => SkillSubcommand::Remove(name),
+            Some(_) => SkillSubcommand::Unknown(name),
+        },
+    }
+}
+
+/// Renders one `/skill` subcommand. `Show` and `List` are read-only, so they
+/// produce text; `Edit`/`Remove` mutate the skills directory, so the caller runs
+/// them (it owns the confirmation prompt and the editor process).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillReport {
+    Info(String),
+    Error(String),
+    Edit(String),
+    Remove(String),
+}
+
+/// Resolves a typed name to a single installed skill, listing candidates when
+/// the name is ambiguous. Keeps long skill names from needing exact typing.
+fn resolve_skill(skill: &str) -> std::result::Result<String, String> {
+    let matches = match_skills(skill).map_err(|error| format!("{:#}", error))?;
+    match matches.len() {
+        0 => Err(format!(
+            "No skill named '{}'. Run /skill list to see what is installed.",
+            skill
+        )),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => Err(format!(
+            "'{}' matches {} skills: {}. Use the full name, for example /skill:{}",
+            skill,
+            matches.len(),
+            matches.join(", "),
+            matches[0]
+        )),
+    }
+}
+
+/// Applies a `/skill` subcommand. Never prints, so the REPL and the TUI can
+/// present the result their own way.
+pub fn skill_report(subcommand: &SkillSubcommand) -> SkillReport {
+    match subcommand {
+        SkillSubcommand::List => match list_skills() {
+            Ok(skills) => SkillReport::Info(skills_text(&skills)),
+            Err(error) => SkillReport::Error(format!("Could not list skills: {:#}", error)),
+        },
+        SkillSubcommand::Show(requested) => match resolve_skill(requested) {
+            Err(message) => SkillReport::Error(message),
+            Ok(name) => match read_skill(&name) {
+                Ok(content) => SkillReport::Info(format!("\n=== Skill: {} ===\n{}", name, content)),
+                Err(error) => {
+                    SkillReport::Error(format!("Could not read skill '{}': {:#}", name, error))
+                }
+            },
+        },
+        SkillSubcommand::Edit(requested) => match resolve_skill(requested) {
+            Err(message) => SkillReport::Error(message),
+            Ok(name) => SkillReport::Edit(name),
+        },
+        SkillSubcommand::Remove(requested) => match resolve_skill(requested) {
+            Err(message) => SkillReport::Error(message),
+            Ok(name) => SkillReport::Remove(name),
+        },
+        SkillSubcommand::Unknown(requested) => SkillReport::Error(format!(
+            "Unknown /skill option for '{}'. Usage: /skill:<skill-name> [edit|remove], /skill list",
+            requested
+        )),
     }
 }
 
@@ -262,18 +363,202 @@ fn clip_chars(text: &str, max: usize) -> String {
     clipped
 }
 
-/// Reads a skill's `SKILL.md` from `~/.agents/skills/<skill-name>/SKILL.md`.
-pub fn read_skill(skill: &str) -> Result<String> {
+/// Directory holding installed skills: `~/.agents/skills/`.
+pub fn skill_dir() -> Result<PathBuf> {
     let home = std::env::home_dir()
         .ok_or_else(|| anyhow::anyhow!("could not determine home directory"))?;
-    let path = home.join(".agents").join("skills").join(skill).join("SKILL.md");
-    std::fs::read_to_string(&path).map_err(|e| {
-        anyhow::anyhow!(
-            "could not read {}: {}",
-            path.display(),
-            e
-        )
-    })
+    Ok(home.join(".agents").join("skills"))
+}
+
+/// Returns the `SKILL.md` path for a skill, rejecting names that could escape
+/// the skills directory (the same rule agent names use).
+pub fn skill_path(skill: &str) -> Result<PathBuf> {
+    agents::validate_name(skill)
+        .with_context(|| format!("invalid skill name '{}'", skill))?;
+    Ok(skill_dir()?.join(skill).join("SKILL.md"))
+}
+
+/// Reads a skill's `SKILL.md`.
+pub fn read_skill(skill: &str) -> Result<String> {
+    let path = skill_path(skill)?;
+    fs::read_to_string(&path)
+        .with_context(|| format!("could not read {}", path.display()))
+}
+
+/// One installed skill: its directory name plus the `description:` from the
+/// `SKILL.md` front matter (empty when absent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillInfo {
+    pub name: String,
+    pub description: String,
+}
+
+/// Lists installed skills, sorted by name. Directories without a readable
+/// `SKILL.md` are skipped so the list only shows usable skills.
+pub fn list_skills() -> Result<Vec<SkillInfo>> {
+    let dir = skill_dir()?;
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", dir.display()));
+        }
+    };
+
+    let mut skills = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Ok(content) = fs::read_to_string(entry.path().join("SKILL.md")) else {
+            continue;
+        };
+        skills.push(SkillInfo {
+            description: skill_description(&content),
+            name,
+        });
+    }
+    skills.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(skills)
+}
+
+/// Extracts `description:` from the YAML front matter at the top of a
+/// `SKILL.md`. Handles the plain and quoted single-line forms.
+fn skill_description(content: &str) -> String {
+    let mut lines = content.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return String::new();
+    }
+    let mut description = String::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            break;
+        }
+        if let Some(value) = trimmed.strip_prefix("description:") {
+            description = value.trim().trim_matches(['"', '\'']).to_string();
+            break;
+        }
+    }
+    description
+}
+
+/// Deletes a skill directory. Returns `false` when it does not exist.
+pub fn remove_skill(skill: &str) -> Result<bool> {
+    let path = skill_path(skill)?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid skill path for '{}'", skill))?;
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    fs::remove_dir_all(dir).with_context(|| format!("could not remove {}", dir.display()))?;
+    Ok(true)
+}
+
+/// Picks the editor for `/skill:<name> edit`: `$VISUAL`, then `$EDITOR`, then
+/// `vi`.
+pub fn editor_command() -> String {
+    for var in ["VISUAL", "EDITOR"] {
+        if let Ok(value) = std::env::var(var) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "vi".to_string()
+}
+
+/// Builds the command that opens a skill's `SKILL.md` in the user's editor,
+/// plus the file path. The caller runs it, because the TUI must release the
+/// terminal (raw mode and the alternate screen) first.
+pub fn edit_skill_command(skill: &str) -> Result<(std::process::Command, PathBuf)> {
+    let path = skill_path(skill)?;
+    if !path.is_file() {
+        anyhow::bail!(
+            "skill '{}' does not exist (expected {})",
+            skill,
+            path.display()
+        );
+    }
+    let editor = editor_command();
+    let mut command = std::process::Command::new("sh");
+    command
+        .arg("-c")
+        .arg(format!("{} \"$1\"", editor))
+        .arg("sh")
+        .arg(&path);
+    Ok((command, path))
+}
+
+/// Opens a skill's `SKILL.md` in the user's editor and returns its path.
+pub fn edit_skill(skill: &str) -> Result<PathBuf> {
+    let (mut command, path) = edit_skill_command(skill)?;
+    let editor = editor_command();
+    let status = command
+        .status()
+        .with_context(|| format!("could not run editor '{}'", editor))?;
+    if !status.success() {
+        anyhow::bail!("editor '{}' exited with {}", editor, status);
+    }
+    Ok(path)
+}
+
+/// Resolves a partial skill name (or a case-insensitive match) to installed
+/// skill names: an exact name wins, otherwise a unique prefix/segment match is
+/// accepted. This keeps a long list of long names from forcing exact typing.
+pub fn match_skills(skill: &str) -> Result<Vec<String>> {
+    let needle = skill.to_ascii_lowercase();
+    let skills = list_skills()?;
+    let names: Vec<String> = skills.into_iter().map(|skill| skill.name).collect();
+    if names.iter().any(|name| name == skill) {
+        return Ok(vec![skill.to_string()]);
+    }
+    let prefix: Vec<String> = names
+        .iter()
+        .filter(|name| name.to_ascii_lowercase().starts_with(&needle))
+        .cloned()
+        .collect();
+    if !prefix.is_empty() {
+        return Ok(prefix);
+    }
+    Ok(names
+        .into_iter()
+        .filter(|name| name.to_ascii_lowercase().contains(&needle))
+        .collect())
+}
+
+/// Formats the `/skill list` table, showing the name and its description.
+pub fn skills_text(skills: &[SkillInfo]) -> String {
+    if skills.is_empty() {
+        return format!(
+            "No skills installed. Add one under {}.",
+            skill_dir()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_else(|_| "~/.agents/skills".to_string())
+        );
+    }
+    let width = skills
+        .iter()
+        .map(|skill| skill.name.len())
+        .max()
+        .unwrap_or(0);
+    let rows: Vec<String> = skills
+        .iter()
+        .map(|skill| {
+            let description = clip_chars(&skill.description, 70);
+            if description.is_empty() {
+                format!("  {:<width$}", skill.name)
+            } else {
+                format!("  {:<width$}  {}", skill.name, description)
+            }
+        })
+        .collect();
+    format!("Skills:\n{}", rows.join("\n"))
 }
 
 /// Prints prior turns so a resumed session doesn't start blind. The model always
@@ -335,6 +620,20 @@ pub fn print_history(history: &[ChatMessage]) {
     println!("--- end of history ---\n");
 }
 
+/// Asks a yes/no question on stdout/stdin. Blank or anything but `y`/`yes`
+/// means no, so a stray Enter never deletes a skill.
+fn confirm(question: &str) -> Result<bool> {
+    use std::io::{BufRead, Write};
+    print!("{}", question);
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
 fn set_stream(
     desired: bool,
     options: &mut SessionOptions,
@@ -390,16 +689,23 @@ pub fn handle(
             );
             Ok(Handled::Done)
         }
-        Some(Command::Skill(name)) => {
-            if name.is_empty() {
-                println!("Usage: /skill:<skill-name> or /skill <skill-name>");
-            } else {
-                match read_skill(&name) {
-                    Ok(content) => {
-                        println!("\n=== Skill: {} ===\n{}", name, content);
-                    }
-                    Err(error) => {
-                        println!("Could not read skill '{}': {}", name, error);
+        Some(Command::Skill(subcommand)) => {
+            match skill_report(&subcommand) {
+                SkillReport::Info(text) => println!("{}", text),
+                SkillReport::Error(text) => println!("{}", text),
+                SkillReport::Edit(name) => match edit_skill(&name) {
+                    Ok(path) => println!("Edited {}.", path.display()),
+                    Err(error) => println!("Could not edit skill '{}': {:#}", name, error),
+                },
+                SkillReport::Remove(name) => {
+                    if confirm(&format!("Remove skill '{}'? [y/N]: ", name))? {
+                        match remove_skill(&name) {
+                            Ok(true) => println!("Skill '{}' removed.", name),
+                            Ok(false) => println!("Skill '{}' not found.", name),
+                            Err(error) => println!("Could not remove skill '{}': {:#}", name, error),
+                        }
+                    } else {
+                        println!("Skill '{}' kept.", name);
                     }
                 }
             }
