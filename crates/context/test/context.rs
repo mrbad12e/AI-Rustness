@@ -51,11 +51,11 @@ fn split_never_separates_a_tool_result_from_its_call() {
     history.push(message("user", "after the tool"));
     history.push(message("assistant", "final answer"));
 
-    // keep_recent = 2 would land on the tool result or its call, so the split
-    // walks forward to the next user message instead.
-    let split = split_index(&history, 2).unwrap();
+    // The cut lands inside the tool round, so the split walks back to the user
+    // message that opened it instead of orphaning the tool result.
+    let split = split_index(&history, 3).unwrap();
     assert_eq!(history[split].role, "user");
-    assert_eq!(history[split].content.as_deref(), Some("after the tool"));
+    assert_eq!(history[split].content.as_deref(), Some("fourth question"));
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn short_or_uncompactable_history_is_left_alone() {
         message("assistant", "hi"),
     ];
     assert_eq!(split_index(&history, DEFAULT_KEEP_RECENT), None);
-    assert_eq!(plan(&history, DEFAULT_KEEP_RECENT), None);
+    assert!(plan(&history, DEFAULT_KEEP_RECENT).is_none());
 }
 
 #[test]

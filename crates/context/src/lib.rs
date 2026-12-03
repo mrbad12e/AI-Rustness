@@ -67,13 +67,19 @@ pub fn estimate_tokens(history: &[ChatMessage]) -> usize {
 /// Index where the retained suffix starts, or `None` when there is nothing
 /// worth compacting.
 ///
-/// The suffix always begins at a user turn so the API never sees a tool result
-/// separated from the assistant call that produced it.
+/// The split keeps at least `keep_recent` messages, rounded back to the user
+/// turn that contains the cut, so the API never sees a tool result separated
+/// from the assistant call that produced it.
 pub fn split_index(history: &[ChatMessage], keep_recent: usize) -> Option<usize> {
     let start = usize::from(history.first().is_some_and(|message| message.role == "system"));
     let body = &history[start..];
-    let candidate = body.len().saturating_sub(keep_recent);
-    let split = (candidate..body.len()).find(|&index| body[index].role == "user")?;
+    if body.is_empty() {
+        return None;
+    }
+    let candidate = body.len().saturating_sub(keep_recent.max(1));
+    let split = (0..=candidate)
+        .rev()
+        .find(|&index| body[index].role == "user")?;
     let split = start + split;
     (split > start).then_some(split)
 }
