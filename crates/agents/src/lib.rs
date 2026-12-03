@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use permissions::Rule;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -33,6 +34,8 @@ pub struct Agent {
     pub provider: Option<String>,
     /// Human-readable description shown in `/agents`.
     pub description: String,
+    /// Permissions granted to this agent when it runs tools.
+    pub permissions: Vec<Rule>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -47,6 +50,7 @@ impl Agent {
             model: None,
             provider: None,
             description: description.to_string(),
+            permissions: Vec::new(),
             created_at: now.clone(),
             updated_at: now,
         })

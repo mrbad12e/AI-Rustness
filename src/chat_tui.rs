@@ -10,14 +10,15 @@ use std::time::Duration;
 use anyhow::Result;
 use agents::AgentStore;
 use chat::{
-    ChatMessage, ChatObserver, SessionOptions, history_from_session, initial_history, system_prompt,
+    ChatMessage, ChatObserver, SessionOptions, complete, history_from_session, initial_history,
+    system_prompt,
 };
 use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit, read_skill};
 use reqwest::Client;
 use store::{LoadedSession, Session, Store};
 use tui::{
-    Action, App, CommandEntry, ContextLevel, ContextUsage, Event, EventReader, SessionChoice,
-    Terminal, Update,
+    Action, AgentFormStep, App, CommandEntry, ContextLevel, ContextUsage, Event, EventReader,
+    SessionChoice, Terminal, Update,
 };
 
 use crate::config::AgentsConfig;
@@ -643,9 +644,57 @@ pub async fn run_chat(
             dirty = true;
         }
 
+        // When the agent form is waiting on AI generation, generate the system
+        // prompt from the name + description and advance to Review.
+        if app.agent_form_needs_generation() {
+            let form = app.agent_form().unwrap().clone();
+            let prompt = format!(
+                "You are a helpful assistant. Write a concise system prompt for an agent named \"{}\".\n\nDescription: {}\n\nReturn only the system prompt text, nothing else.",
+                form.name, form.description
+            );
+            let history = vec![ChatMessage {
+                role: "user".to_string(),
+                content: Some(prompt),
+                tool_call_id: None,
+                tool_calls: None,
+            }];
+            match complete(client, &session, &api_key, &history).await {
+                Ok(system_prompt) => {
+                    app.set_agent_generated_prompt(system_prompt);
+                    dirty = true;
+                }
+                Err(error) => {
+                    let form = app.agent_form_mut().unwrap();
+                    form.generating = false;
+                    form.error = Some(format!("AI generation failed: {error:#}"));
+                    dirty = true;
+                }
+            }
+        }
+
+        // When the agent form is done, save the agent and inform the user.
+        if app.agent_form().is_some_and(|form| form.step == AgentFormStep::Done) {
+            if let Some(agent) = app.take_agent_form() {
+                match agent_store_save(&agent) {
+                    Ok(()) => {
+                        app.apply(Update::Info(format!(
+                            "Agent '{}' created with {} permission rule(s).",
+                            agent.name,
+                            agent.permissions.len()
+                        )));
+                    }
+                    Err(error) => app.apply(Update::Error(format!(
+                        "Could not save agent '{}': {:#}",
+                        agent.name, error
+                    ))),
+                }
+            }
+            dirty = true;
+        }
+
         // Background shells change state and print without any chat update,
         // so keep repainting while one runs or the panel is open.
-        if app.running_shells() > 0 || app.shell_picker().is_some() {
+        if app.running_shells() > 0 || app.shell_picker().is_some() || app.agent_form().is_some() {
             dirty = true;
         }
 
@@ -1074,11 +1123,13 @@ fn handle_command(
             commands::AgentSubcommand::Activate(name) => {
                 return Ok(CommandOutcome::AgentActivated(name));
             }
-            commands::AgentSubcommand::Add(_name) => {
-                app.apply(Update::Info(
-                    "Agent creation is not yet available in the TUI. Use /agents add <name> in the REPL."
-                        .to_string(),
-                ));
+            commands::AgentSubcommand::Add(name) => {
+                app.start_agent_form();
+                // Seed the name field with the name from the command line.
+                if let Some(form) = app.agent_form_mut() {
+                    form.name = name.clone();
+                    app.set_input(&name);
+                }
             }
             commands::AgentSubcommand::Remove(_name) => {
                 app.apply(Update::Info(
@@ -1178,6 +1229,12 @@ fn agent_store_show(name: &str, app: &mut App) -> Result<()> {
         None => app.apply(Update::Info(format!("Agent '{}' not found.", name))),
     }
     Ok(())
+}
+
+/// Saves an agent definition to the agents directory.
+fn agent_store_save(agent: &agents::Agent) -> Result<()> {
+    let agent_store = AgentStore::open()?;
+    agent_store.save(agent)
 }
 
 /// Outcome of handling a slash command in the TUI.

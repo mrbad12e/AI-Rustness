@@ -26,11 +26,15 @@ mod rules;
 pub use rules::{Action, ActionKind, Policy, Rule};
 
 /// Result of a permission check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Verdict {
 	Allowed,
 	Denied,
 }
+
+#[cfg(test)]
+#[path = "../test/permissions.rs"]
+mod tests;
 
 /// Simple glob matcher supporting `*` (matches anything except `/`), `**`
 /// (matches anything including `/`), and `**/` (zero or more directory
@@ -141,7 +145,3 @@ fn tokenize(pattern: &str) -> Vec<Token<'_>> {
 	}
 	tokens
 }
-
-#[cfg(test)]
-#[path = "../test/permissions.rs"]
-mod tests;

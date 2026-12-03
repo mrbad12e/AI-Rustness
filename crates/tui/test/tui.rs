@@ -964,3 +964,155 @@ fn scroll_shortcuts_jump_and_render_the_picker() {
     assert!(rendered.contains("Alpha"));
     assert!(rendered.contains("Sessions  ·"));
 }
+
+#[test]
+fn agent_form_starts_at_name_and_steps_through() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Name);
+    assert_eq!(form.name, "");
+
+    // Enter a name.
+    app.set_input("code-reviewer");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Description);
+    assert_eq!(form.name, "code-reviewer");
+    assert_eq!(app.input(), "");
+
+    // Enter a description.
+    app.set_input("reviews pull requests");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Generate);
+    assert_eq!(form.description, "reviews pull requests");
+    assert!(form.generating);
+    assert_eq!(app.input(), "");
+
+    // Simulate AI generation completing.
+    app.set_agent_generated_prompt("You are a code reviewer.");
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Review);
+    assert_eq!(form.system_prompt, "You are a code reviewer.");
+    assert!(!form.generating);
+
+    // Move to permissions.
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Permissions);
+
+    // Toggle a permission and save.
+    assert_eq!(app.handle_key(key(KeyCode::Char(' '))), None);
+    let form = app.agent_form().unwrap();
+    assert!(!form.permissions[0].allow); // toggled from allow to deny
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Done);
+
+    // Saving produces an agent.
+    let agent = app.take_agent_form().unwrap();
+    assert_eq!(agent.name, "code-reviewer");
+    assert_eq!(agent.description, "reviews pull requests");
+    assert_eq!(agent.system_prompt, "You are a code reviewer.");
+    assert_eq!(agent.permissions.len(), 6);
+    assert!(!agent.permissions[0].allow);
+    assert!(app.agent_form().is_none());
+}
+
+#[test]
+fn agent_form_cancel_removes_it() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    assert!(app.agent_form().is_some());
+    app.cancel_agent_form();
+    assert!(app.agent_form().is_none());
+}
+
+#[test]
+fn agent_form_rejects_invalid_name() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    app.set_input("../escape");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Name);
+    assert!(form.error.is_some());
+}
+
+#[test]
+fn agent_form_rendered_in_terminal() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    app.set_input("code-reviewer");
+    app.handle_key(key(KeyCode::Enter));
+    app.set_input("reviews code");
+    app.handle_key(key(KeyCode::Enter));
+    app.set_agent_generated_prompt("Review carefully.");
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 20).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("Create Agent"));
+    assert!(rendered.contains("code-reviewer"));
+    assert!(rendered.contains("reviews code"));
+    assert!(rendered.contains("Review carefully."));
+}
+
+#[test]
+fn agent_form_permissions_toggle_and_save() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    // Skip through name/description/generate to permissions quickly.
+    app.set_input("agent");
+    app.handle_key(key(KeyCode::Enter));
+    app.set_input("desc");
+    app.handle_key(key(KeyCode::Enter));
+    app.set_agent_generated_prompt("prompt");
+    app.handle_key(key(KeyCode::Enter)); // review -> permissions
+
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Permissions);
+    assert!(!form.permissions.is_empty());
+
+    // Move down and toggle.
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Char(' ')));
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.permission_selected, 1);
+    assert!(!form.permissions[1].allow);
+
+    // Save.
+    app.handle_key(key(KeyCode::Enter));
+    let form = app.agent_form().unwrap();
+    assert_eq!(form.step, AgentFormStep::Done);
+
+    let agent = app.take_agent_form().unwrap();
+    assert!(!agent.permissions[1].allow);
+}
+
+#[test]
+fn agent_form_esc_cancels() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    app.set_input("test-agent");
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
+    assert!(app.agent_form().is_none());
+}
+
+#[test]
+fn agent_form_needs_generation_flag() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    assert!(!app.agent_form_needs_generation());
+
+    app.set_input("name");
+    app.handle_key(key(KeyCode::Enter));
+    app.set_input("desc");
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.agent_form_needs_generation());
+
+    app.set_agent_generated_prompt("prompt");
+    assert!(!app.agent_form_needs_generation());
+}

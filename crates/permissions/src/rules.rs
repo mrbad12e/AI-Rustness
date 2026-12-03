@@ -3,7 +3,7 @@
 use crate::{glob_matches, Verdict};
 
 /// Kinds of actions the model can request permission for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ActionKind {
 	/// Read a file at `path`.
 	ReadFile,
@@ -17,7 +17,7 @@ pub enum ActionKind {
 
 /// A concrete permission request: an action kind plus its target (path,
 /// command, or URL).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Action {
 	pub kind: ActionKind,
 	pub target: String,
@@ -59,7 +59,7 @@ impl Action {
 
 /// A single permission rule: an action kind, a glob pattern, and whether it
 /// grants or denies access.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Rule {
 	pub kind: ActionKind,
 	pub pattern: String,

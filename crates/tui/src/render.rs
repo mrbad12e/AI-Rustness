@@ -25,7 +25,9 @@ mod shells;
 mod table;
 mod transcript;
 mod wrap;
+mod agent_form;
 
+use agent_form::draw_agent_form;
 use commands::draw_commands;
 use input::draw_input;
 use picker::draw_picker;
@@ -118,6 +120,9 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     }
     if app.shell_picker().is_some() {
         draw_shells(out, app, width, status_y)?;
+    }
+    if app.agent_form().is_some() {
+        draw_agent_form(out, app, width, status_y)?;
     }
     // The menu hides itself while a picker or the shells panel is open.
     draw_commands(out, app, width, status_y)?;

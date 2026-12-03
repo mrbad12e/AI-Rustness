@@ -8,8 +8,8 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
+use permissions::Rule;
 use shells::Shells;
-
 use crate::markdown::{self, Block};
 
 /// How a transcript entry is styled and prefixed.
@@ -147,6 +147,87 @@ pub struct ShellPicker {
     pub selected: usize,
 }
 
+/// State for the interactive agent creation form (`/agents add` in the TUI).
+///
+/// Flow: name → description → AI-generated system prompt → review → permissions
+/// → save. Each step is a separate screen with its own help line.
+#[derive(Debug, Clone, Default)]
+pub struct AgentForm {
+    pub step: AgentFormStep,
+    /// The agent name entered at step 1 (validated before proceeding).
+    pub name: String,
+    /// The agent description entered at step 2.
+    pub description: String,
+    /// The AI-generated system prompt at step 3 (user may edit before saving).
+    pub system_prompt: String,
+    /// Whether AI generation of the system prompt is in flight.
+    pub generating: bool,
+    /// Permission rules selected at step 5.
+    pub permissions: Vec<Rule>,
+    /// Index of the highlighted permission row in step 5.
+    pub permission_selected: usize,
+    /// Error message shown at the top of the current step.
+    pub error: Option<String>,
+    /// Whether step 5 used "allow all" defaults (deny-all fallback).
+    pub allow_all: bool,
+}
+
+/// Which screen of the agent creation form is currently shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AgentFormStep {
+    /// Enter the agent's name.
+    #[default]
+    Name,
+    /// Enter a brief description.
+    Description,
+    /// AI generates a system prompt from name + description; user reviews/edits.
+    Generate,
+    /// Review all fields before choosing permissions.
+    Review,
+    /// Choose which permissions to grant.
+    Permissions,
+    /// Form complete; the caller saves the agent.
+    Done,
+}
+
+impl AgentForm {
+    /// Starts a new form at the name step.
+    pub fn start() -> Self {
+        Self {
+            step: AgentFormStep::Name,
+            permissions: default_permissions(),
+            ..Default::default()
+        }
+    }
+
+    /// Returns the help line shown at the bottom of the current step.
+    pub fn help(&self) -> String {
+        match self.step {
+            AgentFormStep::Name => {
+                "Agent name (letters, digits, '-', '_', max 64 chars). Enter next, Esc cancel."
+                    .to_string()
+            }
+            AgentFormStep::Description => {
+                "Brief description of what this agent does. Enter next, Esc cancel, Backspace edit."
+                    .to_string()
+            }
+            AgentFormStep::Generate => {
+                "Review the AI-generated system prompt. Edit it directly. Enter next, Esc cancel."
+                    .to_string()
+            }
+            AgentFormStep::Review => {
+                "Review everything. Enter to choose permissions, Esc cancel."
+                    .to_string()
+            }
+            AgentFormStep::Permissions => {
+                "↑/↓ move, Space toggle, Enter save, Esc cancel."
+                    .to_string()
+            }
+            AgentFormStep::Done => "Agent created. Press any key to return.".to_string(),
+        }
+    }
+}
+
 impl Picker {
     pub fn selected(&self) -> Option<&SessionChoice> {
         self.items.get(self.selected)
@@ -241,6 +322,8 @@ pub struct App {
     shells: Shells,
     /// Set while the shells panel is open.
     shells_panel: Option<ShellPicker>,
+    /// The interactive agent creation form, when `/agents add` is active.
+    agent_form: Option<AgentForm>,
     tick: u64,
     picker: Option<Picker>,
     /// Commands available to the input autocomplete, set by the binary.
@@ -275,6 +358,7 @@ impl App {
             show_tool_output: false,
             shells: Shells::new(),
             shells_panel: None,
+            agent_form: None,
             tick: 0,
             picker: None,
             commands: Vec::new(),
@@ -357,6 +441,70 @@ impl App {
         self.shells_panel.as_ref()
     }
 
+    /// The active agent creation form, if any.
+    pub fn agent_form(&self) -> Option<&AgentForm> {
+        self.agent_form.as_ref()
+    }
+
+    /// The active agent creation form, if any (mutable).
+    pub fn agent_form_mut(&mut self) -> Option<&mut AgentForm> {
+        self.agent_form.as_mut()
+    }
+
+    /// Returns `true` when the form is at the Generate step and AI generation
+    /// is in flight (waiting for the caller to produce a system prompt).
+    pub fn agent_form_needs_generation(&self) -> bool {
+        matches!(
+            self.agent_form.as_ref(),
+            Some(form) if form.step == AgentFormStep::Generate && form.generating
+        )
+    }
+
+    /// Sets the AI-generated system prompt and advances the form to Review.
+    pub fn set_agent_generated_prompt(&mut self, prompt: impl Into<String>) {
+        let Some(form) = self.agent_form.as_mut() else {
+            return;
+        };
+        form.system_prompt = prompt.into();
+        form.generating = false;
+        form.step = AgentFormStep::Review;
+    }
+
+    /// Takes the completed agent form and returns the `Agent` to save.
+    /// Returns `None` unless the form is at the Done step.
+    pub fn take_agent_form(&mut self) -> Option<agents::Agent> {
+        let form = self.agent_form.as_ref()?;
+        if form.step != AgentFormStep::Done {
+            return None;
+        }
+        let agent = agents::Agent::new(&form.name, &form.system_prompt, &form.description).ok()?;
+        let mut agent = agent;
+        agent.permissions = form.permissions.clone();
+        self.cancel_agent_form();
+        Some(agent)
+    }
+
+    /// Returns `true` when an agent form or picker or shells panel is open.
+    pub fn has_overlay(&self) -> bool {
+        self.agent_form.is_some() || self.picker.is_some() || self.shells_panel.is_some()
+    }
+
+    /// Starts the agent creation form.
+    pub fn start_agent_form(&mut self) {
+        self.shells_panel = None;
+        self.picker = None;
+        self.agent_form = Some(AgentForm {
+            step: AgentFormStep::Name,
+            permissions: default_permissions(),
+            ..Default::default()
+        });
+    }
+
+    /// Cancels the agent creation form.
+    pub fn cancel_agent_form(&mut self) {
+        self.agent_form = None;
+    }
+
     pub fn picker(&self) -> Option<&Picker> {
         self.picker.as_ref()
     }
@@ -384,7 +532,7 @@ impl App {
     /// Filters the command list for the current input. `None` hides the menu
     /// when the input is not a command, no command matches, or Esc dismissed it.
     pub fn command_menu(&self) -> Option<CommandMenu<'_>> {
-        if self.command_dismissed || self.picker.is_some() || self.shells_panel.is_some() {
+        if self.command_dismissed || self.picker.is_some() || self.shells_panel.is_some() || self.agent_form.is_some() {
             return None;
         }
         let query = self.command_query()?.to_ascii_lowercase();
@@ -544,6 +692,132 @@ impl App {
             _ => {}
         }
         None
+    }
+
+    /// Handles key events while the agent creation form is open.
+    fn handle_agent_form_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let step = self.agent_form.as_ref()?.step;
+        match step {
+            AgentFormStep::Name | AgentFormStep::Description | AgentFormStep::Generate => {
+                let cancelled = self.handle_form_text_key(key);
+                if cancelled {
+                    self.cancel_agent_form();
+                }
+                None
+            }
+            AgentFormStep::Review => match key.code {
+                KeyCode::Esc => {
+                    self.cancel_agent_form();
+                    None
+                }
+                KeyCode::Enter => {
+                    let form = self.agent_form.as_mut()?;
+                    form.step = AgentFormStep::Permissions;
+                    form.permission_selected = 0;
+                    None
+                }
+                _ => None,
+            },
+            AgentFormStep::Permissions => match key.code {
+                KeyCode::Esc => {
+                    self.cancel_agent_form();
+                    None
+                }
+                KeyCode::Enter => {
+                    let form = self.agent_form.as_mut()?;
+                    form.step = AgentFormStep::Done;
+                    None
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    let form = self.agent_form.as_mut()?;
+                    form.permission_selected = form.permission_selected.saturating_sub(1);
+                    None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let form = self.agent_form.as_mut()?;
+                    let len = form.permissions.len();
+                    form.permission_selected = (form.permission_selected + 1).min(len.saturating_sub(1));
+                    None
+                }
+                KeyCode::Char(' ') => {
+                    let form = self.agent_form.as_mut()?;
+                    if let Some(rule) = form.permissions.get_mut(form.permission_selected) {
+                        rule.allow = !rule.allow;
+                    }
+                    None
+                }
+                _ => None,
+            },
+            AgentFormStep::Done => {
+                self.cancel_agent_form();
+                None
+            }
+        }
+    }
+
+    /// Handles text-entry keys (name, description, system prompt).
+    /// Returns `true` when the form was cancelled (Esc).
+    fn handle_form_text_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc => return true,
+            KeyCode::Enter => {
+                let text = self.input.trim().to_string();
+                let step = match self.agent_form.as_ref() {
+                    Some(form) => form.step,
+                    None => return false,
+                };
+                if text.is_empty() {
+                    let form = self.agent_form.as_mut().unwrap();
+                    form.error = Some("This field must not be empty.".to_string());
+                    return false;
+                }
+                match step {
+                    AgentFormStep::Name => {
+                        if agents::validate_name(&text).is_err() {
+                            let form = self.agent_form.as_mut().unwrap();
+                            form.error = Some(
+                                "Invalid name. Use ASCII letters, digits, '-', '_' (max 64)."
+                                    .to_string(),
+                            );
+                            return false;
+                        }
+                        let form = self.agent_form.as_mut().unwrap();
+                        form.name = text.clone();
+                        form.step = AgentFormStep::Description;
+                        form.error = None;
+                        self.clear_input();
+                    }
+                    AgentFormStep::Description => {
+                        let form = self.agent_form.as_mut().unwrap();
+                        form.description = text.clone();
+                        form.step = AgentFormStep::Generate;
+                        form.generating = true;
+                        form.error = None;
+                        self.clear_input();
+                    }
+                    AgentFormStep::Generate => {
+                        let form = self.agent_form.as_mut().unwrap();
+                        form.system_prompt = text.clone();
+                        form.step = AgentFormStep::Review;
+                        form.error = None;
+                        self.clear_input();
+                    }
+                    _ => {}
+                }
+                false
+            }
+            KeyCode::Backspace => {
+                self.backspace();
+                false
+            }
+            KeyCode::Char(ch)
+                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.insert_char(ch);
+                false
+            }
+            _ => false,
+        }
     }
 
     pub fn open_sessions(&mut self, items: Vec<SessionChoice>) {
@@ -901,6 +1175,9 @@ impl App {
         if self.shells_panel.is_some() {
             return self.handle_shells_key(key);
         }
+        if self.agent_form.is_some() {
+            return self.handle_agent_form_key(key);
+        }
 
         // Copy what the menu needs before mutating the app, since the menu
         // borrows the command list.
@@ -1050,4 +1327,18 @@ fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
     }
     score -= positions.first().copied().unwrap_or(0) as i32;
     Some(score)
+}
+
+/// Default permission rules offered during agent creation. The user toggles
+/// each rule between allow and deny; rules left at their default are saved as
+/// presented. An empty list means deny-by-default.
+fn default_permissions() -> Vec<Rule> {
+    vec![
+        Rule::allow_read("src/**"),
+        Rule::allow_read("*.md"),
+        Rule::allow_read("*.toml"),
+        Rule::allow_write("src/**"),
+        Rule::allow_command("cargo test"),
+        Rule::allow_command("cargo build"),
+    ]
 }
