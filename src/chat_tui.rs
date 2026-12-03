@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chat::{ChatMessage, ChatObserver, SessionOptions, history_from_session};
-use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit};
+use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit, read_skill};
 use reqwest::Client;
 use store::{LoadedSession, Session, Store};
 use tui::{
@@ -861,6 +861,25 @@ fn handle_command(
         }
         Command::Sessions => {
             open_session_picker(store, app);
+        }
+        Command::Skill(name) => {
+            if name.is_empty() {
+                app.apply(Update::Error(
+                    "Usage: /skill:<skill-name> or /skill <skill-name>".to_string(),
+                ));
+            } else {
+                match read_skill(&name) {
+                    Ok(content) => {
+                        app.apply(Update::Info(format!("\n=== Skill: {} ===\n{}", name, content)));
+                    }
+                    Err(error) => {
+                        app.apply(Update::Error(format!(
+                            "Could not read skill '{}': {}",
+                            name, error
+                        )));
+                    }
+                }
+            }
         }
         Command::Help => {
             app.apply(Update::Info(format!(

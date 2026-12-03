@@ -51,6 +51,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "initialize project instructions (not implemented yet)",
     },
     CommandSpec {
+        name: "/skill",
+        arguments: "<skill-name>",
+        description: "read a skill from ~/.agents/skills/<skill-name>/SKILL.md",
+    },
+    CommandSpec {
         name: "/help",
         arguments: "",
         description: "list commands",
@@ -93,6 +98,7 @@ pub enum Command {
     Stream(ToggleArg),
     History,
     Sessions,
+    Skill(String),
     Help,
     Unknown(String),
 }
@@ -120,6 +126,14 @@ impl Command {
             "/stream" => Command::Stream(parse_toggle(parts.next())),
             "/history" => Command::History,
             "/sessions" => Command::Sessions,
+            n if n.starts_with("/skill") => {
+                // Support both `/skill <name>` and `/skill:<name>`
+                let skill = parts
+                    .next()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| n.strip_prefix("/skill:").unwrap_or("").to_string());
+                Command::Skill(skill)
+            }
             "/help" => Command::Help,
             other => Command::Unknown(other.to_string()),
         };
@@ -151,6 +165,20 @@ fn clip_chars(text: &str, max: usize) -> String {
     let mut clipped: String = text.chars().take(max.saturating_sub(1)).collect();
     clipped.push('…');
     clipped
+}
+
+/// Reads a skill's `SKILL.md` from `~/.agents/skills/<skill-name>/SKILL.md`.
+pub fn read_skill(skill: &str) -> Result<String> {
+    let home = std::env::home_dir()
+        .ok_or_else(|| anyhow::anyhow!("could not determine home directory"))?;
+    let path = home.join(".agents").join("skills").join(skill).join("SKILL.md");
+    std::fs::read_to_string(&path).map_err(|e| {
+        anyhow::anyhow!(
+            "could not read {}: {}",
+            path.display(),
+            e
+        )
+    })
 }
 
 /// Prints prior turns so a resumed session doesn't start blind. The model always
@@ -268,6 +296,21 @@ pub fn handle(
             println!(
                 "Session switching is available in the TUI (Ctrl-S or /sessions); use --list and --resume here."
             );
+            Ok(Handled::Done)
+        }
+        Some(Command::Skill(name)) => {
+            if name.is_empty() {
+                println!("Usage: /skill:<skill-name> or /skill <skill-name>");
+            } else {
+                match read_skill(&name) {
+                    Ok(content) => {
+                        println!("\n=== Skill: {} ===\n{}", name, content);
+                    }
+                    Err(error) => {
+                        println!("Could not read skill '{}': {}", name, error);
+                    }
+                }
+            }
             Ok(Handled::Done)
         }
         Some(Command::Help) => {
