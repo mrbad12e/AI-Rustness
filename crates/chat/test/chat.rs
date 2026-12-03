@@ -1,0 +1,150 @@
+//! Unit tests for `chat`.
+
+use super::*;
+
+fn stored(seq: i64, role: &str, content: Option<&str>) -> StoredMessage {
+    StoredMessage {
+        seq,
+        role: role.to_string(),
+        content: content.map(str::to_string),
+        reasoning_content: None,
+        tool_calls_json: None,
+        tool_call_id: None,
+        tool_name: None,
+        is_error: false,
+    }
+}
+
+#[test]
+fn options_default_and_round_trip() {
+    assert!(!SessionOptions::from_json("{}").thinking);
+    assert!(!SessionOptions::from_json("not json").thinking);
+    // New sessions stream by default; explicit stored options still win.
+    assert!(SessionOptions::default().stream);
+
+    let enabled = SessionOptions::from_json(r#"{"thinking":true}"#);
+    assert!(enabled.thinking);
+    assert_eq!(enabled.tool_choice, "auto");
+    assert!(!enabled.stream);
+
+    let reparsed = SessionOptions::from_json(&enabled.to_json());
+    assert!(reparsed.thinking);
+    assert_eq!(reparsed.tool_choice, "auto");
+}
+
+#[test]
+fn stored_history_replays_tool_calls_and_drops_reasoning() {
+    let calls = r#"[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"x\"}"}}]"#;
+
+    let mut assistant = stored(2, "assistant", Some("checking"));
+    assistant.tool_calls_json = Some(calls.to_string());
+    assistant.reasoning_content = Some("hidden chain of thought".to_string());
+
+    let messages = vec![
+        stored(0, "system", Some("sys")),
+        stored(1, "user", Some("hi")),
+        assistant,
+        StoredMessage {
+            seq: 3,
+            role: "tool".to_string(),
+            content: Some("[tool result: read_file]\nok".to_string()),
+            reasoning_content: None,
+            tool_calls_json: None,
+            tool_call_id: Some("c1".to_string()),
+            tool_name: Some("read_file".to_string()),
+            is_error: false,
+        },
+    ];
+
+    let (history, next_seq) = history_from_stored(&messages).unwrap();
+    assert_eq!(next_seq, 4);
+    assert_eq!(history.len(), 4);
+    assert_eq!(history[2].tool_calls.as_ref().unwrap()[0].id, "c1");
+    assert_eq!(history[3].tool_call_id.as_deref(), Some("c1"));
+    // ChatMessage has no reasoning field, so it cannot be replayed.
+    assert_eq!(history[2].content.as_deref(), Some("checking"));
+}
+
+#[derive(Default)]
+struct Recorded {
+    content: String,
+    reasoning: String,
+}
+
+impl ChatObserver for Recorded {
+    fn thinking_delta(&mut self, text: &str) {
+        self.reasoning.push_str(text);
+    }
+
+    fn assistant_delta(&mut self, text: &str) {
+        self.content.push_str(text);
+    }
+}
+
+#[test]
+fn stream_lines_accumulate_content_reasoning_and_tool_calls() {
+    let mut observer = Recorded::default();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut calls: Vec<ToolCall> = Vec::new();
+    let mut streamed = false;
+    let mut saw_reasoning = false;
+
+    let lines = [
+        ": keep-alive comment",
+        r#"data: {"choices":[{"delta":{"reasoning_content":"plan"}}]}"#,
+        r#"data: {"choices":[{"delta":{"content":"Hel"}}]}"#,
+        r#"data: {"choices":[{"delta":{"content":"lo"}}]}"#,
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"pa"}}]}}]}"#,
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"x\"}"}}]}}]}"#,
+        "data: [DONE]",
+    ];
+    for line in lines {
+        apply_stream_line(
+            line,
+            true,
+            &mut content,
+            &mut reasoning,
+            &mut calls,
+            &mut streamed,
+            &mut saw_reasoning,
+            &mut observer,
+        )
+        .unwrap();
+    }
+
+    assert_eq!(content, "Hello");
+    assert_eq!(observer.content, "Hello");
+    assert_eq!(reasoning, "plan");
+    assert_eq!(observer.reasoning, "plan");
+    assert!(streamed);
+    assert!(saw_reasoning);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "c1");
+    assert_eq!(calls[0].function.name, "read_file");
+    assert_eq!(calls[0].function.arguments, r#"{"path":"x"}"#);
+}
+
+#[test]
+fn stream_errors_are_reported() {
+    let mut observer = Recorded::default();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut calls = Vec::new();
+    let mut streamed = false;
+    let mut saw_reasoning = false;
+
+    let error = apply_stream_line(
+        r#"data: {"error":{"message":"bad key"}}"#,
+        false,
+        &mut content,
+        &mut reasoning,
+        &mut calls,
+        &mut streamed,
+        &mut saw_reasoning,
+        &mut observer,
+    )
+    .unwrap_err();
+
+    assert!(error.contains("bad key"));
+}

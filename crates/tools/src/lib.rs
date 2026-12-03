@@ -1,3 +1,7 @@
+//! Sandboxed file and command tools exposed to the model.
+
+pub mod sandbox;
+
 use crate::sandbox::{run_command, SandboxedCommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,6 +30,11 @@ pub fn tools() -> &'static [ToolSpec] {
 				name: "read_file",
 				description: "Read a UTF-8 text file.",
 				parameters: json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to read."}},"required":["path"],"additionalProperties":false}),
+			},
+			ToolSpec {
+				name: "read_lines",
+				description: "Read a range of lines from a UTF-8 text file, like `sed -n 'START,ENDp'`. Line numbers are 1-based and inclusive.",
+				parameters: json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to read."},"start":{"type":"integer","description":"First line to return (1-based). Defaults to 1."},"end":{"type":"integer","description":"Last line to return (inclusive). Defaults to end of file."}},"required":["path"],"additionalProperties":false}),
 			},
 			ToolSpec {
 				name: "str_replace",
@@ -75,6 +84,15 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 				.and_then(Value::as_str)
 				.ok_or("read_file: missing 'path' argument")?;
 			read_file(path)
+		}
+		"read_lines" => {
+			let path = args
+				.get("path")
+				.and_then(Value::as_str)
+				.ok_or("read_lines: missing 'path' argument")?;
+			let start = positive_usize(&args["start"]).unwrap_or(1);
+			let end = positive_usize(&args["end"]);
+			read_lines(path, start, end)
 		}
 		"str_replace" => {
 			let path = args
@@ -172,6 +190,24 @@ fn positive_usize(value: &Value) -> Option<usize> {
 
 fn read_file(path: &str) -> Result<String, String> {
 	fs::read_to_string(path).map_err(|e| format!("read_file({}): {}", path, e))
+}
+
+fn read_lines(path: &str, start: usize, end: Option<usize>) -> Result<String, String> {
+	let content = fs::read_to_string(path).map_err(|e| format!("read_lines({}): {}", path, e))?;
+	let all: Vec<&str> = content.lines().collect();
+	if all.is_empty() {
+		return Ok(format!("{}: (empty)", path));
+	}
+
+	let total = all.len();
+	let start = start.max(1).min(total);
+	let end = end.unwrap_or(total).clamp(start, total);
+
+	let mut out = String::new();
+	for (offset, line) in all[start - 1..end].iter().enumerate() {
+		out.push_str(&format!("{}: {}\n", start + offset, line));
+	}
+	Ok(out)
 }
 
 fn str_replace(path: &str, old_str: &str, new_str: &str) -> Result<String, String> {
@@ -463,4 +499,11 @@ fn format_search_output(output: &Output, max_results: usize) -> Result<String, S
 			stderr.trim()
 		)),
 	}
+}
+
+/// Decoy helper used only to exercise the grep and range-reading tools.
+/// It is intentionally unused by the rest of the harness.
+#[allow(dead_code)]
+fn decoy_checksum_seed() -> u64 {
+	0xCAFE
 }

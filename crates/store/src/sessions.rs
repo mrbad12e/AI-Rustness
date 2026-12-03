@@ -1,0 +1,215 @@
+//! Session rows: creation, lookup, options, rename, and delete.
+
+use anyhow::{anyhow, bail, Context, Result};
+use rusqlite::{params, OptionalExtension};
+use uuid::Uuid;
+
+use crate::connection::Store;
+use crate::messages::StoredMessage;
+
+#[derive(Debug, Clone)]
+pub struct Session {
+	pub id: String,
+	pub title: String,
+	pub provider: String,
+	pub base_url: String,
+	pub model: String,
+	pub cwd: String,
+	pub system_prompt: String,
+	pub options_json: String,
+	pub created_at: String,
+	pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionSummary {
+	pub id: String,
+	pub title: String,
+	pub updated_at: String,
+	pub model: String,
+	pub message_count: i64,
+}
+
+pub struct NewSession<'a> {
+	pub provider: &'a str,
+	pub base_url: &'a str,
+	pub model: &'a str,
+	pub cwd: &'a str,
+	pub system_prompt: &'a str,
+	pub options_json: &'a str,
+}
+
+#[derive(Debug)]
+pub struct LoadedSession {
+	pub session: Session,
+	pub messages: Vec<StoredMessage>,
+}
+
+impl Store {
+	/// Creates a session and its `seq = 0` system message atomically.
+	pub fn create_session(&mut self, new: NewSession<'_>) -> Result<Session> {
+		let id = Uuid::now_v7().to_string();
+		let tx = self.conn.transaction()?;
+		tx.execute(
+			"INSERT INTO sessions (id, provider, base_url, model, cwd, system_prompt, options_json)
+			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+			params![
+				id,
+				new.provider,
+				new.base_url,
+				new.model,
+				new.cwd,
+				new.system_prompt,
+				new.options_json
+			],
+		)
+		.context("inserting session")?;
+		tx.execute(
+			"INSERT INTO messages (session_id, seq, role, content) VALUES (?1, 0, 'system', ?2)",
+			params![id, new.system_prompt],
+		)
+		.context("inserting system message")?;
+		tx.commit()?;
+
+		self.fetch_session(&id)?
+			.ok_or_else(|| anyhow!("session {} disappeared after insert", id))
+	}
+
+	pub fn load_session(&mut self, target: &str) -> Result<LoadedSession> {
+		let id = self.resolve_session_id(target)?;
+		let session = self
+			.fetch_session(&id)?
+			.ok_or_else(|| anyhow!("session {} not found", id))?;
+		let mut messages = self.load_messages(&id)?;
+		self.repair_interrupted_tool_calls(&id, &mut messages)?;
+		Ok(LoadedSession { session, messages })
+	}
+
+	pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>> {
+		let mut stmt = self.conn.prepare(
+			"SELECT s.id, s.title, s.updated_at, s.model,
+			        COALESCE(SUM(CASE WHEN m.role <> 'system' THEN 1 ELSE 0 END), 0)
+			 FROM sessions s
+			 LEFT JOIN messages m ON m.session_id = s.id
+			 GROUP BY s.id
+			 ORDER BY s.updated_at DESC, s.id DESC
+			 LIMIT ?1",
+		)?;
+		let rows = stmt.query_map(params![limit as i64], |row| {
+			Ok(SessionSummary {
+				id: row.get(0)?,
+				title: row.get(1)?,
+				updated_at: row.get(2)?,
+				model: row.get(3)?,
+				message_count: row.get(4)?,
+			})
+		})?;
+		rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+	}
+
+	/// Updates the session's persisted request options (e.g. thinking mode).
+	pub fn update_options(&mut self, session_id: &str, options_json: &str) -> Result<()> {
+		let changed = self.conn.execute(
+			"UPDATE sessions
+			 SET options_json = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+			 WHERE id = ?2",
+			params![options_json, session_id],
+		)?;
+		if changed == 0 {
+			bail!("session {} not found", session_id);
+		}
+		Ok(())
+	}
+
+	pub fn rename_session(&mut self, target: &str, title: &str) -> Result<()> {
+		let id = self.resolve_session_id(target)?;
+		self.conn.execute(
+			"UPDATE sessions SET title = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+			 WHERE id = ?2",
+			params![title, id],
+		)?;
+		Ok(())
+	}
+
+	pub fn delete_session(&mut self, target: &str) -> Result<usize> {
+		let id = self.resolve_session_id(target)?;
+		self.conn
+			.execute("DELETE FROM sessions WHERE id = ?1", params![id])
+			.map_err(Into::into)
+	}
+
+	fn fetch_session(&self, id: &str) -> Result<Option<Session>> {
+		self.conn
+			.query_row(
+				"SELECT id, title, provider, base_url, model, cwd, system_prompt,
+				        options_json, created_at, updated_at
+				 FROM sessions WHERE id = ?1",
+				params![id],
+				|row| {
+					Ok(Session {
+						id: row.get(0)?,
+						title: row.get(1)?,
+						provider: row.get(2)?,
+						base_url: row.get(3)?,
+						model: row.get(4)?,
+						cwd: row.get(5)?,
+						system_prompt: row.get(6)?,
+						options_json: row.get(7)?,
+						created_at: row.get(8)?,
+						updated_at: row.get(9)?,
+					})
+				},
+			)
+			.optional()
+			.map_err(Into::into)
+	}
+
+	fn resolve_session_id(&self, target: &str) -> Result<String> {
+		let target = target.trim();
+		if target.is_empty() {
+			bail!("session id must not be empty");
+		}
+		if target.eq_ignore_ascii_case("latest") {
+			return self
+				.conn
+				.query_row(
+					"SELECT id FROM sessions ORDER BY updated_at DESC, id DESC LIMIT 1",
+					[],
+					|row| row.get::<_, String>(0),
+				)
+				.optional()?
+				.ok_or_else(|| anyhow!("no saved sessions yet"));
+		}
+
+		let exact = self
+			.conn
+			.query_row(
+				"SELECT id FROM sessions WHERE id = ?1",
+				params![target],
+				|row| row.get::<_, String>(0),
+			)
+			.optional()?;
+		if let Some(id) = exact {
+			return Ok(id);
+		}
+
+		let mut stmt = self.conn.prepare(
+			"SELECT id FROM sessions
+			 WHERE substr(id, 1, length(?1)) = ?1
+			 ORDER BY updated_at DESC, id DESC
+			 LIMIT 10",
+		)?;
+		let matches = stmt
+			.query_map(params![target], |row| row.get::<_, String>(0))?
+			.collect::<rusqlite::Result<Vec<_>>>()?;
+		match matches.len() {
+			0 => bail!("session '{}' not found", target),
+			1 => Ok(matches.into_iter().next().expect("one match")),
+			_ => bail!(
+				"session prefix '{}' is ambiguous: {}",
+				target,
+				matches.join(", ")
+			),
+		}
+	}
+}

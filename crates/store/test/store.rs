@@ -1,0 +1,232 @@
+//! Unit tests for `store`.
+
+use super::*;
+use crate::messages::{derive_title, DEFAULT_TITLE_LEN};
+use rusqlite::params;
+use std::fs;
+use std::path::PathBuf;
+use uuid::Uuid;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+	fn new(tag: &str) -> Self {
+		let dir = std::env::temp_dir().join(format!(
+			"my-rust-harness-test-{}-{}",
+			tag,
+			Uuid::now_v7()
+		));
+		fs::create_dir_all(&dir).unwrap();
+		Self(dir)
+	}
+
+	fn db(&self) -> PathBuf {
+		self.0.join("harness.db")
+	}
+}
+
+impl Drop for TempDir {
+	fn drop(&mut self) {
+		let _ = fs::remove_dir_all(&self.0);
+	}
+}
+
+fn new_session(store: &mut Store, model: &str) -> Session {
+	store
+		.create_session(NewSession {
+			provider: "test",
+			base_url: "http://localhost/v1",
+			model,
+			cwd: "/tmp",
+			system_prompt: "You are a test.",
+			options_json: r#"{"thinking":false}"#,
+		})
+		.unwrap()
+}
+
+const ASSISTANT_CALLS: &str = r#"[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"x\"}"}}]"#;
+
+#[test]
+fn migrations_apply_once_and_survive_reopen() {
+	let tmp = TempDir::new("migrate");
+	{
+		let store = Store::open(tmp.db()).unwrap();
+		let version: i64 = store
+			.conn
+			.pragma_query_value(None, "user_version", |row| row.get(0))
+			.unwrap();
+		assert_eq!(version, 1);
+	}
+	{
+		let store = Store::open(tmp.db()).unwrap();
+		let version: i64 = store
+			.conn
+			.pragma_query_value(None, "user_version", |row| row.get(0))
+			.unwrap();
+		assert_eq!(version, 1);
+	}
+}
+
+#[test]
+fn round_trips_messages_in_order() {
+	let mut store = Store::open_in_memory().unwrap();
+	let session = new_session(&mut store, "model-a");
+	assert_eq!(session.system_prompt, "You are a test.");
+	assert_eq!(session.title, "");
+
+	store
+		.append_message(&session.id, 1, &NewMessage::user("Fix the parser\nmore detail"))
+		.unwrap();
+	store
+		.append_message(
+			&session.id,
+			2,
+			&NewMessage::assistant(
+				Some("Checking the file."),
+				Some(ASSISTANT_CALLS),
+				Some("internal reasoning"),
+			),
+		)
+		.unwrap();
+	store
+		.append_message(
+			&session.id,
+			3,
+			&NewMessage::tool(
+				"c1",
+				"read_file",
+				"[tool result: read_file]\nfn main() {}",
+				false,
+			),
+		)
+		.unwrap();
+
+	store.update_options(&session.id, r#"{"thinking":true}"#)
+		.unwrap();
+
+	let loaded = store.load_session(&session.id).unwrap();
+	assert_eq!(loaded.session.title, "Fix the parser");
+	assert_eq!(loaded.session.options_json, r#"{"thinking":true}"#);
+	assert_eq!(loaded.messages.len(), 4);
+	assert_eq!(
+		loaded
+			.messages
+			.iter()
+			.map(|m| m.role.as_str())
+			.collect::<Vec<_>>(),
+		vec!["system", "user", "assistant", "tool"]
+	);
+	assert_eq!(
+		loaded.messages[2].tool_calls_json.as_deref(),
+		Some(ASSISTANT_CALLS)
+	);
+	assert_eq!(
+		loaded.messages[2].reasoning_content.as_deref(),
+		Some("internal reasoning")
+	);
+	assert_eq!(loaded.messages[3].tool_call_id.as_deref(), Some("c1"));
+	assert_eq!(loaded.messages[3].tool_name.as_deref(), Some("read_file"));
+	assert!(!loaded.messages[3].is_error);
+	assert_eq!(
+		loaded.messages[3].content.as_deref(),
+		Some("[tool result: read_file]\nfn main() {}")
+	);
+}
+
+#[test]
+fn repairs_interrupted_trailing_tool_round_idempotently() {
+	let mut store = Store::open_in_memory().unwrap();
+	let session = new_session(&mut store, "model-a");
+	let calls = r#"[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}},{"id":"c2","type":"function","function":{"name":"grep","arguments":"{}"}}]"#;
+	store
+		.append_message(
+			&session.id,
+			1,
+			&NewMessage::assistant(None, Some(calls), None),
+		)
+		.unwrap();
+	store
+		.append_message(
+			&session.id,
+			2,
+			&NewMessage::tool("c1", "read_file", "[tool result: read_file]\nok", false),
+		)
+		.unwrap();
+
+	let loaded = store.load_session(&session.id).unwrap();
+	assert_eq!(loaded.messages.len(), 4);
+	let synthetic = loaded.messages.last().unwrap();
+	assert_eq!(synthetic.role, "tool");
+	assert_eq!(synthetic.tool_call_id.as_deref(), Some("c2"));
+	assert_eq!(synthetic.tool_name.as_deref(), Some("grep"));
+	assert!(synthetic.is_error);
+	assert!(synthetic.content.as_deref().unwrap().contains("interrupted"));
+
+	let loaded_again = store.load_session(&session.id).unwrap();
+	assert_eq!(loaded_again.messages.len(), 4);
+}
+
+#[test]
+fn latest_and_prefix_resolution() {
+	let mut store = Store::open_in_memory().unwrap();
+	let first = new_session(&mut store, "model-a");
+	std::thread::sleep(std::time::Duration::from_millis(5));
+	let second = new_session(&mut store, "model-b");
+
+	assert_eq!(
+		store.load_session("latest").unwrap().session.id,
+		second.id
+	);
+	let by_prefix = store.load_session(&first.id[..13]).unwrap();
+	assert_eq!(by_prefix.session.id, first.id);
+}
+
+#[test]
+fn ambiguous_prefix_is_an_error() {
+	let mut store = Store::open_in_memory().unwrap();
+	for id in [
+		"aaaaaaaa-0000-7000-8000-000000000001",
+		"aaaaaaaa-0000-7000-8000-000000000002",
+	] {
+		store
+			.conn
+			.execute(
+				"INSERT INTO sessions (id, provider, base_url, model, cwd, system_prompt)
+				 VALUES (?1, 'p', 'http://x', 'm', '/tmp', 'sys')",
+				params![id],
+			)
+			.unwrap();
+	}
+	let err = store.load_session("aaaaaaaa").unwrap_err().to_string();
+	assert!(err.contains("ambiguous"), "unexpected error: {}", err);
+}
+
+#[test]
+fn delete_cascades_and_list_counts_non_system_messages() {
+	let mut store = Store::open_in_memory().unwrap();
+	let session = new_session(&mut store, "model-a");
+	store
+		.append_message(&session.id, 1, &NewMessage::user("hello"))
+		.unwrap();
+
+	let summaries = store.list_sessions(10).unwrap();
+	assert_eq!(summaries.len(), 1);
+	assert_eq!(summaries[0].message_count, 1);
+	assert_eq!(summaries[0].title, "hello");
+
+	assert_eq!(store.delete_session(&session.id).unwrap(), 1);
+	assert!(store.list_sessions(10).unwrap().is_empty());
+	let remaining: i64 = store
+		.conn
+		.query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+		.unwrap();
+	assert_eq!(remaining, 0);
+}
+
+#[test]
+fn title_is_truncated_on_char_boundaries() {
+	let long = "é".repeat(100);
+	let title = derive_title(&format!("{}\nignored", long));
+	assert_eq!(title.chars().count(), DEFAULT_TITLE_LEN + 1);
+	assert!(title.ends_with('…'));
+}
