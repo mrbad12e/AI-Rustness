@@ -8,13 +8,13 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
 use anyhow::Result;
-use chat::{ChatMessage, ChatObserver, SessionOptions, history_from_stored};
-use commands::{Command, HELP, ThinkingArg, is_command, is_exit};
+use chat::{ChatMessage, ChatObserver, SessionOptions, history_from_session};
+use commands::{Command, HELP, ToggleArg, is_command, is_exit};
 use reqwest::Client;
 use store::{LoadedSession, Session, Store};
 use tui::{Action, App, Event, EventReader, SessionChoice, Terminal, Update};
 
-use crate::repl::run_once_with;
+use crate::repl::{compact_history, run_once_with};
 
 struct TuiObserver {
     tx: Sender<Update>,
@@ -255,14 +255,34 @@ pub async fn run_chat(
                 break;
             }
             if is_command(&text) {
-                handle_command(
-                    &text,
-                    &mut options,
-                    store,
-                    &session,
-                    &mut app,
-                    history.len(),
-                )?;
+                if matches!(Command::parse(&text), Some(Command::Compact)) {
+                    if run_ui_compact(
+                        client,
+                        &session,
+                        &api_key,
+                        store,
+                        &mut history,
+                        next_seq,
+                        &updates_tx,
+                        &events,
+                        &updates,
+                        &mut app,
+                        &mut terminal,
+                    )
+                    .await?
+                    {
+                        break;
+                    }
+                } else {
+                    handle_command(
+                        &text,
+                        &mut options,
+                        store,
+                        &session,
+                        &mut app,
+                        history.len(),
+                    )?;
+                }
             } else {
                 let quit = run_ui_turn(
                     client,
@@ -367,7 +387,7 @@ fn switch_session(
             loaded.provider
         )
     })?;
-    let (loaded_history, loaded_seq) = history_from_stored(&messages)?;
+    let (loaded_history, loaded_seq) = history_from_session(&loaded, &messages)?;
 
     *api_key = provider.key.clone();
     *options = SessionOptions::from_json(&loaded.options_json);
@@ -474,6 +494,80 @@ async fn run_ui_turn(
     Ok(false)
 }
 
+/// Runs `/compact` while keeping the TUI responsive and cancellable with
+/// Ctrl-C. Returns `true` when the user quit.
+#[allow(clippy::too_many_arguments)]
+async fn run_ui_compact(
+    client: &Client,
+    session: &Session,
+    api_key: &str,
+    store: &mut Store,
+    history: &mut Vec<ChatMessage>,
+    next_seq: i64,
+    updates_tx: &Sender<Update>,
+    events: &Receiver<Event>,
+    updates: &Receiver<Update>,
+    app: &mut App,
+    terminal: &mut Terminal,
+) -> Result<bool> {
+    app.apply(Update::Info(
+        "Compacting older messages into a summary…".to_string(),
+    ));
+    app.apply(Update::Busy(true));
+    app.tick();
+    terminal.draw(app)?;
+
+    let mut observer = TuiObserver {
+        tx: updates_tx.clone(),
+    };
+    let task = compact_history(
+        client,
+        session,
+        api_key,
+        history,
+        next_seq,
+        store,
+        &mut observer,
+    );
+    tokio::pin!(task);
+
+    let quit = loop {
+        tokio::select! {
+            _ = &mut task => break false,
+            _ = tokio::time::sleep(Duration::from_millis(33)) => {
+                drain_updates(updates, app);
+                let mut quit = false;
+                loop {
+                    match events.try_recv() {
+                        Ok(event) => {
+                            if let Some(Action::Quit) = app.handle_event(event) {
+                                quit = true;
+                                break;
+                            }
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            quit = true;
+                            break;
+                        }
+                    }
+                }
+                if quit {
+                    break true;
+                }
+                app.tick();
+                terminal.draw(app)?;
+            }
+        }
+    };
+
+    drain_updates(updates, app);
+    app.apply(Update::Busy(false));
+    app.tick();
+    terminal.draw(app)?;
+    Ok(quit)
+}
+
 fn set_thinking(
     desired: bool,
     options: &mut SessionOptions,
@@ -530,21 +624,8 @@ fn handle_command(
     };
 
     match command {
-        Command::Thinking(ThinkingArg::Toggle) => {
-            toggle_thinking(options, store, session, app)?;
-        }
-        Command::Thinking(ThinkingArg::On) => {
-            set_thinking(true, options, store, session, app)?;
-        }
-        Command::Thinking(ThinkingArg::Off) => {
-            set_thinking(false, options, store, session, app)?;
-        }
-        Command::Thinking(ThinkingArg::Invalid(value)) => {
-            app.apply(Update::Error(format!(
-                "Unknown value '{}'. Usage: /thinking [on|off]",
-                value
-            )));
-        }
+        // Ctrl-T owns thinking; `/thinking` was removed deliberately.
+        Command::Compact => {}
         Command::History => {
             app.apply(Update::Info(format!(
                 "{} messages in this session. Use ↑/↓, PgUp/PgDn, Shift-↑/↓, or Ctrl-Home/Ctrl-End to scroll. Ctrl-S or /sessions opens the session picker.",
@@ -560,16 +641,16 @@ fn handle_command(
                 HELP
             )));
         }
-        Command::Stream(ThinkingArg::Toggle) => {
+        Command::Stream(ToggleArg::Toggle) => {
             set_stream(!options.stream, options, store, session, app)?;
         }
-        Command::Stream(ThinkingArg::On) => {
+        Command::Stream(ToggleArg::On) => {
             set_stream(true, options, store, session, app)?;
         }
-        Command::Stream(ThinkingArg::Off) => {
+        Command::Stream(ToggleArg::Off) => {
             set_stream(false, options, store, session, app)?;
         }
-        Command::Stream(ThinkingArg::Invalid(value)) => {
+        Command::Stream(ToggleArg::Invalid(value)) => {
             app.apply(Update::Error(format!(
                 "Unknown value '{}'. Usage: /stream [on|off]",
                 value

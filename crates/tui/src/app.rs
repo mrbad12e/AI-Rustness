@@ -200,7 +200,7 @@ impl App {
             scroll: 0,
             follow: true,
             busy: false,
-            thinking: false,
+            thinking: true,
             stream: true,
             show_tool_output: false,
             shells: Shells::new(),

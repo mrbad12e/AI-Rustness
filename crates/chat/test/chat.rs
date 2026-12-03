@@ -18,8 +18,11 @@ fn stored(seq: i64, role: &str, content: Option<&str>) -> StoredMessage {
 
 #[test]
 fn options_default_and_round_trip() {
-    assert!(!SessionOptions::from_json("{}").thinking);
-    assert!(!SessionOptions::from_json("not json").thinking);
+    // Thinking is the default mode; only an explicit `false` turns it off.
+    assert!(SessionOptions::from_json("{}").thinking);
+    assert!(SessionOptions::from_json("not json").thinking);
+    assert!(SessionOptions::default().thinking);
+    assert!(!SessionOptions::from_json(r#"{"thinking":false}"#).thinking);
     // New sessions stream by default; explicit stored options still win.
     assert!(SessionOptions::default().stream);
 

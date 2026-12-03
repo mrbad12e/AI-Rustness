@@ -4,40 +4,33 @@ use super::*;
 
 #[test]
 fn parses_known_commands_and_toggle_values() {
-    assert_eq!(
-        Command::parse("/thinking"),
-        Some(Command::Thinking(ThinkingArg::Toggle))
-    );
-    for value in ["on", "true", "1"] {
-        assert_eq!(
-            Command::parse(&format!("/thinking {}", value)),
-            Some(Command::Thinking(ThinkingArg::On))
-        );
-    }
-    for value in ["off", "false", "0"] {
-        assert_eq!(
-            Command::parse(&format!("/thinking {}", value)),
-            Some(Command::Thinking(ThinkingArg::Off))
-        );
-    }
-    assert_eq!(
-        Command::parse("/thinking maybe"),
-        Some(Command::Thinking(ThinkingArg::Invalid("maybe".to_string())))
-    );
+    assert_eq!(Command::parse("/compact"), Some(Command::Compact));
     assert_eq!(Command::parse("/history"), Some(Command::History));
     assert_eq!(Command::parse("/sessions"), Some(Command::Sessions));
     assert_eq!(Command::parse("/help"), Some(Command::Help));
     assert_eq!(
         Command::parse("/stream"),
-        Some(Command::Stream(ThinkingArg::Toggle))
+        Some(Command::Stream(ToggleArg::Toggle))
     );
     assert_eq!(
         Command::parse("/stream on"),
-        Some(Command::Stream(ThinkingArg::On))
+        Some(Command::Stream(ToggleArg::On))
     );
+    for value in ["on", "true", "1"] {
+        assert_eq!(
+            Command::parse(&format!("/stream {}", value)),
+            Some(Command::Stream(ToggleArg::On))
+        );
+    }
+    for value in ["off", "false", "0"] {
+        assert_eq!(
+            Command::parse(&format!("/stream {}", value)),
+            Some(Command::Stream(ToggleArg::Off))
+        );
+    }
     assert_eq!(
         Command::parse("/stream maybe"),
-        Some(Command::Stream(ThinkingArg::Invalid("maybe".to_string())))
+        Some(Command::Stream(ToggleArg::Invalid("maybe".to_string())))
     );
     assert_eq!(
         Command::parse("/nope"),
@@ -47,11 +40,22 @@ fn parses_known_commands_and_toggle_values() {
 }
 
 #[test]
-fn identifies_commands_and_exit() {
+fn thinking_is_toggled_by_a_key_not_a_command() {
+    assert_eq!(
+        Command::parse("/thinking"),
+        Some(Command::Unknown("/thinking".to_string()))
+    );
+}
+
+#[test]
+fn identifies_commands_and_quit() {
     assert!(is_command("/history"));
     assert!(!is_command("history"));
-    for input in ["exit", "EXIT", "/exit", "/ExIt"] {
-        assert!(is_exit(input), "{input} should exit");
+    for input in ["/quit", "/QUIT", "/Quit"] {
+        assert!(is_exit(input), "{input} should quit");
     }
-    assert!(!is_exit("/exit now"));
+    assert!(!is_exit("/quit now"));
+    // Bare `exit` is a normal prompt now; only the slash command quits.
+    assert!(!is_exit("exit"));
+    assert!(!is_exit("/exit"));
 }

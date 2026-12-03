@@ -28,7 +28,7 @@ pub const SUMMARY_SYSTEM_PROMPT: &str = "You compress conversation history. Summ
     output. Reply with the summary only.";
 
 /// Result of a successful compaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Compacted {
     /// Replacement history: system prompt, summary message, then kept messages.
     pub history: Vec<ChatMessage>,
@@ -224,6 +224,8 @@ where
         return Ok(None);
     };
 
+    let start = usize::from(history.first().is_some_and(|message| message.role == "system"));
+
     // Fold large prefixes in several requests so the summarizer itself does not
     // overflow the window it is trying to free.
     let mut carried: Option<String> = None;
@@ -241,7 +243,7 @@ where
     Ok(Some(Compacted {
         history: apply(history, &summary, split),
         summary,
-        summarized: split,
+        summarized: split - start,
         kept: history.len() - split,
     }))
 }

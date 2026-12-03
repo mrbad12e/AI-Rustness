@@ -8,7 +8,7 @@ use store::{Session, Store};
 const HISTORY_LIMIT: usize = 20;
 const HISTORY_TEXT_LIMIT: usize = 400;
 
-pub const HELP: &str = "Commands: /thinking [on|off] (extended thinking), /stream [on|off] (streamed responses), /history (show recent turns), /sessions (switch sessions in the TUI), /help, exit";
+pub const HELP: &str = "Commands: /compact (summarize older messages to free context), /stream [on|off] (streamed responses), /history (show recent turns), /sessions (switch sessions in the TUI), /help, /quit";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToggleArg {
@@ -18,17 +18,22 @@ pub enum ToggleArg {
     Invalid(String),
 }
 
-/// Kept as an alias so existing callers/tests that name `ThinkingArg` keep working.
-pub type ThinkingArg = ToggleArg;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Thinking(ToggleArg),
+    Compact,
     Stream(ToggleArg),
     History,
     Sessions,
     Help,
     Unknown(String),
+}
+
+/// Commands are parsed and partly executed here, but `/compact` needs a model
+/// request, so the caller runs it with its own client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handled {
+    Done,
+    Compact,
 }
 
 impl Command {
@@ -40,7 +45,7 @@ impl Command {
         let mut parts = input.split_whitespace();
         let name = parts.next()?;
         let command = match name {
-            "/thinking" => Command::Thinking(parse_toggle(parts.next())),
+            "/compact" => Command::Compact,
             "/stream" => Command::Stream(parse_toggle(parts.next())),
             "/history" => Command::History,
             "/sessions" => Command::Sessions,
@@ -65,7 +70,7 @@ pub fn is_command(input: &str) -> bool {
 }
 
 pub fn is_exit(input: &str) -> bool {
-    input.eq_ignore_ascii_case("exit") || input.eq_ignore_ascii_case("/exit")
+    input.eq_ignore_ascii_case("/quit")
 }
 
 fn clip_chars(text: &str, max: usize) -> String {
@@ -136,18 +141,6 @@ pub fn print_history(history: &[ChatMessage]) {
     println!("--- end of history ---\n");
 }
 
-fn set_thinking(
-    desired: bool,
-    options: &mut SessionOptions,
-    store: &mut Store,
-    session: &Session,
-) -> Result<()> {
-    options.thinking = desired;
-    store.update_options(&session.id, &options.to_json())?;
-    println!("Thinking mode {}.", if desired { "ON" } else { "OFF" });
-    Ok(())
-}
-
 fn set_stream(
     desired: bool,
     options: &mut SessionOptions,
@@ -168,48 +161,46 @@ pub fn handle(
     store: &mut Store,
     session: &Session,
     history: &[ChatMessage],
-) -> Result<()> {
+) -> Result<Handled> {
     match Command::parse(input) {
-        Some(Command::Thinking(ThinkingArg::Toggle)) => {
-            let desired = !options.thinking;
-            set_thinking(desired, options, store, session)
-        }
-        Some(Command::Thinking(ThinkingArg::On)) => set_thinking(true, options, store, session),
-        Some(Command::Thinking(ThinkingArg::Off)) => set_thinking(false, options, store, session),
-        Some(Command::Thinking(ThinkingArg::Invalid(value))) => {
-            println!("Unknown value '{}'. Usage: /thinking [on|off]", value);
-            Ok(())
-        }
-        Some(Command::Stream(ThinkingArg::Toggle)) => {
+        Some(Command::Compact) => Ok(Handled::Compact),
+        Some(Command::Stream(ToggleArg::Toggle)) => {
             let desired = !options.stream;
-            set_stream(desired, options, store, session)
+            set_stream(desired, options, store, session)?;
+            Ok(Handled::Done)
         }
-        Some(Command::Stream(ThinkingArg::On)) => set_stream(true, options, store, session),
-        Some(Command::Stream(ThinkingArg::Off)) => set_stream(false, options, store, session),
-        Some(Command::Stream(ThinkingArg::Invalid(value))) => {
+        Some(Command::Stream(ToggleArg::On)) => {
+            set_stream(true, options, store, session)?;
+            Ok(Handled::Done)
+        }
+        Some(Command::Stream(ToggleArg::Off)) => {
+            set_stream(false, options, store, session)?;
+            Ok(Handled::Done)
+        }
+        Some(Command::Stream(ToggleArg::Invalid(value))) => {
             println!("Unknown value '{}'. Usage: /stream [on|off]", value);
-            Ok(())
+            Ok(Handled::Done)
         }
         Some(Command::History) => {
             print_history(history);
-            Ok(())
+            Ok(Handled::Done)
         }
         Some(Command::Sessions) => {
             println!(
                 "Session switching is available in the TUI (Ctrl-S or /sessions); use --list and --resume here."
             );
-            Ok(())
+            Ok(Handled::Done)
         }
         Some(Command::Help) => {
             println!("{}", HELP);
-            Ok(())
+            Ok(Handled::Done)
         }
         Some(Command::Unknown(name)) => {
             println!("Unknown command '{}'. Try /help.", name);
-            Ok(())
+            Ok(Handled::Done)
         }
         // `is_command` gates this, so `None` only happens for empty input.
-        None => Ok(()),
+        None => Ok(Handled::Done),
     }
 }
 

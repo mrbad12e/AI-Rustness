@@ -55,7 +55,7 @@ fn migrations_apply_once_and_survive_reopen() {
 			.conn
 			.pragma_query_value(None, "user_version", |row| row.get(0))
 			.unwrap();
-		assert_eq!(version, 1);
+		assert_eq!(version, 2);
 	}
 	{
 		let store = Store::open(tmp.db()).unwrap();
@@ -63,7 +63,7 @@ fn migrations_apply_once_and_survive_reopen() {
 			.conn
 			.pragma_query_value(None, "user_version", |row| row.get(0))
 			.unwrap();
-		assert_eq!(version, 1);
+		assert_eq!(version, 2);
 	}
 }
 
@@ -130,6 +130,41 @@ fn round_trips_messages_in_order() {
 	assert_eq!(
 		loaded.messages[3].content.as_deref(),
 		Some("[tool result: read_file]\nfn main() {}")
+	);
+}
+
+#[test]
+fn compaction_hides_summarized_messages_on_load() {
+	let mut store = Store::open_in_memory().unwrap();
+	let session = new_session(&mut store, "model-a");
+	store
+		.append_message(&session.id, 1, &NewMessage::user("old question"))
+		.unwrap();
+	store
+		.append_message(&session.id, 2, &NewMessage::assistant(Some("old answer"), None, None))
+		.unwrap();
+	store
+		.append_message(&session.id, 3, &NewMessage::user("new question"))
+		.unwrap();
+
+	store
+		.save_compaction(&session.id, "the user asked an old question", 2)
+		.unwrap();
+
+	let loaded = store.load_session(&session.id).unwrap();
+	assert_eq!(loaded.session.context_summary, "the user asked an old question");
+	assert_eq!(loaded.session.compacted_until, 2);
+	assert_eq!(
+		loaded
+			.messages
+			.iter()
+			.map(|message| message.role.as_str())
+			.collect::<Vec<_>>(),
+		vec!["system", "user"]
+	);
+	assert_eq!(
+		loaded.messages[1].content.as_deref(),
+		Some("new question")
 	);
 }
 

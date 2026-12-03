@@ -16,7 +16,7 @@ use crate::config::{
 use crate::models::fetch_models;
 use crate::prompt::prompt;
 use crate::repl::{run_chat, run_once};
-use chat::{SessionOptions, history_from_stored, initial_history, system_prompt};
+use chat::{SessionOptions, history_from_session, initial_history, system_prompt};
 use reqwest::Client;
 use store::{NewSession, Store};
 
@@ -43,7 +43,7 @@ Options:
   -r, --resume <ID>           Resume a session by id prefix or 'latest'
       --rename <ID> <TITLE>   Rename a session and exit
       --delete <ID>           Delete a session (and its messages) and exit
-      --thinking              Enable extended thinking for this session
+      --thinking              Enable extended thinking (the default)
       --no-thinking           Disable extended thinking for this session
       --stream                Stream responses (default for new sessions)
       --no-stream             Disable streamed responses
@@ -462,7 +462,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             &loaded.session.model,
         );
 
-        let (mut history, mut next_seq) = history_from_stored(&loaded.messages)?;
+        let (mut history, mut next_seq) =
+            history_from_session(&loaded.session, &loaded.messages)?;
         match &cli.prompt {
             Some(text) => {
                 run_once(
@@ -510,7 +511,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let system_prompt = system_prompt();
     let options = SessionOptions {
-        thinking: cli.thinking.unwrap_or(false),
+        thinking: cli.thinking.unwrap_or(true),
         stream: cli.stream.unwrap_or(true),
         ..Default::default()
     };

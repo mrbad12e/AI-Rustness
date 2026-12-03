@@ -119,7 +119,7 @@ async fn compact_replaces_old_turns_with_a_summary() {
 
     assert!(seen_prompt.contains("USER: first question"));
     assert!(!seen_prompt.contains("USER: fourth question"));
-    assert_eq!(compacted.summarized, 5);
+    assert_eq!(compacted.summarized, 4);
     assert_eq!(compacted.kept, 4);
     assert_eq!(compacted.history[0].content.as_deref(), Some("You are a test."));
     assert!(
@@ -135,16 +135,16 @@ async fn compact_replaces_old_turns_with_a_summary() {
     );
 }
 
+fn never_summarizes(_: Vec<ChatMessage>) -> std::future::Ready<Result<String>> {
+    panic!("summarizer must not run for a short history");
+}
+
 #[tokio::test]
 async fn compact_reports_nothing_to_do() {
     let history = conversation();
-    let compacted = compact(&history, DEFAULT_KEEP_RECENT, |_| async {
-        panic!("summarizer must not run for a short history");
-        #[allow(unreachable_code)]
-        Ok(String::new())
-    })
-    .await
-    .unwrap();
+    let compacted = compact(&history, DEFAULT_KEEP_RECENT, never_summarizes)
+        .await
+        .unwrap();
     assert!(compacted.is_none());
 }
 
