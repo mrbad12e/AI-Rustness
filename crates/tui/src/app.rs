@@ -35,6 +35,8 @@ pub struct Entry {
     /// The tool behind a request or result row. Kept so the transcript can
     /// render tool-specific views instead of a clipped JSON argument dump.
     pub(crate) tool: Option<Tool>,
+    /// User-set collapse state for thinking entries.
+    pub(crate) collapsed: bool,
 }
 
 /// A tool request (`arguments` is the raw JSON) or result (empty arguments).
@@ -58,6 +60,7 @@ impl Entry {
             blocks,
             streaming: false,
             tool: None,
+            collapsed: false,
         }
     }
 
@@ -201,6 +204,8 @@ pub enum Action {
     ToggleThinking,
     /// Open the session picker; the caller supplies `Update::Sessions`.
     OpenSessions,
+    /// Interrupt an in-progress model turn (ESC while busy).
+    Interrupt,
     /// The user chose a session in the picker.
     PickSession(String),
     /// The user chose a message to rewind to, identified by its `seq`.
@@ -422,6 +427,16 @@ impl App {
 
     pub fn set_stream(&mut self, stream: bool) {
         self.stream = stream;
+    }
+
+    /// Toggle collapse state of a thinking entry at the given index.
+    pub fn toggle_collapse(&mut self, index: usize) {
+        if let Some(entry) = self.entries.get_mut(index) {
+            if entry.role == Role::Thinking {
+                entry.collapsed = !entry.collapsed;
+                self.revision = self.revision.wrapping_add(1);
+            }
+        }
     }
 
     /// Clears the transcript for a session switch.
@@ -890,6 +905,7 @@ impl App {
         }
 
         match key.code {
+            KeyCode::Esc if self.busy => return Some(Action::Interrupt),
             KeyCode::Char('t') if control => return Some(Action::ToggleThinking),
             KeyCode::Char('b') if control => self.background(),
             KeyCode::Char('s') if control => {

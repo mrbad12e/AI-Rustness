@@ -29,6 +29,9 @@ pub fn wrapped_lines(
         if entry.role == Role::Tool && !show_tool_output {
             continue;
         }
+        if entry.role == Role::Thinking && entry.collapsed {
+            continue;
+        }
 
         let gap = !lines.is_empty()
             && (entry.role == Role::User
