@@ -97,6 +97,11 @@ fn commands_app() -> App {
             arguments: String::new(),
             description: "list commands".to_string(),
         },
+        CommandEntry {
+            name: "/agents".to_string(),
+            arguments: "[<name>|add|remove|show|edit]".to_string(),
+            description: "manage and switch assistant agents".to_string(),
+        },
     ]);
     app
 }
@@ -170,6 +175,20 @@ fn palette_rows_show_argument_hints() {
 }
 
 #[test]
+fn palette_keeps_the_description_visible_with_a_long_argument_hint() {
+    let mut app = commands_app();
+    app.set_input("/ag");
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 16).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("/agents"));
+    assert!(
+        rendered.contains("manage and switch"),
+        "long arguments hid the description: {rendered}"
+    );
+}
+
+#[test]
 fn partial_command_completes_before_submitting() {
     let mut app = commands_app();
     app.set_input("/his");
@@ -211,6 +230,20 @@ fn command_menu_is_drawn_above_the_input() {
     assert!(rendered.contains("Commands 1/2"));
     assert!(rendered.contains("/history"));
     assert!(rendered.contains("Tab/Enter complete"));
+}
+
+#[test]
+fn info_entries_keep_source_newlines() {
+    let mut app = App::new("test");
+    app.apply(Update::Info(
+        "Commands:\n  /compact  summarise\n  /agents  manage".to_string(),
+    ));
+    let rendered = rendered(&app);
+    let compact = rendered.lines().find(|line| line.contains("/compact"));
+    let agents = rendered.lines().find(|line| line.contains("/agents"));
+    assert!(compact.is_some(), "missing /compact: {rendered}");
+    assert!(agents.is_some(), "missing /agents: {rendered}");
+    assert_ne!(compact, agents, "commands were collapsed onto one line");
 }
 
 #[test]

@@ -109,6 +109,12 @@ fn help_text_lists_every_command() {
     }
     assert!(help.contains("/init"));
     assert!(help.contains("/stream [on|off]"));
+    assert!(help.starts_with("Commands:\n  "));
+    assert_eq!(help.lines().count(), COMMANDS.len() + 1);
+    assert!(help.lines().any(|line| {
+        line.contains("/agents [<name>|add|remove|show|edit]")
+            && line.contains("manage and switch assistant agents")
+    }));
 }
 
 #[test]

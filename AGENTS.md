@@ -6,7 +6,7 @@ Single-binary Rust workspace that talks to an OpenAI-compatible chat API with **
 
 ```bash
 cargo build                  # compile check (whole workspace)
-cargo test                   # 143 offline tests across all crates
+cargo test                   # 145 offline tests across all crates
 cargo test -p store          # one crate only
 cargo run                    # new session: last-used model from ~/.agents/active.json
 MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./target/debug/my-rust-harness --prompt "explain @src/main.rs"

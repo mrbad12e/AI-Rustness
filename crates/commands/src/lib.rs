@@ -58,7 +58,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/agents",
-        arguments: "[<name> | add <name> | remove <name> | show <name> | edit <name>]",
+        arguments: "[<name>|add|remove|show|edit]",
         description: "manage and switch assistant agents",
     },
     CommandSpec {
@@ -79,18 +79,23 @@ pub const COMMANDS: &[CommandSpec] = &[
 ];
 
 pub fn help_text() -> String {
-    let rows: Vec<String> = COMMANDS
+    let usages: Vec<String> = COMMANDS
         .iter()
         .map(|spec| {
-            let usage = if spec.arguments.is_empty() {
+            if spec.arguments.is_empty() {
                 spec.name.to_string()
             } else {
                 format!("{} {}", spec.name, spec.arguments)
-            };
-            format!("{} ({})", usage, spec.description)
+            }
         })
         .collect();
-    format!("Commands: {}", rows.join(", "))
+    let width = usages.iter().map(String::len).max().unwrap_or(0);
+    let rows: Vec<String> = COMMANDS
+        .iter()
+        .zip(usages)
+        .map(|(spec, usage)| format!("  {usage:<width$}  {}", spec.description))
+        .collect();
+    format!("Commands:\n{}", rows.join("\n"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

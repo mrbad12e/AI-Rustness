@@ -1105,7 +1105,7 @@ fn handle_command(
         }
         Command::Help => {
             app.apply(Update::Info(format!(
-                "{}\nTUI: Enter send · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-S sessions · Ctrl-T thinking · Ctrl-C quit · type / for commands",
+                "{}\n\nTUI: Enter send · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-S sessions · Ctrl-T thinking · Ctrl-C quit · type / for commands",
                 help_text()
             )));
         }
