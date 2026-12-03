@@ -76,6 +76,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         arguments: "",
         description: "exit the chat",
     },
+    CommandSpec {
+        name: "/provider",
+        arguments: "",
+        description: "switch provider and choose a model",
+    },
+    CommandSpec {
+        name: "/models",
+        arguments: "",
+        description: "list models from the current provider",
+    },
 ];
 
 pub fn help_text() -> String {
@@ -130,6 +140,8 @@ pub enum Command {
     Agent(AgentSubcommand),
     New,
     Help,
+    Provider,
+    Models,
     Unknown(String),
 }
 
@@ -147,6 +159,12 @@ pub enum Handled {
     AgentAdd(String),
     /// Edit an agent; the caller prompts for its fields.
     AgentEdit(String),
+    /// Show the provider menu. The caller owns `~/.agents/config.json` and the
+    /// HTTP client, so it can add a provider, list its models, and apply the
+    /// selection to a new session.
+    Provider,
+    /// List the current provider's models; the caller owns the HTTP client.
+    Models,
 }
 
 impl Command {
@@ -174,6 +192,8 @@ impl Command {
             }
             "/new" => Command::New,
             "/help" => Command::Help,
+            "/provider" => Command::Provider,
+            "/models" => Command::Models,
             "/agents" => Command::Agent(parse_agent(parts)),
             other => Command::Unknown(other.to_string()),
         };
@@ -385,6 +405,8 @@ pub fn handle(
             println!("{}", help_text());
             Ok(Handled::Done)
         }
+        Some(Command::Provider) => Ok(Handled::Provider),
+        Some(Command::Models) => Ok(Handled::Models),
         Some(Command::Unknown(name)) => {
             println!("Unknown command '{}'. Try /help.", name);
             Ok(Handled::Done)

@@ -1,6 +1,7 @@
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::Value;
+use std::time::Duration;
 
 #[derive(Deserialize)]
 pub struct ModelItem {
@@ -92,6 +93,24 @@ pub async fn fetch_models(
 
     let res: ModelsResponse = req.send().await?.error_for_status()?.json().await?;
     Ok(res)
+}
+
+/// Same as [`fetch_models`], but bounded so a hung `/models` endpoint cannot
+/// freeze an interactive `/models` or `/provider` command indefinitely.
+pub async fn fetch_models_timeout(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+) -> Result<ModelsResponse, Box<dyn std::error::Error>> {
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        fetch_models(client, base_url, api_key),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err("models request timed out after 10 seconds".into()),
+    }
 }
 
 #[cfg(test)]

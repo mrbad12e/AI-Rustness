@@ -20,6 +20,8 @@ fn parses_known_commands_and_toggle_values() {
     );
     assert_eq!(Command::parse("/new"), Some(Command::New));
     assert_eq!(Command::parse("/help"), Some(Command::Help));
+    assert_eq!(Command::parse("/provider"), Some(Command::Provider));
+    assert_eq!(Command::parse("/models"), Some(Command::Models));
     assert_eq!(
         Command::parse("/stream"),
         Some(Command::Stream(ToggleArg::Toggle))
@@ -115,6 +117,47 @@ fn help_text_lists_every_command() {
         line.contains("/agents [<name>|add|remove|show|edit]")
             && line.contains("manage and switch assistant agents")
     }));
+}
+
+#[test]
+fn handle_returns_provider_and_models_for_the_binary() {
+    // `Store::open_in_memory` is only compiled for the store crate's own tests,
+    // so use a unique temp database instead.
+    let path = std::env::temp_dir().join(format!(
+        "my-rust-harness-commands-test-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut store = Store::open(&path).unwrap();
+    let session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: "http://localhost/v1",
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "You are a test.",
+            options_json: "{}",
+            context_window: 0,
+            permissions: &[],
+        })
+        .unwrap();
+    let mut options = SessionOptions::default();
+    let history = Vec::new();
+    assert_eq!(
+        handle("/provider", &mut options, &mut store, &session, &history).unwrap(),
+        Handled::Provider
+    );
+    assert_eq!(
+        handle("/models", &mut options, &mut store, &session, &history).unwrap(),
+        Handled::Models
+    );
+    drop(store);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+    }
 }
 
 #[test]
