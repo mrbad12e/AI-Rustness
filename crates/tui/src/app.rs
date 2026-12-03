@@ -308,9 +308,68 @@ pub enum Update {
     Rewind(Vec<SessionChoice>),
     CloseSessions,
     Busy(bool),
+    /// Replaces the TODO panel contents. The payload is the JSON snapshot the
+    /// `todo` crate produces, kept as a string so the UI needs no `todo` or
+    /// serde model dependency; malformed JSON leaves the panel unchanged.
+    Todos(Todos),
     /// A steering message actually reached the model; rendered where it landed
     /// in the transcript.
     Steered { text: String },
+}
+
+/// The TODO list as the panel draws it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Todos {
+    pub items: Vec<TodoRow>,
+    pub total: usize,
+    pub active: usize,
+    pub completed: usize,
+}
+
+/// One TODO row: the handle `todo_list` prints, its title, and its state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TodoRow {
+    pub id: String,
+    pub title: String,
+    pub completed: bool,
+}
+
+impl Todos {
+    /// Parse the JSON snapshot the `todo` crate emits.
+    ///
+    /// Returns `None` for anything unparseable so a version skew shows a stale
+    /// panel instead of a panic or an empty list that looks like real data.
+    pub fn from_json(raw: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let items = value
+            .get("items")?
+            .as_array()?
+            .iter()
+            .map(|item| {
+                Some(TodoRow {
+                    id: item.get("id")?.as_str()?.to_string(),
+                    title: item.get("title")?.as_str()?.to_string(),
+                    completed: item.get("completed")?.as_bool()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let count = |key: &str| value.get(key).and_then(|n| n.as_u64()).unwrap_or(0) as usize;
+        Some(Self {
+            total: count("total"),
+            active: count("active"),
+            completed: count("completed"),
+            items,
+        })
+    }
+
+    /// `2/5`-style progress, or `None` for an empty list.
+    pub fn done_of(&self) -> Option<(usize, usize)> {
+        if self.total == 0 {
+            None
+        } else {
+            Some((self.completed, self.total))
+        }
+    }
 }
 
 /// What the caller should do after a key event.
@@ -372,6 +431,10 @@ pub struct App {
     shells: Shells,
     /// Set while the shells panel is open.
     shells_panel: Option<ShellPicker>,
+    /// The model's TODO list, pushed by the binary after every change.
+    todos: Todos,
+    /// Set while the TODO panel is open (`Ctrl-K`).
+    todos_panel: bool,
     /// The interactive agent creation form, when `/agents add` is active.
     agent_form: Option<AgentForm>,
     tick: u64,
@@ -418,6 +481,8 @@ impl App {
             show_tool_output: false,
             shells: Shells::new(),
             shells_panel: None,
+            todos: Todos::default(),
+            todos_panel: false,
             agent_form: None,
             tick: 0,
             picker: None,
@@ -518,6 +583,30 @@ impl App {
         self.shells.running()
     }
 
+    /// The model's TODO list as last pushed by the binary.
+    pub fn todos(&self) -> &Todos {
+        &self.todos
+    }
+
+    /// Whether the TODO panel is open.
+    pub fn todos_panel(&self) -> bool {
+        self.todos_panel
+    }
+
+    /// Replaces the TODO list. An empty list closes the panel, so it cannot sit
+    /// open on nothing after the model finishes and clears its list.
+    pub fn set_todos(&mut self, todos: Todos) {
+        if todos.total == 0 {
+            self.todos_panel = false;
+        }
+        self.todos = todos;
+    }
+
+    /// `Ctrl-K`: toggle the TODO panel, or open it when the list is non-empty.
+    fn toggle_todos_panel(&mut self) {
+        self.todos_panel = !self.todos_panel && self.todos.total > 0;
+    }
+
     pub fn shell_picker(&self) -> Option<&ShellPicker> {
         self.shells_panel.as_ref()
     }
@@ -582,14 +671,19 @@ impl App {
         Some(agent)
     }
 
-    /// Returns `true` when an agent form or picker or shells panel is open.
+    /// Returns `true` when an agent form, picker, shells panel, or TODO panel
+    /// is open.
     pub fn has_overlay(&self) -> bool {
-        self.agent_form.is_some() || self.picker.is_some() || self.shells_panel.is_some()
+        self.agent_form.is_some()
+            || self.picker.is_some()
+            || self.shells_panel.is_some()
+            || self.todos_panel
     }
 
     /// Starts the agent creation form on its own screen.
     pub fn start_agent_form(&mut self) {
         self.shells_panel = None;
+        self.todos_panel = false;
         self.picker = None;
         self.clear_input();
         self.agent_form = Some(AgentForm::start());
@@ -847,6 +941,8 @@ impl App {
         self.follow = true;
         self.picker = None;
         self.shells_panel = None;
+        self.todos_panel = false;
+        self.todos = Todos::default();
         self.agent_form = None;
         self.context_usage = None;
         self.command_selected = 0;
@@ -890,6 +986,7 @@ impl App {
         }
         self.shells.poll();
         self.picker = None;
+        self.todos_panel = false;
         self.shells_panel = Some(ShellPicker {
             selected: self.shells.shells().len().saturating_sub(1),
         });
@@ -1160,6 +1257,7 @@ impl App {
 
     pub fn open_sessions(&mut self, items: Vec<SessionChoice>) {
         self.shells_panel = None;
+        self.todos_panel = false;
         self.picker = Some(Picker {
             kind: PickerKind::Sessions,
             items,
@@ -1171,6 +1269,7 @@ impl App {
     /// usual target.
     pub fn open_rewind(&mut self, items: Vec<SessionChoice>) {
         self.shells_panel = None;
+        self.todos_panel = false;
         let selected = items.len().saturating_sub(1);
         self.picker = Some(Picker {
             kind: PickerKind::Rewind,
@@ -1276,6 +1375,7 @@ impl App {
             Update::Rewind(items) => self.open_rewind(items),
             Update::CloseSessions => self.close_picker(),
             Update::Busy(busy) => self.set_busy(busy),
+            Update::Todos(todos) => self.set_todos(todos),
             Update::Steered { text } => {
                 self.push(Role::User, format!("(steering)\n{}", text));
             }
@@ -1664,6 +1764,8 @@ impl App {
         }
 
         match key.code {
+            // Esc closes the TODO panel before it interrupts or clears input.
+            KeyCode::Esc if self.todos_panel => self.todos_panel = false,
             KeyCode::Esc if self.busy => return Some(Action::Interrupt),
             KeyCode::Char('t') if control => return Some(Action::ToggleThinking),
             KeyCode::Char('b') if control => self.background(),
@@ -1673,6 +1775,7 @@ impl App {
                 }
             }
             KeyCode::Char('o') if control => self.toggle_tool_output(),
+            KeyCode::Char('k') if control => self.toggle_todos_panel(),
             KeyCode::Char('a') if control => self.move_home(),
             KeyCode::Char('e') if control => self.move_end(),
             KeyCode::Char('u') if control => self.clear_input(),

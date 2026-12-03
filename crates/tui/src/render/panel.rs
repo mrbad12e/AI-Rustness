@@ -54,7 +54,15 @@ pub(super) fn draw_panel(
     push_span_merged(&mut top_spans, Span::new("┐", border));
     draw_spans(out, top, width, &top_spans)?;
 
-    let selected = selected.min(rows.len().saturating_sub(1));
+    // `usize::MAX` means "no selection": a read-only list (the TODO panel) then
+    // draws without a highlight, instead of `min()` collapsing it onto the last
+    // row and making a static item look like the current cursor position.
+    let no_selection = selected == usize::MAX;
+    let selected = if no_selection {
+        0
+    } else {
+        selected.min(rows.len().saturating_sub(1))
+    };
     let start = if rows.len() > visible {
         selected
             .saturating_sub(visible / 2)
@@ -82,7 +90,7 @@ pub(super) fn draw_panel(
         )?;
     } else {
         for (offset, row) in rows[start..start + visible].iter().enumerate() {
-            let is_selected = start + offset == selected;
+            let is_selected = !no_selection && start + offset == selected;
             let marker = if is_selected { "▸ " } else { "  " };
             let content = clip_to_width(&format!("{}{}", marker, row), inner);
             let style = if is_selected {

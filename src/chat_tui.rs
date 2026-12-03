@@ -19,12 +19,27 @@ use store::{LoadedSession, NewMessage, Session, Store};
 use tokio::sync::oneshot;
 use tui::{
     Action, App, CommandEntry, ContextLevel, ContextUsage, Event, EventReader, SessionChoice,
-    Terminal, Update,
+    Terminal, Todos, Update,
 };
 
 use crate::config::AgentsConfig;
 use crate::models::fetch_models_timeout;
 use crate::repl::{activate_agent, compact_history, run_once_with, window_suffix};
+
+/// Bridge the `todo` crate's mutation listener to the TUI's update channel.
+///
+/// The listener runs inside whichever thread performs the mutation (a tool call
+/// runs on a blocking worker), so it only sends a snapshot: the UI parses it and
+/// repaints on its own thread, and a disconnected channel is ignored because
+/// the alternative is a panic on a thread that is merely finishing a tool call.
+fn publish_todos(updates_tx: Sender<Update>) {
+    let tx = updates_tx;
+    todo::todo_api().set_listener(Some(std::sync::Arc::new(move |snapshot| {
+        if let Some(todos) = Todos::from_json(&snapshot.to_json()) {
+            let _ = tx.send(Update::Todos(todos));
+        }
+    })));
+}
 
 struct TuiObserver {
     tx: Sender<Update>,
@@ -395,6 +410,11 @@ pub async fn run_chat(
     );
     set_skill_entries(&mut app);
     set_mention_entries(&mut app);
+    // Watch the model's TODO list so a plan is visible while it is worked on.
+    publish_todos(updates_tx.clone());
+    app.set_todos(
+        Todos::from_json(&todo::todo_api().snapshot_json()).unwrap_or_default(),
+    );
     seed_history(&mut app, &history);
     let mut context_alert = context::ContextAlert::default();
     if auto_compact_on_threshold(

@@ -1762,3 +1762,201 @@ fn mention_menu_is_drawn_above_the_input_with_its_kind() {
     assert!(rendered.contains("agent"), "{rendered}");
     assert!(rendered.contains("reviews code"), "{rendered}");
 }
+
+// ---- TODO panel -----------------------------------------------------------
+
+/// A snapshot shaped like the JSON `todo` emits.
+fn todos_json(items: &[(&str, &str, bool)]) -> String {
+    let rows: Vec<String> = items
+        .iter()
+        .map(|(id, title, completed)| {
+            format!(
+                r#"{{"id":"{}","title":"{}","completed":{}}}"#,
+                id, title, completed
+            )
+        })
+        .collect();
+    let completed = items.iter().filter(|(_, _, done)| *done).count();
+    format!(
+        r#"{{"items":[{}],"total":{},"active":{},"completed":{}}}"#,
+        rows.join(","),
+        items.len(),
+        items.len() - completed,
+        completed
+    )
+}
+
+fn todos(items: &[(&str, &str, bool)]) -> Todos {
+    Todos::from_json(&todos_json(items)).expect("snapshot parses")
+}
+
+#[test]
+fn todos_from_json_parses_the_snapshot() {
+    let parsed = todos(&[("855b19206eb7a248", "write the panel", false)]);
+    assert_eq!(parsed.total, 1);
+    assert_eq!(parsed.active, 1);
+    assert_eq!(parsed.completed, 0);
+    assert_eq!(parsed.items[0].id, "855b19206eb7a248");
+    assert_eq!(parsed.items[0].title, "write the panel");
+    assert!(!parsed.items[0].completed);
+}
+
+#[test]
+fn todos_from_json_rejects_malformed_input() {
+    // A version skew must not look like an empty list, which would read as
+    // "the model has no plan".
+    assert!(Todos::from_json("not json").is_none());
+    assert!(Todos::from_json("{}").is_none());
+    assert!(Todos::from_json(r#"{"items":[{"id":"x"}]}"#).is_none());
+}
+
+#[test]
+fn ctrl_k_opens_the_todo_panel_only_when_there_are_todos() {
+    let mut app = App::new("t");
+    // Nothing to show yet: Ctrl-K is a no-op instead of opening an empty box.
+    assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
+    assert!(!app.todos_panel());
+
+    app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
+    assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
+    assert!(app.todos_panel());
+
+    // Ctrl-K toggles it back off.
+    assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
+    assert!(!app.todos_panel());
+}
+
+#[test]
+fn esc_closes_the_todo_panel() {
+    let mut app = App::new("t");
+    app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
+    app.handle_key(ctrl(KeyCode::Char('k')));
+    assert!(app.todos_panel());
+
+    assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
+    assert!(!app.todos_panel());
+}
+
+#[test]
+fn emptying_the_list_closes_the_panel() {
+    let mut app = App::new("t");
+    app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
+    app.handle_key(ctrl(KeyCode::Char('k')));
+    assert!(app.todos_panel());
+
+    // The model finished and cleared its list while the panel was open.
+    app.apply(Update::Todos(Todos::default()));
+    assert!(!app.todos_panel());
+}
+
+#[test]
+fn reset_clears_the_todo_list_for_a_new_session() {
+    let mut app = App::new("t");
+    app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
+    app.handle_key(ctrl(KeyCode::Char('k')));
+
+    app.reset("other session");
+    assert!(!app.todos_panel());
+    assert_eq!(app.todos().total, 0);
+}
+
+#[test]
+fn todo_panel_draws_items_ids_and_progress() {
+    let mut app = App::new("t");
+    app.apply(Update::Todos(todos(&[
+        ("aaaa1111", "done task", true),
+        ("bbbb2222", "open task", false),
+    ])));
+    app.handle_key(ctrl(KeyCode::Char('k')));
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+
+    assert!(rendered.contains("TODOs 1/2"), "{rendered}");
+    assert!(rendered.contains("[##########----------] 1/2 (50%)"), "{rendered}");
+    assert!(rendered.contains("☑ aaaa1111  done task"), "{rendered}");
+    assert!(rendered.contains("☐ bbbb2222  open task"), "{rendered}");
+    assert!(rendered.contains("Ctrl-K/Esc close"), "{rendered}");
+}
+
+#[test]
+fn todo_gauge_is_on_the_status_line_without_the_panel() {
+    let mut app = App::new("t");
+    app.apply(Update::Todos(todos(&[
+        ("aaaa1111", "done task", true),
+        ("bbbb2222", "open task", false),
+    ])));
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 120, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("todos 1/2"), "{rendered}");
+
+    // The panel itself stays closed until asked for.
+    assert!(!app.todos_panel());
+}
+
+#[test]
+fn overlay_state_tracks_the_todo_panel() {
+    let mut app = App::new("t");
+    assert!(!app.has_overlay());
+    app.apply(Update::Todos(todos(&[("aaaa1111", "task", false)])));
+    app.handle_key(ctrl(KeyCode::Char('k')));
+    assert!(app.has_overlay());
+}
+
+#[test]
+fn opening_a_picker_closes_the_todo_panel() {
+    let mut app = App::new("t");
+    app.apply(Update::Todos(todos(&[("aaaa1111", "task", false)])));
+    app.handle_key(ctrl(KeyCode::Char('k')));
+    assert!(app.todos_panel());
+
+    app.open_sessions(Vec::new());
+    assert!(!app.todos_panel());
+}
+
+#[test]
+fn todo_panel_has_no_selection_marker() {
+    // `draw_panel` clamps the selection with `min()`, so passing usize::MAX to
+    // mean "read-only" collapsed onto the last row and drew a ▸ there, making a
+    // static list look like it had a movable cursor.
+    let mut app = App::new("t");
+    app.apply(Update::Todos(todos(&[
+        ("aaaa1111", "first", false),
+        ("bbbb2222", "second", false),
+    ])));
+    app.handle_key(ctrl(KeyCode::Char('k')));
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(
+        !rendered.contains("▸ ☐ bbbb2222"),
+        "the TODO panel is read-only: {rendered}"
+    );
+}
+
+#[test]
+fn pickers_still_highlight_their_selection() {
+    // The no-selection sentinel must not leak into the interactive pickers.
+    let mut app = App::new("t");
+    app.open_sessions(vec![
+        SessionChoice {
+            id: "aaaa".to_string(),
+            title: "first".to_string(),
+            detail: String::new(),
+        },
+        SessionChoice {
+            id: "bbbb".to_string(),
+            title: "second".to_string(),
+            detail: String::new(),
+        },
+    ]);
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 80, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("▸"), "{rendered}");
+}

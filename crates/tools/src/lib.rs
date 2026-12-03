@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::Path;
 use std::process::Output;
 use std::sync::OnceLock;
-use todo::{MemoryTodoStore, NewTodo, Todo, TodoFilter, TodoId, TodoStore};
+use todo::{todo_api, TodoApi, TodoFilter};
 
 /// Upper bound on a single tool result the model sees. Dumping a large file or
 /// database through `bash` used to fill the whole context window in one call.
@@ -1046,15 +1046,14 @@ fn url_encode(s: &str) -> String {
 	out
 }
 
-/// Process-wide TODO list shared by the model's `todo_*` tools.
+/// The process-wide TODO list shared by the `todo_*` tools and the TUI panel.
 ///
-/// The TODO crate's in-memory store is enough for a session; a SQLite-backed
-/// `TodoStore` can replace this once persistence is wired through
+/// Both sides resolve the same instance, so a list the user sees in the TUI is
+/// the list these tools mutate. The in-memory store is enough for a session; a
+/// SQLite-backed `TodoStore` can replace it once persistence is wired through
 /// `crates/store`.
-static TODO_STORE: OnceLock<MemoryTodoStore> = OnceLock::new();
-
-fn todo_store() -> &'static MemoryTodoStore {
-	TODO_STORE.get_or_init(MemoryTodoStore::new)
+fn todo_api_handle() -> &'static TodoApi {
+	todo_api()
 }
 
 fn todo_filter(args: &Value) -> Result<TodoFilter, String> {
@@ -1069,63 +1068,23 @@ fn todo_filter(args: &Value) -> Result<TodoFilter, String> {
 	}
 }
 
-/// Accept a full UUID or a unique prefix, including the short handle that
-/// `todo_list` prints.
-fn resolve_todo_id(raw: &str) -> Result<TodoId, String> {
-	let raw = raw.trim();
-	if raw.is_empty() {
-		// `starts_with("")` matches everything, so an empty id would either look
-		// ambiguous or, with a single TODO stored, silently target it.
-		return Err("empty TODO id; run todo_list to see the current ids".to_string());
-	}
-	if let Ok(id) = TodoId::parse(raw) {
-		return Ok(id);
-	}
-	let matches: Vec<Todo> = todo_store()
-		.list(TodoFilter::All)
-		.into_iter()
-		.filter(|todo| {
-			// A strict prefix of either the displayed short handle or the full
-			// UUID. Matching the short handle exactly was not enough: the
-			// ambiguity error tells the caller to "use more characters", so a
-			// prefix of the printed id has to resolve.
-			todo.id.short().starts_with(raw) || todo.id.to_string().starts_with(raw)
-		})
-		.collect();
-	match matches.len() {
-		1 => Ok(matches[0].id),
-		0 => Err(format!(
-			"no TODO matches id '{}'; run todo_list to see the current ids",
-			raw
-		)),
-		_ => {
-			// Naming the candidates lets the caller pick a longer prefix (or the
-			// full id) immediately instead of guessing.
-			let candidates: Vec<String> = matches
-				.iter()
-				.map(|todo| format!("{} ({})", todo.id.short(), todo.title))
-				.collect();
-			Err(format!(
-				"id '{}' is ambiguous ({} TODOs match): {}; use more characters or the full id",
-				raw,
-				matches.len(),
-				candidates.join(", ")
-			))
-		}
-	}
+fn resolve_todo_id(raw: &str) -> Result<todo::TodoId, String> {
+	todo_api_handle()
+		.resolve(raw)
+		.map_err(|error| error.to_string())
 }
 
 fn todo_add(title: String) -> Result<String, String> {
-	let todo = todo_store()
-		.add(NewTodo::new(title))
+	let todo = todo_api_handle()
+		.add(title)
 		.map_err(|error| error.to_string())?;
 	Ok(format!("Added TODO {}: {}", todo.id.short(), todo.title))
 }
 
 fn todo_list(filter: TodoFilter) -> Result<String, String> {
-	let store = todo_store();
-	let todos = store.list(filter);
-	let stats = store.stats();
+	let api = todo_api_handle();
+	let todos = api.list(filter);
+	let stats = api.stats();
 	let mut output = String::new();
 	if todos.is_empty() {
 		output.push_str(match filter {
@@ -1160,7 +1119,7 @@ fn todo_list(filter: TodoFilter) -> Result<String, String> {
 
 fn todo_toggle(id: &str, completed: bool) -> Result<String, String> {
 	let id = resolve_todo_id(id)?;
-	let todo = todo_store()
+	let todo = todo_api_handle()
 		.toggle(id, completed)
 		.map_err(|error| error.to_string())?;
 	Ok(format!(
@@ -1172,7 +1131,7 @@ fn todo_toggle(id: &str, completed: bool) -> Result<String, String> {
 
 fn todo_rename(id: &str, title: &str) -> Result<String, String> {
 	let id = resolve_todo_id(id)?;
-	let todo = todo_store()
+	let todo = todo_api_handle()
 		.rename(id, title.to_string())
 		.map_err(|error| error.to_string())?;
 	Ok(format!("Renamed TODO {}: {}", todo.id.short(), todo.title))
@@ -1180,7 +1139,7 @@ fn todo_rename(id: &str, title: &str) -> Result<String, String> {
 
 fn todo_remove(id: &str) -> Result<String, String> {
 	let id = resolve_todo_id(id)?;
-	todo_store()
+	todo_api_handle()
 		.remove(id)
 		.map_err(|error| error.to_string())?;
 	Ok(format!("Removed TODO {}.", id.short()))

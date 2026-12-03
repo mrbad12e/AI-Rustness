@@ -24,6 +24,7 @@ mod panel;
 mod picker;
 mod shells;
 mod table;
+mod todos;
 mod transcript;
 mod wrap;
 mod agent_form;
@@ -32,6 +33,7 @@ use commands::draw_commands;
 use input::draw_input;
 use picker::draw_picker;
 use shells::draw_shells;
+use todos::{draw_todos, todos_status};
 pub use transcript::wrapped_lines;
 use wrap::{clip_to_width, spans_width, text_width};
 
@@ -174,6 +176,9 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     if app.shell_picker().is_some() {
         draw_shells(out, app, width, status_y)?;
     }
+    if app.todos_panel() {
+        draw_todos(out, app, width, status_y)?;
+    }
     // The menus hide themselves while a picker or the shells panel is open.
     if command_rows > 0 {
         draw_commands(out, app, width, menu_start_y, command_rows)?;
@@ -257,6 +262,12 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
             base,
         )];
     }
+    if app.todos_panel() {
+        return vec![Span::new(
+            clip_to_width("TODOs  ·  Ctrl-K/Esc close", width),
+            base,
+        )];
+    }
     if let Some(menu) = app.command_menu() {
         return vec![Span::new(
             clip_to_width(
@@ -313,6 +324,13 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
     }
     spans.push(Span::new(modes, base));
 
+    // The TODO gauge follows the flags so a model working through a plan stays
+    // visible without opening the panel.
+    if let Some((text, style)) = todos_status(app) {
+        spans.push(Span::new("  ", base));
+        spans.push(Span::new(text, style));
+    }
+
     if let Some(usage) = app.context_usage() {
         spans.push(Span::new("  ctx ", base));
         spans.push(Span::new(usage.text.clone(), context_style(usage.level)));
@@ -320,7 +338,7 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
 
     if !app.busy() {
         spans.push(Span::new(
-            "  Enter send  Shift-Enter newline  ↑↓ scroll  Ctrl-S sessions  Ctrl-T thinking  Ctrl-O tools  Ctrl-B shells  Ctrl-G select  Ctrl-C quit",
+            "  Enter send  Shift-Enter newline  ↑↓ scroll  Ctrl-S sessions  Ctrl-T thinking  Ctrl-O tools  Ctrl-K todos  Ctrl-B shells  Ctrl-G select  Ctrl-C quit",
             base,
         ));
     } else {
