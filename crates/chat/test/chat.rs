@@ -82,6 +82,7 @@ fn resumed_history_replays_the_compaction_summary() {
         options_json: "{}".to_string(),
         context_summary: "the user asked an old question".to_string(),
         compacted_until: 2,
+        context_window: 0,
         created_at: String::new(),
         updated_at: String::new(),
     };

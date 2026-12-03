@@ -14,9 +14,8 @@ use chat_protocol::ChatMessage;
 /// Messages kept verbatim after a compaction; everything older becomes summary.
 pub const DEFAULT_KEEP_RECENT: usize = 8;
 
-/// Assumed model context window, in tokens. Model metadata is not available
-/// through the OpenAI-compatible `/models` response, so this is a conservative
-/// default rather than a per-model lookup.
+/// Fallback context window, in tokens, when the provider's model metadata does
+/// not report one (or for sessions created before detection existed).
 pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
 
 /// Usage at or above this percentage is a warning.

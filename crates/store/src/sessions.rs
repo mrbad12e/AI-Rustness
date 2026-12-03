@@ -21,6 +21,8 @@ pub struct Session {
 	pub context_summary: String,
 	/// Highest `seq` folded into `context_summary`; `-1` means none.
 	pub compacted_until: i64,
+	/// Provider-reported context window; `0` means unknown.
+	pub context_window: i64,
 	pub created_at: String,
 	pub updated_at: String,
 }
@@ -41,6 +43,8 @@ pub struct NewSession<'a> {
 	pub cwd: &'a str,
 	pub system_prompt: &'a str,
 	pub options_json: &'a str,
+	/// Provider-reported context window; `0` means unknown.
+	pub context_window: i64,
 }
 
 #[derive(Debug)]
@@ -55,8 +59,9 @@ impl Store {
 		let id = Uuid::now_v7().to_string();
 		let tx = self.conn.transaction()?;
 		tx.execute(
-			"INSERT INTO sessions (id, provider, base_url, model, cwd, system_prompt, options_json)
-			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+			"INSERT INTO sessions
+			 (id, provider, base_url, model, cwd, system_prompt, options_json, context_window)
+			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
 			params![
 				id,
 				new.provider,
@@ -64,7 +69,8 @@ impl Store {
 				new.model,
 				new.cwd,
 				new.system_prompt,
-				new.options_json
+				new.options_json,
+				new.context_window
 			],
 		)
 		.context("inserting session")?;
@@ -171,7 +177,7 @@ impl Store {
 			.query_row(
 				"SELECT id, title, provider, base_url, model, cwd, system_prompt,
 				        options_json, context_summary, compacted_until,
-				        created_at, updated_at
+				        context_window, created_at, updated_at
 				 FROM sessions WHERE id = ?1",
 				params![id],
 				|row| {
@@ -186,8 +192,9 @@ impl Store {
 						options_json: row.get(7)?,
 						context_summary: row.get(8)?,
 						compacted_until: row.get(9)?,
-						created_at: row.get(10)?,
-						updated_at: row.get(11)?,
+						context_window: row.get(10)?,
+						created_at: row.get(11)?,
+						updated_at: row.get(12)?,
 					})
 				},
 			)

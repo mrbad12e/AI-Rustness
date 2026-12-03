@@ -77,6 +77,15 @@ impl ChatObserver for TuiObserver {
     }
 }
 
+/// The session's provider-reported window, or the conservative fallback for
+/// sessions created before metadata detection (or providers that omit it).
+fn session_context_window(session: &Session) -> usize {
+    usize::try_from(session.context_window)
+        .ok()
+        .filter(|window| *window > 0)
+        .unwrap_or(context::DEFAULT_CONTEXT_WINDOW)
+}
+
 /// Updates the status-line gauge and warns once per severity crossing. Dropping
 /// back to normal (e.g. after a compaction) re-arms the warning for later.
 /// Returns `true` when usage just crossed upward into a warning level.
@@ -84,11 +93,9 @@ fn refresh_context_usage(
     app: &mut App,
     history: &[ChatMessage],
     alert: &mut context::ContextAlert,
+    window: usize,
 ) -> bool {
-    let usage = context::ContextUsage::new(
-        context::estimate_tokens(history),
-        context::DEFAULT_CONTEXT_WINDOW,
-    );
+    let usage = context::ContextUsage::new(context::estimate_tokens(history), window);
     // The UI crate has its own level enum so it stays independent of `context`.
     let level = match usage.level() {
         context::ContextLevel::Normal => ContextLevel::Normal,
@@ -134,7 +141,8 @@ async fn auto_compact_on_threshold(
     terminal: &mut Terminal,
     alert: &mut context::ContextAlert,
 ) -> Result<bool> {
-    if !refresh_context_usage(app, history, alert) || app.busy() {
+    let window = session_context_window(session);
+    if !refresh_context_usage(app, history, alert, window) || app.busy() {
         return Ok(false);
     }
 
@@ -155,7 +163,7 @@ async fn auto_compact_on_threshold(
     if !quit {
         // Recompute after compaction; this also re-arms the alert when usage
         // fell back below the warning threshold.
-        refresh_context_usage(app, history, alert);
+        refresh_context_usage(app, history, alert, window);
     }
     Ok(quit)
 }
@@ -407,7 +415,12 @@ pub async fn run_chat(
                         break;
                     }
                     // A manual compaction never immediately triggers a second one.
-                    refresh_context_usage(&mut app, &history, &mut context_alert);
+                    refresh_context_usage(
+                        &mut app,
+                        &history,
+                        &mut context_alert,
+                        session_context_window(&session),
+                    );
                 }
             } else {
                 let quit = run_ui_turn(
