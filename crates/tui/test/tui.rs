@@ -33,6 +33,26 @@ fn rendered(app: &App) -> String {
 }
 
 #[test]
+fn terminal_restore_disables_mouse_tracking() {
+    // Ctrl-C used to leave any-motion mouse tracking on: every pointer move
+    // then reached the cooked shell as `35;x;yM` noise.
+    let mut buffer = Vec::new();
+    terminal::restore_sequence(&mut buffer);
+    let sequence = String::from_utf8_lossy(&buffer);
+
+    for mode in ["1000", "1002", "1003", "1015", "1006"] {
+        assert!(
+            sequence.contains(&format!("\x1b[?{mode}l")),
+            "restore must disable mouse mode {mode}: {sequence:?}"
+        );
+    }
+    assert!(
+        sequence.contains("\x1b[?1049l"),
+        "restore must leave the alternate screen: {sequence:?}"
+    );
+}
+
+#[test]
 fn typing_submits_and_clears_input() {
     let mut app = App::new("test");
     for ch in "hello".chars() {

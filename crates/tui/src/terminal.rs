@@ -3,7 +3,9 @@
 use std::io::{self, Stdout};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, EnableMouseCapture};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, size,
 };
@@ -28,6 +30,7 @@ impl Terminal {
             EnableBracketedPaste,
             EnableMouseCapture
         ) {
+            restore_sequence(&mut out);
             let _ = disable_raw_mode();
             return Err(error);
         }
@@ -45,12 +48,25 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = execute!(
-            self.out,
-            DisableBracketedPaste,
-            Show,
-            LeaveAlternateScreen
-        );
+        restore_sequence(&mut self.out);
         let _ = disable_raw_mode();
     }
+}
+
+/// Writes the escape sequences that undo [`Terminal::enter`].
+///
+/// `DisableMouseCapture` matters: `EnableMouseCapture` turns on any-motion
+/// tracking (`?1003h`) plus SGR coordinates (`?1006h`), so leaving it enabled
+/// makes the terminal report every pointer movement. After cooked mode comes
+/// back the shell echoes those reports as literal `35;x;yM` text. Keeping the
+/// sequence in its own function lets the enter error path reuse it and lets a
+/// test inspect it without a real terminal.
+pub(crate) fn restore_sequence(out: &mut impl io::Write) {
+    let _ = execute!(
+        out,
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        Show,
+        LeaveAlternateScreen
+    );
 }
