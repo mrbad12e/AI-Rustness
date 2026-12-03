@@ -15,7 +15,7 @@ use chat::{
 };
 use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit, read_skill};
 use reqwest::Client;
-use store::{LoadedSession, Session, Store};
+use store::{LoadedSession, NewMessage, Session, Store};
 use tokio::sync::oneshot;
 use tui::{
     Action, App, CommandEntry, ContextLevel, ContextUsage, Event, EventReader, SessionChoice,
@@ -666,6 +666,27 @@ pub async fn run_chat(
                     CommandOutcome::Models => {
                         show_models_tui(client, &session, &api_key, &mut app).await;
                     }
+                    CommandOutcome::Review(path) => {
+                        let quit = run_ui_review(
+                            client,
+                            &session,
+                            &api_key,
+                            &mut options,
+                            &mut history,
+                            &mut next_seq,
+                            store,
+                            path.as_deref(),
+                            &updates_tx,
+                            &events,
+                            &updates,
+                            &mut app,
+                            &mut terminal,
+                        )
+                        .await?;
+                        if quit {
+                            break;
+                        }
+                    }
                     CommandOutcome::None => {}
                 }
             } else {
@@ -1121,6 +1142,135 @@ async fn run_ui_compact(
     Ok(quit)
 }
 
+/// Runs `/review` while keeping the TUI responsive and cancellable with
+/// Ctrl-C. Returns `true` when the user quit.
+#[allow(clippy::too_many_arguments)]
+async fn run_ui_review(
+    client: &Client,
+    session: &Session,
+    api_key: &str,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    target: Option<&str>,
+    updates_tx: &Sender<Update>,
+    events: &Receiver<Event>,
+    updates: &Receiver<Update>,
+    app: &mut App,
+    terminal: &mut Terminal,
+) -> Result<bool> {
+    let target = target.unwrap_or(".");
+    let cwd = std::env::current_dir()
+        .map(|d| d.to_string_lossy().to_string())
+        .unwrap_or_else(|_| ".".to_string());
+
+    let expanded = crate::mentions::expand_mentions_in(target, std::path::Path::new(&cwd));
+    if expanded.warnings.iter().any(|w| w.contains("could not read")) {
+        for warning in &expanded.warnings {
+            app.apply(Update::Warning(warning.clone()));
+        }
+        return Ok(false);
+    }
+
+    let file_block = if expanded.text.trim_end().ends_with(target) {
+        format!("<path>{}</path>", target)
+    } else {
+        expanded.text
+    };
+
+    let review_prompt = format!(
+        "Please review the following code from path `{}` in this project.\n\n\
+         For each issue you find, report:\n\
+         1. File and line (if known)\n\
+         2. Severity: minor / major / critical\n\
+         3. A clear description of the problem\n\
+         4. A suggested fix\n\n\
+         Be concise and focus on correctness, bugs, security, and maintainability.\
+         Do not just praise the code; look for real issues.\n\n{}",
+        target, file_block
+    );
+
+    app.apply(Update::Info(format!("Reviewing {}…", target)));
+    app.apply(Update::Busy(true));
+    app.tick();
+    terminal.draw(app)?;
+
+    history.push(ChatMessage {
+        role: "user".to_string(),
+        content: Some(review_prompt.clone()),
+        tool_call_id: None,
+        tool_calls: None,
+    });
+    store.append_message(&session.id, *next_seq, &NewMessage::user(&review_prompt))?;
+    *next_seq += 1;
+
+    let mut observer = TuiObserver {
+        tx: updates_tx.clone(),
+    };
+    let turn = crate::repl::run_once_with(
+        client,
+        session,
+        api_key,
+        options,
+        history,
+        next_seq,
+        store,
+        &review_prompt,
+        &mut observer,
+    );
+    tokio::pin!(turn);
+
+    let quit = loop {
+        tokio::select! {
+            result = &mut turn => {
+                if let Err(error) = result {
+                    app.apply(Update::Error(format!("{:#}", error)));
+                }
+                break false;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(33)) => {
+                if drain_updates(updates, app) {
+                    terminal.draw(app)?;
+                }
+                let mut quit = false;
+                loop {
+                    match events.try_recv() {
+                        Ok(event) => {
+                            match app.handle_event(event) {
+                                Some(Action::Quit) => {
+                                    quit = true;
+                                    break;
+                                }
+                                Some(Action::ToggleCollapse(index)) => {
+                                    app.toggle_collapse(index);
+                                }
+                                _other => {}
+                            }
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            quit = true;
+                            break;
+                        }
+                    }
+                }
+                if quit {
+                    break true;
+                }
+                app.tick();
+                terminal.draw(app)?;
+            }
+        }
+    };
+
+    drain_updates(updates, app);
+    app.apply(Update::Busy(false));
+    app.tick();
+    terminal.draw(app)?;
+    Ok(quit)
+}
+
 fn set_thinking(
     desired: bool,
     options: &mut SessionOptions,
@@ -1181,9 +1331,19 @@ fn handle_command(
     match command {
         Command::Compact => return Ok(CommandOutcome::Compact),
         Command::Rewind => open_rewind(store, &session.id, app),
-        Command::Init => app.apply(Update::Info(
-            "/init is not implemented yet.".to_string(),
-        )),
+        Command::Init => {
+            match crate::repl::init_project() {
+                Ok(path) => app.apply(Update::Info(format!(
+                    "Project instructions initialized at {}. Edit that file to customize your assistant's system prompt.",
+                    path.display()
+                ))),
+                Err(error) => app.apply(Update::Error(format!(
+                    "Could not initialize project: {}",
+                    error
+                ))),
+            }
+        }
+        Command::Review(path) => return Ok(CommandOutcome::Review(path)),
         Command::History => {
             app.apply(Update::Info(format!(
                 "{} messages in this session. Use ↑/↓, PgUp/PgDn, Shift-↑/↓, or Ctrl-Home/Ctrl-End to scroll. Ctrl-S or /sessions opens the session picker. Shift-Enter adds a newline to the input.",
@@ -1655,6 +1815,8 @@ enum CommandOutcome {
     Provider,
     /// List the current provider's models.
     Models,
+    /// Review code at the given path; carries the path (or None for cwd).
+    Review(Option<String>),
 }
 
 /// Lists every stored user turn, including ones hidden by a compaction, and

@@ -9,6 +9,11 @@ fn parses_known_commands_and_toggle_values() {
     assert_eq!(Command::parse("/init"), Some(Command::Init));
     assert_eq!(Command::parse("/history"), Some(Command::History));
     assert_eq!(Command::parse("/sessions"), Some(Command::Sessions));
+    assert_eq!(Command::parse("/review"), Some(Command::Review(None)));
+    assert_eq!(
+        Command::parse("/review src/main.rs"),
+        Some(Command::Review(Some("src/main.rs".to_string())))
+    );
     assert_eq!(Command::parse("/skill"), Some(Command::Skill("".to_string())));
     assert_eq!(
         Command::parse("/skill find-skills"),

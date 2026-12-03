@@ -9,9 +9,11 @@ use reqwest::Client;
 use store::{NewMessage, NewSession, Session, Store};
 
 use crate::config::{AgentsConfig, load_config, save_provider_config};
-use crate::mentions::expand_mentions;
+use crate::mentions::{expand_mentions, expand_mentions_in};
 use crate::models::fetch_models_timeout;
 use crate::prompt::prompt;
+use std::fs;
+use std::path::PathBuf;
 
 fn short_session_id(id: &str) -> &str {
     id.get(..16).unwrap_or(id)
@@ -211,6 +213,20 @@ pub async fn run_chat(
                     )
                     .await;
                 }
+                Handled::Review(path) => {
+                    review_code(
+                        client,
+                        &current_session,
+                        api_key.as_str(),
+                        &mut options,
+                        &mut history,
+                        &mut next_seq,
+                        store,
+                        path.as_deref(),
+                        &mut PrintObserver::default(),
+                    )
+                    .await?;
+                }
                 Handled::New => {
                     let system_prompt = chat::system_prompt();
                     let new_session = store.create_session(NewSession {
@@ -244,6 +260,15 @@ pub async fn run_chat(
                     );
                 }
                 Handled::Done => {}
+                Handled::Init => {
+                    match init_project() {
+                        Ok(path) => {
+                            println!("Project instructions initialized at {}.", path.display());
+                            println!("Edit that file to customize your assistant's system prompt.");
+                        }
+                        Err(error) => println!("Could not initialize project: {}", error),
+                    }
+                }
             }
             continue;
         }
@@ -669,4 +694,102 @@ async fn list_models_command(
             window_suffix(*window)
         ));
     }
+}
+
+/// Sends a code-review request for `target` (defaults to the current directory)
+/// to the model, appending the review as a user turn. Files are read with
+/// `expand_mentions_in` so they are attached exactly like `@path` content.
+async fn review_code(
+    client: &Client,
+    session: &Session,
+    api_key: &str,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    target: Option<&str>,
+    observer: &mut dyn ChatObserver,
+) -> Result<()> {
+    let target = target.unwrap_or(".");
+    let cwd = std::env::current_dir()
+        .map(|d| d.to_string_lossy().to_string())
+        .unwrap_or_else(|_| ".".to_string());
+
+    // Read the target files using the same mention-resolution machinery that
+    // @path uses, so large/binary files are handled consistently.
+    let expanded = expand_mentions_in(target, std::path::Path::new(&cwd));
+    for warning in &expanded.warnings {
+        observer.warning(warning);
+    }
+
+    // If no files could be attached at all, the expanded text is just the raw
+    // path; review that path directly so the model can report the problem.
+    let file_block = if expanded.text == target {
+        format!("<path>{}</path>", target)
+    } else {
+        expanded.text
+    };
+
+    let review_prompt = format!(
+        "Please review the following code from path `{}` in this project.\n\n\
+         For each issue you find, report:\n\
+         1. File and line (if known)\n\
+         2. Severity: minor / major / critical\n\
+         3. A clear description of the problem\n\
+         4. A suggested fix\n\n\
+         Be concise and focus on correctness, bugs, security, and maintainability.\
+         Do not just praise the code; look for real issues.\n\n{}",
+        target, file_block
+    );
+
+    history.push(ChatMessage {
+        role: "user".to_string(),
+        content: Some(review_prompt.clone()),
+        tool_call_id: None,
+        tool_calls: None,
+    });
+    store.append_message(&session.id, *next_seq, &NewMessage::user(&review_prompt))?;
+    *next_seq += 1;
+
+    run_turn(
+        client, session, api_key, options, history, next_seq, store, observer,
+    )
+    .await
+}
+
+/// Initializes project instructions by writing a `PROJECT_INSTRUCTIONS.md`
+/// file in the current working directory with a template system prompt.
+pub(crate) fn init_project() -> Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    let path = cwd.join("PROJECT_INSTRUCTIONS.md");
+
+    if path.exists() {
+        return Err(anyhow::anyhow!(
+            "{} already exists; refusing to overwrite",
+            path.display()
+        ));
+    }
+
+    let template = r#"# Project Instructions
+
+This file contains the system prompt used by the coding assistant when
+working on this project. Edit it to customize the assistant's behavior.
+
+## Role
+
+You are a helpful coding assistant working on this project. You have access
+to tools for reading, writing, and editing files and running commands. Use
+the tools when they help answer the user's request.
+
+## Guidelines
+
+- Read files before editing them; do not assume you know their contents.
+- Prefer small, targeted edits over large rewrites.
+- Run tests after making changes, and report any failures.
+- Explain your reasoning briefly; do not dump raw tool output unless asked.
+- If a task is ambiguous, ask clarifying questions instead of guessing.
+"#;
+
+    fs::write(&path, template)?;
+    Ok(path)
 }

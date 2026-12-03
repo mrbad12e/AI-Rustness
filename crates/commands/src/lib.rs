@@ -49,7 +49,12 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/init",
         arguments: "",
-        description: "initialize project instructions (not implemented yet)",
+        description: "initialize project instructions",
+    },
+    CommandSpec {
+        name: "/review",
+        arguments: "[path]",
+        description: "review code in the given path (or the current directory)",
     },
     CommandSpec {
         name: "/skill",
@@ -133,6 +138,7 @@ pub enum Command {
     Compact,
     Rewind,
     Init,
+    Review(Option<String>),
     Stream(ToggleArg),
     History,
     Sessions,
@@ -165,6 +171,11 @@ pub enum Handled {
     Provider,
     /// List the current provider's models; the caller owns the HTTP client.
     Models,
+    /// Initialize project instructions in the current directory.
+    Init,
+    /// Review code at the given path; the caller owns the HTTP client and reads
+    /// the target files, then sends a review request to the model.
+    Review(Option<String>),
 }
 
 impl Command {
@@ -179,6 +190,7 @@ impl Command {
             "/compact" => Command::Compact,
             "/rewind" => Command::Rewind,
             "/init" => Command::Init,
+            "/review" => Command::Review(parts.next().map(|p| p.to_string())),
             "/stream" => Command::Stream(parse_toggle(parts.next())),
             "/history" => Command::History,
             "/sessions" => Command::Sessions,
@@ -350,10 +362,7 @@ pub fn handle(
             println!("Rewind is available in the TUI (/rewind).");
             Ok(Handled::Done)
         }
-        Some(Command::Init) => {
-            println!("/init is not implemented yet.");
-            Ok(Handled::Done)
-        }
+        Some(Command::Init) => Ok(Handled::Init),
         Some(Command::Stream(ToggleArg::Toggle)) => {
             let desired = !options.stream;
             set_stream(desired, options, store, session)?;
@@ -407,6 +416,7 @@ pub fn handle(
         }
         Some(Command::Provider) => Ok(Handled::Provider),
         Some(Command::Models) => Ok(Handled::Models),
+        Some(Command::Review(path)) => Ok(Handled::Review(path)),
         Some(Command::Unknown(name)) => {
             println!("Unknown command '{}'. Try /help.", name);
             Ok(Handled::Done)
