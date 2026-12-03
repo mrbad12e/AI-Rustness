@@ -315,6 +315,9 @@ pub enum Action {
     /// The agent creation form reached Done and the user pressed a key to
     /// confirm saving. The caller saves the agent and clears the form.
     AgentFormDone,
+    /// Release (or re-acquire) mouse capture so the terminal's own drag-select
+    /// and copy shortcuts work instead of being consumed by the TUI.
+    ToggleMouseCapture,
 }
 
 /// Keep memory bounded for very long sessions; the scrollback is best-effort.
@@ -333,6 +336,9 @@ pub struct App {
     busy: bool,
     thinking: bool,
     stream: bool,
+    /// Whether the terminal reports mouse events. Disabled temporarily with
+    /// Ctrl-G so native drag-select/copy works.
+    mouse_capture: bool,
     /// `None` until the first usage update; the status line then omits the gauge.
     context_usage: Option<ContextUsage>,
     /// Whether successful tool output is drawn under its request row.
@@ -373,6 +379,7 @@ impl App {
             busy: false,
             thinking: true,
             stream: true,
+            mouse_capture: true,
             context_usage: None,
             show_tool_output: false,
             shells: Shells::new(),
@@ -436,6 +443,16 @@ impl App {
 
     pub fn stream(&self) -> bool {
         self.stream
+    }
+
+    /// Whether the terminal is currently reporting mouse events to the TUI.
+    pub fn mouse_capture(&self) -> bool {
+        self.mouse_capture
+    }
+
+    /// Records the terminal's mouse-capture state after the caller changes it.
+    pub fn set_mouse_capture(&mut self, enabled: bool) {
+        self.mouse_capture = enabled;
     }
 
     pub fn context_usage(&self) -> Option<&ContextUsage> {
@@ -1260,6 +1277,11 @@ impl App {
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<Action> {
+        // With capture released, the terminal owns drag-select/copy and should
+        // not receive TUI scroll or click actions from stale queued events.
+        if !self.mouse_capture {
+            return None;
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 self.scroll_up(3);
@@ -1303,6 +1325,12 @@ impl App {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if (key.code == KeyCode::Char('c') && control) || key.code == KeyCode::Char('\u{3}') {
             return Some(Action::Quit);
+        }
+        // Available even under a picker or form: releasing the mouse is a
+        // terminal-level operation, not an edit to the current screen.
+        if key.code == KeyCode::Char('g') && control {
+            self.mouse_capture = !self.mouse_capture;
+            return Some(Action::ToggleMouseCapture);
         }
         if self.picker.is_some() {
             return self.handle_picker_key(key);

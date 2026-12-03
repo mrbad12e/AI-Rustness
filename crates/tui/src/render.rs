@@ -276,6 +276,9 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
             "hidden"
         }
     );
+    if !app.mouse_capture() {
+        modes = format!("{}  mouse:off", modes);
+    }
     let running = app.running_shells();
     if running > 0 {
         let shells = if running == 1 { "shell" } else { "shells" };
@@ -290,7 +293,7 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
 
     if !app.busy() {
         spans.push(Span::new(
-            "  Enter send  Shift-Enter newline  ↑↓ scroll  Ctrl-S sessions  Ctrl-T thinking  Ctrl-O tools  Ctrl-B shells  Ctrl-C quit",
+            "  Enter send  Shift-Enter newline  ↑↓ scroll  Ctrl-S sessions  Ctrl-T thinking  Ctrl-O tools  Ctrl-B shells  Ctrl-G select  Ctrl-C quit",
             base,
         ));
     }

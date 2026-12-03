@@ -59,12 +59,35 @@ impl Terminal {
         }
         io::Write::flush(&mut self.out)
     }
+
+    /// Enables or disables terminal mouse reporting. Disabling it hands drag
+    /// selection and the terminal's copy shortcut back to the emulator, which is
+    /// how Ctrl-G lets the user select transcript text.
+    pub fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
+        mouse_capture_sequence(&mut self.out, enabled)?;
+        io::Write::flush(&mut self.out)
+    }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
         restore_sequence(&mut self.out);
         let _ = disable_raw_mode();
+    }
+}
+
+/// Writes the escape sequences that enable or disable mouse reporting.
+///
+/// Keeping this separate from [`Terminal`] lets tests inspect the exact modes
+/// without a real terminal.
+pub(crate) fn mouse_capture_sequence(
+    out: &mut impl io::Write,
+    enabled: bool,
+) -> io::Result<()> {
+    if enabled {
+        execute!(out, EnableMouseCapture)
+    } else {
+        execute!(out, DisableMouseCapture)
     }
 }
 

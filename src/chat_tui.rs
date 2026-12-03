@@ -206,6 +206,7 @@ async fn auto_compact_on_threshold(
 struct Polled {
     submit: Option<String>,
     toggle_thinking: bool,
+    toggle_mouse_capture: bool,
     open_sessions: bool,
     pick_session: Option<String>,
     rewind: Option<i64>,
@@ -240,6 +241,10 @@ fn poll_ui(events: &Receiver<Event>, updates: &Receiver<Update>, app: &mut App) 
                         break;
                     }
                     Some(Action::ToggleThinking) => polled.toggle_thinking = true,
+                    Some(Action::ToggleMouseCapture) => {
+                        polled.toggle_mouse_capture = true;
+                        break;
+                    }
                     Some(Action::Interrupt) => {
                         polled.interrupt = true;
                         break;
@@ -409,6 +414,26 @@ pub async fn run_chat(
         if polled.interrupt {
             app.apply(Update::Busy(false));
             app.apply(Update::Info("Interrupted.".to_string()));
+            dirty = true;
+        }
+
+        if polled.toggle_mouse_capture {
+            let enabled = app.mouse_capture();
+            match terminal.set_mouse_capture(enabled) {
+                Ok(()) => app.apply(Update::Info(if enabled {
+                    "Mouse capture ON: wheel scroll and click-to-collapse work; Ctrl-G releases the mouse for text selection.".to_string()
+                } else {
+                    "Mouse capture OFF: drag to select and copy text with the terminal; Ctrl-G restores wheel/click handling.".to_string()
+                })),
+                Err(error) => {
+                    // Keep the UI flag in sync if the terminal rejected the change.
+                    app.set_mouse_capture(!enabled);
+                    app.apply(Update::Error(format!(
+                        "Could not change mouse capture: {}",
+                        error
+                    )));
+                }
+            }
             dirty = true;
         }
 

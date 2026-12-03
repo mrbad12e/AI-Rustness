@@ -66,6 +66,65 @@ fn terminal_restore_disables_mouse_tracking() {
 }
 
 #[test]
+fn terminal_mouse_capture_can_be_released_and_restored() {
+    let mut buffer = Vec::new();
+    terminal::mouse_capture_sequence(&mut buffer, false).unwrap();
+    let sequence = String::from_utf8_lossy(&buffer);
+    for mode in ["1000", "1002", "1003", "1015", "1006"] {
+        assert!(
+            sequence.contains(&format!("\x1b[?{mode}l")),
+            "release must disable mouse mode {mode}: {sequence:?}"
+        );
+    }
+
+    let mut buffer = Vec::new();
+    terminal::mouse_capture_sequence(&mut buffer, true).unwrap();
+    let sequence = String::from_utf8_lossy(&buffer);
+    for mode in ["1000", "1002", "1003", "1015", "1006"] {
+        assert!(
+            sequence.contains(&format!("\x1b[?{mode}h")),
+            "restore must enable mouse mode {mode}: {sequence:?}"
+        );
+    }
+}
+
+#[test]
+fn ctrl_g_releases_mouse_capture_for_terminal_selection() {
+    let mut app = App::new("t");
+    for index in 0..40 {
+        app.apply(Update::User(format!("line {index}")));
+    }
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 120, 10).unwrap();
+
+    // With capture on, the wheel scrolls the transcript.
+    assert_eq!(app.handle_event(mouse(MouseEventKind::ScrollUp, 5)), None);
+    assert!(app.scroll() > 0);
+
+    // Ctrl-G hands the mouse to the terminal; queued wheel events are ignored.
+    assert_eq!(
+        app.handle_key(ctrl(KeyCode::Char('g'))),
+        Some(Action::ToggleMouseCapture)
+    );
+    assert!(!app.mouse_capture());
+    let scroll_before = app.scroll();
+    assert_eq!(app.handle_event(mouse(MouseEventKind::ScrollUp, 5)), None);
+    assert_eq!(app.scroll(), scroll_before);
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 120, 10).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("mouse:off"), "{rendered}");
+
+    // Ctrl-G restores TUI mouse handling.
+    assert_eq!(
+        app.handle_key(ctrl(KeyCode::Char('g'))),
+        Some(Action::ToggleMouseCapture)
+    );
+    assert!(app.mouse_capture());
+}
+
+#[test]
 fn typing_submits_and_clears_input() {
     let mut app = App::new("test");
     for ch in "hello".chars() {

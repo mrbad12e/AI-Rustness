@@ -78,6 +78,19 @@ pub struct ModelsResponse {
     pub data: Vec<ModelItem>,
 }
 
+/// How many times a models request is attempted before giving up.
+const MAX_ATTEMPTS: usize = 3;
+/// Per-attempt bound so one hung provider cannot consume every retry.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+const RETRY_BASE_DELAY_MS: u64 = 250;
+const RETRY_MAX_DELAY_MS: u64 = 2_000;
+
+/// Fetches the provider's model list, retrying transient failures.
+///
+/// Connection errors, per-attempt timeouts, `429`, and `5xx` responses are
+/// retried with exponential backoff (250ms, 500ms, … capped at 2s). Other
+/// client errors and malformed responses are returned immediately: retrying
+/// them would only hide the real problem.
 pub async fn fetch_models(
     client: &Client,
     base_url: &str,
@@ -85,18 +98,83 @@ pub async fn fetch_models(
 ) -> Result<ModelsResponse, Box<dyn std::error::Error>> {
     let clean_base = base_url.trim_end_matches('/');
     let models_url = format!("{}/models", clean_base);
+    let mut last_error = String::from("models request failed");
 
-    let mut req = client.get(&models_url);
-    if !api_key.is_empty() {
-        req = req.bearer_auth(api_key);
+    for attempt in 0..MAX_ATTEMPTS {
+        let mut req = client.get(&models_url);
+        if !api_key.is_empty() {
+            req = req.bearer_auth(api_key);
+        }
+
+        let response = match tokio::time::timeout(ATTEMPT_TIMEOUT, req.send()).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                last_error = format!("models request failed: {}", error);
+                if attempt + 1 < MAX_ATTEMPTS {
+                    tokio::time::sleep(retry_delay(attempt)).await;
+                }
+                continue;
+            }
+            Err(_) => {
+                last_error = format!(
+                    "models request timed out after {} seconds",
+                    ATTEMPT_TIMEOUT.as_secs()
+                );
+                if attempt + 1 < MAX_ATTEMPTS {
+                    tokio::time::sleep(retry_delay(attempt)).await;
+                }
+                continue;
+            }
+        };
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            last_error = format!("HTTP error {}: {}", status, clip_error_body(&body));
+            if is_retryable_status(status) && attempt + 1 < MAX_ATTEMPTS {
+                tokio::time::sleep(retry_delay(attempt)).await;
+                continue;
+            }
+            return Err(last_error.into());
+        }
+
+        return match response.json::<ModelsResponse>().await {
+            Ok(models) => Ok(models),
+            Err(error) => Err(format!("failed to parse models response: {}", error).into()),
+        };
     }
 
-    let res: ModelsResponse = req.send().await?.error_for_status()?.json().await?;
-    Ok(res)
+    Err(last_error.into())
 }
 
-/// Same as [`fetch_models`], but bounded so a hung `/models` endpoint cannot
-/// freeze an interactive `/models` or `/provider` command indefinitely.
+/// `429 Too Many Requests` and server errors are worth retrying; other client
+/// errors (bad key, wrong URL, no such route) are not.
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// Exponential backoff between attempts, capped so a small retry budget cannot
+/// stall an interactive command.
+fn retry_delay(attempt: usize) -> Duration {
+    let factor = 1u64 << attempt.min(4);
+    Duration::from_millis((RETRY_BASE_DELAY_MS * factor).min(RETRY_MAX_DELAY_MS))
+}
+
+/// Keeps a provider's error page from being dumped in full into the transcript.
+fn clip_error_body(body: &str) -> String {
+    const LIMIT: usize = 500;
+    let trimmed = body.trim();
+    if trimmed.chars().count() <= LIMIT {
+        return trimmed.to_string();
+    }
+    let mut clipped: String = trimmed.chars().take(LIMIT).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// Same as [`fetch_models`], but with an overall deadline so even a provider
+/// that keeps timing out and retrying cannot freeze an interactive `/models` or
+/// `/provider` command indefinitely.
 pub async fn fetch_models_timeout(
     client: &Client,
     base_url: &str,
