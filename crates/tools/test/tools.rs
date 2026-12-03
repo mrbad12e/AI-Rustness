@@ -251,3 +251,58 @@ fn extract_duckduckgo_results_returns_empty_when_no_matches() {
 	let results = extract_duckduckgo_results("<html>no results here</html>", 5);
 	assert!(results.is_empty());
 }
+
+#[test]
+fn todo_tools_round_trip() {
+	let title = format!("todo tools test {}", process::id());
+	let added = execute_tool(
+		"todo_add",
+		&serde_json::json!({"title": title}),
+	)
+	.expect("add");
+	let rest = added.strip_prefix("Added TODO ").expect("prefix");
+	let (short, _) = rest.split_once(": ").expect("id and title");
+
+	let listed = execute_tool("todo_list", &serde_json::json!({"filter": "all"}))
+		.expect("list");
+	assert!(listed.contains(short), "{}", listed);
+	assert!(listed.contains(&title), "{}", listed);
+	assert!(listed.contains("total"), "{}", listed);
+
+	let toggled = execute_tool(
+		"todo_toggle",
+		&serde_json::json!({"id": short, "completed": true}),
+	)
+	.expect("toggle");
+	assert!(toggled.contains("completed"), "{}", toggled);
+
+	let active = execute_tool("todo_list", &serde_json::json!({"filter": "active"}))
+		.expect("list active");
+	assert!(!active.contains(short), "{}", active);
+
+	let renamed_title = format!("{} renamed", title);
+	let renamed = execute_tool(
+		"todo_rename",
+		&serde_json::json!({"id": short, "title": renamed_title}),
+	)
+	.expect("rename");
+	assert!(renamed.contains("renamed"), "{}", renamed);
+
+	let removed = execute_tool("todo_remove", &serde_json::json!({"id": short}))
+		.expect("remove");
+	assert!(removed.contains("Removed TODO"), "{}", removed);
+
+	let missing = execute_tool(
+		"todo_toggle",
+		&serde_json::json!({"id": "zzzzzzzz", "completed": true}),
+	)
+	.expect_err("unknown id");
+	assert!(missing.contains("no TODO matches"), "{}", missing);
+}
+
+#[test]
+fn todo_list_rejects_unknown_filter() {
+	let error = execute_tool("todo_list", &serde_json::json!({"filter": "later"}))
+		.expect_err("bad filter");
+	assert!(error.contains("unknown filter"), "{}", error);
+}

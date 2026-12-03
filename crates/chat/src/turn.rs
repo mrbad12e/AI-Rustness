@@ -11,6 +11,9 @@ use tools::{execute_tool, tools};
 use crate::stream::send_request;
 use crate::wire::{ApiTool, ChatRequest};
 
+/// Synthetic permission target for the model's `todo_*` tools.
+pub(crate) const TODO_TARGET: &str = "todo:todos";
+
 /// Runs one user turn: sends the current history, executes any tool calls, and
 /// appends every assistant/tool message to both `history` and the store.
 ///
@@ -222,6 +225,12 @@ pub(crate) fn action_for_tool(tool_name: &str, args: &Value) -> Action {
         "execute" => Action::run_command(arg("program")),
         "web_fetch" => Action::network(arg("url")),
         "web_search" => Action::network(arg("query")),
+        // TODO items live in session memory, not on disk, so they use a
+        // synthetic `todo:todos` target under the normal read/write kinds.
+        "todo_list" => Action::read_file(TODO_TARGET),
+        "todo_add" | "todo_toggle" | "todo_rename" | "todo_remove" => {
+            Action::write_file(TODO_TARGET)
+        }
         _ => Action::run_command(tool_name),
     }
 }

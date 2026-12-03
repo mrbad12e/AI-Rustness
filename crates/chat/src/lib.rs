@@ -34,7 +34,8 @@ pub fn system_prompt() -> String {
     String::from(
         "You are a helpful coding assistant with access to tools for reading, writing, \
         and editing files and running commands. Use the tools when they help answer \
-        the user's request.",
+        the user's request. For multi-step tasks, keep a plan with the todo_add and \
+        todo_list tools, and mark items completed with todo_toggle as you finish them.",
     )
 }
 

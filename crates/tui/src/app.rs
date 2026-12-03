@@ -1526,5 +1526,7 @@ fn default_permissions() -> Vec<Rule> {
         Rule::allow_write("src/**"),
         Rule::allow_command("cargo test"),
         Rule::allow_command("cargo build"),
+        Rule::allow_read("todo:todos"),
+        Rule::allow_write("todo:todos"),
     ]
 }

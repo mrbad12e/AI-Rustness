@@ -1334,7 +1334,7 @@ fn handle_command(
         Command::Init => {
             match crate::repl::init_project() {
                 Ok(path) => app.apply(Update::Info(format!(
-                    "Project instructions initialized at {}. Edit that file to customize your assistant's system prompt.",
+                    "Project instructions initialized at {}. Edit that file to describe the project for coding agents.",
                     path.display()
                 ))),
                 Err(error) => app.apply(Update::Error(format!(

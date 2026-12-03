@@ -19,6 +19,11 @@ impl TodoId {
 		Self(Uuid::now_v7())
 	}
 
+	/// Parse a full UUID string, as produced by `Display`.
+	pub fn parse(s: &str) -> Result<Self> {
+		Ok(Self(Uuid::parse_str(s)?))
+	}
+
 	/// Render as the first 16 hex chars of the UUIDv7, matching the harness's
 	/// session-id display convention.
 	pub fn short(&self) -> String {

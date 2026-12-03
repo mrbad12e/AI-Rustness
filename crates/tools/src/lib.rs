@@ -11,6 +11,7 @@ use std::io::Read;
 use std::path::Path;
 use std::process::Output;
 use std::sync::OnceLock;
+use todo::{MemoryTodoStore, NewTodo, Todo, TodoFilter, TodoId, TodoStore};
 
 /// Upper bound on a single tool result the model sees. Dumping a large file or
 /// database through `bash` used to fill the whole context window in one call.
@@ -87,6 +88,31 @@ pub fn tools() -> &'static [ToolSpec] {
 				name: "web_fetch",
 				description: "Fetch a URL and return its text content.",
 				parameters: json!({"type":"object","properties":{"url":{"type":"string","description":"URL to fetch."},"max_bytes":{"type":"integer","description":"Maximum bytes of body to return. Defaults to 8192."}},"required":["url"],"additionalProperties":false}),
+			},
+			ToolSpec {
+				name: "todo_add",
+				description: "Add an item to the harness TODO list when planning multi-step work. Returns the new item's id.",
+				parameters: json!({"type":"object","properties":{"title":{"type":"string","description":"What needs to be done."}},"required":["title"],"additionalProperties":false}),
+			},
+			ToolSpec {
+				name: "todo_list",
+				description: "List TODO items newest first, with ids, completion state, and counts. Use it to review the current plan.",
+				parameters: json!({"type":"object","properties":{"filter":{"type":"string","enum":["all","active","completed"],"description":"Which items to list. Defaults to all."}},"additionalProperties":false}),
+			},
+			ToolSpec {
+				name: "todo_toggle",
+				description: "Mark a TODO item completed or active. Accepts a full id or a unique id prefix.",
+				parameters: json!({"type":"object","properties":{"id":{"type":"string","description":"TODO id or unique prefix."},"completed":{"type":"boolean","description":"true marks it completed, false marks it active."}},"required":["id","completed"],"additionalProperties":false}),
+			},
+			ToolSpec {
+				name: "todo_rename",
+				description: "Rename a TODO item. Accepts a full id or a unique id prefix.",
+				parameters: json!({"type":"object","properties":{"id":{"type":"string","description":"TODO id or unique prefix."},"title":{"type":"string","description":"New title."}},"required":["id","title"],"additionalProperties":false}),
+			},
+			ToolSpec {
+				name: "todo_remove",
+				description: "Remove a TODO item. Accepts a full id or a unique id prefix.",
+				parameters: json!({"type":"object","properties":{"id":{"type":"string","description":"TODO id or unique prefix."}},"required":["id"],"additionalProperties":false}),
 			},
 		]
 	})
@@ -216,6 +242,43 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 				.ok_or("web_fetch: missing 'url' argument")?;
 			let max_bytes = positive_usize(&args["max_bytes"]).unwrap_or(8192);
 			web_fetch(url, max_bytes)
+		}
+		"todo_add" => {
+			let title = args
+				.get("title")
+				.and_then(Value::as_str)
+				.ok_or("todo_add: missing 'title' argument")?;
+			todo_add(title.to_string())
+		}
+		"todo_list" => todo_list(todo_filter(args)?),
+		"todo_toggle" => {
+			let id = args
+				.get("id")
+				.and_then(Value::as_str)
+				.ok_or("todo_toggle: missing 'id' argument")?;
+			let completed = args
+				.get("completed")
+				.and_then(Value::as_bool)
+				.ok_or("todo_toggle: missing 'completed' argument")?;
+			todo_toggle(id, completed)
+		}
+		"todo_rename" => {
+			let id = args
+				.get("id")
+				.and_then(Value::as_str)
+				.ok_or("todo_rename: missing 'id' argument")?;
+			let title = args
+				.get("title")
+				.and_then(Value::as_str)
+				.ok_or("todo_rename: missing 'title' argument")?;
+			todo_rename(id, title)
+		}
+		"todo_remove" => {
+			let id = args
+				.get("id")
+				.and_then(Value::as_str)
+				.ok_or("todo_remove: missing 'id' argument")?;
+			todo_remove(id)
 		}
 		_ => Err(format!("unknown tool: {}", name)),
 	};
@@ -981,6 +1044,104 @@ fn url_encode(s: &str) -> String {
 		}
 	}
 	out
+}
+
+/// Process-wide TODO list shared by the model's `todo_*` tools.
+///
+/// The TODO crate's in-memory store is enough for a session; a SQLite-backed
+/// `TodoStore` can replace this once persistence is wired through
+/// `crates/store`.
+static TODO_STORE: OnceLock<MemoryTodoStore> = OnceLock::new();
+
+fn todo_store() -> &'static MemoryTodoStore {
+	TODO_STORE.get_or_init(MemoryTodoStore::new)
+}
+
+fn todo_filter(args: &Value) -> Result<TodoFilter, String> {
+	match args.get("filter").and_then(Value::as_str).unwrap_or("all") {
+		"all" => Ok(TodoFilter::All),
+		"active" => Ok(TodoFilter::Active),
+		"completed" => Ok(TodoFilter::Completed),
+		other => Err(format!(
+			"todo_list: unknown filter '{}' (use all, active, or completed)",
+			other
+		)),
+	}
+}
+
+/// Accept a full UUID or a unique prefix, including the 16-char short id that
+/// `todo_list` prints.
+fn resolve_todo_id(raw: &str) -> Result<TodoId, String> {
+	if let Ok(id) = TodoId::parse(raw) {
+		return Ok(id);
+	}
+	let matches: Vec<Todo> = todo_store()
+		.list(TodoFilter::All)
+		.into_iter()
+		.filter(|todo| todo.id.short() == raw || todo.id.to_string().starts_with(raw))
+		.collect();
+	match matches.len() {
+		1 => Ok(matches[0].id),
+		0 => Err(format!("no TODO matches id '{}'", raw)),
+		count => Err(format!(
+			"id '{}' is ambiguous ({} TODOs match); use more characters",
+			raw, count
+		)),
+	}
+}
+
+fn todo_add(title: String) -> Result<String, String> {
+	let todo = todo_store()
+		.add(NewTodo::new(title))
+		.map_err(|error| error.to_string())?;
+	Ok(format!("Added TODO {}: {}", todo.id.short(), todo.title))
+}
+
+fn todo_list(filter: TodoFilter) -> Result<String, String> {
+	let store = todo_store();
+	let todos = store.list(filter);
+	let stats = store.stats();
+	let mut output = String::new();
+	if todos.is_empty() {
+		output.push_str("No TODOs.\n");
+	} else {
+		for todo in &todos {
+			output.push_str(&format!("{}\n", todo));
+		}
+	}
+	output.push_str(&format!(
+		"{} total, {} active, {} completed",
+		stats.total, stats.active, stats.completed
+	));
+	Ok(output)
+}
+
+fn todo_toggle(id: &str, completed: bool) -> Result<String, String> {
+	let id = resolve_todo_id(id)?;
+	let todo = todo_store()
+		.toggle(id, completed)
+		.map_err(|error| error.to_string())?;
+	Ok(format!(
+		"TODO {} is now {}.",
+		todo.id.short(),
+		if todo.completed { "completed" } else { "active" }
+	))
+}
+
+fn todo_rename(id: &str, title: &str) -> Result<String, String> {
+	let id = resolve_todo_id(id)?;
+	let todo = todo_store()
+		.rename(id, title.to_string())
+		.map_err(|error| error.to_string())?;
+	Ok(format!("Renamed TODO {}: {}", todo.id.short(), todo.title))
+}
+
+fn todo_remove(id: &str) -> Result<String, String> {
+	let id = resolve_todo_id(id)?;
+	todo_store()
+		.remove(id)
+		.map_err(|error| error.to_string())?;
+	Ok(format!("Removed TODO {}.", id.short()))
 }
 
 #[cfg(test)]

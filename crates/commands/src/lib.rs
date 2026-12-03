@@ -49,7 +49,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/init",
         arguments: "",
-        description: "initialize project instructions",
+        description: "create AGENTS.md with project instructions",
     },
     CommandSpec {
         name: "/review",

@@ -134,6 +134,23 @@ fn tool_calls_map_to_permission_actions() {
         Action::network("rust")
     );
 
+    // TODO tools use a synthetic in-memory target under read/write.
+    assert_eq!(
+        action_for_tool("todo_list", &json!({})),
+        Action::read_file("todo:todos")
+    );
+    for (name, args) in [
+        ("todo_add", json!({"title": "x"})),
+        ("todo_toggle", json!({"id": "x", "completed": true})),
+        ("todo_rename", json!({"id": "x", "title": "y"})),
+        ("todo_remove", json!({"id": "x"})),
+    ] {
+        assert_eq!(
+            action_for_tool(name, &args),
+            Action::write_file("todo:todos")
+        );
+    }
+
     // A tool added later still goes through the policy.
     assert_eq!(
         action_for_tool("future_tool", &json!({})),

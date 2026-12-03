@@ -93,3 +93,11 @@ fn new_todo_starts_incomplete() {
 	let todo = Todo::new("task".to_string());
 	assert!(!todo.completed);
 }
+
+#[test]
+fn todo_id_round_trips_through_parse() {
+	let todo = Todo::new("task".to_string());
+	let parsed = TodoId::parse(&todo.id.to_string()).expect("parse");
+	assert_eq!(parsed, todo.id);
+	assert!(TodoId::parse("not-a-uuid").is_err());
+}

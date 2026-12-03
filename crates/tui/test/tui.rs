@@ -1218,7 +1218,7 @@ fn agent_form_starts_at_name_and_steps_through() {
     assert_eq!(agent.system_prompt, "You are a code reviewer.");
     assert_eq!(agent.model.as_deref(), Some("model-x"));
     assert_eq!(agent.provider, None);
-    assert_eq!(agent.permissions.len(), 6);
+    assert_eq!(agent.permissions.len(), 8);
     assert!(!agent.permissions[0].allow);
     assert!(app.agent_form().is_none());
 }
@@ -1426,7 +1426,7 @@ fn agent_form_allow_all_clears_rules_and_toggles_back() {
     app.handle_key(key(KeyCode::Char('a')));
     let form = app.agent_form().unwrap();
     assert!(!form.allow_all);
-    assert_eq!(form.permissions.len(), 6);
+    assert_eq!(form.permissions.len(), 8);
 
     app.handle_key(key(KeyCode::Char('a')));
     app.handle_key(key(KeyCode::Enter)); // permissions -> done

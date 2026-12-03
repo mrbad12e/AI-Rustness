@@ -264,7 +264,7 @@ pub async fn run_chat(
                     match init_project() {
                         Ok(path) => {
                             println!("Project instructions initialized at {}.", path.display());
-                            println!("Edit that file to customize your assistant's system prompt.");
+                            println!("Edit that file to describe the project for coding agents.");
                         }
                         Err(error) => println!("Could not initialize project: {}", error),
                     }
@@ -757,11 +757,11 @@ async fn review_code(
     .await
 }
 
-/// Initializes project instructions by writing a `PROJECT_INSTRUCTIONS.md`
-/// file in the current working directory with a template system prompt.
+/// Initializes project instructions by writing an `AGENTS.md` file in the
+/// current working directory with a template for coding agents.
 pub(crate) fn init_project() -> Result<PathBuf> {
     let cwd = std::env::current_dir()?;
-    let path = cwd.join("PROJECT_INSTRUCTIONS.md");
+    let path = cwd.join("AGENTS.md");
 
     if path.exists() {
         return Err(anyhow::anyhow!(
@@ -770,16 +770,21 @@ pub(crate) fn init_project() -> Result<PathBuf> {
         ));
     }
 
-    let template = r#"# Project Instructions
+    let template = r#"# AGENTS.md
 
-This file contains the system prompt used by the coding assistant when
-working on this project. Edit it to customize the assistant's behavior.
+Instructions for coding agents working in this project. Edit this file to
+describe the project's conventions, commands, and expectations.
 
 ## Role
 
 You are a helpful coding assistant working on this project. You have access
 to tools for reading, writing, and editing files and running commands. Use
 the tools when they help answer the user's request.
+
+## Planning
+
+For multi-step tasks, create a TODO list with `todo_add`, review it with
+`todo_list`, and mark items completed with `todo_toggle` as you finish them.
 
 ## Guidelines
 
