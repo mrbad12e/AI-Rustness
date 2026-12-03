@@ -1,0 +1,242 @@
+use crossterm::style::Color;
+
+use crate::app::{Entry, Role};
+use crate::markdown::{self, Block, Span, Style};
+
+use super::table::render_table;
+use super::wrap::{
+    clip_to_width, expand_tabs, push_span_merged, spans_width, split_str_at_width, wrap_spans,
+};
+use super::RenderedLine;
+
+/// Wraps transcript entries to `width` display cells.
+pub fn wrapped_lines(entries: &[Entry], width: usize) -> Vec<RenderedLine> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut previous: Option<Role> = None;
+
+    for entry in entries {
+        let gap = !lines.is_empty()
+            && (entry.role == Role::User
+                || (entry.role == Role::Assistant
+                    && matches!(previous, Some(Role::Tool | Role::ToolCall | Role::Thinking)))
+                || (entry.role == Role::ToolCall && previous == Some(Role::Assistant)));
+        if gap {
+            lines.push(RenderedLine::blank());
+        }
+
+        let base = role_style(entry.role);
+        render_blocks(&entry.blocks, entry.role, base, width, &mut lines);
+        previous = Some(entry.role);
+    }
+
+    while lines.last().is_some_and(|line| line.spans.is_empty()) {
+        lines.pop();
+    }
+    lines
+}
+
+fn render_blocks(
+    blocks: &[Block],
+    role: Role,
+    base: Style,
+    width: usize,
+    out: &mut Vec<RenderedLine>,
+) {
+    let mut previous: Option<&Block> = None;
+    for block in blocks {
+        if previous.is_some()
+            && needs_gap(previous.expect("checked above"), block)
+            && !out.last().is_some_and(|line| line.spans.is_empty())
+        {
+            out.push(RenderedLine::blank());
+        }
+
+        match block {
+            Block::Paragraph(spans) => {
+                let (first, _) = role_prefixes(role);
+                let marker_style = if role == Role::User {
+                    base.merge(Style {
+                        bold: true,
+                        ..Style::default()
+                    })
+                } else {
+                    base
+                };
+                let first = limit_prefix(first, marker_style, width);
+                let rest = prefix_padding(&first, base);
+                wrap_spans(spans, width, &first, &rest, base, out);
+            }
+            Block::Heading { level, spans } => {
+                let style = base.merge(markdown::heading_style(*level));
+                let (first, _) = role_prefixes(role);
+                let first = limit_prefix(first, style, width);
+                let rest = prefix_padding(&first, style);
+                wrap_spans(spans, width, &first, &rest, style, out);
+            }
+            Block::Preformatted { lines } => {
+                render_hard_lines(lines, width, base, base, out);
+            }
+            Block::Code { lines, .. } => {
+                let content = base.merge(Style::fg(Color::Green));
+                let gutter = base.merge(Style::fg(Color::DarkGrey));
+                render_hard_lines(lines, width, content, gutter, out);
+            }
+            Block::Quote(spans) => {
+                let style = base.merge(Style {
+                    fg: Some(Color::DarkGrey),
+                    italic: true,
+                    ..Style::default()
+                });
+                let first = limit_prefix("│ ", style, width);
+                let rest = limit_prefix("│ ", style, width);
+                wrap_spans(spans, width, &first, &rest, style, out);
+            }
+            Block::ListItem {
+                marker,
+                depth,
+                spans,
+            } => {
+                let indent = " ".repeat((depth * 2).min(width.saturating_sub(2)));
+                let prefix = format!("{}{}", indent, marker);
+                let marker_style = base.merge(Style {
+                    fg: Some(Color::Cyan),
+                    bold: true,
+                    ..Style::default()
+                });
+                let first = limit_prefix(&prefix, marker_style, width);
+                let rest = prefix_padding(&first, base);
+                wrap_spans(spans, width, &first, &rest, base, out);
+            }
+            Block::Table {
+                aligns,
+                header,
+                rows,
+            } => render_table(aligns, header, rows, width, base, out),
+            Block::Rule => {
+                let style = base.merge(Style::fg(Color::DarkGrey));
+                out.push(RenderedLine {
+                    spans: vec![Span::new("─".repeat(width), style)],
+                });
+            }
+        }
+        previous = Some(block);
+    }
+}
+
+fn needs_gap(previous: &Block, current: &Block) -> bool {
+    match (previous, current) {
+        (
+            Block::ListItem {
+                marker: previous,
+                depth: previous_depth,
+                ..
+            },
+            Block::ListItem {
+                marker: current,
+                depth: current_depth,
+                ..
+            },
+        ) => {
+            // Keep list items tight, but separate two top-level lists of
+            // different kinds (e.g. ordered followed by unordered).
+            *previous_depth == 0
+                && *current_depth == 0
+                && ordered_marker(previous) != ordered_marker(current)
+        }
+        _ => true,
+    }
+}
+
+fn ordered_marker(marker: &str) -> bool {
+    marker.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+}
+
+fn limit_prefix(text: &str, style: Style, width: usize) -> Vec<Span> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let max = width.saturating_sub(1).max(1);
+    vec![Span::new(clip_to_width(text, max), style)]
+}
+
+fn prefix_padding(prefix: &[Span], style: Style) -> Vec<Span> {
+    let width = spans_width(prefix);
+    if width == 0 {
+        Vec::new()
+    } else {
+        vec![Span::new(" ".repeat(width), style)]
+    }
+}
+
+fn render_hard_lines(
+    lines: &[String],
+    width: usize,
+    content_style: Style,
+    gutter_style: Style,
+    out: &mut Vec<RenderedLine>,
+) {
+    let prefix = limit_prefix("│ ", gutter_style, width);
+    let prefix_width = spans_width(&prefix);
+    let available = width.saturating_sub(prefix_width).max(1);
+
+    for line in lines {
+        let expanded = expand_tabs(line);
+        if expanded.is_empty() {
+            out.push(RenderedLine {
+                spans: prefix.clone(),
+            });
+            continue;
+        }
+
+        let mut rest = expanded;
+        loop {
+            let (head, tail) = split_str_at_width(&rest, available);
+            let mut spans = prefix.clone();
+            if !head.is_empty() {
+                push_span_merged(&mut spans, Span::new(head, content_style));
+            }
+            out.push(RenderedLine { spans });
+            if tail.is_empty() {
+                break;
+            }
+            rest = tail;
+        }
+    }
+}
+
+fn role_style(role: Role) -> Style {
+    match role {
+        Role::User => Style::fg(Color::Green),
+        Role::Assistant => Style::default(),
+        Role::Thinking => Style {
+            fg: Some(Color::DarkGrey),
+            italic: true,
+            ..Style::default()
+        },
+        Role::ToolCall => Style {
+            fg: Some(Color::Cyan),
+            bold: true,
+            ..Style::default()
+        },
+        Role::Tool => Style::fg(Color::DarkGrey),
+        Role::Error => Style::fg(Color::Red),
+        Role::Warning => Style::fg(Color::Yellow),
+        Role::Info => Style::fg(Color::DarkCyan),
+    }
+}
+
+/// Gutter widths are deliberately tiny: assistant text uses the full terminal,
+/// user turns get a two-column marker, and tool/thinking lines get a rule.
+fn role_prefixes(role: Role) -> (&'static str, &'static str) {
+    match role {
+        Role::User => ("▌ ", "  "),
+        Role::Assistant => ("", ""),
+        Role::Thinking => ("│ ", "│ "),
+        Role::ToolCall => ("→ ", "  "),
+        Role::Tool => ("│ ", "│ "),
+        Role::Error => ("! ", "  "),
+        Role::Warning => ("! ", "  "),
+        Role::Info => ("· ", "  "),
+    }
+}

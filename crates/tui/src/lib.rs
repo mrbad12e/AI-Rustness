@@ -13,7 +13,7 @@
 
 mod app;
 mod event;
-mod markdown;
+pub(crate) use tui_markdown as markdown;
 mod render;
 mod terminal;
 
