@@ -8,6 +8,7 @@
 //! - `complete`: a one-shot, tool-less request for background work (compaction).
 //! - `history`: persisted rows <-> API-shaped messages.
 //! - `observer`: plain-stdout output.
+//! - `responses`: one-shot Responses API request (used by compaction).
 //! - `stream`: HTTP send plus JSON/SSE decoding.
 //! - `turn`: the tool-calling loop.
 //! - `wire`: request/response JSON shapes.
@@ -15,6 +16,7 @@
 mod complete;
 mod history;
 mod observer;
+mod responses;
 mod stream;
 mod turn;
 mod wire;
@@ -25,6 +27,7 @@ pub use chat_protocol::{
 pub use complete::complete;
 pub use history::{history_from_session, history_from_stored, initial_history};
 pub use observer::PrintObserver;
+pub use responses::complete_responses;
 pub use turn::{Steering, run_turn};
 
 #[cfg(test)]

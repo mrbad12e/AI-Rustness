@@ -100,11 +100,14 @@ pub async fn compact_history(
     observer: &mut dyn ChatObserver,
 ) -> Result<()> {
     let before_tokens = context::estimate_tokens(history);
-    let outcome = match context::compact(
-        history,
-        context::DEFAULT_KEEP_RECENT,
-        |messages| async move { chat::complete(client, session, api_key, &messages).await },
-    )
+    // Compaction posts to the Responses API (`POST {base_url}/responses` with
+    // `model`, `input`, and `max_output_tokens`), so the callback receives the
+    // whole prompt as one string.
+    let outcome = match context::compact(history, context::DEFAULT_KEEP_RECENT, |input| {
+        async move {
+            chat::complete_responses(client, session, api_key, &input).await
+        }
+    })
     .await
     {
         Ok(outcome) => outcome,

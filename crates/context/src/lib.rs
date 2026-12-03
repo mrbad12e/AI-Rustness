@@ -40,6 +40,10 @@ pub const SUMMARY_SYSTEM_PROMPT: &str = "You compress conversation history. Summ
     file paths, commands, decisions, errors, and unfinished tasks. Drop pleasantries and repeated \
     output. Reply with the summary only.";
 
+/// Output cap for one summarization request, sent as `max_output_tokens`.
+/// Summaries are prose, so a small budget keeps the request cheap and bounded.
+pub const SUMMARY_MAX_OUTPUT_TOKENS: usize = 131072;
+
 /// Result of a successful compaction.
 #[derive(Debug, Clone)]
 pub struct Compacted {
@@ -224,9 +228,31 @@ pub fn apply(history: &[ChatMessage], summary: &str, split: usize) -> Vec<ChatMe
     compacted
 }
 
-/// Builds the messages for one summarization request. When `previous` is set it
-/// is folded into the new summary instead of being restated from scratch.
+/// Renders the whole summarization prompt as one `input` string for the
+/// Responses API.
+///
+/// The endpoint takes a single input (not a `messages` array), so the system
+/// instructions, the optional previous summary, and the transcript all become
+/// one document separated by blank lines.
+pub fn summary_input(previous: Option<&str>, messages: &[ChatMessage]) -> String {
+    let mut input = String::from(SUMMARY_SYSTEM_PROMPT);
+    input.push_str("\n\n");
+    if let Some(previous) = previous.map(str::trim).filter(|text| !text.is_empty()) {
+        input.push_str("Summary so far:\n");
+        input.push_str(previous);
+        input.push_str("\n\nFold these older messages into that summary:\n\n");
+    } else {
+        input.push_str("Conversation transcript to summarize:\n\n");
+    }
+    input.push_str(&transcript(messages));
+    input
+}
+
+/// Builds the messages for one summarization request (the chat-completions
+/// shape). Prefer [`summary_input`] for the Responses API; this stays for
+/// callers that need a message list.
 pub fn summary_request(previous: Option<&str>, messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let instructions = SUMMARY_SYSTEM_PROMPT.to_string();
     let mut prompt = String::new();
     if let Some(previous) = previous.map(str::trim).filter(|text| !text.is_empty()) {
         prompt.push_str("Summary so far:\n");
@@ -240,7 +266,7 @@ pub fn summary_request(previous: Option<&str>, messages: &[ChatMessage]) -> Vec<
     vec![
         ChatMessage {
             role: "system".to_string(),
-            content: Some(SUMMARY_SYSTEM_PROMPT.to_string()),
+            content: Some(instructions),
             tool_call_id: None,
             tool_calls: None,
         },
@@ -320,6 +346,9 @@ fn chunks(messages: &[ChatMessage]) -> Vec<Vec<ChatMessage>> {
 
 /// Replaces older turns with a summary produced by `summarize`.
 ///
+/// `summarize` receives the whole prompt as one string, because the Responses
+/// API used for compaction takes a single `input` rather than a message list.
+///
 /// Returns `Ok(None)` when the transcript is already short enough to keep
 /// verbatim (or the only safe boundary would not drop anything).
 pub async fn compact<F, Fut>(
@@ -328,7 +357,7 @@ pub async fn compact<F, Fut>(
     mut summarize: F,
 ) -> Result<Option<Compacted>>
 where
-    F: FnMut(Vec<ChatMessage>) -> Fut,
+    F: FnMut(String) -> Fut,
     Fut: Future<Output = Result<String>>,
 {
     let Some(split) = split_index(history, keep_recent) else {
@@ -341,8 +370,8 @@ where
     // overflow the window it is trying to free.
     let mut carried: Option<String> = None;
     for chunk in chunks(&history[..split]) {
-        let request = summary_request(carried.as_deref(), &chunk);
-        let summary = summarize(request).await?;
+        let input = summary_input(carried.as_deref(), &chunk);
+        let summary = summarize(input).await?;
         let summary = summary.trim().to_string();
         if summary.is_empty() {
             return Err(anyhow!("the summarizer returned an empty summary"));
