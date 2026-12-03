@@ -77,14 +77,14 @@ impl ChatObserver for TuiObserver {
     }
 }
 
-#[derive(Default)]
-struct ContextAlert {
-    level: Option<ContextLevel>,
-}
-
 /// Updates the status-line gauge and warns once per severity crossing. Dropping
-/// back to normal (e.g. after `/compact`) re-arms the warning for later.
-fn refresh_context_usage(app: &mut App, history: &[ChatMessage], alert: &mut ContextAlert) {
+/// back to normal (e.g. after a compaction) re-arms the warning for later.
+/// Returns `true` when usage just crossed upward into a warning level.
+fn refresh_context_usage(
+    app: &mut App,
+    history: &[ChatMessage],
+    alert: &mut context::ContextAlert,
+) -> bool {
     let usage = context::ContextUsage::new(
         context::estimate_tokens(history),
         context::DEFAULT_CONTEXT_WINDOW,
@@ -100,21 +100,64 @@ fn refresh_context_usage(app: &mut App, history: &[ChatMessage], alert: &mut Con
         level,
     }));
 
-    let previous = alert.level.unwrap_or(ContextLevel::Normal);
-    if level > previous {
-        match level {
-            ContextLevel::Warning => app.apply(Update::Warning(format!(
-                "Context is getting full ({}). Run /compact to summarize older messages.",
-                usage.label()
-            ))),
-            ContextLevel::Critical => app.apply(Update::Warning(format!(
-                "Context is almost full ({}). Run /compact now.",
-                usage.label()
-            ))),
-            ContextLevel::Normal => {}
-        }
+    let crossed = alert.observe(usage.level());
+    match crossed {
+        Some(context::ContextLevel::Warning) => app.apply(Update::Warning(format!(
+            "Context is getting full ({}). Compacting older messages automatically.",
+            usage.label()
+        ))),
+        Some(context::ContextLevel::Critical) => app.apply(Update::Warning(format!(
+            "Context is almost full ({}). Compacting older messages now.",
+            usage.label()
+        ))),
+        Some(context::ContextLevel::Normal) | None => {}
     }
-    alert.level = Some(level);
+    crossed.is_some()
+}
+
+/// Refreshes the gauge and, when usage has just crossed into warning territory,
+/// runs a compaction before the next request. Returns `true` if the user quit
+/// while it ran. A failed or useless compaction is not retried at the same
+/// level: the alert only re-arms once usage falls back below the threshold.
+#[allow(clippy::too_many_arguments)]
+async fn auto_compact_on_threshold(
+    client: &Client,
+    session: &Session,
+    api_key: &str,
+    store: &mut Store,
+    history: &mut Vec<ChatMessage>,
+    next_seq: i64,
+    updates_tx: &Sender<Update>,
+    events: &Receiver<Event>,
+    updates: &Receiver<Update>,
+    app: &mut App,
+    terminal: &mut Terminal,
+    alert: &mut context::ContextAlert,
+) -> Result<bool> {
+    if !refresh_context_usage(app, history, alert) || app.busy() {
+        return Ok(false);
+    }
+
+    let quit = run_ui_compact(
+        client,
+        session,
+        api_key,
+        store,
+        history,
+        next_seq,
+        updates_tx,
+        events,
+        updates,
+        app,
+        terminal,
+    )
+    .await?;
+    if !quit {
+        // Recompute after compaction; this also re-arms the alert when usage
+        // fell back below the warning threshold.
+        refresh_context_usage(app, history, alert);
+    }
+    Ok(quit)
 }
 
 #[derive(Default)]
@@ -238,8 +281,26 @@ pub async fn run_chat(
     app.set_thinking(options.thinking);
     app.set_stream(options.stream);
     seed_history(&mut app, &history);
-    let mut context_alert = ContextAlert::default();
-    refresh_context_usage(&mut app, &history, &mut context_alert);
+    let mut context_alert = context::ContextAlert::default();
+    if auto_compact_on_threshold(
+        client,
+        &session,
+        &api_key,
+        store,
+        &mut history,
+        next_seq,
+        &updates_tx,
+        &events,
+        &updates,
+        &mut app,
+        &mut terminal,
+        &mut context_alert,
+    )
+    .await?
+    {
+        drop(reader);
+        return Ok(());
+    }
 
     let mut dirty = true;
     loop {
@@ -284,7 +345,27 @@ pub async fn run_chat(
                     &mut history,
                     &mut next_seq,
                 ) {
-                    Ok(()) => refresh_context_usage(&mut app, &history, &mut context_alert),
+                    Ok(()) => {
+                        context_alert = context::ContextAlert::default();
+                        if auto_compact_on_threshold(
+                            client,
+                            &session,
+                            &api_key,
+                            store,
+                            &mut history,
+                            next_seq,
+                            &updates_tx,
+                            &events,
+                            &updates,
+                            &mut app,
+                            &mut terminal,
+                            &mut context_alert,
+                        )
+                        .await?
+                        {
+                            break;
+                        }
+                    }
                     Err(error) => app.apply(Update::Error(format!(
                         "Could not switch session: {:#}",
                         error
@@ -325,6 +406,7 @@ pub async fn run_chat(
                     if quit {
                         break;
                     }
+                    // A manual compaction never immediately triggers a second one.
                     refresh_context_usage(&mut app, &history, &mut context_alert);
                 }
             } else {
@@ -347,7 +429,24 @@ pub async fn run_chat(
                 if quit {
                     break;
                 }
-                refresh_context_usage(&mut app, &history, &mut context_alert);
+                if auto_compact_on_threshold(
+                    client,
+                    &session,
+                    &api_key,
+                    store,
+                    &mut history,
+                    next_seq,
+                    &updates_tx,
+                    &events,
+                    &updates,
+                    &mut app,
+                    &mut terminal,
+                    &mut context_alert,
+                )
+                .await?
+                {
+                    break;
+                }
             }
             dirty = true;
         }

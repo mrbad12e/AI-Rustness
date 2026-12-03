@@ -131,6 +131,30 @@ fn usage_levels_cross_warning_and_critical_thresholds() {
 }
 
 #[test]
+fn alert_fires_once_per_upward_crossing_and_rearms() {
+    let mut alert = ContextAlert::default();
+    assert_eq!(alert.observe(ContextLevel::Normal), None);
+    assert_eq!(
+        alert.observe(ContextLevel::Warning),
+        Some(ContextLevel::Warning)
+    );
+    // Staying at the same level (even across turns) must not re-trigger.
+    assert_eq!(alert.observe(ContextLevel::Warning), None);
+    assert_eq!(
+        alert.observe(ContextLevel::Critical),
+        Some(ContextLevel::Critical)
+    );
+    assert_eq!(alert.observe(ContextLevel::Critical), None);
+    // Dropping back down re-arms the next crossing.
+    assert_eq!(alert.observe(ContextLevel::Normal), None);
+    assert_eq!(
+        alert.observe(ContextLevel::Warning),
+        Some(ContextLevel::Warning)
+    );
+    assert_eq!(alert.level(), Some(ContextLevel::Warning));
+}
+
+#[test]
 fn estimate_tokens_is_monotonic() {
     let small = estimate_tokens(&conversation());
     let mut longer = conversation();

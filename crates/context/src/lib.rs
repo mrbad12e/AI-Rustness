@@ -122,6 +122,26 @@ fn format_tokens(tokens: usize) -> String {
     }
 }
 
+/// Remembers the last severity so callers act once per threshold crossing.
+#[derive(Debug, Clone, Default)]
+pub struct ContextAlert {
+    level: Option<ContextLevel>,
+}
+
+impl ContextAlert {
+    /// Records `level` and returns it only when it is a new, higher severity.
+    /// Falling back to normal re-arms the alert for a later crossing.
+    pub fn observe(&mut self, level: ContextLevel) -> Option<ContextLevel> {
+        let previous = self.level.unwrap_or(ContextLevel::Normal);
+        self.level = Some(level);
+        (level > previous).then_some(level)
+    }
+
+    pub fn level(&self) -> Option<ContextLevel> {
+        self.level
+    }
+}
+
 /// Approximate token count, used for user-facing reporting rather than billing.
 pub fn estimate_tokens(history: &[ChatMessage]) -> usize {
     history
