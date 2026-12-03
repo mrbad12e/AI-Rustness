@@ -24,11 +24,19 @@ impl TodoId {
 		Ok(Self(Uuid::parse_str(s)?))
 	}
 
-	/// Render as the first 16 hex chars of the UUIDv7, matching the harness's
-	/// session-id display convention.
+	/// Render a compact, stable handle for this id.
+	///
+	/// UUIDv7 puts the 48-bit millisecond timestamp first, so the leading hex
+	/// characters of two TODOs created in the same millisecond are identical:
+	/// slicing the front gave every item added in one burst the same handle,
+	/// which made `todo_toggle` unusable ("ambiguous") right after a batch of
+	/// `todo_add`s. The trailing bits (`rand_b`) are the per-id random field, so
+	/// slice from the end instead. Sixteen hex chars keep ~64 bits of entropy,
+	/// which is far more than a task list can collide on.
 	pub fn short(&self) -> String {
 		let s = self.0.to_string();
-		s[..16].to_string()
+		let compact: String = s.chars().filter(|c| *c != '-').collect();
+		compact[compact.len() - 16..].to_string()
 	}
 }
 

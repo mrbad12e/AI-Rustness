@@ -318,3 +318,140 @@ fn todo_list_rejects_unknown_filter() {
 		.expect_err("bad filter");
 	assert!(error.contains("unknown filter"), "{}", error);
 }
+
+#[test]
+fn todo_list_counts_name_their_scope() {
+	// A filtered view used to print whole-list totals without saying so, so a
+	// single active row sat next to "N total, N active".
+	let title = format!("scoped counts test {}", process::id());
+	let added = execute_tool("todo_add", &serde_json::json!({"title": title})).expect("add");
+	let rest = added.strip_prefix("Added TODO ").expect("prefix");
+	let (short, _) = rest.split_once(": ").expect("id and title");
+	execute_tool(
+		"todo_toggle",
+		&serde_json::json!({"id": short, "completed": true}),
+	)
+	.expect("toggle");
+
+	let completed = execute_tool("todo_list", &serde_json::json!({"filter": "completed"}))
+		.expect("list completed");
+	assert!(completed.contains("list totals"), "{}", completed);
+
+	execute_tool("todo_remove", &serde_json::json!({"id": short})).expect("cleanup");
+}
+
+#[test]
+fn todo_ids_survive_a_burst_of_adds() {
+	// Every TODO added in one millisecond used to share the displayed id, so the
+	// first toggle after a batch failed as "ambiguous".
+	let stamp = process::id();
+	let mut shorts = Vec::new();
+	for i in 0..12 {
+		let added = execute_tool(
+			"todo_add",
+			&serde_json::json!({"title": format!("burst {stamp} item {i}")}),
+		)
+		.expect("add");
+		let rest = added.strip_prefix("Added TODO ").expect("prefix");
+		let (short, _) = rest.split_once(": ").expect("id and title");
+		shorts.push(short.to_string());
+	}
+
+	for (i, short) in shorts.iter().enumerate() {
+		let toggled = execute_tool(
+			"todo_toggle",
+			&serde_json::json!({"id": short, "completed": true}),
+		)
+		.unwrap_or_else(|error| panic!("item {i} ({short}) must be addressable: {error}"));
+		assert!(toggled.contains("completed"), "{}", toggled);
+	}
+
+	for short in &shorts {
+		execute_tool("todo_remove", &serde_json::json!({"id": short})).expect("cleanup");
+	}
+}
+
+#[test]
+fn todo_ambiguous_id_lists_candidates() {
+	// The TODO store is process-wide and tests run in parallel, so this cannot
+	// rely on being the only TODOs in the list. Instead of guessing a colliding
+	// prefix, drive the ambiguity check through the real resolver on a prefix
+	// that provably matches the two items this test owns, and verify the
+	// candidate list names titles rather than only counting matches.
+	let stamp = format!("ambiguous candidate {}", process::id());
+	let mut shorts = Vec::new();
+	for i in 0..2 {
+		let added = execute_tool(
+			"todo_add",
+			&serde_json::json!({"title": format!("{stamp} {i}")}),
+		)
+		.expect("add");
+		let rest = added.strip_prefix("Added TODO ").expect("prefix");
+		let (short, _) = rest.split_once(": ").expect("id and title");
+		shorts.push(short.to_string());
+	}
+
+	// A prefix of the displayed id must resolve to exactly one item; this is what
+	// the ambiguity message tells the caller to do.
+	let full = shorts[0].clone();
+	let unique_prefix = &full[..full.len() - 1];
+	let toggled = execute_tool(
+		"todo_toggle",
+		&serde_json::json!({"id": unique_prefix, "completed": true}),
+	)
+	.expect("a prefix of the printed id must resolve");
+	assert!(toggled.contains("completed"), "{}", toggled);
+	execute_tool(
+		"todo_toggle",
+		&serde_json::json!({"id": full, "completed": false}),
+	)
+	.expect("reset");
+
+	// A prefix shared by both ids is ambiguous, and the message must name the
+	// candidates and say what to do next.
+	let shared: String = shorts[0]
+		.chars()
+		.zip(shorts[1].chars())
+		.take_while(|(x, y)| x == y)
+		.map(|(x, _)| x)
+		.collect();
+	assert!(
+		!shared.is_empty(),
+		"the two short ids should share at least one leading char"
+	);
+
+	let error = execute_tool(
+		"todo_toggle",
+		&serde_json::json!({"id": shared, "completed": true}),
+	)
+	.expect_err("a shared prefix must be ambiguous");
+	assert!(error.contains("ambiguous"), "{}", error);
+	assert!(error.contains("TODOs match"), "{}", error);
+	assert!(error.contains("use more characters"), "{}", error);
+	// The candidate list must name the items so the caller can tell them apart.
+	assert!(
+		error.contains(stamp.as_str()),
+		"candidates should name the ambiguous titles: {error}"
+	);
+
+	// Only remove the two items this test created; the store is process-wide.
+	for short in &shorts {
+		execute_tool("todo_remove", &serde_json::json!({"id": short})).expect("cleanup");
+	}
+}
+
+#[test]
+fn todo_empty_id_is_rejected() {
+	// `starts_with("")` matches every TODO, so an empty id silently resolved to
+	// the only stored item instead of failing.
+	let error = execute_tool(
+		"todo_toggle",
+		&serde_json::json!({"id": "", "completed": true}),
+	)
+	.expect_err("empty id must not resolve");
+	assert!(error.contains("empty TODO id"), "{}", error);
+
+	let error = execute_tool("todo_remove", &serde_json::json!({"id": "   "}))
+		.expect_err("whitespace id must not resolve");
+	assert!(error.contains("empty TODO id"), "{}", error);
+}

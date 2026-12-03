@@ -1069,24 +1069,49 @@ fn todo_filter(args: &Value) -> Result<TodoFilter, String> {
 	}
 }
 
-/// Accept a full UUID or a unique prefix, including the 16-char short id that
+/// Accept a full UUID or a unique prefix, including the short handle that
 /// `todo_list` prints.
 fn resolve_todo_id(raw: &str) -> Result<TodoId, String> {
+	let raw = raw.trim();
+	if raw.is_empty() {
+		// `starts_with("")` matches everything, so an empty id would either look
+		// ambiguous or, with a single TODO stored, silently target it.
+		return Err("empty TODO id; run todo_list to see the current ids".to_string());
+	}
 	if let Ok(id) = TodoId::parse(raw) {
 		return Ok(id);
 	}
 	let matches: Vec<Todo> = todo_store()
 		.list(TodoFilter::All)
 		.into_iter()
-		.filter(|todo| todo.id.short() == raw || todo.id.to_string().starts_with(raw))
+		.filter(|todo| {
+			// A strict prefix of either the displayed short handle or the full
+			// UUID. Matching the short handle exactly was not enough: the
+			// ambiguity error tells the caller to "use more characters", so a
+			// prefix of the printed id has to resolve.
+			todo.id.short().starts_with(raw) || todo.id.to_string().starts_with(raw)
+		})
 		.collect();
 	match matches.len() {
 		1 => Ok(matches[0].id),
-		0 => Err(format!("no TODO matches id '{}'", raw)),
-		count => Err(format!(
-			"id '{}' is ambiguous ({} TODOs match); use more characters",
-			raw, count
+		0 => Err(format!(
+			"no TODO matches id '{}'; run todo_list to see the current ids",
+			raw
 		)),
+		_ => {
+			// Naming the candidates lets the caller pick a longer prefix (or the
+			// full id) immediately instead of guessing.
+			let candidates: Vec<String> = matches
+				.iter()
+				.map(|todo| format!("{} ({})", todo.id.short(), todo.title))
+				.collect();
+			Err(format!(
+				"id '{}' is ambiguous ({} TODOs match): {}; use more characters or the full id",
+				raw,
+				matches.len(),
+				candidates.join(", ")
+			))
+		}
 	}
 }
 
@@ -1103,15 +1128,32 @@ fn todo_list(filter: TodoFilter) -> Result<String, String> {
 	let stats = store.stats();
 	let mut output = String::new();
 	if todos.is_empty() {
-		output.push_str("No TODOs.\n");
+		output.push_str(match filter {
+			TodoFilter::All => "No TODOs.\n",
+			TodoFilter::Active => "No active TODOs.\n",
+			TodoFilter::Completed => "No completed TODOs.\n",
+		});
 	} else {
 		for todo in &todos {
 			output.push_str(&format!("{}\n", todo));
 		}
 	}
+	// Report the filter that produced this list, then the totals for the whole
+	// list: a filtered view showing "7 total, 1 active" next to a single row is
+	// confusing, so the counts say which scope they describe.
+	let shown = match filter {
+		TodoFilter::All => "all".to_string(),
+		TodoFilter::Active => "active".to_string(),
+		TodoFilter::Completed => "completed".to_string(),
+	};
 	output.push_str(&format!(
-		"{} total, {} active, {} completed",
-		stats.total, stats.active, stats.completed
+		"showing {} ({}/{}); list totals: {} total, {} active, {} completed",
+		shown,
+		todos.len(),
+		stats.total,
+		stats.total,
+		stats.active,
+		stats.completed
 	));
 	Ok(output)
 }
