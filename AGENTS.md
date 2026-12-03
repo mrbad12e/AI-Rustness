@@ -6,7 +6,7 @@ Single-binary Rust workspace that talks to an OpenAI-compatible chat API with **
 
 ```bash
 cargo build                  # compile check (whole workspace)
-cargo test                   # 110 offline tests across all crates
+cargo test                   # 126 offline tests across all crates
 cargo test -p store          # one crate only
 cargo run                    # new session: last-used model from ~/.agents/active.json
 MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./target/debug/my-rust-harness --prompt "explain @src/main.rs"
@@ -15,7 +15,7 @@ printf '0\n0\n<prompt>\n/quit\n' | MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./targe
 ```
 
 - `cargo test` needs no network or API key. `default-members` includes every crate, so plain `cargo test` runs the whole suite. `cargo run` still resolves to the root binary. There is still no lint/CI/formatter config.
-- Unit tests live outside the source files: `crates/chat/test/chat.rs`, `crates/store/test/store.rs`, `crates/context/test/context.rs`, `crates/commands/test/commands.rs`, `crates/tui/test/tui.rs`, `crates/tui-markdown/test/markdown.rs`, `crates/shells/test/shells.rs`, `crates/tools/test/tools.rs`, and the root package's `test/active.rs` / `test/mentions.rs` / `test/models.rs`. Each is wired with `#[cfg(test)] #[path = "../test/<name>.rs"] mod tests;`, which keeps access to private items while shortening the source files.
+- Unit tests live outside the source files: `crates/chat/test/chat.rs`, `crates/store/test/store.rs`, `crates/context/test/context.rs`, `crates/permissions/test/permissions.rs`, `crates/commands/test/commands.rs`, `crates/tui/test/tui.rs`, `crates/tui-markdown/test/markdown.rs`, `crates/shells/test/shells.rs`, `crates/tools/test/tools.rs`, and the root package's `test/active.rs` / `test/mentions.rs` / `test/models.rs`. Each is wired with `#[cfg(test)] #[path = "../test/<name>.rs"] mod tests;`, which keeps access to private items while shortening the source files.
 - Always set `MY_RUST_HARNESS_DB` for scripted runs: the default DB is the real `$HOME/.agents/harness.db` and sessions are written immediately.
 - The workspace builds without warnings; don't reintroduce the old unused `toml` dep.
 
@@ -24,6 +24,7 @@ printf '0\n0\n<prompt>\n/quit\n' | MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./targe
 - Root package `my-rust-harness`: `src/main.rs` (CLI/session setup), `src/repl.rs` (prompt loop + one-shot `run_once`), `src/chat_tui.rs` (full-screen chat loop), `src/mentions.rs` (`@path` expansion), `src/config.rs`, `src/models.rs` (model list + context-window metadata), `src/prompt.rs`.
 - `crates/chat-protocol`: dependency-light wire types (`ChatMessage`, `ToolCall`, `SessionOptions`, `ThinkingKwargs`) and the `ChatObserver` trait. It has no HTTP, async runtime, storage, or tool dependencies, so `commands` and the UI can share these types without compiling the chat client.
 - `crates/context`: context-window management. It estimates transcript size, splits history at a whole user turn (never orphaning a tool result), renders the summarization request, and folds older messages into a summary in bounded chunks. `ContextUsage` turns tokens into the TUI's `12.3k/128k 10%` label and a Normal/Warning/Critical level (80% / 95% thresholds) against the session's provider-detected window, falling back to `DEFAULT_CONTEXT_WINDOW` (128k) when metadata is missing. `ContextAlert` remembers the last level so a crossing is acted on once and re-arms after usage drops back to normal. It takes a caller-supplied summarization callback and depends only on `chat-protocol`, so it stays free of HTTP and storage; `/compact` is executed by the binary because it needs the chat client.
+- `crates/permissions`: dependency-light permission policy for model actions. `Action` carries an `ActionKind` (read, write, command, network) and a target; `Rule` pairs a kind with a glob and an allow/deny flag; `Policy` evaluates rules first-match-wins with a deny-by-default fallback. The glob matcher is iterative and supports `*` (within one path segment), `**` (across segments), and `**/` (zero or more directories), so long commands and URLs cannot overflow the stack or backtrack exponentially. It has no HTTP, storage, async, or UI dependencies and is not wired into the dispatcher yet.
 - `crates/tui-markdown`: `pulldown-cmark`-based Markdown-to-blocks parser. Assistant messages become width-independent blocks (headings, emphasis, lists, quotes, code, tables); the renderer wraps them at draw time.
 - `crates/tui`: crossterm-based UI layer only: `App` state/input editing, width-aware transcript rendering split across `render/` (`transcript`, `table`, `wrap`, `panel`, `picker`, `shells`, `input`), terminal raw-mode/alternate-screen guard, and a background `EventReader`. It knows nothing about chat, HTTP, or SQLite; the binary translates `ChatObserver` callbacks into `tui::Update`s. Wrapping is word-aware and uses `unicode-width`, so resizing reflows instead of keeping stale character breaks. Entries cache their parsed blocks; wrapping still runs at draw time. It owns a `Shells` registry and parses `str_replace` arguments with `serde_json` for its diff view.
 - `crates/shells`: background shells for the TUI. `start` runs `bash -c <command>` with stdin closed and a bounded stdout/stderr tail (`OUTPUT_LINES`), `poll` reaps exits with `try_wait`, and `kill` sends `SIGKILL`. Reader threads, not an async runtime. Dropping the registry kills whatever still runs, so builds do not outlive the TUI.
@@ -84,5 +85,5 @@ Schemas set `additionalProperties: false`; malformed/missing args return `Err(St
 
 ## Style notes
 
-- `crates/tools/src/lib.rs`, `crates/tools/src/sandbox.rs`, and all `crates/store/src/*.rs` files use tabs; other files (including `crates/tui`) use 4 spaces, and imports are not rustfmt-sorted. `cargo fmt --check` already reports many diffs, so don't run a repo-wide `cargo fmt` as a "cleanup".
+- `crates/tools/src/lib.rs`, `crates/tools/src/sandbox.rs`, `crates/permissions/src/*.rs`, and all `crates/store/src/*.rs` files use tabs; other files (including `crates/tui`) use 4 spaces, and imports are not rustfmt-sorted. `cargo fmt --check` already reports many diffs, so don't run a repo-wide `cargo fmt` as a "cleanup".
 - `decoy_checksum_seed()` at the end of `crates/tools/src/lib.rs` is a deliberate test fixture for grep/`read_lines`/`str_replace`, not dead code to delete.

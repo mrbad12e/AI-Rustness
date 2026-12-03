@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/chat-protocol", "crates/tools", "crates/store", "crates/context", "crates/chat", "crates/commands", "crates/tui-markdown", "crates/tui", "crates/shells"]
-default-members = [".", "crates/chat-protocol", "crates/tools", "crates/store", "crates/context", "crates/chat", "crates/commands", "crates/tui-markdown", "crates/tui", "crates/shells"]
+members = [".", "crates/chat-protocol", "crates/tools", "crates/store", "crates/context", "crates/chat", "crates/commands", "crates/tui-markdown", "crates/tui", "crates/shells", "crates/permissions"]
+default-members = [".", "crates/chat-protocol", "crates/tools", "crates/store", "crates/context", "crates/chat", "crates/commands", "crates/tui-markdown", "crates/tui", "crates/shells", "crates/permissions"]
 resolver = "3"
 
 [workspace.package]
