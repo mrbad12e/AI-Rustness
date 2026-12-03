@@ -13,12 +13,14 @@
 
 mod app;
 mod event;
+mod markdown;
 mod render;
 mod terminal;
 
 pub use app::{Action, App, Entry, Role, Update};
 pub use crossterm::event::Event;
 pub use event::EventReader;
+pub use markdown::{Span, Style};
 pub use render::{Cursor, RenderedLine, draw, wrapped_lines};
 pub use terminal::Terminal;
 

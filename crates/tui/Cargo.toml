@@ -5,3 +5,5 @@ edition.workspace = true
 
 [dependencies]
 crossterm.workspace = true
+pulldown-cmark.workspace = true
+unicode-width.workspace = true

@@ -1,18 +1,24 @@
 //! Pure rendering: takes an [`App`] and writes ANSI to any writer.
 //!
-//! Keeping this separate from [`crate::Terminal`] makes the layout testable by
-//! drawing into a `Vec<u8>`.
+//! Transcript entries carry width-independent Markdown blocks. This module wraps
+//! them for the current terminal width, so prose reflows on resize instead of
+//! carrying stale line breaks. Wrapping is word-aware; only words wider than the
+//! available space are split.
 
 use std::io::{self, Write};
 
 use crossterm::cursor::MoveTo;
 use crossterm::queue;
-use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
+use crossterm::style::{
+    Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
+};
 use crossterm::terminal::{Clear, ClearType};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Entry, Role};
+use crate::markdown::{self, Align, Block, Span, Style};
 
-const INPUT_PREFIX: &str = "> ";
+const INPUT_PREFIX: &str = "❯ ";
 const SPINNER: [char; 4] = ['|', '/', '-', '\\'];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,10 +28,23 @@ pub struct Cursor {
 }
 
 /// One already-wrapped line of transcript.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RenderedLine {
-    pub role: Role,
-    pub text: String,
+    pub spans: Vec<Span>,
+}
+
+impl RenderedLine {
+    pub fn text(&self) -> String {
+        self.spans.iter().map(|span| span.text.as_str()).collect()
+    }
+
+    pub fn width(&self) -> usize {
+        spans_width(&self.spans)
+    }
+
+    fn blank() -> Self {
+        Self { spans: Vec::new() }
+    }
 }
 
 /// Draws the whole screen and returns where the terminal cursor should sit.
@@ -38,7 +57,17 @@ pub fn draw(out: &mut impl Write, app: &App, width: u16, height: u16) -> io::Res
     let status_y = height.saturating_sub(2);
     let input_y = height.saturating_sub(1);
 
-    draw_line(out, 0, width, Color::Cyan, Attribute::Bold, app.title())?;
+    draw_text(
+        out,
+        0,
+        width,
+        Style {
+            fg: Some(Color::Cyan),
+            bold: true,
+            ..Style::default()
+        },
+        app.title(),
+    )?;
 
     let lines = wrapped_lines(app.entries(), width);
     let transcript_rows = status_y.saturating_sub(1);
@@ -47,23 +76,18 @@ pub fn draw(out: &mut impl Write, app: &App, width: u16, height: u16) -> io::Res
     let end = lines.len().saturating_sub(scroll);
     let start = end.saturating_sub(transcript_rows);
     for (row, line) in lines[start..end].iter().enumerate() {
-        draw_line(
-            out,
-            1 + row,
-            width,
-            role_color(line.role),
-            role_attribute(line.role),
-            &line.text,
-        )?;
+        draw_spans(out, 1 + row, width, &line.spans)?;
     }
 
     if height >= 2 {
-        draw_line(
+        draw_text(
             out,
             status_y,
             width,
-            Color::DarkGrey,
-            Attribute::Reset,
+            Style {
+                fg: Some(Color::DarkGrey),
+                ..Style::default()
+            },
             &status_line(app, width),
         )?;
     }
@@ -72,64 +96,112 @@ pub fn draw(out: &mut impl Write, app: &App, width: u16, height: u16) -> io::Res
 }
 
 fn draw_input(out: &mut impl Write, app: &App, width: usize, row: usize) -> io::Result<Cursor> {
-    let prefix_len = INPUT_PREFIX.chars().count().min(width.saturating_sub(1));
-    let prefix: String = INPUT_PREFIX.chars().take(prefix_len).collect();
-    let available = width.saturating_sub(prefix_len).saturating_sub(1).max(1);
+    let prefix_width = text_width(INPUT_PREFIX);
+    let available = width.saturating_sub(prefix_width + 1).max(1);
 
     let chars: Vec<char> = app.input().chars().collect();
     let cursor = app.cursor().min(chars.len());
-    let start = cursor.saturating_sub(available);
-    let end = (start + available).min(chars.len());
-    let visible: String = chars[start..end].iter().collect();
-    let cursor_column = cursor - start;
 
-    queue!(
-        out,
-        MoveTo(0, row as u16),
-        Clear(ClearType::UntilNewLine),
-        SetForegroundColor(Color::Green),
-        SetAttribute(Attribute::Bold),
-        Print(&prefix),
-        SetAttribute(Attribute::Reset),
-        SetForegroundColor(Color::Reset),
-        SetAttribute(Attribute::Reset)
-    )?;
-
-    if visible.is_empty() {
-        queue!(
-            out,
-            SetForegroundColor(Color::DarkGrey),
-            SetAttribute(Attribute::Italic),
-            Print(truncate("Type a message…", available)),
-            ResetColor,
-            SetAttribute(Attribute::Reset)
-        )?;
-    } else {
-        queue!(out, Print(&visible))?;
+    let mut start = cursor;
+    let mut used = 0;
+    while start > 0 {
+        let char_width = char_width(chars[start - 1]);
+        if used + char_width > available {
+            break;
+        }
+        used += char_width;
+        start -= 1;
     }
 
-    let x = (prefix_len + cursor_column).min(width.saturating_sub(1)) as u16;
+    let mut end = cursor;
+    while end < chars.len() {
+        let char_width = char_width(chars[end]);
+        if used + char_width > available {
+            break;
+        }
+        used += char_width;
+        end += 1;
+    }
+
+    let visible: String = chars[start..end].iter().collect();
+    let cursor_column: usize = chars[start..cursor].iter().map(|ch| char_width(*ch)).sum();
+
+    let mut spans = vec![Span::new(
+        INPUT_PREFIX,
+        Style {
+            fg: Some(Color::Green),
+            bold: true,
+            ..Style::default()
+        },
+    )];
+    if visible.is_empty() {
+        spans.push(Span::new(
+            "Type a message…",
+            Style {
+                fg: Some(Color::DarkGrey),
+                italic: true,
+                ..Style::default()
+            },
+        ));
+    } else {
+        spans.push(Span::new(visible, Style::default()));
+    }
+    draw_spans(out, row, width, &spans)?;
+
+    let x = (prefix_width + cursor_column).min(width.saturating_sub(1)) as u16;
     Ok(Cursor { x, y: row as u16 })
 }
 
-fn draw_line(
+fn draw_text(
     out: &mut impl Write,
     row: usize,
     width: usize,
-    color: Color,
-    attribute: Attribute,
+    style: Style,
     text: &str,
 ) -> io::Result<()> {
-    queue!(
-        out,
-        MoveTo(0, row as u16),
-        Clear(ClearType::UntilNewLine),
-        SetForegroundColor(color),
-        SetAttribute(attribute),
-        Print(truncate(text, width)),
-        ResetColor,
-        SetAttribute(Attribute::Reset)
-    )
+    draw_spans(out, row, width, &[Span::new(text, style)])
+}
+
+fn draw_spans(out: &mut impl Write, row: usize, width: usize, spans: &[Span]) -> io::Result<()> {
+    queue!(out, MoveTo(0, row as u16), Clear(ClearType::UntilNewLine))?;
+
+    let mut remaining = width;
+    for span in spans {
+        if remaining == 0 {
+            break;
+        }
+        let text = clip_to_width(&span.text, remaining);
+        if text.is_empty() {
+            continue;
+        }
+        let used = text_width(&text);
+        queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+        if let Some(background) = span.style.bg {
+            queue!(out, SetBackgroundColor(background))?;
+        }
+        if let Some(foreground) = span.style.fg {
+            queue!(out, SetForegroundColor(foreground))?;
+        }
+        if span.style.bold {
+            queue!(out, SetAttribute(Attribute::Bold))?;
+        }
+        if span.style.italic {
+            queue!(out, SetAttribute(Attribute::Italic))?;
+        }
+        if span.style.underline {
+            queue!(out, SetAttribute(Attribute::Underlined))?;
+        }
+        if span.style.crossed {
+            queue!(out, SetAttribute(Attribute::CrossedOut))?;
+        }
+        if span.style.dim {
+            queue!(out, SetAttribute(Attribute::Dim))?;
+        }
+        queue!(out, Print(text))?;
+        remaining = remaining.saturating_sub(used);
+    }
+
+    queue!(out, ResetColor, SetAttribute(Attribute::Reset))
 }
 
 fn status_line(app: &App, width: usize) -> String {
@@ -147,102 +219,683 @@ fn status_line(app: &App, width: usize) -> String {
             thinking
         )
     };
-    truncate(&state, width)
+    clip_to_width(&state, width)
 }
 
-fn role_color(role: Role) -> Color {
+fn role_style(role: Role) -> Style {
     match role {
-        Role::User => Color::Green,
-        Role::Assistant => Color::Reset,
-        Role::Thinking => Color::DarkGrey,
-        Role::Tool => Color::DarkGrey,
-        Role::Error => Color::Red,
-        Role::Warning => Color::Yellow,
-        Role::Info => Color::DarkCyan,
+        Role::User => Style::fg(Color::Green),
+        Role::Assistant => Style::default(),
+        Role::Thinking => Style {
+            fg: Some(Color::DarkGrey),
+            italic: true,
+            ..Style::default()
+        },
+        Role::Tool => Style::fg(Color::DarkGrey),
+        Role::Error => Style::fg(Color::Red),
+        Role::Warning => Style::fg(Color::Yellow),
+        Role::Info => Style::fg(Color::DarkCyan),
     }
 }
 
-fn role_attribute(role: Role) -> Attribute {
+/// Gutter widths are deliberately tiny: assistant text uses the full terminal,
+/// user turns get a two-column marker, and tool/thinking lines get a rule.
+fn role_prefixes(role: Role) -> (&'static str, &'static str) {
     match role {
-        Role::Thinking => Attribute::Italic,
-        _ => Attribute::Reset,
+        Role::User => ("▌ ", "  "),
+        Role::Assistant => ("", ""),
+        Role::Thinking => ("│ ", "│ "),
+        Role::Tool => ("│ ", "│ "),
+        Role::Error => ("! ", "  "),
+        Role::Warning => ("! ", "  "),
+        Role::Info => ("· ", "  "),
     }
 }
 
-fn role_prefix(role: Role) -> &'static str {
-    match role {
-        Role::User => "You: ",
-        Role::Assistant => "Assistant: ",
-        Role::Thinking => "[thinking] ",
-        Role::Tool => "  ",
-        Role::Error => "error: ",
-        Role::Warning => "warning: ",
-        Role::Info => "· ",
-    }
-}
-
-/// Wraps transcript entries to `width` characters. Character wrapping (rather
-/// than word wrapping) keeps code and tool output aligned, at the cost of
-/// splitting long words.
+/// Wraps transcript entries to `width` display cells.
 pub fn wrapped_lines(entries: &[Entry], width: usize) -> Vec<RenderedLine> {
     let width = width.max(1);
     let mut lines = Vec::new();
+    let mut previous: Option<Role> = None;
+
     for entry in entries {
-        wrap_entry(&mut lines, entry, width);
+        let gap = !lines.is_empty()
+            && (entry.role == Role::User
+                || (entry.role == Role::Assistant
+                    && matches!(previous, Some(Role::Tool | Role::Thinking))));
+        if gap {
+            lines.push(RenderedLine::blank());
+        }
+
+        let base = role_style(entry.role);
+        render_blocks(&entry.blocks, entry.role, base, width, &mut lines);
+        previous = Some(entry.role);
+    }
+
+    while lines.last().is_some_and(|line| line.spans.is_empty()) {
+        lines.pop();
     }
     lines
 }
 
-fn wrap_entry(lines: &mut Vec<RenderedLine>, entry: &Entry, width: usize) {
-    let role = entry.role;
-    let raw_prefix = role_prefix(role);
-    let prefix_len = raw_prefix.chars().count().min(width.saturating_sub(1));
-    let prefix: String = raw_prefix.chars().take(prefix_len).collect();
-    let indent = " ".repeat(prefix_len);
-    let available = width.saturating_sub(prefix_len).max(1);
+fn render_blocks(
+    blocks: &[Block],
+    role: Role,
+    base: Style,
+    width: usize,
+    out: &mut Vec<RenderedLine>,
+) {
+    let mut previous: Option<&Block> = None;
+    for block in blocks {
+        if previous.is_some()
+            && needs_gap(previous.expect("checked above"), block)
+            && !out.last().is_some_and(|line| line.spans.is_empty())
+        {
+            out.push(RenderedLine::blank());
+        }
 
-    let normalized = entry.text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut first = true;
-
-    for logical in normalized.split('\n') {
-        let expanded = logical.replace('\t', "    ");
-        let chars: Vec<char> = expanded.chars().collect();
-        if chars.is_empty() {
-            lines.push(RenderedLine {
-                role,
-                text: if first {
-                    prefix.clone()
+        match block {
+            Block::Paragraph(spans) => {
+                let (first, _) = role_prefixes(role);
+                let marker_style = if role == Role::User {
+                    base.merge(Style {
+                        bold: true,
+                        ..Style::default()
+                    })
                 } else {
-                    indent.clone()
-                },
+                    base
+                };
+                let first = limit_prefix(first, marker_style, width);
+                let rest = prefix_padding(&first, base);
+                wrap_spans(spans, width, &first, &rest, base, out);
+            }
+            Block::Heading { level, spans } => {
+                let style = base.merge(markdown::heading_style(*level));
+                let (first, _) = role_prefixes(role);
+                let first = limit_prefix(first, style, width);
+                let rest = prefix_padding(&first, style);
+                wrap_spans(spans, width, &first, &rest, style, out);
+            }
+            Block::Preformatted { lines } => {
+                render_hard_lines(lines, width, base, base, out);
+            }
+            Block::Code { lines, .. } => {
+                let content = base.merge(Style::fg(Color::Green));
+                let gutter = base.merge(Style::fg(Color::DarkGrey));
+                render_hard_lines(lines, width, content, gutter, out);
+            }
+            Block::Quote(spans) => {
+                let style = base.merge(Style {
+                    fg: Some(Color::DarkGrey),
+                    italic: true,
+                    ..Style::default()
+                });
+                let first = limit_prefix("│ ", style, width);
+                let rest = limit_prefix("│ ", style, width);
+                wrap_spans(spans, width, &first, &rest, style, out);
+            }
+            Block::ListItem {
+                marker,
+                depth,
+                spans,
+            } => {
+                let indent = " ".repeat((depth * 2).min(width.saturating_sub(2)));
+                let prefix = format!("{}{}", indent, marker);
+                let marker_style = base.merge(Style {
+                    fg: Some(Color::Cyan),
+                    bold: true,
+                    ..Style::default()
+                });
+                let first = limit_prefix(&prefix, marker_style, width);
+                let rest = prefix_padding(&first, base);
+                wrap_spans(spans, width, &first, &rest, base, out);
+            }
+            Block::Table {
+                aligns,
+                header,
+                rows,
+            } => render_table(aligns, header, rows, width, base, out),
+            Block::Rule => {
+                let style = base.merge(Style::fg(Color::DarkGrey));
+                out.push(RenderedLine {
+                    spans: vec![Span::new("─".repeat(width), style)],
+                });
+            }
+        }
+        previous = Some(block);
+    }
+}
+
+fn needs_gap(previous: &Block, current: &Block) -> bool {
+    match (previous, current) {
+        (
+            Block::ListItem {
+                marker: previous,
+                depth: previous_depth,
+                ..
+            },
+            Block::ListItem {
+                marker: current,
+                depth: current_depth,
+                ..
+            },
+        ) => {
+            // Keep list items tight, but separate two top-level lists of
+            // different kinds (e.g. ordered followed by unordered).
+            *previous_depth == 0
+                && *current_depth == 0
+                && ordered_marker(previous) != ordered_marker(current)
+        }
+        _ => true,
+    }
+}
+
+fn ordered_marker(marker: &str) -> bool {
+    marker.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+}
+
+fn limit_prefix(text: &str, style: Style, width: usize) -> Vec<Span> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let max = width.saturating_sub(1).max(1);
+    vec![Span::new(clip_to_width(text, max), style)]
+}
+
+fn prefix_padding(prefix: &[Span], style: Style) -> Vec<Span> {
+    let width = spans_width(prefix);
+    if width == 0 {
+        Vec::new()
+    } else {
+        vec![Span::new(" ".repeat(width), style)]
+    }
+}
+
+fn render_hard_lines(
+    lines: &[String],
+    width: usize,
+    content_style: Style,
+    gutter_style: Style,
+    out: &mut Vec<RenderedLine>,
+) {
+    let prefix = limit_prefix("│ ", gutter_style, width);
+    let prefix_width = spans_width(&prefix);
+    let available = width.saturating_sub(prefix_width).max(1);
+
+    for line in lines {
+        let expanded = expand_tabs(line);
+        if expanded.is_empty() {
+            out.push(RenderedLine {
+                spans: prefix.clone(),
             });
-            first = false;
             continue;
         }
 
-        let mut position = 0;
-        while position < chars.len() {
-            let lead = if first { &prefix } else { &indent };
-            let take = available.min(chars.len() - position);
-            let chunk: String = chars[position..position + take].iter().collect();
-            lines.push(RenderedLine {
-                role,
-                text: format!("{}{}", lead, chunk),
-            });
-            position += take;
-            first = false;
+        let mut rest = expanded;
+        loop {
+            let (head, tail) = split_str_at_width(&rest, available);
+            let mut spans = prefix.clone();
+            if !head.is_empty() {
+                push_span_merged(&mut spans, Span::new(head, content_style));
+            }
+            out.push(RenderedLine { spans });
+            if tail.is_empty() {
+                break;
+            }
+            rest = tail;
         }
     }
 }
 
-fn truncate(text: &str, width: usize) -> String {
-    if width == 0 {
+fn render_table(
+    aligns: &[Align],
+    header: &[Vec<Span>],
+    rows: &[Vec<Vec<Span>>],
+    width: usize,
+    base: Style,
+    out: &mut Vec<RenderedLine>,
+) {
+    let columns = header
+        .len()
+        .max(rows.iter().map(|row| row.len()).max().unwrap_or(0));
+    if columns == 0 {
+        return;
+    }
+
+    let mut natural = vec![1usize; columns];
+    for (column, cell) in header.iter().enumerate() {
+        natural[column] = natural[column].max(spans_width(cell));
+    }
+    for row in rows {
+        for (column, cell) in row.iter().enumerate() {
+            natural[column] = natural[column].max(spans_width(cell));
+        }
+    }
+
+    let separators = 3 * columns + 1;
+    let available = width.saturating_sub(separators).max(columns);
+    let mut widths = natural;
+    while widths.iter().sum::<usize>() > available {
+        let Some((index, _)) = widths
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| **column > 1)
+            .max_by_key(|(_, column)| **column)
+        else {
+            break;
+        };
+        widths[index] -= 1;
+    }
+
+    let border = Style::fg(Color::DarkGrey);
+    out.push(table_border("┌", "┬", "┐", &widths, border));
+    if !header.is_empty() {
+        render_table_row(header, &widths, aligns, true, base, out);
+        if !rows.is_empty() {
+            out.push(table_border("├", "┼", "┤", &widths, border));
+        }
+    }
+    for row in rows {
+        render_table_row(row, &widths, aligns, false, base, out);
+    }
+    out.push(table_border("└", "┴", "┘", &widths, border));
+}
+
+fn table_border(
+    left: &str,
+    middle: &str,
+    right: &str,
+    widths: &[usize],
+    style: Style,
+) -> RenderedLine {
+    let mut spans = Vec::new();
+    push_span_merged(&mut spans, Span::new(left, style));
+    for (index, width) in widths.iter().enumerate() {
+        push_span_merged(&mut spans, Span::new("─".repeat(width + 2), style));
+        if index + 1 < widths.len() {
+            push_span_merged(&mut spans, Span::new(middle, style));
+        }
+    }
+    push_span_merged(&mut spans, Span::new(right, style));
+    RenderedLine { spans }
+}
+
+fn render_table_row(
+    cells: &[Vec<Span>],
+    widths: &[usize],
+    aligns: &[Align],
+    header: bool,
+    base: Style,
+    out: &mut Vec<RenderedLine>,
+) {
+    let cell_style = if header {
+        base.merge(Style {
+            bold: true,
+            ..Style::default()
+        })
+    } else {
+        base
+    };
+
+    let mut wrapped: Vec<Vec<Vec<Span>>> = Vec::with_capacity(widths.len());
+    for (column, cell_width) in widths.iter().enumerate() {
+        let empty = Vec::new();
+        let cell = cells.get(column).unwrap_or(&empty);
+        wrapped.push(wrap_cell(cell, *cell_width, cell_style));
+    }
+
+    let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+    for row_index in 0..height {
+        let mut spans = Vec::new();
+        push_span_merged(&mut spans, Span::new("│", Style::fg(Color::DarkGrey)));
+
+        for (column, cell_width) in widths.iter().enumerate() {
+            let content = wrapped[column].get(row_index).cloned().unwrap_or_default();
+            let padding = cell_width.saturating_sub(spans_width(&content));
+            let (left, right) = match aligns.get(column).copied().unwrap_or(Align::Left) {
+                Align::Left => (0, padding),
+                Align::Right => (padding, 0),
+                Align::Center => (padding / 2, padding - padding / 2),
+            };
+
+            push_span_merged(&mut spans, Span::new(" ", base));
+            if left > 0 {
+                push_span_merged(&mut spans, Span::new(" ".repeat(left), base));
+            }
+            for span in content {
+                push_span_merged(&mut spans, span);
+            }
+            if right > 0 {
+                push_span_merged(&mut spans, Span::new(" ".repeat(right), base));
+            }
+            push_span_merged(&mut spans, Span::new(" ", base));
+            push_span_merged(&mut spans, Span::new("│", Style::fg(Color::DarkGrey)));
+        }
+
+        out.push(RenderedLine { spans });
+    }
+}
+
+fn wrap_cell(spans: &[Span], width: usize, base: Style) -> Vec<Vec<Span>> {
+    let mut lines = Vec::new();
+    wrap_spans(spans, width, &[], &[], base, &mut lines);
+    lines.into_iter().map(|line| line.spans).collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkKind {
+    Word,
+    Space,
+    Newline,
+}
+
+struct Chunk {
+    kind: ChunkKind,
+    spans: Vec<Span>,
+    width: usize,
+}
+
+#[derive(Default)]
+struct ChunkBuilder {
+    chunks: Vec<Chunk>,
+    kind: Option<ChunkKind>,
+    spans: Vec<Span>,
+    width: usize,
+}
+
+impl ChunkBuilder {
+    fn start(&mut self, kind: ChunkKind) {
+        if self.kind != Some(kind) {
+            self.flush();
+            self.kind = Some(kind);
+        }
+    }
+
+    fn word_char(&mut self, ch: char, style: Style) {
+        self.start(ChunkKind::Word);
+        let width = char_width(ch);
+        if let Some(last) = self.spans.last_mut()
+            && last.style == style
+        {
+            last.text.push(ch);
+        } else {
+            self.spans.push(Span::new(ch.to_string(), style));
+        }
+        self.width += width;
+    }
+
+    fn space(&mut self, style: Style) {
+        self.start(ChunkKind::Space);
+        if self.spans.is_empty() {
+            self.spans.push(Span::new(" ", style));
+        }
+    }
+
+    fn newline(&mut self) {
+        self.flush();
+        self.chunks.push(Chunk {
+            kind: ChunkKind::Newline,
+            spans: Vec::new(),
+            width: 0,
+        });
+        self.kind = None;
+    }
+
+    fn flush(&mut self) {
+        if let Some(kind) = self.kind.take()
+            && !self.spans.is_empty()
+        {
+            self.chunks.push(Chunk {
+                kind,
+                spans: std::mem::take(&mut self.spans),
+                width: self.width,
+            });
+        }
+        self.spans.clear();
+        self.width = 0;
+    }
+
+    fn finish(mut self) -> Vec<Chunk> {
+        self.flush();
+        self.chunks
+    }
+}
+
+fn tokenize(spans: &[Span], base: Style) -> Vec<Chunk> {
+    let mut builder = ChunkBuilder::default();
+    for span in spans {
+        let style = base.merge(span.style);
+        for ch in span.text.chars() {
+            if ch == '\n' {
+                builder.newline();
+            } else if ch.is_whitespace() {
+                builder.space(style);
+            } else {
+                builder.word_char(ch, style);
+            }
+        }
+    }
+    builder.finish()
+}
+
+fn wrap_spans(
+    spans: &[Span],
+    width: usize,
+    first_prefix: &[Span],
+    rest_prefix: &[Span],
+    base: Style,
+    out: &mut Vec<RenderedLine>,
+) {
+    let tokens = tokenize(spans, base);
+    wrap_tokens(&tokens, width.max(1), first_prefix, rest_prefix, out);
+}
+
+fn wrap_tokens(
+    tokens: &[Chunk],
+    width: usize,
+    first_prefix: &[Span],
+    rest_prefix: &[Span],
+    out: &mut Vec<RenderedLine>,
+) {
+    let mut line = first_prefix.to_vec();
+    let mut line_width = spans_width(&line);
+    let mut has_content = false;
+    let mut pending_space: Option<Style> = None;
+    let mut emitted = false;
+    let rest_width = spans_width(rest_prefix);
+
+    for token in tokens {
+        match token.kind {
+            ChunkKind::Newline => {
+                out.push(RenderedLine {
+                    spans: std::mem::take(&mut line),
+                });
+                line = rest_prefix.to_vec();
+                line_width = rest_width;
+                has_content = false;
+                pending_space = None;
+                emitted = true;
+            }
+            ChunkKind::Space => {
+                if has_content {
+                    pending_space = token.spans.first().map(|span| span.style);
+                }
+            }
+            ChunkKind::Word => {
+                if has_content && pending_space.is_some() {
+                    if line_width + 1 + token.width <= width {
+                        push_span_merged(
+                            &mut line,
+                            Span::new(" ", pending_space.unwrap_or_default()),
+                        );
+                        line_width += 1;
+                    } else {
+                        out.push(RenderedLine {
+                            spans: std::mem::take(&mut line),
+                        });
+                        line = rest_prefix.to_vec();
+                        line_width = rest_width;
+                        has_content = false;
+                    }
+                }
+                pending_space = None;
+
+                if line_width + token.width <= width {
+                    append_spans(&mut line, &token.spans);
+                    line_width += token.width;
+                    has_content = true;
+                    continue;
+                }
+
+                if has_content {
+                    out.push(RenderedLine {
+                        spans: std::mem::take(&mut line),
+                    });
+                    line = rest_prefix.to_vec();
+                    line_width = rest_width;
+                }
+
+                let mut remaining = token.spans.clone();
+                loop {
+                    let available = width.saturating_sub(line_width).max(1);
+                    let (head, tail) = split_spans_at_width(&remaining, available);
+                    append_spans(&mut line, &head);
+                    line_width += spans_width(&head);
+                    has_content = true;
+                    if tail.is_empty() {
+                        break;
+                    }
+                    out.push(RenderedLine {
+                        spans: std::mem::take(&mut line),
+                    });
+                    line = rest_prefix.to_vec();
+                    line_width = rest_width;
+                    remaining = tail;
+                }
+            }
+        }
+    }
+
+    if has_content || !emitted {
+        out.push(RenderedLine { spans: line });
+    }
+}
+
+fn append_spans(target: &mut Vec<Span>, spans: &[Span]) {
+    for span in spans {
+        push_span_merged(target, span.clone());
+    }
+}
+
+fn push_span_merged(target: &mut Vec<Span>, span: Span) {
+    if span.text.is_empty() {
+        return;
+    }
+    if let Some(last) = target.last_mut()
+        && last.style == span.style
+    {
+        last.text.push_str(&span.text);
+    } else {
+        target.push(span);
+    }
+}
+
+/// Splits styled spans at a display-width boundary. At least one character is
+/// taken even when it is wider than `max`, which avoids forward-progress loops.
+fn split_spans_at_width(spans: &[Span], max: usize) -> (Vec<Span>, Vec<Span>) {
+    let max = max.max(1);
+    let mut head = Vec::new();
+    let mut width = 0;
+
+    for (index, span) in spans.iter().enumerate() {
+        let mut taken = String::new();
+        let mut rest = String::new();
+        let mut counting = true;
+
+        for ch in span.text.chars() {
+            let char_width = char_width(ch);
+            let fits = width + char_width <= max;
+            if counting && (fits || (head.is_empty() && taken.is_empty())) {
+                taken.push(ch);
+                width += char_width;
+            } else {
+                counting = false;
+                rest.push(ch);
+            }
+        }
+
+        push_span_merged(&mut head, Span::new(taken, span.style));
+        if !rest.is_empty() || index + 1 < spans.len() {
+            let mut tail = Vec::new();
+            push_span_merged(&mut tail, Span::new(rest, span.style));
+            for span in &spans[index + 1..] {
+                push_span_merged(&mut tail, span.clone());
+            }
+            return (head, tail);
+        }
+    }
+
+    (head, Vec::new())
+}
+
+fn split_str_at_width(text: &str, max: usize) -> (String, String) {
+    let max = max.max(1);
+    let mut width = 0;
+    let mut split = text.len();
+
+    for (index, ch) in text.char_indices() {
+        let char_width = char_width(ch);
+        if width + char_width > max && width > 0 {
+            split = index;
+            break;
+        }
+        width += char_width;
+        split = index + ch.len_utf8();
+    }
+
+    (text[..split].to_string(), text[split..].to_string())
+}
+
+fn expand_tabs(text: &str) -> String {
+    let mut expanded = String::new();
+    for ch in text.chars() {
+        match ch {
+            '\t' => expanded.push_str("    "),
+            ch if ch.is_control() => {}
+            ch => expanded.push(ch),
+        }
+    }
+    expanded
+}
+
+fn clip_to_width(text: &str, max: usize) -> String {
+    if max == 0 {
         return String::new();
     }
-    let mut truncated: String = text.chars().take(width).collect();
-    if text.chars().count() > width && width > 1 {
-        truncated.pop();
-        truncated.push('…');
+    let mut clipped = String::new();
+    let mut width = 0;
+    for ch in text.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let char_width = char_width(ch);
+        if width + char_width > max {
+            break;
+        }
+        clipped.push(ch);
+        width += char_width;
     }
-    truncated
+    clipped
+}
+
+fn text_width(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
+
+fn char_width(ch: char) -> usize {
+    UnicodeWidthChar::width(ch).unwrap_or(0)
+}
+
+fn spans_width(spans: &[Span]) -> usize {
+    spans.iter().map(|span| text_width(&span.text)).sum()
 }

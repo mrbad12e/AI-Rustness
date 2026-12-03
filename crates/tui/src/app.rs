@@ -6,6 +6,8 @@
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::markdown::{self, Block};
+
 /// How a transcript entry is styled and prefixed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -22,14 +24,20 @@ pub enum Role {
 pub struct Entry {
     pub role: Role,
     pub text: String,
+    /// Parsed once per entry. Wrapping still happens at draw time, so resizing
+    /// reflows without reparsing the Markdown.
+    pub(crate) blocks: Vec<Block>,
 }
 
 impl Entry {
     pub fn new(role: Role, text: impl Into<String>) -> Self {
-        Self {
-            role,
-            text: text.into(),
-        }
+        let text = text.into();
+        let blocks = match role {
+            Role::Assistant => markdown::parse(&text),
+            Role::Tool => markdown::preformatted(&text),
+            _ => markdown::plain(&text),
+        };
+        Self { role, text, blocks }
     }
 }
 
