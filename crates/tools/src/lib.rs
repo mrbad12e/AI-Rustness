@@ -12,6 +12,12 @@ use std::path::Path;
 use std::process::Output;
 use std::sync::OnceLock;
 
+/// Upper bound on a single tool result the model sees. Dumping a large file or
+/// database through `bash` used to fill the whole context window in one call.
+const MAX_TOOL_OUTPUT_CHARS: usize = 40_000;
+const TOOL_OUTPUT_HEAD_CHARS: usize = 32_000;
+const TOOL_OUTPUT_TAIL_CHARS: usize = 8_000;
+
 /// Description of a tool that can be registered with a dispatcher.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolSpec {
@@ -39,8 +45,8 @@ pub fn tools() -> &'static [ToolSpec] {
 			},
 			ToolSpec {
 				name: "str_replace",
-				description: "Replace one exact, unique string in a UTF-8 text file. Copy old_str from a fresh read_file/read_lines result, complete lines preferred; a snippet that starts or ends inside a word or number is rejected because it would change only part of it.",
-				parameters: json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to edit."},"old_str":{"type":"string","description":"Exact text to replace; must occur exactly once."},"new_str":{"type":"string","description":"Replacement text."}},"required":["path","old_str","new_str"],"additionalProperties":false}),
+				description: "Replace exact text in a UTF-8 file. By default old_str must occur exactly once; set replace_all to rewrite every occurrence. Prefer this over bash/sed/python for text edits. Copy old_str from a fresh read_file/read_lines result, complete lines preferred; a snippet that starts or ends inside a word or number is rejected because it would change only part of it.",
+				parameters: json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to edit."},"old_str":{"type":"string","description":"Exact text to replace; must occur exactly once unless replace_all is true."},"new_str":{"type":"string","description":"Replacement text."},"replace_all":{"type":"boolean","description":"Replace every occurrence of old_str. Defaults to false."}},"required":["path","old_str","new_str"],"additionalProperties":false}),
 			},
 			ToolSpec {
 				name: "write_file",
@@ -88,7 +94,7 @@ pub fn tools() -> &'static [ToolSpec] {
 
 /// Execute a registered tool by name with JSON arguments, returning a string result.
 pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
-	match name {
+	let result = match name {
 		"read_file" => {
 			let path = args
 				.get("path")
@@ -118,7 +124,11 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 				.get("new_str")
 				.and_then(Value::as_str)
 				.ok_or("str_replace: missing 'new_str' argument")?;
-			str_replace(path, old_str, new_str)
+			let replace_all = args
+				.get("replace_all")
+				.and_then(Value::as_bool)
+				.unwrap_or(false);
+			str_replace(path, old_str, new_str, replace_all)
 		}
 		"write_file" => {
 			let path = args
@@ -208,7 +218,41 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 			web_fetch(url, max_bytes)
 		}
 		_ => Err(format!("unknown tool: {}", name)),
+	};
+	result
+		.map(clip_tool_output)
+		.map_err(clip_tool_output)
+}
+
+/// Keeps a single result from exhausting the context window. The head and tail
+/// are preserved because the beginning usually names the problem and the end
+/// usually carries the error or the most recent output.
+fn clip_tool_output(text: String) -> String {
+	let total = text.chars().count();
+	if total <= MAX_TOOL_OUTPUT_CHARS {
+		return text;
 	}
+	let head_end = text
+		.char_indices()
+		.nth(TOOL_OUTPUT_HEAD_CHARS)
+		.map_or(text.len(), |(index, _)| index);
+	let tail_start = text
+		.char_indices()
+		.rev()
+		.nth(TOOL_OUTPUT_TAIL_CHARS - 1)
+		.map_or(0, |(index, _)| index);
+	if tail_start <= head_end {
+		return text;
+	}
+	let omitted = total - TOOL_OUTPUT_HEAD_CHARS - TOOL_OUTPUT_TAIL_CHARS;
+	format!(
+		"{}\n\n[tool output truncated: {} characters omitted; showing the first {} and the last {}]\n\n{}",
+		&text[..head_end],
+		omitted,
+		TOOL_OUTPUT_HEAD_CHARS,
+		TOOL_OUTPUT_TAIL_CHARS,
+		&text[tail_start..]
+	)
 }
 
 fn positive_usize(value: &Value) -> Option<usize> {
@@ -237,7 +281,12 @@ fn read_lines(path: &str, start: usize, end: Option<usize>) -> Result<String, St
 	Ok(out)
 }
 
-fn str_replace(path: &str, old_str: &str, new_str: &str) -> Result<String, String> {
+fn str_replace(
+	path: &str,
+	old_str: &str,
+	new_str: &str,
+	replace_all: bool,
+) -> Result<String, String> {
 	let content = fs::read_to_string(path).map_err(|e| format!("str_replace read({}): {}", path, e))?;
 	if old_str.is_empty() {
 		return Err(format!(
@@ -250,7 +299,7 @@ fn str_replace(path: &str, old_str: &str, new_str: &str) -> Result<String, Strin
 		.match_indices(old_str)
 		.map(|(index, _)| index)
 		.collect();
-	if matches.len() != 1 {
+	if matches.is_empty() || (!replace_all && matches.len() != 1) {
 		return Err(format!(
 			"str_replace({}): {}",
 			path,
@@ -258,26 +307,47 @@ fn str_replace(path: &str, old_str: &str, new_str: &str) -> Result<String, Strin
 		));
 	}
 
-	let start = matches[0];
-	let end = start + old_str.len();
-	if let Some(tear) = torn_token(&content, old_str, start, end) {
-		return Err(format!(
-			"str_replace({}): old_str {} on line {}, so replacing it would change only part of it:\n{}: {}\nInclude the complete line (or token) in old_str.",
-			path,
-			tear.side,
-			tear.line,
-			tear.line,
-			clip_line(tear.text)
-		));
+	for &start in &matches {
+		let end = start + old_str.len();
+		if let Some(tear) = torn_token(&content, old_str, start, end) {
+			return Err(format!(
+				"str_replace({}): old_str {} on line {}, so replacing it would change only part of it:\n{}: {}\nInclude the complete line (or token) in old_str.",
+				path,
+				tear.side,
+				tear.line,
+				tear.line,
+				clip_line(tear.text)
+			));
+		}
 	}
 
-	let mut replaced = String::with_capacity(content.len() + new_str.len());
-	replaced.push_str(&content[..start]);
-	replaced.push_str(new_str);
-	replaced.push_str(&content[end..]);
+	let replaced = if replace_all {
+		let mut out = String::with_capacity(content.len() + new_str.len() * matches.len());
+		let mut last = 0;
+		for &start in &matches {
+			out.push_str(&content[last..start]);
+			out.push_str(new_str);
+			last = start + old_str.len();
+		}
+		out.push_str(&content[last..]);
+		out
+	} else {
+		let start = matches[0];
+		let end = start + old_str.len();
+		let mut out = String::with_capacity(content.len() + new_str.len());
+		out.push_str(&content[..start]);
+		out.push_str(new_str);
+		out.push_str(&content[end..]);
+		out
+	};
 	fs::write(path, &replaced).map_err(|e| format!("str_replace write({}): {}", path, e))?;
 
-	Ok(edited_lines(path, &replaced, line_of(&content, start)))
+	Ok(edited_lines(
+		path,
+		&replaced,
+		line_of(&content, matches[0]),
+		matches.len(),
+	))
 }
 
 /// Explains a `str_replace` miss so the model fixes `old_str` instead of
@@ -288,6 +358,7 @@ fn match_diagnosis(content: &str, old_str: &str, matches: &[usize]) -> String {
 		// whitespace mismatch once each line is trimmed.
 		let hint = crlf_hint(content, old_str)
 			.or_else(|| whitespace_hint(content, old_str))
+			.or_else(|| near_miss_hint(content, old_str))
 			.unwrap_or_else(|| {
 				"old_str is not found; re-read the file (it may have changed) and copy the exact text"
 					.to_string()
@@ -305,7 +376,7 @@ fn match_diagnosis(content: &str, old_str: &str, matches: &[usize]) -> String {
 		listed.push("…".to_string());
 	}
 	format!(
-		"old_str occurs {} times (lines {}); include more surrounding context so exactly one remains",
+		"old_str occurs {} times (lines {}); include more surrounding context so exactly one remains, or set replace_all to true",
 		matches.len(),
 		listed.join(", ")
 	)
@@ -390,6 +461,56 @@ fn whitespace_hint(content: &str, old_str: &str) -> Option<String> {
 	None
 }
 
+/// Reports how much of `old_str` matches before it diverges. A model that
+/// accidentally joins two separate parts of a file (for example a struct and
+/// the `impl` that follows another item) otherwise only learns "not found" and
+/// may fall back to rewriting the file with a shell script.
+fn near_miss_hint(content: &str, old_str: &str) -> Option<String> {
+	let wanted: Vec<&str> = old_str.lines().collect();
+	if wanted.len() < 3 || wanted[0].is_empty() {
+		return None;
+	}
+
+	let lines: Vec<&str> = content.lines().collect();
+	let mut best = (0usize, 0usize);
+	for start in 0..lines.len() {
+		if lines[start] != wanted[0] {
+			continue;
+		}
+		let mut matched = 1;
+		while matched < wanted.len()
+			&& start + matched < lines.len()
+			&& lines[start + matched] == wanted[matched]
+		{
+			matched += 1;
+		}
+		if matched > best.0 {
+			best = (matched, start);
+			if matched == wanted.len() {
+				break;
+			}
+		}
+	}
+
+	if best.0 < 3 || best.0 == wanted.len() {
+		return None;
+	}
+	let old_line = best.0 + 1;
+	let file_line = best.1 + best.0 + 1;
+	let actual = lines.get(best.1 + best.0).map_or_else(
+		|| "end of file".to_string(),
+		|line| format!("`{}` at line {}", clip_line(line), file_line),
+	);
+	Some(format!(
+		"The first {} lines match from line {}, but old_str line {} is `{}` while the file has {}; the snippet may skip text between the parts you copied",
+		best.0,
+		best.1 + 1,
+		old_line,
+		clip_line(wanted[best.0]),
+		actual
+	))
+}
+
 /// Snippets pasted with the wrong line endings cannot match a CRLF file.
 fn crlf_hint(content: &str, old_str: &str) -> Option<String> {
 	if !content.contains("\r\n") || old_str.contains('\r') {
@@ -407,8 +528,11 @@ fn crlf_hint(content: &str, old_str: &str) -> Option<String> {
 
 /// Reports where the edit landed plus the edited lines, so editing the wrong
 /// occurrence shows up in the result instead of passing silently.
-fn edited_lines(path: &str, content: &str, line: usize) -> String {
-	let mut out = format!("Replaced 1 occurrence(s) in {} at line {}", path, line);
+fn edited_lines(path: &str, content: &str, line: usize, count: usize) -> String {
+	let mut out = format!(
+		"Replaced {} occurrence(s) in {} at line {}",
+		count, path, line
+	);
 	for (offset, text) in content.lines().skip(line - 1).take(3).enumerate() {
 		out.push_str(&format!("\n{}: {}", line + offset, clip_line(text)));
 	}

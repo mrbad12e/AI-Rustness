@@ -21,7 +21,11 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 fn replace(path: &Path, old_str: &str, new_str: &str) -> Result<String, String> {
-	str_replace(path.to_str().expect("utf-8 path"), old_str, new_str)
+	str_replace(path.to_str().expect("utf-8 path"), old_str, new_str, false)
+}
+
+fn replace_all(path: &Path, old_str: &str, new_str: &str) -> Result<String, String> {
+	str_replace(path.to_str().expect("utf-8 path"), old_str, new_str, true)
 }
 
 #[test]
@@ -123,6 +127,78 @@ fn str_replace_rejects_an_empty_old_str() {
 	let error = replace(&path, "", "y").expect_err("empty old_str");
 	assert!(error.contains("old_str is empty"), "{}", error);
 	assert_eq!(fs::read_to_string(&path).expect("read"), "x\n");
+}
+
+#[test]
+fn str_replace_replace_all_rewrites_every_occurrence() {
+	let path = temp_dir("replace-all").join("demo.rs");
+	fs::write(&path, "lines.iter();\nlines.len();\nlines.iter();\n").expect("write");
+
+	let result = replace_all(&path, "lines.iter()", "lines.0.iter()").expect("replace all");
+	assert!(result.contains("Replaced 2 occurrence(s)"), "{}", result);
+	assert_eq!(
+		fs::read_to_string(&path).expect("read"),
+		"lines.0.iter();\nlines.len();\nlines.0.iter();\n"
+	);
+}
+
+#[test]
+fn str_replace_replace_all_still_refuses_a_torn_token() {
+	let path = temp_dir("replace-all-torn").join("demo.rs");
+	fs::write(&path, "let answer = 42;\n").expect("write");
+
+	let error = replace_all(&path, "let answer = 4", "x").expect_err("torn token");
+	assert!(error.contains("ends inside a word or number"), "{}", error);
+	assert_eq!(fs::read_to_string(&path).expect("read"), "let answer = 42;\n");
+}
+
+#[test]
+fn str_replace_explains_a_snippet_that_skips_part_of_the_file() {
+	// The model combined the `Entry` struct with the `impl` that follows the
+	// separate `Tool` struct. The miss should name the gap, not just "not found".
+	let path = temp_dir("near-miss").join("demo.rs");
+	fs::write(
+		&path,
+		"#[derive(Debug)]\npub struct Entry {\n    pub tool: Option<Tool>,\n}\n\n/// A tool request.\npub(crate) struct Tool {\n    pub name: String,\n}\n\nimpl Entry {\n    pub fn new() -> Self { Self }\n}\n",
+	)
+	.expect("write");
+
+	let old_str = "#[derive(Debug)]\npub struct Entry {\n    pub tool: Option<Tool>,\n}\n\nimpl Entry {\n    pub fn new() -> Self { Self }\n}";
+	let error = replace(&path, old_str, "x").expect_err("near miss");
+	assert!(error.contains("first 5 lines match"), "{}", error);
+	assert!(error.contains("old_str line 6"), "{}", error);
+	assert!(error.contains("A tool request"), "{}", error);
+}
+
+#[test]
+fn clip_tool_output_keeps_the_head_and_tail() {
+	let text = format!(
+		"{}MIDDLE{}",
+		"h".repeat(MAX_TOOL_OUTPUT_CHARS),
+		"t".repeat(MAX_TOOL_OUTPUT_CHARS)
+	);
+	let clipped = clip_tool_output(text);
+	assert!(clipped.starts_with("hhhh"), "{}", clipped);
+	assert!(clipped.ends_with("tttt"), "{}", clipped);
+	assert!(!clipped.contains("MIDDLE"), "{}", clipped);
+	assert!(clipped.contains("tool output truncated"), "{}", clipped);
+	assert!(clipped.chars().count() < MAX_TOOL_OUTPUT_CHARS * 2);
+}
+
+#[test]
+fn clip_tool_output_leaves_small_results_alone() {
+	assert_eq!(clip_tool_output("short".to_string()), "short");
+}
+
+#[test]
+fn execute_tool_caps_a_large_bash_result() {
+	let result = execute_tool(
+		"bash",
+		&serde_json::json!({"command": "head -c 200000 /dev/zero | tr '\\0' x"}),
+	)
+	.expect("bash");
+	assert!(result.contains("tool output truncated"), "{}", result);
+	assert!(result.chars().count() < MAX_TOOL_OUTPUT_CHARS + 200);
 }
 
 #[test]

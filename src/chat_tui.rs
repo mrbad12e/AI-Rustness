@@ -119,19 +119,36 @@ fn refresh_context_usage(
     window: usize,
 ) -> bool {
     let usage = update_context_gauge(app, history, window);
-    let crossed = alert.observe(usage.level());
-    match crossed {
-        Some(context::ContextLevel::Warning) => app.apply(Update::Warning(format!(
+    let Some(level) = alert.observe(usage.level()) else {
+        return false;
+    };
+    // Compaction needs an older user turn to summarize. A single-turn session
+    // (for example one giant tool result) has nowhere to split, so promising to
+    // compact would only produce a "nothing to compact" no-op.
+    if context::split_index(history, context::DEFAULT_KEEP_RECENT).is_none() {
+        let headline = match level {
+            context::ContextLevel::Critical => "Context is almost full",
+            _ => "Context is getting full",
+        };
+        app.apply(Update::Warning(format!(
+            "{} ({}), but there is no older user turn to compact. Start a new session with /new or trim this one with /rewind.",
+            headline,
+            usage.label()
+        )));
+        return false;
+    }
+    match level {
+        context::ContextLevel::Warning => app.apply(Update::Warning(format!(
             "Context is getting full ({}). Compacting older messages automatically.",
             usage.label()
         ))),
-        Some(context::ContextLevel::Critical) => app.apply(Update::Warning(format!(
+        context::ContextLevel::Critical => app.apply(Update::Warning(format!(
             "Context is almost full ({}). Compacting older messages now.",
             usage.label()
         ))),
-        Some(context::ContextLevel::Normal) | None => {}
+        context::ContextLevel::Normal => {}
     }
-    crossed.is_some()
+    true
 }
 
 /// Refreshes the gauge and, when usage has just crossed into warning territory,
