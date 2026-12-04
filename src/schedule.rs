@@ -176,6 +176,13 @@ async fn apply(
 
 /// A schedule stores its own session so runs have a transcript to look at, and so
 /// `--resume` can reopen the last one.
+///
+/// The job's rule set is copied onto the session, which is what actually enforces
+/// it: `chat::run_turn` builds its `Policy` from `session.permissions`, and — the
+/// trap — an **empty** rule list makes it `Policy::allow_all()`. Creating the
+/// session with `permissions: &[]` would therefore run an `apply` job completely
+/// unrestricted, with the rule set stored but never consulted, which is worse than
+/// having no rule flag at all because it implies a safety that is not there.
 fn ensure_session(store: &mut Store, schedule: &Schedule) -> Result<store::Session> {
     let cwd = project_dir(schedule);
     let active = crate::config::load_active()
@@ -190,6 +197,17 @@ fn ensure_session(store: &mut Store, schedule: &Schedule) -> Result<store::Sessi
          and report what you did concisely.",
         schedule.name
     );
+    // Re-parse the stored rules here rather than trusting them to be valid: if the
+    // stored text ever failed to parse, silently falling back to an empty list would
+    // hand the job unrestricted access.
+    let permissions = session_permissions(schedule).with_context(|| {
+        format!(
+            "schedule '{}' has an unreadable rule set; refusing to run it. Fix the rules \
+             or switch it to 'propose' mode",
+            schedule.name
+        )
+    })?;
+
     let options = chat::SessionOptions::default();
     store
         .create_session(store::NewSession {
@@ -200,9 +218,25 @@ fn ensure_session(store: &mut Store, schedule: &Schedule) -> Result<store::Sessi
             system_prompt: &prompt,
             options_json: &options.to_json(),
             context_window: 0,
-            permissions: &[],
+            permissions: &permissions,
         })
         .context("creating the scheduled run's session")
+}
+
+/// The rule set a job's session must carry.
+///
+/// Split out from [`ensure_session`] because that function reads `$HOME`, while this
+/// decision — the one that actually determines whether an unattended job is
+/// restricted — is pure and has to be testable.
+///
+/// An `apply` job's rules are returned for the session to enforce. A `propose` job
+/// never reaches a tool, so it returns an empty list: harmless, and it keeps the
+/// "no tools" guarantee from depending on the policy being right.
+pub fn session_permissions(schedule: &Schedule) -> Result<Vec<permissions::Rule>> {
+    match schedule.mode {
+        Mode::Propose => Ok(Vec::new()),
+        Mode::Apply => store::validate_rules(&schedule.rules_json),
+    }
 }
 
 /// A job's directory, falling back to the harness launch directory.

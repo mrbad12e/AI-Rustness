@@ -42,6 +42,8 @@ struct Cli {
     schedule_mode: Option<String>,
     schedule_every: Option<i64>,
     schedule_task: Option<String>,
+    /// Path to a JSON permission rule set for `--schedule-add` in `apply` mode.
+    schedule_rules: Option<PathBuf>,
     schedule_enable: Option<String>,
     schedule_disable: Option<String>,
     schedule_delete: Option<String>,
@@ -70,9 +72,12 @@ Options:
       --schedules             List scheduled jobs and their last runs
       --schedule-add <NAME>   Define a job (reads task, mode, interval from stdin
                               or the flags below) and exit
-      --schedule-mode <MODE>  'propose' (default) or 'apply' for --schedule-add.
-                              'apply' requires --schedule-rules or --schedule-interval
-                              with an explicit permission set.
+      --schedule-mode <MODE>  'propose' (default) or 'apply' for --schedule-add
+      --schedule-rules <PATH> JSON rule set for an 'apply' job (required by it),
+                              e.g. a JSON array of objects with kind (ReadFile,
+                              WriteFile, RunCommand, Network), pattern, and allow.
+                              Without it, 'apply' is refused: an unattended job must
+                              say exactly what it may do.
       --schedule-every <MIN>  Minutes between runs for --schedule-add (default 1440)
       --schedule-task <TEXT>  Task for --schedule-add (default: the dream pass)
       --schedule-enable <NAME> / --schedule-disable <NAME> / --schedule-delete <NAME>
@@ -137,6 +142,12 @@ fn parse_args() -> Result<Cli, String> {
                         .parse()
                         .map_err(|_| "--schedule-every must be a number of minutes".to_string())?,
                 );
+            }
+            "--schedule-rules" => {
+                cli.schedule_rules = Some(PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| "--schedule-rules requires a path".to_string())?,
+                ));
             }
             "--schedule-task" => {
                 cli.schedule_task = Some(args.next().ok_or_else(|| {
@@ -281,6 +292,28 @@ fn find_schedule(store: &Store, name: &str) -> Result<store::Schedule, Box<dyn E
 /// Defaults are the safe ones: `propose` mode and the built-in dream pass, which
 /// cannot modify the working tree. `apply` mode with no rules is refused by the
 /// store, and this function does not paper over that error.
+/// Read and validate a permission rule set from a file.
+///
+/// Re-serializes the parsed rules instead of storing the file verbatim: that
+/// guarantees the stored JSON deserializes back into the same
+/// [`permissions::Rule`] values later, so a typo cannot create a job whose rules
+/// silently fail to apply at run time (which would leave it running under the
+/// policy default — the behaviour this check exists to prevent).
+fn load_rule_file(path: &std::path::Path) -> Result<String, Box<dyn Error>> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("reading rules from {}: {error}", path.display()))?;
+    let rules = store::validate_rules(&text).map_err(|error| {
+        format!(
+            "invalid rule set in {}: {error}\n\
+             Expected a JSON array of {{\"kind\": ..., \"pattern\": ..., \"allow\": bool}} \
+             objects, where kind is one of ReadFile, WriteFile, RunCommand, Network.",
+            path.display()
+        )
+    })?;
+    Ok(serde_json::to_string(&rules)?)
+}
+
+
 fn create_schedule(
     store: &Store,
     cli: &Cli,
@@ -295,15 +328,29 @@ fn create_schedule(
             "Curate old notes into long-term memory.".to_string(),
         ),
     };
-    // An `apply` job needs rules. There is no flag to pass a rule set yet, so rather
-    // than inventing a permissive default this refuses and explains.
-    let rules_json = if mode == store::Mode::Apply {
-        return Err(format!(
-            "--schedule-mode apply needs an explicit permission rule set, and there is no flag              for one yet. Use the default 'propose' mode (it cannot change the working tree),              or create the job with rules through the store API."
-        )
-        .into());
-    } else {
-        "[]"
+    // An `apply` job can change the working tree with nobody watching, so it must
+    // carry an explicit rule set. There is deliberately no implicit default: a
+    // permissive fallback here is the one thing this feature must not do.
+    let rules_json = match (mode, cli.schedule_rules.as_deref()) {
+        (store::Mode::Apply, Some(path)) => load_rule_file(path)?,
+        (store::Mode::Apply, None) => {
+            return Err(
+                "--schedule-mode apply needs --schedule-rules <PATH>: an unattended job that \
+                 can change the working tree must say exactly what it may do. Use the default \
+                 'propose' mode if you only want suggestions."
+                    .into(),
+            );
+        }
+        (store::Mode::Propose, Some(_)) => {
+            // Not an error: rules are unused in propose mode. Say so rather than
+            // silently ignoring the flag.
+            eprintln!(
+                "note: --schedule-rules is ignored in 'propose' mode; only 'apply' jobs \
+                 consult their rule set"
+            );
+            "[]".to_string()
+        }
+        (store::Mode::Propose, None) => "[]".to_string(),
     };
     let schedule = store.add_schedule(&store::NewSchedule {
         name,
@@ -312,7 +359,7 @@ fn create_schedule(
         mode,
         cwd: &chat::launch_dir(),
         every_minutes,
-        rules_json,
+        rules_json: &rules_json,
         first_run_in_minutes: 0,
     })?;
     Ok(schedule)

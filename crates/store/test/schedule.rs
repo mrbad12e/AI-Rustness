@@ -3,7 +3,7 @@
 //! The important property here is not the plumbing but the refusal: an unattended
 //! job that can change the working tree must be asked for explicitly.
 
-use crate::{Kind, Mode, NewSchedule, Store};
+use crate::{Kind, Mode, NewSchedule, Store, validate_rules};
 
 fn store() -> Store {
 	Store::open_in_memory().unwrap()
@@ -22,8 +22,14 @@ fn new_schedule<'a>(name: &'a str, mode: Mode, rules_json: &'a str) -> NewSchedu
 	}
 }
 
-const ALLOW_RULES: &str =
-	r#"[{"kind":"read","pattern":"**","allow":true},{"kind":"command","pattern":"cargo test","allow":true}]"#;
+// The real serialized form of `permissions::Rule`: `kind` is the `ActionKind`
+// variant name, which is PascalCase. An earlier version of this test used
+// lowercase names and passed anyway, because validation only checked "is a JSON
+// array" — the set was never actually parseable into rules.
+const ALLOW_RULES: &str = r#"[
+	{"kind":"ReadFile","pattern":"**","allow":true},
+	{"kind":"RunCommand","pattern":"cargo test","allow":true}
+]"#;
 
 #[test]
 fn propose_mode_needs_no_rules_because_it_cannot_change_anything() {
@@ -44,8 +50,10 @@ fn apply_mode_without_rules_is_refused() {
 		.add_schedule(&new_schedule("fix everything", Mode::Apply, "[]"))
 		.unwrap_err()
 		.to_string();
-	assert!(error.contains("no permission rules"), "{error}");
+	// The message names the reason (an empty set means unrestricted) and the way out.
+	assert!(error.contains("must not be empty"), "{error}");
 	assert!(error.contains("unrestricted"), "{error}");
+	assert!(error.contains("propose"), "{error}");
 	assert!(store.list_schedules().unwrap().is_empty(), "nothing may be stored");
 }
 
@@ -62,19 +70,21 @@ fn apply_mode_with_explicit_rules_is_allowed() {
 #[test]
 fn malformed_rules_are_refused_and_treated_as_absent() {
 	let store = store();
-	// Not JSON at all: refused outright rather than stored and misread later.
+	// Not JSON at all: refused with the parse reason, not the generic "no rules"
+	// message, because the user did supply rules and needs to know they were bad.
 	let error = store
 		.add_schedule(&new_schedule("broken", Mode::Apply, "not json"))
 		.unwrap_err()
 		.to_string();
 	assert!(error.contains("JSON array"), "{error}");
+	assert!(error.contains("refusing"), "{error}");
 
 	// JSON that is not an array of rules is also refused for apply.
 	let error = store
 		.add_schedule(&new_schedule("broken2", Mode::Apply, r#"{"allow":true}"#))
 		.unwrap_err()
 		.to_string();
-	assert!(error.contains("JSON array"), "{error}");
+	assert!(error.contains("refusing"), "{error}");
 }
 
 #[test]
@@ -240,4 +250,74 @@ fn dream_is_a_recognized_kind() {
 	let stored = store.add_schedule(&schedule).unwrap();
 	assert_eq!(stored.kind, Kind::Dream);
 	assert_eq!(stored.kind.as_str(), "dream");
+}
+#[test]
+fn validate_rules_accepts_a_real_rule_set() {
+	let rules = validate_rules(ALLOW_RULES).expect("a valid set must parse");
+	assert_eq!(rules.len(), 2);
+	assert_eq!(rules[0].kind, permissions::ActionKind::ReadFile);
+	assert_eq!(rules[0].pattern, "**");
+	assert!(rules[0].allow);
+}
+
+#[test]
+fn validate_rules_rejects_what_would_not_really_be_a_policy() {
+	// Each of these used to be accepted, because validation only asked "is this a
+	// JSON array?" rather than "does this deserialize into rules?".
+	for (label, json) in [
+		("empty", "[]"),
+		("not json", "not json"),
+		("object not array", r#"{"allow":true}"#),
+		("unknown kind", r#"[{"kind":"bogus","pattern":"*","allow":true}]"#),
+		("deny only", r#"[{"kind":"WriteFile","pattern":"**","allow":false}]"#),
+		("blank pattern", r#"[{"kind":"ReadFile","pattern":"  ","allow":true}]"#),
+	] {
+		assert!(
+			validate_rules(json).is_err(),
+			"{label} should have been rejected: {json}"
+		);
+	}
+}
+
+#[test]
+fn stored_rules_deserialize_back_into_the_same_policy() {
+	// The point of validating is that the scheduler can rebuild the policy later.
+	// If the stored text did not round-trip, an apply job would silently run with
+	// the policy default instead of its rules.
+	let store = store();
+	let schedule = store
+		.add_schedule(&new_schedule("round trip", Mode::Apply, ALLOW_RULES))
+		.unwrap();
+	let rules = validate_rules(&schedule.rules_json).expect("stored rules must parse");
+	let policy = permissions::Policy::new().with_rules(rules);
+	assert_eq!(
+		policy
+			.allows(&permissions::Action::read_file("src/main.rs"))
+			.unwrap(),
+		permissions::Verdict::Allowed
+	);
+	assert_eq!(
+		policy
+			.allows(&permissions::Action::write_file("src/main.rs"))
+			.unwrap(),
+		permissions::Verdict::Denied,
+		"a rule set that only allows ReadFile must not allow writes"
+	);
+}
+
+#[test]
+fn an_apply_job_reports_the_parse_error_rather_than_a_generic_one() {
+	// Telling the user "no permission rules" when they did pass rules (but one was
+	// invalid) sends them looking in the wrong place.
+	let store = store();
+	let error = store
+		.add_schedule(&new_schedule(
+			"typo",
+			Mode::Apply,
+			r#"[{"kind":"ReadFiel","pattern":"**","allow":true}]"#,
+		))
+		.unwrap_err()
+		.to_string();
+	assert!(error.contains("invalid rule set") || error.contains("rules must be"), "{error}");
+	assert!(!error.contains("needs an explicit"), "{error}");
 }

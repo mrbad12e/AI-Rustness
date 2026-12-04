@@ -6,7 +6,7 @@ Single-binary Rust workspace that talks to an OpenAI-compatible chat API with **
 
 ```bash
 cargo build                  # compile check (whole workspace)
-cargo test                   # 358 offline tests across all crates
+cargo test                   # 371 offline tests across all crates
 cargo test -p store          # one crate only
 cargo run                    # new session: last-used model from ~/.agents/active.json
 MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./target/debug/my-rust-harness --prompt "explain @src/main.rs"
@@ -25,7 +25,7 @@ printf '0\n0\n<prompt>\n/quit\n' | MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./targe
 - Root package `my-rust-harness`: `src/main.rs` (CLI/session setup), `src/repl.rs` (prompt loop + one-shot `run_once`), `src/chat_tui.rs` (full-screen chat loop), `src/mentions.rs` (adapter that supplies `mentions` with the installed agents and seeds the `@` palette), `src/config.rs`, `src/models.rs` (model list + context-window metadata), `src/prompt.rs`.
 - `crates/chat-protocol`: dependency-light wire types (`ChatMessage`, `ToolCall`, `SessionOptions`, `ThinkingKwargs`) and the `ChatObserver` trait. It has no HTTP, async runtime, storage, or tool dependencies, so `commands` and the UI can share these types without compiling the chat client.
 - `crates/context`: context-window management. It estimates transcript size, splits history at a whole user turn (never orphaning a tool result), renders the summarization prompt, and folds older messages into a summary in bounded chunks. `summary_input` builds the single `input` string the Responses API takes (system instructions + optional previous summary + transcript), paired with `SUMMARY_MAX_OUTPUT_TOKENS` (131072) for `max_output_tokens`; `summary_request` still builds the equivalent two-message chat-completions form. `ContextUsage` turns tokens into the TUI's `12.3k/128k 10%` label and a Normal/Warning/Critical level (80% / 95% thresholds) against the session's provider-detected window, falling back to `DEFAULT_CONTEXT_WINDOW` (512k) when metadata is missing. `ContextAlert` remembers the last level so a crossing is acted on once and re-arms after usage drops back to normal. It takes a caller-supplied summarization callback and depends only on `chat-protocol`, so it stays free of HTTP and storage; `/compact` is executed by the binary because it needs the chat client.
-- `crates/permissions`: dependency-light permission policy for model actions. `Action` carries an `ActionKind` (read, write, command, network) and a target; `Rule` pairs a kind with a glob and an allow/deny flag; `Policy` evaluates rules first-match-wins with a deny-by-default fallback. The glob matcher is iterative and supports `*` (within one path segment), `**` (across segments), and `**/` (zero or more directories), so long commands and URLs cannot overflow the stack or backtrack exponentially. It has no HTTP, storage, async, or UI dependencies. `chat::run_turn` enforces it: a session with stored rules (copied from an activated agent) checks every tool call against them, while a session with no rules stays unrestricted.
+- `crates/permissions`: dependency-light permission policy for model actions. `Action` carries an `ActionKind` (read, write, command, network) and a target; `Rule` pairs a kind with a glob and an allow/deny flag; `Policy` evaluates rules first-match-wins with a deny-by-default fallback. The glob matcher is iterative and supports `*` (within one path segment), `**` (across segments), and `**/` (zero or more directories), so long commands and URLs cannot overflow the stack or backtrack exponentially. It has no HTTP, storage, async, or UI dependencies. `Policy::with_rule` appends one rule and `Policy::with_rules` appends a whole ordered set (`Policy::rules()` reads it back), which is how a scheduled job rebuilds its policy from stored JSON. `chat::run_turn` enforces it: a session with stored rules (copied from an activated agent or from a schedule's rule set) checks every tool call against them, while a session with **no** rules stays unrestricted — so anything that means to restrict a run must put rules on the session, not merely store them.
 - `crates/tui-markdown`: `pulldown-cmark`-based Markdown-to-blocks parser. Assistant messages become width-independent blocks (headings, emphasis, lists, quotes, code, tables); the renderer wraps them at draw time.
 - `crates/tui`: crossterm-based UI layer only: `App` state/input editing, width-aware transcript rendering split across `render/` (`transcript`, `table`, `wrap`, `panel`, `picker`, `shells`, `commands`, `mentions`, `agent_form`, `input`), terminal raw-mode/alternate-screen/mouse-capture guard, and a background `EventReader`. It knows nothing about chat, HTTP, or SQLite; the binary translates `ChatObserver` callbacks into `tui::Update`s. It depends on `agents`/`permissions` only to model the `/agents add` form (its steps, default permission rules, and the finished `Agent`), and on `mentions` for the `@` palette's query/ranking types. Wrapping is word-aware and uses `unicode-width`, so resizing reflows instead of keeping stale character breaks. Entries cache their parsed blocks; wrapping still runs at draw time. It owns a `Shells` registry and parses `str_replace` arguments with `serde_json` for its diff view.
 - `crates/mentions`: dependency-light `@`-mention handling. Owns the tokenizer (`parse_mentions`, `mention_at` for the cursor's token), the block formats (`@file` → `<file>`, `@dir` → `<directory>`, `@agent` → `<agent>` with the persona's system prompt and description), the palette ranking (`suggest`/`score`), and a bounded project walk (`walk`/`collect_entries`) that skips `.git`, `target`, and `node_modules`. It depends only on `agents` (for `AgentInfo::from_agent`), so `tui` and the binary share it without pulling in HTTP or storage; agent lookup is injected as a `&[AgentInfo]`, which keeps expansion testable without a home directory. The binary's `src/mentions.rs` is the thin adapter that loads the real agents and seeds the palette.
@@ -187,8 +187,21 @@ costs no model call, no network, and no extra dependency
   even if asked. `mode = 'apply'` runs a real tool turn and is **refused at
   creation** without an explicit permission rule set, because an empty rule set
   means unrestricted everywhere else in this harness — the wrong default for an
-  unattended 3am run. The CLI has no rule-set flag yet, so it can only create
-  propose jobs. A job's own `bash` is sandboxed (no network, no writes outside the
+  unattended 3am run. `--schedule-rules <PATH>` supplies that set;
+  `store::validate_rules` parses it into real `permissions::Rule` values and
+  `load_rule_file` re-serializes the parsed form, so a typo cannot create a job
+  whose rules fail to apply later. The file format is `{"kind","pattern","allow"}`
+  with `kind` a PascalCase `ActionKind` (`ReadFile`, `WriteFile`, `RunCommand`,
+  `Network`) — lowercase names look right and are the likeliest hand-written
+  mistake, which is why the error names the accepted values.
+  **The rules only matter if the run carries them:** `chat::run_turn` builds its
+  `Policy` from `session.permissions` and treats an *empty* list as
+  `Policy::allow_all()`, so `src/schedule.rs::session_permissions` must put an
+  apply job's rules on the session it creates, and must return an error rather than
+  an empty list when the stored rules no longer parse. Passing `permissions: &[]`
+  here once made every `apply` job fully unrestricted with its rule set stored and
+  displayed as "safe" — worse than no flag, because it implied protection. A job's
+  own `bash` is sandboxed (no network, no writes outside the
   repo and `/tmp`), but `web_fetch`/`web_search` are not, so a job is the one path
   that can both read the internet and write the repository; that is why `apply` is
   explicit. `next_run_at` advances from the previous value, not from "now", so a

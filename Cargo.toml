@@ -32,6 +32,7 @@ chat = { path = "crates/chat" }
 commands = { path = "crates/commands" }
 context = { path = "crates/context" }
 mentions = { path = "crates/mentions" }
+permissions = { path = "crates/permissions" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

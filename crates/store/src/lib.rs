@@ -36,7 +36,7 @@ pub use dream::{
 pub use memory::{MEMORY_INJECT_MAX_CHARS, Memory, MemoryHit, render_memory_block};
 pub use notes::{NOTE_MAX_CHARS, Note, NoteHit};
 pub use recall::RecallHit;
-pub use schedule::{Kind, Mode, NewSchedule, Run, Schedule};
+pub use schedule::{Kind, Mode, NewSchedule, Run, Schedule, validate_rules};
 pub use sessions::{LoadedSession, NewSession, Session, SessionSummary};
 
 #[cfg(test)]

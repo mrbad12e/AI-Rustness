@@ -115,6 +115,35 @@ pub struct Run {
     pub session_id: Option<String>,
 }
 
+/// Validate a serialized permission rule set for an unattended job.
+///
+/// Parsed into real [`permissions::Rule`] values rather than checked for "is a JSON
+/// array": `add_schedule` only needs to know the set is non-empty, but a rule set
+/// that does not deserialize is not a policy — the scheduler would later fall back
+/// to whatever `Policy` does when rules are absent, which is the unrestricted
+/// behaviour this whole check exists to prevent.
+///
+/// Also refuses an empty set and a rule set with no `allow` rule: a set of only
+/// denials would silently behave like the policy default for everything else.
+pub fn validate_rules(rules_json: &str) -> Result<Vec<permissions::Rule>> {
+	let rules: Vec<permissions::Rule> = serde_json::from_str(rules_json)
+		.context("rules must be a JSON array of {\"kind\", \"pattern\", \"allow\"} objects")?;
+	if rules.is_empty() {
+		anyhow::bail!("a rule set must not be empty: an empty set means unrestricted access");
+	}
+	if !rules.iter().any(|rule| rule.allow) {
+		anyhow::bail!(
+			"a rule set with no allow rule grants nothing; add at least one rule to permit"
+		);
+	}
+	for rule in &rules {
+		if rule.pattern.trim().is_empty() {
+			anyhow::bail!("a permission rule needs a non-empty pattern");
+		}
+	}
+	Ok(rules)
+}
+
 /// New job definition, before it is stored.
 #[derive(Debug, Clone)]
 pub struct NewSchedule<'a> {
@@ -148,15 +177,21 @@ impl Store {
             anyhow::bail!("a schedule must run at least every minute");
         }
         // Parse the rules rather than trusting the string: a malformed rule set must
-        // not look like a non-empty one.
-        let rules: Vec<serde_json::Value> = serde_json::from_str(new.rules_json)
-            .context("schedule rules must be a JSON array of permission rules")?;
-        if new.mode == Mode::Apply && rules.is_empty() {
-            anyhow::bail!(
-                "refusing to create an unattended job in 'apply' mode with no permission rules: \
-                 an empty rule set means unrestricted access. Give it explicit rules, or use \
-                 mode 'propose' so it can only suggest changes."
-            );
+        // not look like a non-empty one. The specific parse error is kept and
+        // reported, because "no permission rules" would be misleading when the user
+        // did supply rules and one of them was invalid.
+        match validate_rules(new.rules_json) {
+            Ok(_) => {}
+            Err(error) if new.mode == Mode::Apply => {
+                anyhow::bail!(
+                    "refusing to create an unattended job in 'apply' mode: {error}. \
+                     An unattended job must carry an explicit, valid rule set, because a \
+                     missing one means unrestricted access. Fix the rules, or use mode \
+                     'propose' so the job can only suggest changes."
+                );
+            }
+            // A propose job cannot touch anything, so its rules are not consulted.
+            Err(_) => {}
         }
         if self
             .find_schedule_by_name(new.name.trim())?
@@ -385,12 +420,9 @@ impl Store {
 }
 
 fn rules_are_empty(rules_json: &str) -> bool {
-    match serde_json::from_str::<Vec<serde_json::Value>>(rules_json) {
-        Ok(rules) => rules.is_empty(),
-        // Unparseable rules are not "permissive"; they are unknown, so treat them
-        // as absent and refuse an unattended apply.
-        Err(_) => true,
-    }
+    // Unparseable rules are not "permissive"; they are unknown, so treat them as
+    // absent and refuse an unattended apply.
+    validate_rules(rules_json).is_err()
 }
 
 fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {

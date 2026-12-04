@@ -187,6 +187,21 @@ impl Policy {
 		self
 	}
 
+	/// Adds a whole rule set at once, preserving its order.
+	///
+	/// Order is significant, so this appends rather than replacing; callers that
+	/// reconstruct a policy from stored JSON (a scheduled job reloading its rules)
+	/// depend on the stored order being kept.
+	pub fn with_rules(mut self, rules: impl IntoIterator<Item = Rule>) -> Self {
+		self.rules.extend(rules);
+		self
+	}
+
+	/// The policy's rules, in evaluation order.
+	pub fn rules(&self) -> &[Rule] {
+		&self.rules
+	}
+
 	/// Checks whether `action` is permitted. Returns `Ok(Verdict::Allowed)` or
 	/// `Ok(Verdict::Denied)`.
 	pub fn allows(&self, action: &Action) -> anyhow::Result<Verdict> {
