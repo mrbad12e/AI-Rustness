@@ -15,7 +15,7 @@ fn allows(rules: &[Rule], action: &Action) -> Verdict {
 #[test]
 fn an_unrestricted_parent_takes_the_agent_rules_as_they_are() {
     let agent = vec![Rule::allow_read("src/**"), Rule::deny_write("*")];
-    let bounded = bounded_rules(&[], &agent);
+    let bounded = bounded_rules(&[], &agent, "/repo");
     assert_eq!(bounded, agent);
 }
 
@@ -26,7 +26,7 @@ fn a_restricted_parent_keeps_its_denies_even_when_the_agent_allows() {
     // must not hand the child a capability the parent did not have.
     let parent = vec![Rule::deny_network("**"), Rule::allow_read("src/**")];
     let agent = vec![Rule::allow_network("**"), Rule::allow_read("**")];
-    let bounded = bounded_rules(&parent, &agent);
+    let bounded = bounded_rules(&parent, &agent, "/repo");
 
     assert_eq!(
         allows(&bounded, &Action::network("https://example.com")),
@@ -45,7 +45,7 @@ fn a_restricted_parent_does_not_lend_its_allows_to_the_agent() {
     // which is the failure mode this rule exists to prevent in the other case.
     let parent = vec![Rule::allow_write("src/**"), Rule::deny_network("**")];
     let agent = vec![Rule::deny_write("*"), Rule::allow_read("**")];
-    let bounded = bounded_rules(&parent, &agent);
+    let bounded = bounded_rules(&parent, &agent, "/repo");
 
     assert_eq!(
         allows(&bounded, &Action::write_file("src/main.rs")),
@@ -62,7 +62,7 @@ fn a_restricted_parent_and_a_rule_less_agent_do_not_open_the_child() {
     // An empty rule list means *unrestricted* to `chat::run_turn`. Falling
     // through to it here would silently give the child everything.
     let parent = vec![Rule::allow_read("src/**"), Rule::deny_network("**")];
-    let bounded = bounded_rules(&parent, &[]);
+    let bounded = bounded_rules(&parent, &[], "/repo");
     assert_eq!(bounded, parent);
     assert_eq!(
         allows(&bounded, &Action::network("https://example.com")),
@@ -75,7 +75,7 @@ fn the_parents_denies_come_first_so_they_win() {
     // Rules are first-match-wins, so order is the whole mechanism.
     let parent = vec![Rule::deny_read("secret/**")];
     let agent = vec![Rule::allow_read("**")];
-    let bounded = bounded_rules(&parent, &agent);
+    let bounded = bounded_rules(&parent, &agent, "/repo");
 
     assert_eq!(bounded[0].decision, Decision::Deny);
     // `secret/key` is denied despite the agent's blanket allow that follows.
@@ -96,12 +96,76 @@ fn ask_rules_are_not_copied_from_the_parent() {
     // what bounds it. Only denies are inherited.
     let parent = vec![Rule::ask_write("**"), Rule::deny_network("**")];
     let agent = vec![Rule::allow_write("src/**")];
-    let bounded = bounded_rules(&parent, &agent);
+    let bounded = bounded_rules(&parent, &agent, "/repo");
 
     assert!(
         bounded.iter().all(|rule| rule.decision != Decision::Ask),
         "{bounded:?}"
     );
+    assert_eq!(
+        allows(&bounded, &Action::write_file("src/main.rs")),
+        Verdict::Allowed
+    );
+}
+
+#[test]
+fn the_parents_absolute_scope_survives_into_the_child() {
+    // The default profile grants the launch directory and /tmp absolutely with a
+    // deny/allow pair. Only the deny is inherited, so the child used to refuse
+    // the absolute spelling of a path it could already reach through `bash`.
+    let parent = permissions::default_session_rules("/work/repo");
+    let agent = vec![Rule::allow_read("src/**"), Rule::allow_write("src/**")];
+    let bounded = bounded_rules(&parent, &agent, "/work/repo");
+
+    assert_eq!(
+        allows(&bounded, &Action::write_file("src/main.rs")),
+        Verdict::Allowed,
+        "relative writes still follow the agent"
+    );
+    assert_eq!(
+        allows(&bounded, &Action::write_file("/work/repo/src/main.rs")),
+        Verdict::Allowed,
+        "the absolute spelling of the same file must not be blocked"
+    );
+    assert_eq!(
+        allows(&bounded, &Action::write_file("/tmp/scratch.txt")),
+        Verdict::Allowed
+    );
+
+    // Outside the parent's grant stays denied.
+    assert_eq!(
+        allows(&bounded, &Action::write_file("/etc/passwd")),
+        Verdict::Denied
+    );
+    assert_eq!(
+        allows(&bounded, &Action::read_file("/work/repo/../secret")),
+        Verdict::Denied
+    );
+}
+
+#[test]
+fn a_parent_that_denies_absolute_paths_does_not_lend_the_scope() {
+    // The old profile's `deny_read("/**")` really meant "no absolute paths".
+    // Re-adding the cwd scope for it would widen the child, so the probe must
+    // only carry a scope the parent itself permits.
+    let parent = vec![
+        Rule::deny_read("/**"),
+        Rule::allow_read("**"),
+        Rule::deny_write("/**"),
+        Rule::allow_write("**"),
+    ];
+    let agent = vec![Rule::allow_write("**")];
+    let bounded = bounded_rules(&parent, &agent, "/work/repo");
+
+    assert_eq!(
+        allows(&bounded, &Action::write_file("/work/repo/x")),
+        Verdict::Denied
+    );
+    assert_eq!(
+        allows(&bounded, &Action::write_file("/tmp/x")),
+        Verdict::Denied
+    );
+    // Relative paths still follow the agent.
     assert_eq!(
         allows(&bounded, &Action::write_file("src/main.rs")),
         Verdict::Allowed

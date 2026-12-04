@@ -817,16 +817,8 @@ fn looks_like_assignment(word: &str) -> bool {
 /// supplied, so the traversal denies must precede the scoped allows: order is
 /// load-bearing because the first match wins.
 pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
-	let trimmed = cwd.trim_end_matches('/');
-	// Launching from `/` makes the whole filesystem the project, so the
-	// subtree pattern must not become the unreachable `//**`.
-	let (root, subtree) = if trimmed.is_empty() {
-		("/".to_string(), "/**".to_string())
-	} else {
-		(trimmed.to_string(), format!("{trimmed}/**"))
-	};
-
-	vec![
+	let (read_scope, write_scope) = scoped_path_rules(cwd);
+	let mut rules = vec![
 		// ---- tool axis ----
 		Rule::allow_tool("read_file"),
 		Rule::allow_tool("read_lines"),
@@ -859,20 +851,18 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		// ---- read targets ----
 		Rule::deny_read("**/.."),
 		Rule::deny_read("**/../**"),
-		Rule::allow_read(root.as_str()),
-		Rule::allow_read(subtree.as_str()),
-		Rule::allow_read("/tmp"),
-		Rule::allow_read("/tmp/**"),
+	];
+	rules.extend(read_scope);
+	rules.extend([
 		Rule::deny_read("/**"),
 		Rule::allow_read("**"),
 		Rule::allow_read("todo:todos"),
 		// ---- write targets (the tool axis asks before these run) ----
 		Rule::deny_write("**/.."),
 		Rule::deny_write("**/../**"),
-		Rule::allow_write(root.as_str()),
-		Rule::allow_write(subtree.as_str()),
-		Rule::allow_write("/tmp"),
-		Rule::allow_write("/tmp/**"),
+	]);
+	rules.extend(write_scope);
+	rules.extend([
 		Rule::deny_write("/**"),
 		Rule::allow_write("**"),
 		Rule::allow_write("todo:todos"),
@@ -919,7 +909,47 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		Rule::allow_command("cargo fmt"),
 		// Everything else asks; the user can approve it for the session.
 		Rule::ask_command("*"),
-	]
+	]);
+	rules
+}
+
+/// The absolute spelling of the launch directory and `/tmp`, as `(read, write)`.
+///
+/// `default_session_rules` installs these immediately before its blanket `/**`
+/// denies, so a path the sandbox already makes available is not refused just
+/// because the model wrote it absolutely. Delegation re-adds the same pair for
+/// the child (see `bounded_rules`), because the child shares the parent's `cwd`
+/// and sandbox: the inherited blanket deny would otherwise refuse a path the
+/// child can already reach through `bash`.
+///
+/// An **empty** `cwd` means "unknown project" and yields no rules. It must not
+/// decay into `/`, which would allow every absolute path.
+pub fn scoped_path_rules(cwd: &str) -> (Vec<Rule>, Vec<Rule>) {
+	if cwd.is_empty() {
+		return (Vec::new(), Vec::new());
+	}
+	let trimmed = cwd.trim_end_matches('/');
+	// Launching from `/` makes the whole filesystem the project, so the subtree
+	// pattern must not become the unreachable `//**`.
+	let (root, subtree) = if trimmed.is_empty() {
+		("/".to_string(), "/**".to_string())
+	} else {
+		(trimmed.to_string(), format!("{trimmed}/**"))
+	};
+	(
+		vec![
+			Rule::allow_read(root.clone()),
+			Rule::allow_read(subtree.clone()),
+			Rule::allow_read("/tmp"),
+			Rule::allow_read("/tmp/**"),
+		],
+		vec![
+			Rule::allow_write(root),
+			Rule::allow_write(subtree),
+			Rule::allow_write("/tmp"),
+			Rule::allow_write("/tmp/**"),
+		],
+	)
 }
 
 /// A directory the user made available to sandboxed commands for one session.

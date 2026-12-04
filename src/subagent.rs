@@ -14,7 +14,7 @@
 
 use anyhow::{Context, Result};
 use chat::{SubagentHost, SubagentRequest, SubagentTarget};
-use permissions::{Decision, Rule};
+use permissions::{Action, ActionKind, Decision, Policy, Rule, Verdict};
 use store::Session;
 
 use crate::config::{AgentsConfig, ProviderConfig, load_config};
@@ -98,20 +98,67 @@ impl HarnessSubagentHost {
 /// - The parent is restricted and the agent has **no** rules: an empty list means
 ///   *unrestricted* to `chat::run_turn`, so the parent's rules are used instead of
 ///   leaving the child open.
-pub fn bounded_rules(parent: &[Rule], agent: &[Rule]) -> Vec<Rule> {
+///
+/// The one allow that *is* re-applied is the absolute spelling of the launch
+/// directory and `/tmp` — and only where the parent itself permits it. The
+/// default profile expresses that grant as a `deny_read("/**")`/`allow_read(cwd)`
+/// pair; carrying the deny but not its allow would refuse `write_file
+/// /repo/src/main.rs` to a child whose agent allows it, even though the child
+/// shares the parent's cwd and `bash` sandbox. Probing the parent's own policy
+/// keeps this from widening a parent that denies absolute paths deliberately.
+pub fn bounded_rules(parent: &[Rule], agent: &[Rule], cwd: &str) -> Vec<Rule> {
     if parent.is_empty() {
         return agent.to_vec();
     }
     if agent.is_empty() {
         return parent.to_vec();
     }
-    let mut rules: Vec<Rule> = parent
-        .iter()
-        .filter(|rule| rule.decision == Decision::Deny)
-        .cloned()
+
+    let parent_policy = Policy::new().with_rules(parent.to_vec());
+    let (read_scope, write_scope) = permissions::scoped_path_rules(cwd);
+    let read_scope: Vec<Rule> = read_scope
+        .into_iter()
+        .filter(|rule| parent_permits(&parent_policy, ActionKind::ReadFile, &rule.pattern))
         .collect();
+    let write_scope: Vec<Rule> = write_scope
+        .into_iter()
+        .filter(|rule| parent_permits(&parent_policy, ActionKind::WriteFile, &rule.pattern))
+        .collect();
+    let mut read_scope = Some(read_scope);
+    let mut write_scope = Some(write_scope);
+
+    let mut rules = Vec::new();
+    for rule in parent.iter().filter(|rule| rule.decision == Decision::Deny) {
+        // The blanket `/**` deny is the scoping half of the parent's path grant.
+        // Put the absolute spelling of what the parent actually permits in front
+        // of it, so the inherited deny cannot subtract a capability the parent
+        // had (and the agent may rely on).
+        if rule.pattern == "/**" {
+            match rule.kind {
+                ActionKind::ReadFile => rules.extend(read_scope.take().unwrap_or_default()),
+                ActionKind::WriteFile => rules.extend(write_scope.take().unwrap_or_default()),
+                _ => {}
+            }
+        }
+        rules.push(rule.clone());
+    }
     rules.extend(agent.iter().cloned());
     rules
+}
+
+/// Whether the parent's policy allows a scoped rule's pattern, probed with a
+/// concrete path under it. `cwd`-absolute and `/tmp` are the only patterns this
+/// is asked about.
+fn parent_permits(policy: &Policy, kind: ActionKind, pattern: &str) -> bool {
+    let target = match pattern.strip_suffix("/**") {
+        Some(prefix) => format!("{prefix}/probe"),
+        None => pattern.to_string(),
+    };
+    let action = Action { kind, target };
+    policy
+        .allows(&action)
+        .map(|verdict| verdict == Verdict::Allowed)
+        .unwrap_or(false)
 }
 
 impl SubagentHost for HarnessSubagentHost {
@@ -153,6 +200,7 @@ impl SubagentHost for HarnessSubagentHost {
                 .as_ref()
                 .map(|agent| agent.permissions.as_slice())
                 .unwrap_or(&[]),
+            &parent.cwd,
         );
 
         Ok(SubagentTarget {

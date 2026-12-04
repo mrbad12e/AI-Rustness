@@ -273,6 +273,11 @@ matched *every* absolute path, so `write_file /tmp/x` was denied while `bash`
 could write the same file; `/tmp` and the project's own absolute path now agree
 with the sandbox.
 
+The same pair is re-added when a session delegates: a sub-agent inherits the
+parent's denies but not its allows, so `bounded_rules` probes the parent for
+`<cwd>/probe` and `/tmp/probe` and re-inserts `scoped_path_rules` before the
+inherited blanket deny — see [`subagents.md`](subagents.md).
+
 Note that write *targets* are broadly allowed. Writes are gated on the tool
 axis (`ask_tool`) instead, which is why `write_file` prompts but `read_file`
 does not.
@@ -585,7 +590,8 @@ An unmentioned tool is allowed (the tool-axis exception). Add an explicit
 
 - `crates/permissions/src/lib.rs` — `Verdict`, the iterative glob matcher.
 - `crates/permissions/src/rules.rs` — `Action`, `ActionKind`, `Rule`,
-  `Decision`, `Policy`, `allows_bash`, `parse_programs`, `AccessGrant`,
+  `Decision`, `Policy`, `allows_bash`, `parse_programs`, `scoped_path_rules`,
+  `AccessGrant`,
   `Approval`, `Approver`, `DenyApprover`, `default_session_rules(cwd)`.
 - `crates/permissions/test/permissions.rs` — the rule and matcher tests.
 - `crates/chat/src/turn.rs` — enforcement: `policy_for_session`,

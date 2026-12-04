@@ -100,7 +100,7 @@ Two host behaviours worth knowing:
 ## The rules a child runs under
 
 This is where a delegation could become a privilege escalation, so it is code, not
-prompt text. `src/subagent.rs::bounded_rules(parent, agent)`:
+prompt text. `src/subagent.rs::bounded_rules(parent, agent, cwd)`:
 
 | Parent | Agent | Child gets | Why |
 | --- | --- | --- | --- |
@@ -117,6 +117,16 @@ Two deliberate asymmetries:
   watching), so carrying one over would only produce a denial with a confusing
   reason. The child's approver is `DenyApprover`, and the excluded `request_access`
   tool means it cannot raise a prompt at all.
+
+One allow is re-applied: the **absolute spelling of the launch directory and
+`/tmp`**. The default profile expresses that grant as `deny_read("/**")` followed
+by `allow_read("<cwd>/**")`; carrying the deny but not its allow made the child
+refuse `write_file /repo/src/main.rs` even when its agent allowed the relative
+form — and the child shares the parent's cwd and `bash` sandbox, so it could
+already reach that path through the shell. `bounded_rules` probes the parent's own
+policy for `<cwd>/probe` and `/tmp/probe` and only re-adds the scope where the
+parent itself permits it, so an older or custom profile that really means "no
+absolute paths" keeps that restriction on the child too.
 
 The rules are written **onto the child's session row** (`NewSession.permissions`),
 not merely held in the runner, because `chat::run_turn` builds its `Policy` from
