@@ -470,12 +470,14 @@ set the roots, or they would write Markdown into the developer's repository or
 
 ## Adding a tool
 
-Two edits in `crates/tools/src/lib.rs`, both required:
+Two edits in `crates/tools/src/`, both required:
 
-1. **A `ToolSpec` in `tools()`** — name, description, JSON Schema. The schema
+1. **A `ToolSpec` in `tools()` (`spec.rs`)** — name, description, JSON Schema. The schema
    should set `"additionalProperties": false`, and optional integers should be
    read with `positive_usize`.
-2. **A `match` arm in `execute_tool()`** plus the implementation function.
+2. **A `match` arm in `execute_tool()` (`dispatch.rs`)** plus the implementation
+   function in the matching family module (`file.rs`, `search.rs`, `web.rs`,
+   `todos.rs`, `knowledge.rs`, `memory.rs`).
    Extract required arguments with
    `args.get("x").and_then(Value::as_str).ok_or("name: missing 'x' argument")?`.
 
@@ -486,7 +488,7 @@ Then, to make it available:
    to `default_session_rules()` — and make sure the `ask_tool("*")` catch-all
    stays *after* your rule, or it will shadow it.
 4. **Give it a target action** if it touches a path, command, or URL:
-   `crates/chat/src/turn.rs::action_for_tool` (and `command_for_tool` for
+   `crates/chat/src/turn/policy.rs::action_for_tool` (and `command_for_tool` for
    anything that runs a command line). A tool with no filesystem/command/network
    target returns `None` from `action_for_tool`, and the tool axis decides it.
    Do not invent a target "for safety" — a wrong target denies the tool by
@@ -552,17 +554,24 @@ the model can act on, the way `str_replace`'s diagnoses do.
 
 ## Where the code lives
 
-- `crates/tools/src/lib.rs` — `ToolSpec`, `tools()`, `execute_tool()`, all
-  implementations, `clip_tool_output`, the `OnceLock` config knobs.
+- `crates/tools/src/lib.rs` — the module facade and the test wiring.
+- `crates/tools/src/spec.rs` — `ToolSpec`, `tools()`, `SUBAGENT_EXCLUDED_TOOLS`,
+  `subagent_tools()`, the `OnceLock` config knobs.
+- `crates/tools/src/dispatch.rs` — `execute_tool()`, `clip_tool_output`,
+  `positive_usize`, `try_redirect_to_builtin`.
+- `crates/tools/src/{file,search,web,todos,knowledge,memory}.rs` — the tool
+  families: files and `str_replace`, directory/search tools, web fetch/search,
+  `todo_*`, `recall`/`note_*`, `memory_*`.
 - `crates/tools/src/sandbox.rs` — `SandboxedCommand`, `run_command`, the grant
   registry (`set_access_grants`, `add_access_grant`, `access_grants`,
   `ordered_grants`), `grant_directory`, the bwrap and seatbelt profiles,
   `COMMAND_TIMEOUT`.
 - `crates/tools/test/tools.rs` — unit tests. `crates/tools/tests/web_fetch.rs` —
   the HTTP integration test.
-- `crates/chat/src/turn.rs` — calls `tools()` to build the request, calls
+- `crates/chat/src/turn/inner.rs` — calls `tools()` to build the request, calls
   `execute_tool` via `spawn_blocking`, maps tool names to permission actions.
-- `crates/permissions/src/rules.rs` — the rules that gate each tool.
+- `crates/permissions/src/rules/` — the rules that gate each tool (`action.rs`,
+  `rule.rs`, `policy.rs`, `command.rs`, `defaults.rs`, `grant.rs`).
 - `crates/store/src/{notes,memory,dream,recall}.rs` — what the knowledge tools
   talk to.
 - `crates/todo/src/lib.rs` — the `TodoApi`/`MemoryTodoStore` behind `todo_*`.

@@ -46,3 +46,10 @@ tui = { path = "crates/tui" }
 opt-level = 3
 lto = true
 strip = true
+
+# Keep debug symbols in dev for backtraces, but not full DWARF: every rebuild keeps
+# a complete artifact set under `target/debug/build`, so full debug info multiplies
+# a ~100 MB binary per unit. Line tables give file:line in a backtrace at a
+# fraction of the size.
+[profile.dev]
+debug = 1

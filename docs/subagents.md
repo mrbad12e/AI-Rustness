@@ -246,11 +246,12 @@ nested run and restores it after.
 crates/chat/src/subagent.rs      SubagentHost/SubagentTarget, SubagentRequest,
                                  run_subagent, StepCounter, depth, prompt, report,
                                  DelegationObserver
-crates/chat/src/turn.rs          run_turn / run_turn_with / run_turn_inner; the
+crates/chat/src/turn/           run_turn / run_turn_with (mod.rs),
+                                 run_turn_inner / delegate (inner.rs); the
                                  `subagent` branch and `delegate()`
-crates/tools/src/lib.rs          the `subagent` ToolSpec, SUBAGENT_EXCLUDED_TOOLS,
+crates/tools/src/spec.rs         the `subagent` ToolSpec, SUBAGENT_EXCLUDED_TOOLS,
                                  subagent_tools()
-crates/permissions/src/rules.rs  default_session_rules() allows the tool
+crates/permissions/src/rules/defaults.rs  default_session_rules() allows the tool
 crates/mentions/src/expand.rs    the `<agent run="subagent">` block, defuse_block_close
 crates/store/src/migrations/009_subagents.sql
 src/subagent.rs                  HarnessSubagentHost, bounded_rules

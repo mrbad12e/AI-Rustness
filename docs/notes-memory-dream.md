@@ -360,11 +360,12 @@ To recover the stranded facts, either clear their `superseded_by` (so a later
 ## Where the code lives
 
 - `crates/store/src/notes.rs` — the note inbox.
-- `crates/store/src/memory.rs` — file-backed memory and its budget.
+- `crates/store/src/memory/` — file-backed memory and its budget (`types.rs`,
+  `file.rs`, `paths.rs`, `store.rs`, `time.rs`, `shim.rs`, `render.rs`).
 - `crates/store/src/dream.rs` — candidate selection, prompt, verdict parsing,
   application.
 - `src/dream.rs` — runs the one-shot model request for `/dream`.
 - `crates/chat/src/history.rs` — injects memory into the system prompt.
-- `crates/tools/src/lib.rs` — `note_add`, `note_search`, `memory_add`,
-  `memory_search`, `recall`.
+- `crates/tools/src/knowledge.rs` — `note_add`, `note_search`, `recall`.
+- `crates/tools/src/memory.rs` — `memory_add`, `memory_search`.
 - `crates/commands/src/lib.rs` — `/memory` and `/dream` parsing.

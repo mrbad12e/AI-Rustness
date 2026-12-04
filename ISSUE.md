@@ -13,7 +13,7 @@ children can run concurrently.
 
 ## 1. Cancellation cannot interrupt a tool that is already running (by design)
 
-`crates/chat/src/turn.rs` checks `CancelToken` only at tool boundaries. A
+`crates/chat/src/turn/inner.rs` checks `CancelToken` only at tool boundaries. A
 `bash`/`execute` call that has started runs to completion; its own command
 timeout is the only bound. This is honest but coarse: `bash {command: "cargo
 test"}` on a large workspace means Esc can take minutes to take effect.
@@ -33,7 +33,7 @@ test"}` on a large workspace means Esc can take minutes to take effect.
 
 ## 2. The TUI grace period drops the turn silently after 5 s
 
-`src/chat_tui.rs` (`GRACE_PERIOD`) gives a cancelled turn 5 seconds to reach a
+`src/chat_tui/observer.rs` (`GRACE_PERIOD`) gives a cancelled turn 5 seconds to reach a
 boundary. If it does not, the future is dropped as before and the user is told
 `A tool did not stop in time; the turn was dropped.`
 
@@ -60,7 +60,7 @@ boundary. If it does not, the future is dropped as before and the user is told
 
 ## 4. The sub-agent pane is append-only for the session
 
-`crates/tui/src/app.rs` keeps up to `MAX_SUBAGENT_ROWS` (16) `SubagentRow`s and
+`crates/tui/src/app/panels.rs` keeps up to `MAX_SUBAGENT_ROWS` (16) `SubagentRow`s and
 never prunes them: a session where the model delegates fifteen times shows
 fifteen rows, most of them finished, and the oldest drops only when the cap is
 reached. There is no way to clear or filter them short of `/new`.

@@ -595,18 +595,19 @@ An unmentioned tool is allowed (the tool-axis exception). Add an explicit
 ## Where the code lives
 
 - `crates/permissions/src/lib.rs` — `Verdict`, the iterative glob matcher.
-- `crates/permissions/src/rules.rs` — `Action`, `ActionKind`, `Rule`,
-  `Decision`, `Policy`, `allows_bash`, `parse_programs`, `scoped_path_rules`,
-  `AccessGrant`,
-  `Approval`, `Approver`, `DenyApprover`, `default_session_rules(cwd)`.
+- `crates/permissions/src/rules/` — `Action`/`ActionKind` (`action.rs`),
+  `Rule`/`Decision` (`rule.rs`), `Policy`/`BashVerdict`/`allows_bash` (`policy.rs`),
+  `parse_programs`/`parse_program_sites` (`command.rs`),
+  `scoped_path_rules`/`default_session_rules(cwd)` (`defaults.rs`),
+  `AccessGrant`/`Approval`/`Approver`/`DenyApprover` (`grant.rs`).
 - `crates/permissions/test/permissions.rs` — the rule and matcher tests.
-- `crates/chat/src/turn.rs` — enforcement: `policy_for_session`,
+- `crates/chat/src/turn/policy.rs` — enforcement: `policy_for_session`,
   `action_for_tool`, `command_for_tool`, `access_grant_for_args`,
   `APPROVAL_TIMEOUT`.
 - `crates/tools/src/sandbox.rs` — the grant registry and the bwrap/seatbelt
   confinement that makes grants real.
 - `crates/store/src/sessions.rs` — `update_permissions`.
-- `src/repl.rs` — `StdinApprover`. `crates/tui/src/render/permission.rs` — the
+- `src/repl/turn.rs` — `StdinApprover`. `crates/tui/src/render/permission.rs` — the
   TUI panel. `src/schedule.rs` — `DenyApprover` for scheduled runs.
 - `crates/agents/src/lib.rs` — the agent's `permissions` field.
-- `crates/tui/src/app.rs` — `default_permissions()` for the `/agents add` form.
+- `crates/tui/src/app/util.rs` — `default_permissions()` for the `/agents add` form.
