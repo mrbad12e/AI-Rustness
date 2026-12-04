@@ -1819,130 +1819,177 @@ fn todos_from_json_rejects_malformed_input() {
 }
 
 #[test]
-fn ctrl_k_opens_the_todo_panel_only_when_there_are_todos() {
+fn todo_pane_is_ambient_while_the_model_has_a_plan() {
     let mut app = App::new("t");
-    // Nothing to show yet: Ctrl-K is a no-op instead of opening an empty box.
-    assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
+    assert_eq!(app.todos_pane(), TodosPane::Auto);
     assert!(!app.todos_panel());
 
+    // No keypress needed: a plan makes the pane appear. That is the fix for
+    // "Ctrl-K does nothing" when the model never had a list.
     app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
-    assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
     assert!(app.todos_panel());
 
-    // Ctrl-K toggles it back off.
+    // Ctrl-K collapses it for this session.
     assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
+    assert_eq!(app.todos_pane(), TodosPane::Hidden);
+    assert!(!app.todos_panel());
+
+    // Ctrl-K brings it back; F4 is the unambiguous alias.
+    assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
+    assert!(app.todos_panel());
+    assert_eq!(app.handle_key(key(KeyCode::F(4))), None);
     assert!(!app.todos_panel());
 }
 
 #[test]
-fn esc_closes_the_todo_panel() {
+fn ctrl_k_on_an_empty_list_explains_what_would_fill_it() {
+    // The old silent no-op was indistinguishable from a dead key, and the loop
+    // repainted the same screen. A message is the difference.
+    let mut app = App::new("t");
+    assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
+    assert!(!app.todos_panel());
+    let rendered = rendered(&app);
+    assert!(rendered.contains("No TODOs yet"), "{rendered}");
+    assert!(rendered.contains("todo_add"), "{rendered}");
+}
+
+#[test]
+fn esc_does_not_close_the_todo_pane_and_still_interrupts() {
+    // The pane is ambient, not modal: Esc must reach the turn.
     let mut app = App::new("t");
     app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
-    app.handle_key(ctrl(KeyCode::Char('k')));
     assert!(app.todos_panel());
 
     assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
-    assert!(!app.todos_panel());
-}
-
-#[test]
-fn emptying_the_list_closes_the_panel() {
-    let mut app = App::new("t");
-    app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
-    app.handle_key(ctrl(KeyCode::Char('k')));
     assert!(app.todos_panel());
 
-    // The model finished and cleared its list while the panel was open.
-    app.apply(Update::Todos(Todos::default()));
-    assert!(!app.todos_panel());
+    app.set_busy(true);
+    assert_eq!(app.handle_key(key(KeyCode::Esc)), Some(Action::Interrupt));
 }
 
 #[test]
-fn reset_clears_the_todo_list_for_a_new_session() {
+fn emptying_the_list_returns_the_pane_to_ambient() {
     let mut app = App::new("t");
     app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
     app.handle_key(ctrl(KeyCode::Char('k')));
+    assert_eq!(app.todos_pane(), TodosPane::Hidden);
 
-    app.reset("other session");
+    // The model finished and cleared its list.
+    app.apply(Update::Todos(Todos::default()));
+    assert_eq!(app.todos_pane(), TodosPane::Auto);
     assert!(!app.todos_panel());
-    assert_eq!(app.todos().total, 0);
+
+    // A later plan appears without a keypress, because the pane re-armed.
+    app.apply(Update::Todos(todos(&[("bbbb2222", "next plan", false)])));
+    assert!(app.todos_panel());
 }
 
 #[test]
-fn todo_panel_draws_items_ids_and_progress() {
+fn reset_rearms_the_todo_pane_for_a_new_session() {
+    let mut app = App::new("t");
+    app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
+    app.handle_key(ctrl(KeyCode::Char('k')));
+    assert_eq!(app.todos_pane(), TodosPane::Hidden);
+
+    app.reset("other session");
+    assert_eq!(app.todos_pane(), TodosPane::Auto);
+    assert!(!app.todos_panel());
+    assert_eq!(app.todos().total, 0);
+
+    app.apply(Update::Todos(todos(&[("cccc3333", "new plan", false)])));
+    assert!(app.todos_panel());
+}
+
+#[test]
+fn todo_pane_draws_items_ids_and_progress_beside_the_transcript() {
     let mut app = App::new("t");
     app.apply(Update::Todos(todos(&[
         ("aaaa1111", "done task", true),
         ("bbbb2222", "open task", false),
     ])));
-    app.handle_key(ctrl(KeyCode::Char('k')));
 
     let mut buffer = Vec::new();
-    draw(&mut buffer, &mut app, 80, 24).unwrap();
+    draw(&mut buffer, &mut app, 100, 24).unwrap();
     let rendered = String::from_utf8_lossy(&buffer);
 
     assert!(rendered.contains("TODOs 1/2"), "{rendered}");
-    assert!(rendered.contains("[##########----------] 1/2 (50%)"), "{rendered}");
+    // Pane content is 31 columns, so the bar shrinks to 19 while the count and
+    // percentage still fit (the old fixed 20-column bar was clipped mid-count).
+    assert!(rendered.contains("[##########---------] 1/2 (50%)"), "{rendered}");
     assert!(rendered.contains("☑ aaaa1111  done task"), "{rendered}");
     assert!(rendered.contains("☐ bbbb2222  open task"), "{rendered}");
-    assert!(rendered.contains("Ctrl-K/Esc close"), "{rendered}");
+
+    // 100 columns: pane 33, body 66, so the separator sits at column 66 and the
+    // pane starts at 68. `MoveTo` is 1-based, hence 67/69.
+    assert!(rendered.contains("\x1b[2;67H"), "separator column: {rendered}");
+    assert!(rendered.contains("\x1b[2;69H"), "pane column: {rendered}");
+    assert!(!rendered.contains("Ctrl-K/Esc close"), "{rendered}");
 }
 
 #[test]
-fn todo_gauge_is_on_the_status_line_without_the_panel() {
+fn todo_gauge_leads_the_status_line_and_survives_narrow_terminals() {
     let mut app = App::new("t");
     app.apply(Update::Todos(todos(&[
         ("aaaa1111", "done task", true),
         ("bbbb2222", "open task", false),
     ])));
 
+    // Below the split breakpoint the pane is skipped, but the gauge remains and
+    // sits before the mode flags so it is never the part that gets clipped.
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 60, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    let gauge = rendered.find("todos 1/2").expect("gauge must be visible");
+    let modes = rendered.find("thinking:ON").expect("mode flags");
+    assert!(gauge < modes, "{rendered}");
+    assert!(!rendered.contains("aaaa1111"), "pane must be skipped: {rendered}");
+
+    // Hiding the pane keeps the gauge: progress stays visible without it.
+    app.handle_key(ctrl(KeyCode::Char('k')));
     let mut buffer = Vec::new();
     draw(&mut buffer, &mut app, 120, 24).unwrap();
     let rendered = String::from_utf8_lossy(&buffer);
     assert!(rendered.contains("todos 1/2"), "{rendered}");
-
-    // The panel itself stays closed until asked for.
-    assert!(!app.todos_panel());
+    assert!(!rendered.contains("aaaa1111"), "{rendered}");
 }
 
 #[test]
-fn overlay_state_tracks_the_todo_panel() {
+fn the_todo_pane_is_not_an_overlay() {
     let mut app = App::new("t");
     assert!(!app.has_overlay());
     app.apply(Update::Todos(todos(&[("aaaa1111", "task", false)])));
-    app.handle_key(ctrl(KeyCode::Char('k')));
-    assert!(app.has_overlay());
+    assert!(app.todos_panel());
+    // Click-to-collapse and the other has_overlay-gated behaviours must keep
+    // working while the model has a plan.
+    assert!(!app.has_overlay());
 }
 
 #[test]
-fn opening_a_picker_closes_the_todo_panel() {
+fn opening_a_picker_keeps_the_todo_pane() {
     let mut app = App::new("t");
     app.apply(Update::Todos(todos(&[("aaaa1111", "task", false)])));
-    app.handle_key(ctrl(KeyCode::Char('k')));
     assert!(app.todos_panel());
 
     app.open_sessions(Vec::new());
-    assert!(!app.todos_panel());
+    assert!(app.has_overlay());
+    // The picker floats over the docked pane; it does not destroy its state.
+    assert!(app.todos_panel());
 }
 
 #[test]
-fn todo_panel_has_no_selection_marker() {
-    // `draw_panel` clamps the selection with `min()`, so passing usize::MAX to
-    // mean "read-only" collapsed onto the last row and drew a ▸ there, making a
-    // static list look like it had a movable cursor.
+fn todo_pane_has_no_selection_marker() {
     let mut app = App::new("t");
     app.apply(Update::Todos(todos(&[
         ("aaaa1111", "first", false),
         ("bbbb2222", "second", false),
     ])));
-    app.handle_key(ctrl(KeyCode::Char('k')));
 
     let mut buffer = Vec::new();
-    draw(&mut buffer, &mut app, 80, 24).unwrap();
+    draw(&mut buffer, &mut app, 100, 24).unwrap();
     let rendered = String::from_utf8_lossy(&buffer);
     assert!(
         !rendered.contains("▸ ☐ bbbb2222"),
-        "the TODO panel is read-only: {rendered}"
+        "the TODO pane is read-only: {rendered}"
     );
 }
 

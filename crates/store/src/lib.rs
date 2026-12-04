@@ -33,7 +33,7 @@ pub use dream::{
 	DREAM_SYSTEM_PROMPT, MAX_CANDIDATES, SETTLE_HOURS, Applied, Candidate, Verdict, apply,
 	build_prompt, parse_verdicts, select_candidates, settle_cutoff,
 };
-pub use memory::{MEMORY_INJECT_MAX_CHARS, Memory, MemoryHit, render_memory_block};
+pub use memory::{MEMORY_INJECT_MAX_CHARS, Memory, MemoryHit, render_memory_block, short_id};
 pub use notes::{NOTE_MAX_CHARS, Note, NoteHit};
 pub use recall::RecallHit;
 pub use schedule::{Kind, Mode, NewSchedule, Run, Schedule, validate_rules};

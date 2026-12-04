@@ -20,7 +20,7 @@ mod terminal;
 pub use app::{
     Action, AgentForm, AgentFormStep, App, CommandEntry, CommandMenu, ContextLevel, ContextUsage,
     Entry, MentionMenu, MentionSuggestion, PermissionPrompt, Picker, PickerKind, Role,
-    SessionChoice, TodoRow, Todos, Update,
+    SessionChoice, TodoRow, Todos, TodosPane, Update,
 };
 pub use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 pub use event::EventReader;

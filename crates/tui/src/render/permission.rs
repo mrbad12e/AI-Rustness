@@ -18,11 +18,12 @@ pub(super) fn draw_permission(
     let Some(prompt) = app.permission_prompt() else {
         return Ok(());
     };
-    let rows = vec![
-        format!("{}: {}", prompt.tool, prompt.summary),
-        String::new(),
-        "[y] allow once   [a] allow for this session   [n] deny".to_string(),
-    ];
+    let mut rows = vec![format!("{}: {}", prompt.tool, prompt.summary)];
+    if !prompt.grant.is_empty() && prompt.grant != prompt.summary {
+        rows.push(format!("allow for this session: {}", prompt.grant));
+    }
+    rows.push(String::new());
+    rows.push("[y] allow once   [a] allow for this session   [n] deny".to_string());
     draw_panel(
         out,
         " Permission required ",

@@ -114,6 +114,10 @@ struct StdinApprover;
 impl Approver for StdinApprover {
     fn poll(&mut self, request: &ApprovalRequest<'_>) -> Option<Approval> {
         println!("\nPermission required: {}", request.summary());
+        let grant = request.grant_summary();
+        if grant != request.summary() {
+            println!("  allow for this session grants: {grant}");
+        }
         print!("  [y] allow once   [a] allow for this session   [n] deny: ");
         let _ = io::stdout().flush();
         let mut answer = String::new();
@@ -185,14 +189,20 @@ pub fn memory_report(store: &Store, project: &str) -> Result<Vec<String>> {
 /// `/memory` prints without copying the whole UUID. An ambiguous prefix is an
 /// error that names the candidates, matching the TODO tools' behaviour.
 pub fn remove_memory_by_prefix(store: &Store, prefix: &str) -> Result<String> {
-    let prefix = prefix.trim();
+    let prefix = prefix.trim().to_ascii_lowercase();
     if prefix.is_empty() {
         anyhow::bail!("empty memory id; run /memory to see the ids");
     }
     let all = store.memories_for(&chat::launch_dir())?;
+    // Accept either a prefix of the full UUID or of the short handle `/memory`
+    // prints: the handle is taken from the *end* of the id, so it is not a
+    // prefix of the stored string.
     let matches: Vec<&store::Memory> = all
         .iter()
-        .filter(|memory| memory.id.starts_with(prefix))
+        .filter(|memory| {
+            let id = memory.id.to_ascii_lowercase();
+            id.starts_with(&prefix) || short_id(&id).starts_with(&prefix)
+        })
         .collect();
     let id = match matches.as_slice() {
         [single] => single.id.clone(),
@@ -210,10 +220,11 @@ pub fn remove_memory_by_prefix(store: &Store, prefix: &str) -> Result<String> {
     Ok(id)
 }
 
-/// First 8 hex characters, matching how sessions and notes are shown.
+/// The handle a memory is shown by; see [`store::short_id`] for why it is taken
+/// from the end of the id. Kept as a wrapper so both front ends and the tests
+/// share one spelling.
 pub fn short_id(id: &str) -> String {
-    let digits: String = id.chars().filter(|c| c.is_ascii_hexdigit()).take(8).collect();
-    if digits.is_empty() { id.to_string() } else { digits }
+    store::short_id(id)
 }
 
 pub async fn compact_history(
@@ -423,7 +434,14 @@ pub async fn run_chat(
                         new_session.id, short_id
                     );
                     current_session = new_session;
-                    history = initial_history(&current_session, &chat::PromptParts { launch_dir: &chat::launch_dir(), memory: "" });
+                    let (launch_dir, memory) = crate::prompt_parts(store);
+                    history = initial_history(
+                        &current_session,
+                        &chat::PromptParts {
+                            launch_dir: &launch_dir,
+                            memory: &memory,
+                        },
+                    );
                     next_seq = 1;
                     println!(
                         "Chatting with model '{}' (session {}, thinking: {}, stream: {}, native tools: ON). Type /help for commands, /quit to exit.",
@@ -551,7 +569,14 @@ pub(crate) fn activate_agent(
             new_session.provider
         ));
         *current_session = new_session;
-        *history = initial_history(current_session, &chat::PromptParts { launch_dir: &chat::launch_dir(), memory: "" });
+        let (launch_dir, memory) = crate::prompt_parts(store);
+        *history = initial_history(
+            current_session,
+            &chat::PromptParts {
+                launch_dir: &launch_dir,
+                memory: &memory,
+            },
+        );
         *next_seq = 1;
         return Ok(true);
     }
@@ -562,10 +587,21 @@ pub(crate) fn activate_agent(
     // agent places no restrictions on the session.
     store.update_permissions(&current_session.id, &agent.permissions)?;
     current_session.permissions = agent.permissions.clone();
+    // Rebuild the system message rather than overwriting it with the bare prompt:
+    // the generated launch-directory and memory sections must survive an agent
+    // activation.
+    let (launch_dir, memory) = crate::prompt_parts(store);
+    let parts = chat::PromptParts {
+        launch_dir: &launch_dir,
+        memory: &memory,
+    };
     if let Some(first) = history.first_mut()
         && first.role == "system"
     {
-        first.content = Some(current_session.system_prompt.clone());
+        first.content = Some(chat::compose_system_prompt(
+            &current_session.system_prompt,
+            &parts,
+        ));
     }
     observer.info(&format!(
         "Activated agent '{}'. System prompt updated.",
@@ -835,7 +871,14 @@ async fn handle_provider_command(
     })?;
     *api_key = new_key;
     *session = new_session;
-    *history = initial_history(session, &chat::PromptParts { launch_dir: &chat::launch_dir(), memory: "" });
+    let (launch_dir, memory) = crate::prompt_parts(store);
+    *history = initial_history(
+        session,
+        &chat::PromptParts {
+            launch_dir: &launch_dir,
+            memory: &memory,
+        },
+    );
     *next_seq = 1;
     crate::remember_active(&session.provider, &session.base_url, &session.model);
     observer.info(&format!(

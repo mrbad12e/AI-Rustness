@@ -1,14 +1,30 @@
-use std::io;
+use std::io::{self, Read};
 #[cfg(target_os = "macos")]
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Hard cap on a model-authored command. A command that outlives this is killed
+/// and reported as timed out instead of blocking the turn forever.
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long to keep reading after the command itself exits. A background child
+/// that inherited stdout can hold the pipe open, so this wait must be bounded
+/// (see `run_output`).
+const DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// A command configured for sandboxed execution where the platform supports it.
 pub struct SandboxedCommand {
     command: Command,
     sandboxed: bool,
+    timeout: Duration,
 }
 
 impl SandboxedCommand {
@@ -25,9 +41,16 @@ impl SandboxedCommand {
                 .arg(seatbelt_profile(&project))
                 .arg(command)
                 .args(&args);
+            // Own process group so a timeout can kill the whole tree.
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
             return Ok(Self {
                 command: cmd,
                 sandboxed: true,
+                timeout: COMMAND_TIMEOUT,
             });
         }
 
@@ -54,6 +77,7 @@ impl SandboxedCommand {
                 return Ok(Self {
                     command: cmd,
                     sandboxed: true,
+                    timeout: COMMAND_TIMEOUT,
                 });
             }
         }
@@ -62,9 +86,15 @@ impl SandboxedCommand {
         {
             let mut cmd = Command::new(command);
             cmd.args(&args);
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
             Ok(Self {
                 command: cmd,
                 sandboxed: false,
+                timeout: COMMAND_TIMEOUT,
             })
         }
     }
@@ -86,10 +116,88 @@ impl SandboxedCommand {
         }
     }
 
+    /// Overrides the hard time cap. Mainly for tests, which must not wait for
+    /// the production timeout.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
     /// Runs the command and returns the raw output without interpreting the exit status.
     /// Useful for tools like grep where a nonzero status can be a normal result.
-    pub fn run_output(&mut self) -> io::Result<std::process::Output> {
-        self.command.output()
+    ///
+    /// The command is bounded by `self.timeout`. Output is read on background
+    /// threads rather than with `Command::output()`, because `output()` blocks
+    /// until every writer closes the pipe: `sleep 8 & echo launched` returned
+    /// only after 8s, even though the shell itself had already exited. Here the
+    /// readers get a short grace period after the child exits and then the
+    /// output so far is returned.
+    pub fn run_output(&mut self) -> io::Result<Output> {
+        self.command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = self.command.spawn()?;
+
+        let stdout = Arc::new(Mutex::new(Vec::new()));
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let readers = Arc::new(AtomicUsize::new(0));
+
+        if let Some(pipe) = child.stdout.take() {
+            readers.fetch_add(1, Ordering::SeqCst);
+            read_in_background(pipe, Arc::clone(&stdout), Arc::clone(&readers));
+        }
+        if let Some(pipe) = child.stderr.take() {
+            readers.fetch_add(1, Ordering::SeqCst);
+            read_in_background(pipe, Arc::clone(&stderr), Arc::clone(&readers));
+        }
+
+        let deadline = Instant::now() + self.timeout;
+        let mut timed_out = false;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                kill_process_group(&mut child);
+                break child.wait().ok();
+            }
+            thread::sleep(POLL_INTERVAL);
+        };
+
+        // A child that backgrounded a process inheriting stdout leaves the
+        // reader blocked after the shell exits. Do not wait for it.
+        let drain_deadline = Instant::now() + DRAIN_GRACE;
+        while readers.load(Ordering::SeqCst) > 0 && Instant::now() < drain_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let stdout = take_buffer(&stdout);
+        let stderr = take_buffer(&stderr);
+
+        if timed_out {
+            let mut message = format!(
+                "command timed out after {} and was killed",
+                describe_timeout(self.timeout)
+            );
+            let detail = String::from_utf8_lossy(&stderr);
+            let detail = detail.trim();
+            if !detail.is_empty() {
+                message.push_str(": ");
+                message.push_str(tail(detail, 2_000));
+            }
+            return Err(io::Error::new(io::ErrorKind::TimedOut, message));
+        }
+
+        let status = status.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Other, "command exited without a status")
+        })?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
     }
 
     pub fn is_sandboxed(&self) -> bool {
@@ -103,6 +211,71 @@ impl SandboxedCommand {
     pub fn into_command(self) -> Command {
         self.command
     }
+}
+
+fn read_in_background(
+    mut pipe: impl Read + Send + 'static,
+    buffer: Arc<Mutex<Vec<u8>>>,
+    readers: Arc<AtomicUsize>,
+) {
+    thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Ok(mut buffer) = buffer.lock() {
+                        buffer.extend_from_slice(&chunk[..n]);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        readers.fetch_sub(1, Ordering::SeqCst);
+    });
+}
+
+fn take_buffer(buffer: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
+    buffer
+        .lock()
+        .map(|mut buffer| std::mem::take(&mut *buffer))
+        .unwrap_or_default()
+}
+
+fn describe_timeout(timeout: Duration) -> String {
+    if timeout.as_secs() > 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
+fn tail(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut start = text.len() - max;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+/// Kills the command's process group so background children do not survive a
+/// timeout. On Linux bwrap is a session leader (`--new-session`); the fallback
+/// path opts into its own group in `SandboxedCommand::new`.
+fn kill_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{}", child.id())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Convenience: build and run a sandboxed command, capturing its stdout.

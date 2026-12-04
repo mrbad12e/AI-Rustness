@@ -447,7 +447,7 @@ async fn run_due_schedules(
 /// and a `--resume` elsewhere picks up that project's entries. A database that
 /// cannot be read degrades to "no memory" rather than failing the session: recall
 /// is an enhancement, not a prerequisite.
-fn prompt_parts(store: &Store) -> (String, String) {
+pub(crate) fn prompt_parts(store: &Store) -> (String, String) {
     let launch_dir = chat::launch_dir();
     let memory = store
         .memories_for(&launch_dir)

@@ -83,6 +83,42 @@ fn remove_by_prefix_resolves_a_short_handle() {
 }
 
 #[test]
+fn short_handles_stay_distinct_within_one_millisecond() {
+    // UUIDv7 leads with a millisecond timestamp, so the leading digits are shared
+    // by every entry added in the same window. A handle taken from the front made
+    // each printed id ambiguous and `/memory remove` unusable.
+    let (store, ids) = store_with_memory(&["one", "two", "three"]);
+    let handles: Vec<String> = ids.iter().map(|id| short_id(id)).collect();
+    for (index, handle) in handles.iter().enumerate() {
+        assert_eq!(handle.len(), 8, "{handle}");
+        assert!(!handles[..index].contains(handle), "{handles:?}");
+    }
+
+    // The printed handle resolves back to exactly the row it was printed for.
+    let removed = remove_memory_by_prefix(&store, &handles[1]).unwrap();
+    assert_eq!(removed, ids[1]);
+    let remaining: Vec<String> = store
+        .memories_for("/work/a")
+        .unwrap()
+        .into_iter()
+        .map(|memory| memory.id)
+        .collect();
+    assert_eq!(remaining.len(), 2);
+    assert!(!remaining.contains(&ids[1]), "{remaining:?}");
+}
+
+#[test]
+fn prompt_parts_inject_the_applicable_memory() {
+    // The interactive history rebuilds go through this helper; passing an empty
+    // memory string there silently dropped the block from `/new`, agent switches,
+    // and session switches.
+    let (store, _) = store_with_memory(&["a durable fact"]);
+    let (launch_dir, memory) = crate::prompt_parts(&store);
+    assert!(!launch_dir.is_empty());
+    assert!(memory.contains("a durable fact"), "{memory}");
+}
+
+#[test]
 fn remove_by_prefix_rejects_empty_and_missing_ids() {
     let (store, _) = store_with_memory(&["kept"]);
     let error = remove_memory_by_prefix(&store, "  ").unwrap_err().to_string();

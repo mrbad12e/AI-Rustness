@@ -35,12 +35,20 @@ use input::draw_input;
 use permission::draw_permission;
 use picker::draw_picker;
 use shells::draw_shells;
-use todos::{draw_todos, todos_status};
+use todos::{draw_todos_pane, todos_status};
 pub use transcript::{cached_wrapped_lines, wrapped_lines};
 use wrap::{clip_to_width, spans_width, text_width};
 
 const INPUT_PREFIX: &str = "❯ ";
 const SPINNER: [char; 4] = ['|', '/', '-', '\\'];
+/// Below this width the docked TODO pane is skipped entirely; the status-line
+/// gauge is the narrow-terminal fallback, so nothing is lost.
+const TODO_PANE_MIN_WIDTH: usize = 72;
+/// The pane takes about a third of the width, within these bounds, and never
+/// leaves the transcript less than 40 columns.
+const TODO_PANE_MIN_COLS: usize = 24;
+const TODO_PANE_MAX_COLS: usize = 40;
+const TRANSCRIPT_MIN_COLS: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
@@ -131,6 +139,21 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     let menu_start_y = status_y + 1;
     let input_start_y = height.saturating_sub(input_rows);
 
+    // The TODO pane is docked beside the transcript, not floated over it, so it
+    // is not an overlay: clicks and the other overlay-gated behaviours keep
+    // working while the model has a plan. The split is a step function of the
+    // terminal width (never animated): `EntryLayout` is keyed by width, so an
+    // eased pane width would invalidate every entry's wrap cache each frame.
+    let pane_visible = app.todos_panel() && width >= TODO_PANE_MIN_WIDTH;
+    let pane_width = if pane_visible {
+        (width / 3)
+            .clamp(TODO_PANE_MIN_COLS, TODO_PANE_MAX_COLS)
+            .min(width.saturating_sub(TRANSCRIPT_MIN_COLS))
+    } else {
+        0
+    };
+    let body_width = width.saturating_sub(pane_width + usize::from(pane_visible));
+
     draw_text(
         out,
         0,
@@ -144,10 +167,11 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     )?;
 
     // Fills each entry's layout cache as it goes, so a repaint only wraps the
-    // entries that actually changed.
+    // entries that actually changed. Narrowing for the pane misses the cache
+    // once; it is stable from then on.
     let show_tool_output = app.shows_tool_output();
     let (lines, entry_indices) =
-        cached_wrapped_lines(app.entries_mut(), width, show_tool_output);
+        cached_wrapped_lines(app.entries_mut(), body_width, show_tool_output);
     let transcript_rows = status_y.saturating_sub(1);
     let max_scroll = lines.len().saturating_sub(transcript_rows);
 
@@ -169,7 +193,25 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     debug_assert_eq!(entry_indices.len(), lines.len());
     app.row_to_entry = entry_indices[start..end].to_vec();
     for (row, line) in lines[start..end].iter().enumerate() {
-        draw_spans(out, 1 + row, width, &line.spans)?;
+        draw_spans(out, 1 + row, body_width, &line.spans)?;
+    }
+
+    // Drawn after the transcript, and without clearing: `draw_spans` wipes to
+    // end of line from column 0, which would erase a side-by-side pane. The
+    // whole screen is cleared each frame, so stale cells are not a concern.
+    if pane_visible {
+        let separator = Style::fg(Color::DarkGrey);
+        for row in 1..status_y {
+            draw_text_at(out, body_width, row, 1, separator, "│")?;
+        }
+        draw_todos_pane(
+            out,
+            app,
+            body_width + 2,
+            pane_width.saturating_sub(2),
+            1,
+            status_y.saturating_sub(1),
+        )?;
     }
 
     if height >= 2 {
@@ -181,9 +223,6 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     }
     if app.shell_picker().is_some() {
         draw_shells(out, app, width, status_y)?;
-    }
-    if app.todos_panel() {
-        draw_todos(out, app, width, status_y)?;
     }
     if app.permission_prompt().is_some() {
         draw_permission(out, app, width, status_y)?;
@@ -208,9 +247,37 @@ fn draw_text(
     draw_spans(out, row, width, &[Span::new(text, style)])
 }
 
+/// Draws text at a column, clipped to `width`. Used by the docked TODO pane,
+/// which must not touch the transcript columns.
+pub(super) fn draw_text_at(
+    out: &mut impl Write,
+    x: usize,
+    row: usize,
+    width: usize,
+    style: Style,
+    text: &str,
+) -> io::Result<()> {
+    draw_spans_at(out, x, row, width, &[Span::new(text, style)])
+}
+
 fn draw_spans(out: &mut impl Write, row: usize, width: usize, spans: &[Span]) -> io::Result<()> {
     queue!(out, MoveTo(0, row as u16), Clear(ClearType::UntilNewLine))?;
+    write_spans(out, width, spans)
+}
 
+/// Draws spans from column `x` without clearing the rest of the row.
+fn draw_spans_at(
+    out: &mut impl Write,
+    x: usize,
+    row: usize,
+    width: usize,
+    spans: &[Span],
+) -> io::Result<()> {
+    queue!(out, MoveTo(x as u16, row as u16))?;
+    write_spans(out, width, spans)
+}
+
+fn write_spans(out: &mut impl Write, width: usize, spans: &[Span]) -> io::Result<()> {
     let mut remaining = width;
     for span in spans {
         if remaining == 0 {
@@ -271,12 +338,6 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
             base,
         )];
     }
-    if app.todos_panel() {
-        return vec![Span::new(
-            clip_to_width("TODOs  ·  Ctrl-K/Esc close", width),
-            base,
-        )];
-    }
     if app.permission_prompt().is_some() {
         return vec![Span::new(
             clip_to_width(
@@ -313,13 +374,19 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
         )];
     }
 
-    // Mode flags and the background-shell count come first: the hint list is
-    // longer than most terminals, so anything after it is clipped away. The
-    // context gauge follows them so it stays visible on narrow terminals.
+    // The TODO gauge leads the line: it is the only ambient signal that a plan
+    // exists, and the mode flags already consume ~36 columns, which used to
+    // push it off narrow terminals and make Ctrl-K look dead. The rest of the
+    // hints still come last because anything after them is clipped away.
     let mut spans = Vec::new();
     if app.busy() {
         let spinner = SPINNER[(app.tick_count() as usize) % SPINNER.len()];
         spans.push(Span::new(format!("{} working…  ", spinner), base));
+    }
+
+    if let Some((text, style)) = todos_status(app) {
+        spans.push(Span::new(text, style));
+        spans.push(Span::new("  ", base));
     }
 
     let mut modes = format!(
@@ -342,13 +409,6 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
     }
     spans.push(Span::new(modes, base));
 
-    // The TODO gauge follows the flags so a model working through a plan stays
-    // visible without opening the panel.
-    if let Some((text, style)) = todos_status(app) {
-        spans.push(Span::new("  ", base));
-        spans.push(Span::new(text, style));
-    }
-
     if let Some(usage) = app.context_usage() {
         spans.push(Span::new("  ctx ", base));
         spans.push(Span::new(usage.text.clone(), context_style(usage.level)));
@@ -356,7 +416,7 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
 
     if !app.busy() {
         spans.push(Span::new(
-            "  Enter send  Shift-Enter newline  ↑↓ scroll  Ctrl-S sessions  Ctrl-T thinking  Ctrl-O tools  Ctrl-K todos  Ctrl-B shells  Ctrl-G select  Ctrl-C quit",
+            "  Ctrl-S sessions  Ctrl-T thinking  Ctrl-O tools  Ctrl-K/F4 todos  Ctrl-B shells  Ctrl-G select",
             base,
         ));
     } else {

@@ -71,12 +71,12 @@ pub fn tools() -> &'static [ToolSpec] {
 			},
 			ToolSpec {
 				name: "bash",
-				description: "Run a shell command in the launch working directory. Each call starts a fresh shell, so a `cd` does not persist to the next bash call and the file tools never see it; change directory inside the same command (`cd sub && cargo test`) instead of relying on state. Use the dedicated file tools for reading and editing.",
+				description: "Run a shell command in the launch working directory. Each call starts a fresh shell, so a `cd` does not persist to the next bash call and the file tools never see it; change directory inside the same command (`cd sub && cargo test`) instead of relying on state. Use the dedicated file tools for reading and editing. Commands are killed after 5 minutes and stdin is closed. If you start a background process, redirect both streams (`nohup cmd >/tmp/cmd.log 2>&1 &`); a child that keeps stdout open delays the result until it exits.",
 				parameters: json!({"type":"object","properties":{"command":{"type":"string","description":"Command line passed to bash -c."}},"required":["command"],"additionalProperties":false}),
 			},
 			ToolSpec {
 				name: "execute",
-				description: "Run a program with arguments in the configured working directory.",
+				description: "Run a program with arguments in the configured working directory. The program is killed after 5 minutes and stdin is closed.",
 				parameters: json!({"type":"object","properties":{"program":{"type":"string","description":"Program to run."},"args":{"type":"array","items":{"type":"string"},"description":"Arguments passed to the program."}},"required":["program","args"],"additionalProperties":false}),
 			},
 			ToolSpec {
@@ -1393,7 +1393,7 @@ fn memory_add(scope: &str, kind: &str, body: &str, subject: &str) -> Result<Stri
 	Ok(format!(
 		"Added {} memory {}. It will be injected into the system prompt of later sessions{}.",
 		memory.scope,
-		short_session(&memory.id),
+		store::short_id(&memory.id),
 		if memory.scope == "project" {
 			format!(" in {}", memory.project)
 		} else {

@@ -265,6 +265,23 @@ fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
 	})
 }
 
+/// The handle a memory is shown by: its last 8 hex digits.
+///
+/// UUIDv7 leads with a millisecond timestamp, so the *leading* digits change only
+/// every ~49 days: every memory added in that window would share a handle and
+/// `/memory remove <handle>` would always be ambiguous. The trailing digits are
+/// the random tail, so handles stay distinct (the same reasoning as
+/// `TodoId::short()`). Shared with the `memory_add` tool so the id it reports and
+/// the id `/memory` lists agree.
+pub fn short_id(id: &str) -> String {
+	let digits: Vec<char> = id.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+	if digits.is_empty() {
+		return id.to_string();
+	}
+	let start = digits.len().saturating_sub(8);
+	digits[start..].iter().collect()
+}
+
 /// Render memories as the block appended to the system prompt.
 ///
 /// Returns an empty string when there is nothing to inject, so the caller can

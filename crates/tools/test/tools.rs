@@ -205,12 +205,43 @@ fn execute_tool_caps_a_large_bash_result() {
 #[test]
 fn sandboxed_commands_get_a_writable_tmp() {
 	// `--ro-bind / /` makes the host `/tmp` read-only too, which breaks cargo
-	// test and mktemp. The sandbox mounts a private tmpfs on /tmp to prevent it.
+	// test and mktemp. The sandbox binds the host `/tmp` through read-write.
 	let name = format!("my-rust-harness-tmp-probe-{}", process::id());
 	let command =
 		format!("echo probe > /tmp/{name} && cat /tmp/{name} && rm -f /tmp/{name}");
 	let output = sandbox::run_command("sh", &["-c", command.as_str()]).expect("writable /tmp");
 	assert_eq!(output.trim(), "probe");
+}
+
+#[test]
+fn a_backgrounded_child_does_not_delay_the_result() {
+	// The shell exits immediately, but `sleep` inherits stdout and holds the
+	// pipe open. `Command::output()` waited for that child (8s measured); the
+	// runner must return as soon as the shell exits.
+	let started = std::time::Instant::now();
+	let output = sandbox::run_command("sh", &["-c", "sleep 5 & echo launched"])
+		.expect("background child");
+	assert_eq!(output.trim(), "launched");
+	assert!(
+		started.elapsed() < std::time::Duration::from_secs(3),
+		"background child delayed the result: {:?}",
+		started.elapsed()
+	);
+}
+
+#[test]
+fn a_hung_command_is_killed_at_the_timeout() {
+	let mut command = sandbox::SandboxedCommand::new("sh", &["-c", "sleep 5"])
+		.expect("sandboxed command")
+		.with_timeout(std::time::Duration::from_millis(300));
+	let started = std::time::Instant::now();
+	let error = command.run().expect_err("must time out");
+	assert!(error.to_string().contains("timed out"), "{error}");
+	assert!(
+		started.elapsed() < std::time::Duration::from_secs(3),
+		"timeout took {:?}",
+		started.elapsed()
+	);
 }
 
 #[test]
@@ -572,6 +603,25 @@ fn memory_add_rejects_a_duplicate_and_names_the_scope() {
 	let error = execute_tool("memory_add", &serde_json::json!({"body": body}))
 		.expect_err("a duplicate must be refused, not silently inserted");
 	assert!(error.contains("identical"), "{}", error);
+}
+
+#[test]
+fn memory_add_reports_the_shared_short_handle() {
+	// `/memory` and the tool must print the same handle, or a user cannot act on
+	// the id the tool just gave them.
+	let path = knowledge_db();
+	let store = store::Store::open(path).expect("open knowledge db");
+	let body = "memory_add prints the handle /memory uses";
+	let out = execute_tool("memory_add", &serde_json::json!({"body": body}))
+		.expect("memory_add");
+	let memory = store
+		.memories_for(&std::env::current_dir().unwrap().to_string_lossy())
+		.expect("list memories")
+		.into_iter()
+		.find(|memory| memory.body == body)
+		.expect("the memory_add body is stored");
+	let handle = store::short_id(&memory.id);
+	assert!(out.contains(&handle), "{out} does not name {handle}");
 }
 
 #[test]

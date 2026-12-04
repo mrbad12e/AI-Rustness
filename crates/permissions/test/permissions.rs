@@ -208,6 +208,51 @@ fn parse_programs_handles_pipelines_wrappers_and_shell_c() {
 }
 
 #[test]
+fn parse_programs_skips_shell_keywords_and_redirect_targets() {
+	// Keywords are syntax, not programs. `for` and `done` used to contribute
+	// their own asks, so one loop raised three separate permission questions.
+	assert_eq!(
+		parse_programs("for i in 1 2 3; do echo $i; done"),
+		vec!["echo"]
+	);
+	assert_eq!(
+		parse_programs("if true; then echo ok; else echo no; fi"),
+		vec!["true", "echo", "echo"]
+	);
+	assert_eq!(
+		parse_programs("while test -f x; do sleep 1; done"),
+		vec!["test", "sleep"]
+	);
+	assert_eq!(parse_programs("! grep x y"), vec!["grep"]);
+
+	// The `1` in `2>&1` is a redirect target split off by `&`.
+	assert_eq!(
+		parse_programs("nohup sleep 8 >/tmp/x 2>&1 &"),
+		vec!["sleep"]
+	);
+}
+
+#[test]
+fn grant_summary_names_the_actions_a_session_allow_would_store() {
+	let actions = vec![
+		Action::run_command("mkdir"),
+		Action::run_command("sleep"),
+		Action::run_command("sleep"),
+	];
+	let target = Action::run_command("mkdir -p /tmp/x; sleep 1");
+	let request = ApprovalRequest {
+		tool: "bash",
+		actions: &actions,
+		target: Some(&target),
+	};
+
+	assert_eq!(request.summary(), "command mkdir -p /tmp/x; sleep 1");
+	// A session grant is per program, so the prompt must not pretend it covers
+	// only the command line the user was shown.
+	assert_eq!(request.grant_summary(), "command mkdir, command sleep");
+}
+
+#[test]
 fn rule_serde_accepts_allow_and_ask() {
 	let allow: Rule = serde_json::from_str(r#"{"kind":"ReadFile","pattern":"src/**","allow":true}"#)
 		.unwrap();

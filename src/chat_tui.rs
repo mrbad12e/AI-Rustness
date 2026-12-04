@@ -141,6 +141,7 @@ impl permissions::Approver for TuiApprover {
             let _ = self.tx.send(Update::Permission {
                 tool: request.tool.to_string(),
                 summary: request.summary(),
+                grant: request.grant_summary(),
             });
         }
         self.answers.try_recv().ok()
@@ -878,7 +879,14 @@ pub async fn run_chat(
                         session = new_session;
                         api_key = provider.key.clone();
                         options = SessionOptions::from_json(&session.options_json);
-                        history = initial_history(&session, &chat::PromptParts { launch_dir: &chat::launch_dir(), memory: "" });
+                        let (launch_dir, memory) = crate::prompt_parts(store);
+                        history = initial_history(
+                            &session,
+                            &chat::PromptParts {
+                                launch_dir: &launch_dir,
+                                memory: &memory,
+                            },
+                        );
                         next_seq = 1;
                         app.reset(session_title(&session));
                         app.set_thinking(options.thinking);
@@ -1205,8 +1213,14 @@ fn switch_session(
             loaded.provider
         )
     })?;
-    let (loaded_history, loaded_seq) =
-        history_from_session(&loaded, &messages, &chat::PromptParts { launch_dir: &chat::launch_dir(), memory: "" })?;
+    // Memory is re-read for the session being loaded: a switch re-applies the
+    // process's current memory instead of dropping the generated block.
+    let (launch_dir, memory) = crate::prompt_parts(store);
+    let parts = chat::PromptParts {
+        launch_dir: &launch_dir,
+        memory: &memory,
+    };
+    let (loaded_history, loaded_seq) = history_from_session(&loaded, &messages, &parts)?;
 
     *api_key = provider.key.clone();
     *options = SessionOptions::from_json(&loaded.options_json);
@@ -1988,7 +2002,14 @@ async fn advance_provider_flow(
             })?;
             *api_key = key;
             *session = new_session;
-            *history = initial_history(session, &chat::PromptParts { launch_dir: &chat::launch_dir(), memory: "" });
+            let (launch_dir, memory) = crate::prompt_parts(store);
+            *history = initial_history(
+                session,
+                &chat::PromptParts {
+                    launch_dir: &launch_dir,
+                    memory: &memory,
+                },
+            );
             *next_seq = 1;
             crate::remember_active(&session.provider, &session.base_url, &session.model);
             app.reset(session_title(session));
@@ -2204,8 +2225,13 @@ fn rewind_chat(
 ) -> Result<()> {
     store.rewind_session(&session.id, seq)?;
     let loaded = store.load_session(&session.id)?;
+    let (launch_dir, memory) = crate::prompt_parts(store);
+    let parts = chat::PromptParts {
+        launch_dir: &launch_dir,
+        memory: &memory,
+    };
     let (rewound, seq_after) =
-        history_from_session(&loaded.session, &loaded.messages, &chat::PromptParts { launch_dir: &chat::launch_dir(), memory: "" })?;
+        history_from_session(&loaded.session, &loaded.messages, &parts)?;
     *session = loaded.session;
     *history = rewound;
     *next_seq = seq_after;

@@ -18,6 +18,11 @@ use crate::wire::{ApiTool, ChatRequest};
 /// Synthetic permission target for the model's `todo_*` tools.
 pub(crate) const TODO_TARGET: &str = "todo:todos";
 
+/// How long a turn waits for a human `ask` answer. `poll` is answered by the
+/// UI's event loop; if nobody ever does (user walked away, terminal detached),
+/// the turn fails closed instead of waiting forever.
+const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Steering messages typed while a turn is already running.
 ///
 /// The UI owns the text; this handle is the shared mailbox between the event
@@ -267,15 +272,19 @@ pub async fn run_turn(
                     };
                     // `poll` lets the UI answer on its own event loop instead of
                     // blocking the turn thread; the sleep only paces the retry.
+                    let deadline = tokio::time::Instant::now() + APPROVAL_TIMEOUT;
                     let approval = loop {
                         if let Some(approval) = approver.poll(&request) {
-                            break approval;
+                            break Some(approval);
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            break None;
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     };
                     match approval {
-                        Approval::Once => None,
-                        Approval::Session => {
+                        Some(Approval::Once) => None,
+                        Some(Approval::Session) => {
                             // Rules are first-match-wins, so a session grant has
                             // to precede the ask that produced it.
                             for action in &asked {
@@ -290,10 +299,20 @@ pub async fn run_turn(
                             }
                             None
                         }
-                        Approval::Deny => Some(format!(
+                        Some(Approval::Deny) => Some(format!(
                             "permission denied by the user: {}",
                             request.summary()
                         )),
+                        None => {
+                            let seconds = APPROVAL_TIMEOUT.as_secs();
+                            observer.warning(&format!(
+                                "permission request not answered within {seconds}s; denying {}",
+                                request.summary()
+                            ));
+                            Some(format!(
+                                "permission denied: no answer within {seconds}s"
+                            ))
+                        }
                     }
                 }
             };

@@ -551,7 +551,14 @@ pub enum Update {
     Steered { text: String },
     /// A tool call is waiting for permission. The caller answers with
     /// [`Action::Permission`].
-    Permission { tool: String, summary: String },
+    Permission {
+        tool: String,
+        summary: String,
+        /// What "allow for this session" grants, which can differ from
+        /// `summary` (a shell ask is per program, not per line). Empty when
+        /// there is nothing extra to show.
+        grant: String,
+    },
 }
 
 /// An `ask` permission prompt waiting for a key.
@@ -559,9 +566,23 @@ pub enum Update {
 pub struct PermissionPrompt {
     pub tool: String,
     pub summary: String,
+    pub grant: String,
 }
 
-/// The TODO list as the panel draws it.
+/// Whether the docked TODO pane is on screen.
+///
+/// `Auto` is the ambient default: the pane exists exactly while the model has a
+/// list. `Shown`/`Hidden` are the user's explicit overrides, so the toggle key
+/// can bring it back and `reset` can return to ambient for a new session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TodosPane {
+    #[default]
+    Auto,
+    Shown,
+    Hidden,
+}
+
+/// The TODO list as the pane draws it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Todos {
     pub items: Vec<TodoRow>,
@@ -679,8 +700,8 @@ pub struct App {
     shells_panel: Option<ShellPicker>,
     /// The model's TODO list, pushed by the binary after every change.
     todos: Todos,
-    /// Set while the TODO panel is open (`Ctrl-K`).
-    todos_panel: bool,
+    /// Whether the docked TODO pane is ambient or explicitly overridden.
+    todos_pane: TodosPane,
     /// The interactive agent creation form, when `/agents add` is active.
     agent_form: Option<AgentForm>,
     /// A model tool call waiting on an `ask` permission rule.
@@ -730,7 +751,7 @@ impl App {
             shells: Shells::new(),
             shells_panel: None,
             todos: Todos::default(),
-            todos_panel: false,
+            todos_pane: TodosPane::Auto,
             agent_form: None,
             permission: None,
             tick: 0,
@@ -846,23 +867,49 @@ impl App {
         &self.todos
     }
 
-    /// Whether the TODO panel is open.
-    pub fn todos_panel(&self) -> bool {
-        self.todos_panel
+    /// The user's pane override: `Auto`, `Shown`, or `Hidden`.
+    pub fn todos_pane(&self) -> TodosPane {
+        self.todos_pane
     }
 
-    /// Replaces the TODO list. An empty list closes the panel, so it cannot sit
-    /// open on nothing after the model finishes and clears its list.
+    /// Whether the docked TODO pane should be drawn.
+    ///
+    /// This is the ambient state, not the layout: the renderer still hides it
+    /// on terminals too narrow for a side-by-side split.
+    pub fn todos_panel(&self) -> bool {
+        match self.todos_pane {
+            TodosPane::Shown => true,
+            TodosPane::Hidden => false,
+            TodosPane::Auto => self.todos.total > 0,
+        }
+    }
+
+    /// Replaces the TODO list. An empty list returns the pane to ambient, so it
+    /// cannot sit open on nothing after the model clears its plan; a later list
+    /// appears again without a keypress.
     pub fn set_todos(&mut self, todos: Todos) {
         if todos.total == 0 {
-            self.todos_panel = false;
+            self.todos_pane = TodosPane::Auto;
         }
         self.todos = todos;
     }
 
-    /// `Ctrl-K`: toggle the TODO panel, or open it when the list is non-empty.
-    fn toggle_todos_panel(&mut self) {
-        self.todos_panel = !self.todos_panel && self.todos.total > 0;
+    /// The collapse key (`Ctrl-K`, also `F4` and ``Ctrl-` ``): hide a visible
+    /// pane, show a hidden one, and explain the empty case instead of doing
+    /// nothing. A silent no-op here was indistinguishable from a dead key.
+    fn toggle_todos_pane(&mut self) {
+        if self.todos_panel() {
+            self.todos_pane = TodosPane::Hidden;
+            return;
+        }
+        if self.todos.total > 0 {
+            self.todos_pane = TodosPane::Shown;
+        } else {
+            self.push(
+                Role::Info,
+                "No TODOs yet; the model adds them with todo_add.",
+            );
+        }
     }
 
     pub fn shell_picker(&self) -> Option<&ShellPicker> {
@@ -929,14 +976,15 @@ impl App {
         Some(agent)
     }
 
-    /// Returns `true` when an agent form, picker, shells panel, or TODO panel
-    /// is open.
+    /// Returns `true` when an agent form, picker, shells panel, or permission
+    /// prompt is open. The docked TODO pane is not an overlay: transcript
+    /// clicks and the other overlay-gated behaviours must keep working while the
+    /// model has a plan.
     pub fn has_overlay(&self) -> bool {
         self.permission.is_some()
             || self.agent_form.is_some()
             || self.picker.is_some()
             || self.shells_panel.is_some()
-            || self.todos_panel
     }
 
     /// The open permission prompt, if a tool is waiting for an answer.
@@ -947,22 +995,31 @@ impl App {
     /// Opens a permission prompt. It takes over the screen from other overlays
     /// so the answer cannot be typed into something else by accident.
     pub fn show_permission(&mut self, tool: impl Into<String>, summary: impl Into<String>) {
+        self.show_permission_with_grant(tool, summary, "");
+    }
+
+    /// Opens a permission prompt and says what the session grant would cover.
+    pub fn show_permission_with_grant(
+        &mut self,
+        tool: impl Into<String>,
+        summary: impl Into<String>,
+        grant: impl Into<String>,
+    ) {
         self.picker = None;
         self.shells_panel = None;
         self.agent_form = None;
-        self.todos_panel = false;
         self.command_dismissed = true;
         self.mention_dismissed = true;
         self.permission = Some(PermissionPrompt {
             tool: tool.into(),
             summary: summary.into(),
+            grant: grant.into(),
         });
     }
 
     /// Starts the agent creation form on its own screen.
     pub fn start_agent_form(&mut self) {
         self.shells_panel = None;
-        self.todos_panel = false;
         self.picker = None;
         self.clear_input();
         self.agent_form = Some(AgentForm::start());
@@ -1224,7 +1281,8 @@ impl App {
         self.follow = true;
         self.picker = None;
         self.shells_panel = None;
-        self.todos_panel = false;
+        // A new session is ambient again, even if the user hid the pane.
+        self.todos_pane = TodosPane::Auto;
         self.todos = Todos::default();
         self.agent_form = None;
         self.permission = None;
@@ -1272,7 +1330,6 @@ impl App {
         }
         self.shells.poll();
         self.picker = None;
-        self.todos_panel = false;
         self.shells_panel = Some(ShellPicker {
             selected: self.shells.shells().len().saturating_sub(1),
         });
@@ -1547,7 +1604,6 @@ impl App {
 
     pub fn open_sessions(&mut self, items: Vec<SessionChoice>) {
         self.shells_panel = None;
-        self.todos_panel = false;
         self.picker = Some(Picker {
             kind: PickerKind::Sessions,
             items,
@@ -1559,7 +1615,6 @@ impl App {
     /// usual target.
     pub fn open_rewind(&mut self, items: Vec<SessionChoice>) {
         self.shells_panel = None;
-        self.todos_panel = false;
         let selected = items.len().saturating_sub(1);
         self.picker = Some(Picker {
             kind: PickerKind::Rewind,
@@ -1675,7 +1730,11 @@ impl App {
             Update::CloseSessions => self.close_picker(),
             Update::Busy(busy) => self.set_busy(busy),
             Update::Todos(todos) => self.set_todos(todos),
-            Update::Permission { tool, summary } => self.show_permission(tool, summary),
+            Update::Permission {
+                tool,
+                summary,
+                grant,
+            } => self.show_permission_with_grant(tool, summary, grant),
             Update::Steered { text } => {
                 self.push(Role::User, format!("(steering)\n{}", text));
             }
@@ -2092,8 +2151,8 @@ impl App {
         }
 
         match key.code {
-            // Esc closes the TODO panel before it interrupts or clears input.
-            KeyCode::Esc if self.todos_panel => self.todos_panel = false,
+            // Esc must reach the turn: the docked pane is ambient, not a modal,
+            // so it must never swallow the interrupt key.
             KeyCode::Esc if self.busy => return Some(Action::Interrupt),
             KeyCode::Char('t') if control => return Some(Action::ToggleThinking),
             KeyCode::Char('b') if control => self.background(),
@@ -2103,7 +2162,12 @@ impl App {
                 }
             }
             KeyCode::Char('o') if control => self.toggle_tool_output(),
-            KeyCode::Char('k') if control => self.toggle_todos_panel(),
+            // Ctrl-K is kept because the existing muscle memory and docs use
+            // it, but Ctrl-K is readline's kill-line in many terminals; F4 and
+            // Ctrl-` are the unambiguous alternatives.
+            KeyCode::Char('k') if control => self.toggle_todos_pane(),
+            KeyCode::F(4) => self.toggle_todos_pane(),
+            KeyCode::Char('`') if control => self.toggle_todos_pane(),
             KeyCode::Char('a') if control => self.move_home(),
             KeyCode::Char('e') if control => self.move_end(),
             KeyCode::Char('u') if control => self.clear_input(),

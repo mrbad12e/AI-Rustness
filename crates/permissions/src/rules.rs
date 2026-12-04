@@ -498,9 +498,25 @@ fn collect_programs(segment: &str, out: &mut Vec<String>, depth: usize) {
 	let words = shell_words(segment);
 	let mut index = 0;
 
-	// Skip leading `VAR=value` assignments.
-	while index < words.len() && looks_like_assignment(&words[index]) {
-		index += 1;
+	// Skip leading shell keywords and their syntax. Without this, `for`, `do`,
+	// and `done` are reported as programs and each one contributes its own ask.
+	// A construct's body is in a later segment, so `for`/`case`/`function` and
+	// their terminators have no program here at all.
+	loop {
+		while index < words.len() && looks_like_assignment(&words[index]) {
+			index += 1;
+		}
+		let Some(word) = words.get(index) else {
+			return;
+		};
+		match basename(word).as_str() {
+			"for" | "select" | "case" | "function" | "in" | "done" | "fi" | "esac"
+			| "}" => return,
+			"if" | "while" | "until" | "elif" | "then" | "else" | "do" | "!" | "{" => {
+				index += 1;
+			}
+			_ => break,
+		}
 	}
 
 	// Skip wrappers (`sudo`, `env`, `timeout`, ...) and their options.
@@ -538,6 +554,12 @@ fn collect_programs(segment: &str, out: &mut Vec<String>, depth: usize) {
 	};
 	let program = basename(program);
 	if program.is_empty() {
+		return;
+	}
+
+	// A bare number is a redirect target (`2>&1`), not a program: `&`, `|`, and
+	// `;` split those into their own segments.
+	if program.chars().all(|ch| ch.is_ascii_digit()) {
 		return;
 	}
 
@@ -754,6 +776,24 @@ impl ApprovalRequest<'_> {
 			Some(action) => format!("{} {}", action.kind_label(), action.target),
 			None => format!("tool {}", self.tool),
 		}
+	}
+
+	/// What "allow for this session" actually grants. The policy asks about a
+	/// whole command line but grants the individual programs it reports in
+	/// `actions`, so this is usually narrower or broader than `summary()`.
+	/// Showing it keeps the prompt from implying that only that line is allowed.
+	pub fn grant_summary(&self) -> String {
+		if self.actions.is_empty() {
+			return self.summary();
+		}
+		let mut parts: Vec<String> = Vec::new();
+		for action in self.actions {
+			let label = format!("{} {}", action.kind_label(), action.target);
+			if !parts.contains(&label) {
+				parts.push(label);
+			}
+		}
+		parts.join(", ")
 	}
 }
 
