@@ -115,7 +115,15 @@ pub fn bounded_rules(parent: &[Rule], agent: &[Rule], cwd: &str) -> Vec<Rule> {
     }
 
     let parent_policy = Policy::new().with_rules(parent.to_vec());
+    // `scoped_path_rules` spells the launch directory absolutely. The child
+    // shares the parent's cwd, so it must also accept the *relative* spelling:
+    // glob matching is textual, so with only `/abs/**` inherited a call like
+    // `read_file("doc/subagents.md")` matched nothing and fell through to
+    // deny-by-default, and a sub-agent had to be told absolute paths to do
+    // anything. `/tmp` stays absolute-only because no relative path can reach it.
     let (read_scope, write_scope) = permissions::scoped_path_rules(cwd);
+    let read_scope = with_relative_scope(read_scope);
+    let write_scope = with_relative_scope(write_scope);
     let read_scope: Vec<Rule> = read_scope
         .into_iter()
         .filter(|rule| parent_permits(&parent_policy, ActionKind::ReadFile, &rule.pattern))
@@ -132,18 +140,56 @@ pub fn bounded_rules(parent: &[Rule], agent: &[Rule], cwd: &str) -> Vec<Rule> {
         // The blanket `/**` deny is the scoping half of the parent's path grant.
         // Put the absolute spelling of what the parent actually permits in front
         // of it, so the inherited deny cannot subtract a capability the parent
-        // had (and the agent may rely on).
+        // had (and the agent may rely on); the relative spelling goes just
+        // behind it, with the reasons given at `rules.extend(relative)`.
         if rule.pattern == "/**" {
-            match rule.kind {
-                ActionKind::ReadFile => rules.extend(read_scope.take().unwrap_or_default()),
-                ActionKind::WriteFile => rules.extend(write_scope.take().unwrap_or_default()),
-                _ => {}
-            }
+            let scope = match rule.kind {
+                ActionKind::ReadFile => read_scope.take().unwrap_or_default(),
+                ActionKind::WriteFile => write_scope.take().unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let (absolute, relative): (Vec<Rule>, Vec<Rule>) = scope
+                .into_iter()
+                .partition(|rule| rule.pattern.starts_with('/'));
+            rules.extend(absolute);
+            rules.push(rule.clone());
+            // The relative spelling goes *after* the blanket deny, never before
+            // it: `**` also matches an absolute path, so putting it in front
+            // would hand the child `/etc/passwd`. Behind the deny, `/etc/...`
+            // is stopped by that rule first, while a relative path — which
+            // cannot match a pattern that starts with `/` — reaches it.
+            rules.extend(relative);
+            continue;
         }
         rules.push(rule.clone());
     }
     rules.extend(agent.iter().cloned());
     rules
+}
+
+/// Adds the project-relative spelling of a scope's rules.
+///
+/// `scoped_path_rules` returns the absolute launch directory and `/tmp`. The
+/// child runs in the same cwd, so `src/main.rs` and `/abs/cwd/src/main.rs` name
+/// the same file; only the absolute form used to be inherited, which denied
+/// every relative path the model naturally writes. Only the project root is
+/// duplicated: `/tmp` is unreachable relatively, and duplicating it would add a
+/// rule that can never match.
+///
+/// The relative allow cannot become an escape: the inherited `**/..` denies
+/// come before the scopes, so `../x` never reaches these rules.
+fn with_relative_scope(rules: Vec<Rule>) -> Vec<Rule> {
+    // Only the project scope (the `/<cwd>/` subtree) gets a relative twin; the
+    // `/tmp` entries are left alone.
+    let mut out = Vec::with_capacity(rules.len() + 3);
+    for rule in rules {
+        let subtree = rule.pattern.ends_with("/**") && rule.pattern != "/**";
+        out.push(rule.clone());
+        if subtree {
+            out.push(Rule::new(rule.kind, "**", rule.decision));
+        }
+    }
+    out
 }
 
 /// Whether the parent's policy allows a scoped rule's pattern, probed with a

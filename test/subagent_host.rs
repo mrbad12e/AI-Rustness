@@ -172,6 +172,67 @@ fn a_parent_that_denies_absolute_paths_does_not_lend_the_scope() {
     );
 }
 #[test]
+fn a_restricted_child_can_read_its_own_project_relatively() {
+    // The bug: the default profile grants the launch directory with the
+    // absolute pair `deny_read("/**")` + `allow_read("/abs/**")`. Only the deny
+    // is inherited, and glob matching is textual, so a *relative* path matched
+    // nothing and fell through to deny-by-default. An explorer child then could
+    // not read `doc/subagents.md` and had to be told absolute paths.
+    let parent = permissions::default_session_rules("/work/repo");
+    // A realistic read-only explorer: the tool axis is opened, but it carries no
+    // path rules of its own, so every *target* decision comes from the
+    // inherited scope. This is the shape that reproduced "it has to use an
+    // absolute path".
+    let agent = vec![Rule::allow_tool("read_file"), Rule::allow_tool("list_dir")];
+    let bounded = bounded_rules(&parent, &agent, "/work/repo");
+
+    for path in [
+        "doc/subagents.md",
+        "src/main.rs",
+        "./src/main.rs",
+        "README.md",
+        "crates/chat/src/turn.rs",
+    ] {
+        assert_eq!(
+            allows(&bounded, &Action::read_file(path)),
+            Verdict::Allowed,
+            "a child sharing the parent's cwd must read {path:?} the way the parent can"
+        );
+    }
+
+    // The narrowed scopes still bound it: traversal and siblings stay denied.
+    assert_eq!(
+        allows(&bounded, &Action::read_file("../elsewhere/x")),
+        Verdict::Denied
+    );
+    assert_eq!(
+        allows(&bounded, &Action::read_file("/etc/passwd")),
+        Verdict::Denied
+    );
+    assert_eq!(
+        allows(&bounded, &Action::read_file("/work/repo/../secret")),
+        Verdict::Denied
+    );
+}
+
+#[test]
+fn the_absolute_scope_does_not_let_a_relative_spelling_escape() {
+    // Re-adding a relative `**` allow must not become a way to name a path the
+    // absolute rules deny: `../` is denied before either scope is reached.
+    let parent = permissions::default_session_rules("/work/repo");
+    let agent = vec![Rule::allow_read("**")];
+    let bounded = bounded_rules(&parent, &agent, "/work/repo");
+
+    for path in ["../x", "a/../../x", "./../x", ".."] {
+        assert_eq!(
+            allows(&bounded, &Action::read_file(path)),
+            Verdict::Denied,
+            "{path:?} must stay denied"
+        );
+    }
+}
+
+#[test]
 fn a_web_agent_gets_network_only_when_the_parent_permits_it() {
     // The default profile now allows web_fetch/web_search for the leader, so a
     // scouter or scraper child can be useful. The agent must still carry its own
