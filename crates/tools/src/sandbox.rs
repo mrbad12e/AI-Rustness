@@ -5,9 +5,97 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use permissions::AccessGrant;
+
+/// Directories the user approved for this session, layered on top of the
+/// always-writable launch directory and `/tmp`. Process-wide because tools run
+/// inside `spawn_blocking` and the store's session value is not shared there;
+/// `chat::run_turn` resets it from the session at the start of every turn, so a
+/// grant cannot leak into another session or survive a one-turn approval.
+static ACCESS_GRANTS: OnceLock<Mutex<Vec<AccessGrant>>> = OnceLock::new();
+
+fn access_grants_slot() -> &'static Mutex<Vec<AccessGrant>> {
+    ACCESS_GRANTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn lock_grants() -> std::sync::MutexGuard<'static, Vec<AccessGrant>> {
+    access_grants_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Replaces the active grant set. Called at the start of a turn so a resumed
+/// session only sees the directories recorded on its own row.
+pub fn set_access_grants(grants: Vec<AccessGrant>) {
+    *lock_grants() = grants;
+}
+
+/// The directories currently granted, in insertion order.
+pub fn access_grants() -> Vec<AccessGrant> {
+    lock_grants().clone()
+}
+
+/// Adds a grant, widening an existing entry for the same path instead of
+/// duplicating it. Returns the resulting set.
+pub fn add_access_grant(grant: AccessGrant) -> Vec<AccessGrant> {
+    let mut current = lock_grants();
+    match current.iter_mut().find(|existing| existing.path == grant.path) {
+        Some(existing) => existing.write |= grant.write,
+        None => current.push(grant),
+    }
+    current.clone()
+}
+
+/// Validates a directory named by `request_access` and returns the grant it
+/// represents. The path must already exist and be a directory: bubblewrap
+/// cannot bind a path that is missing, and silently granting an ancestor would
+/// hand out more than the user approved.
+pub fn grant_directory(path: &str, write: bool) -> Result<AccessGrant, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("request_access: 'path' must not be empty".to_string());
+    }
+    let canonical = std::fs::canonicalize(trimmed).map_err(|error| {
+        format!(
+            "request_access: '{trimmed}' cannot be granted: {error}. Name an existing directory."
+        )
+    })?;
+    let canonical = canonical.to_string_lossy().to_string();
+    if canonical == "/" {
+        return Err(
+            "request_access: refusing to grant the whole filesystem; name the directory the work needs"
+                .to_string(),
+        );
+    }
+    if !std::path::Path::new(&canonical).is_dir() {
+        return Err(format!(
+            "request_access: '{canonical}' is not a directory; grant the directory that contains it"
+        ));
+    }
+    Ok(if write {
+        AccessGrant::write(canonical)
+    } else {
+        AccessGrant::read(canonical)
+    })
+}
+
+/// Grants ordered widest-first, so a nested grant (a read-only hole inside a
+/// writable parent) is bound later and therefore wins. Paths that no longer
+/// exist are skipped rather than failing the whole command in bubblewrap.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn ordered_grants(grants: &[AccessGrant]) -> Vec<AccessGrant> {
+    let mut ordered: Vec<AccessGrant> = grants
+        .iter()
+        .filter(|grant| std::path::Path::new(&grant.path).exists())
+        .cloned()
+        .collect();
+    ordered.sort_by_key(|grant| grant.path.matches('/').count());
+    ordered
+}
 
 /// Hard cap on a model-authored command. A command that outlives this is killed
 /// and reported as timed out instead of blocking the turn forever.
@@ -38,7 +126,7 @@ impl SandboxedCommand {
         {
             let mut cmd = Command::new("sandbox-exec");
             cmd.arg("-p")
-                .arg(seatbelt_profile(&project))
+                .arg(seatbelt_profile(&project, &access_grants()))
                 .arg(command)
                 .args(&args);
             // Own process group so a timeout can kill the whole tree.
@@ -68,8 +156,16 @@ impl SandboxedCommand {
                     .args(["--bind", "/tmp", "/tmp"])
                     .arg("--bind")
                     .arg(&project)
-                    .arg(&project)
-                    .arg("--chdir")
+                    .arg(&project);
+                // Session grants: directories the user approved through
+                // request_access. Applied after the read-only `/` and the
+                // project bind, so they overlay both.
+                for grant in ordered_grants(&access_grants()) {
+                    cmd.arg(if grant.write { "--bind" } else { "--ro-bind" })
+                        .arg(&grant.path)
+                        .arg(&grant.path);
+                }
+                cmd.arg("--chdir")
                     .arg(&project)
                     .arg("--")
                     .arg(command)
@@ -285,12 +381,25 @@ pub fn run_command(command: impl AsRef<str>, args: &[impl AsRef<str>]) -> io::Re
 }
 
 #[cfg(target_os = "macos")]
-fn seatbelt_profile(project: &Path) -> String {
-    let project = project.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\\\"");
-    format!(
-        "(version 1)\n(deny default)\n(allow process*)\n(allow file-read*)\n(allow file-write* (subpath \"{}\"))\n(deny file-write* (subpath \"{project}/.git\"))\n(deny network*)\n",
-        project.display()
-    )
+fn seatbelt_profile(project: &Path, grants: &[AccessGrant]) -> String {
+    let project = escape_seatbelt(project);
+    let mut profile = format!(
+        "(version 1)\n(deny default)\n(allow process*)\n(allow file-read*)\n(allow file-write* (subpath \"{project}\"))\n(deny file-write* (subpath \"{project}/.git\"))\n"
+    );
+    // Read grants need nothing here: the profile already allows every read.
+    for grant in grants.iter().filter(|grant| grant.write) {
+        profile.push_str(&format!(
+            "(allow file-write* (subpath \"{}\"))\n",
+            escape_seatbelt(Path::new(&grant.path))
+        ));
+    }
+    profile.push_str("(deny network*)\n");
+    profile
+}
+
+#[cfg(target_os = "macos")]
+fn escape_seatbelt(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\\\"")
 }
 
 #[cfg(target_os = "linux")]

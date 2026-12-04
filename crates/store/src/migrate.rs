@@ -11,6 +11,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
 	(5, include_str!("migrations/005_recall_notes_memory.sql")),
 	(6, include_str!("migrations/006_message_fts_triggers.sql")),
 	(7, include_str!("migrations/007_schedule.sql")),
+	(8, include_str!("migrations/008_sandbox_grants.sql")),
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {

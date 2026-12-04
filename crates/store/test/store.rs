@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::messages::{derive_title, DEFAULT_TITLE_LEN};
-use permissions::Rule;
+use permissions::{AccessGrant, Rule};
 use rusqlite::params;
 use std::fs;
 use std::path::PathBuf;
@@ -58,7 +58,7 @@ fn migrations_apply_once_and_survive_reopen() {
 			.conn
 			.pragma_query_value(None, "user_version", |row| row.get(0))
 			.unwrap();
-		assert_eq!(version, 7);
+		assert_eq!(version, 8);
 	}
 	{
 		let store = Store::open(tmp.db()).unwrap();
@@ -66,7 +66,7 @@ fn migrations_apply_once_and_survive_reopen() {
 			.conn
 			.pragma_query_value(None, "user_version", |row| row.get(0))
 			.unwrap();
-		assert_eq!(version, 7);
+		assert_eq!(version, 8);
 	}
 }
 
@@ -106,6 +106,34 @@ fn permissions_round_trip_and_load_by_id() {
 	// Sessions without a policy stay unrestricted (empty).
 	let plain = new_session(&mut store, "model-b");
 	assert!(plain.permissions.is_empty());
+}
+
+#[test]
+fn sandbox_grants_round_trip_and_load_empty_by_default() {
+	let mut store = Store::open_in_memory().unwrap();
+	let session = new_session(&mut store, "model-a");
+	assert!(session.sandbox_grants.is_empty());
+
+	let grants = vec![
+		AccessGrant::read("/var/tmp/inputs"),
+		AccessGrant::write("/var/tmp/outputs"),
+	];
+	store.update_sandbox_grants(&session.id, &grants).unwrap();
+
+	// A resume goes through `load_session`, so the grant has to be on the row
+	// rather than in the process that approved it.
+	let loaded = store.load_session(&session.id).unwrap();
+	assert_eq!(loaded.session.sandbox_grants, grants);
+
+	store.update_sandbox_grants(&session.id, &[]).unwrap();
+	assert!(
+		store
+			.load_session(&session.id)
+			.unwrap()
+			.session
+			.sandbox_grants
+			.is_empty()
+	);
 }
 
 #[test]

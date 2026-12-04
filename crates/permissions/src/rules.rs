@@ -748,6 +748,55 @@ pub fn default_session_rules() -> Vec<Rule> {
 	]
 }
 
+/// A directory the user made available to sandboxed commands for one session.
+///
+/// A [`Rule`] decides whether a built-in tool call may run; a grant is the
+/// sandbox counterpart, naming a directory `bash`/`execute` may see beyond the
+/// launch directory and `/tmp`. `write` implies read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessGrant {
+	pub path: String,
+	pub write: bool,
+}
+
+impl AccessGrant {
+	/// Read-only access to `path`.
+	pub fn read(path: impl Into<String>) -> Self {
+		Self {
+			path: path.into(),
+			write: false,
+		}
+	}
+
+	/// Read and write access to `path`.
+	pub fn write(path: impl Into<String>) -> Self {
+		Self {
+			path: path.into(),
+			write: true,
+		}
+	}
+
+	/// How the grant is shown to the user.
+	pub fn mode_label(&self) -> &'static str {
+		if self.write { "read+write" } else { "read" }
+	}
+
+	/// True when this grant already satisfies `other`: the same directory or a
+	/// parent of it, with at least as much access.
+	pub fn covers(&self, other: &AccessGrant) -> bool {
+		let own = self.path.trim_end_matches('/');
+		let wanted = other.path.trim_end_matches('/');
+		if own.is_empty() {
+			return false;
+		}
+		let inside = wanted == own
+			|| (wanted.len() > own.len()
+				&& wanted.starts_with(own)
+				&& wanted.as_bytes()[own.len()] == b'/');
+		inside && (self.write || !other.write)
+	}
+}
+
 /// How the user answered an `ask` rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Approval {

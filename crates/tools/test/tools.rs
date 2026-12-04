@@ -28,6 +28,14 @@ fn replace_all(path: &Path, old_str: &str, new_str: &str) -> Result<String, Stri
 	str_replace(path.to_str().expect("utf-8 path"), old_str, new_str, true)
 }
 
+/// The grant registry is process-wide (like the real turn loop's), so tests that
+/// install or clear grants must not overlap: one test's `set_access_grants(vec![])`
+/// would otherwise pull a directory out from under another test's command.
+fn grant_guard() -> std::sync::MutexGuard<'static, ()> {
+	static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+	LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[test]
 fn str_replace_reports_the_line_it_changed() {
 	let path = temp_dir("report").join("demo.rs");
@@ -192,6 +200,7 @@ fn clip_tool_output_leaves_small_results_alone() {
 
 #[test]
 fn execute_tool_caps_a_large_bash_result() {
+	let _guard = grant_guard();
 	let result = execute_tool(
 		"bash",
 		&serde_json::json!({"command": "head -c 200000 /dev/zero | tr '\\0' x"}),
@@ -204,6 +213,7 @@ fn execute_tool_caps_a_large_bash_result() {
 #[cfg(target_os = "linux")]
 #[test]
 fn sandboxed_commands_get_a_writable_tmp() {
+	let _guard = grant_guard();
 	// `--ro-bind / /` makes the host `/tmp` read-only too, which breaks cargo
 	// test and mktemp. The sandbox binds the host `/tmp` through read-write.
 	let name = format!("my-rust-harness-tmp-probe-{}", process::id());
@@ -214,7 +224,115 @@ fn sandboxed_commands_get_a_writable_tmp() {
 }
 
 #[test]
+fn request_access_grants_a_directory_for_the_session() {
+	let _guard = grant_guard();
+	let dir = temp_dir("access");
+	let canonical = dir.canonicalize().expect("canonical path");
+	let result = execute_tool(
+		"request_access",
+		&serde_json::json!({"path": canonical, "access": "write"}),
+	)
+	.expect("grant write access");
+	assert!(result.contains("read+write access"), "{result}");
+	assert!(
+		sandbox::access_grants()
+			.iter()
+			.any(|grant| grant.path == canonical.to_string_lossy() && grant.write),
+		"{:?}",
+		sandbox::access_grants()
+	);
+	sandbox::set_access_grants(Vec::new());
+}
+
+#[test]
+fn request_access_rejects_missing_paths_the_root_and_unknown_modes() {
+	let _guard = grant_guard();
+	let missing = execute_tool(
+		"request_access",
+		&serde_json::json!({"path": "/definitely/not/here"}),
+	)
+	.expect_err("missing path must be refused");
+	assert!(missing.contains("cannot be granted"), "{missing}");
+
+	let root = execute_tool("request_access", &serde_json::json!({"path": "/"}))
+		.expect_err("the root must be refused");
+	assert!(root.contains("whole filesystem"), "{root}");
+
+	let dir = temp_dir("access-mode");
+	let mode = execute_tool(
+		"request_access",
+		&serde_json::json!({"path": dir, "access": "execute"}),
+	)
+	.expect_err("unknown mode must be refused");
+	assert!(mode.contains("'read' or 'write'"), "{mode}");
+	assert!(sandbox::access_grants().is_empty());
+}
+
+#[test]
+fn grants_are_applied_widest_first_and_skip_missing_paths() {
+	let dir = temp_dir("grant-order");
+	let nested = dir.join("nested");
+	fs::create_dir_all(&nested).expect("nested dir");
+	let missing = dir.join("gone");
+	let ordered = sandbox::ordered_grants(&[
+		permissions::AccessGrant::write(missing.to_string_lossy()),
+		permissions::AccessGrant::write(nested.to_string_lossy()),
+		permissions::AccessGrant::read(dir.to_string_lossy()),
+	]);
+	assert_eq!(ordered.len(), 2, "{ordered:?}");
+	assert_eq!(ordered[0].path, dir.canonicalize().unwrap().to_string_lossy());
+	assert_eq!(
+		ordered[1].path,
+		nested.canonicalize().unwrap().to_string_lossy()
+	);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_granted_directory_becomes_writable_inside_the_sandbox() {
+	let _guard = grant_guard();
+	// /var/tmp is outside the sandbox's always-writable roots (the launch
+	// directory and /tmp), so this is the same failure the model hit when it
+	// copied a folder to a sibling project.
+	let base = Path::new("/var/tmp");
+	if !base.is_dir() {
+		return;
+	}
+	let dir = base.join(format!("my-rust-harness-grant-{}", process::id()));
+	let _ = fs::remove_dir_all(&dir);
+	fs::create_dir_all(&dir).expect("probe dir");
+
+	let mut probe = sandbox::SandboxedCommand::new("true", &[] as &[&str]).expect("probe command");
+	if !probe.is_sandboxed() {
+		let _ = fs::remove_dir_all(&dir);
+		return;
+	}
+
+	let command = format!("echo probe > {}/probe.txt", dir.display());
+	assert!(
+		sandbox::run_command("sh", &["-c", command.as_str()]).is_err(),
+		"an ungranted directory must stay read-only"
+	);
+
+	sandbox::set_access_grants(vec![permissions::AccessGrant::write(
+		dir.to_string_lossy(),
+	)]);
+	let output = sandbox::run_command("sh", &["-c", command.as_str()]).expect("granted write");
+	assert_eq!(output, "");
+	sandbox::set_access_grants(Vec::new());
+
+	assert_eq!(
+		fs::read_to_string(dir.join("probe.txt"))
+			.expect("probe file")
+			.trim(),
+		"probe"
+	);
+	fs::remove_dir_all(&dir).expect("remove probe dir");
+}
+
+#[test]
 fn a_backgrounded_child_does_not_delay_the_result() {
+	let _guard = grant_guard();
 	// The shell exits immediately, but `sleep` inherits stdout and holds the
 	// pipe open. `Command::output()` waited for that child (8s measured); the
 	// runner must return as soon as the shell exits.
@@ -231,6 +349,7 @@ fn a_backgrounded_child_does_not_delay_the_result() {
 
 #[test]
 fn a_hung_command_is_killed_at_the_timeout() {
+	let _guard = grant_guard();
 	let mut command = sandbox::SandboxedCommand::new("sh", &["-c", "sleep 5"])
 		.expect("sandboxed command")
 		.with_timeout(std::time::Duration::from_millis(300));

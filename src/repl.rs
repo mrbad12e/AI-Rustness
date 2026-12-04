@@ -15,7 +15,7 @@ use store::{NewMessage, NewSession, Session, Store};
 use crate::config::{AgentsConfig, load_config, save_provider_config};
 use crate::mentions::expand_with_installed_agents;
 use crate::models::fetch_models_timeout;
-use crate::prompt::prompt;
+use crate::prompt::{prompt, prompt_or_eof};
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -296,7 +296,11 @@ pub async fn run_chat(
     );
 
     loop {
-        let user_msg = prompt("\nYou: ")?;
+        // A closed stdin ends the session the same way `/quit` does. Treating
+        // EOF as a blank line made scripted runs print `You:` forever.
+        let Some(user_msg) = prompt_or_eof("\nYou: ")? else {
+            break;
+        };
         if is_exit(&user_msg) {
             break;
         }

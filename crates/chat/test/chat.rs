@@ -294,6 +294,7 @@ fn resumed_history_replays_the_compaction_summary() {
         compacted_until: 2,
         context_window: 0,
         permissions: vec![],
+        sandbox_grants: vec![],
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -348,6 +349,7 @@ fn session_at(cwd: &str, system_prompt: &str) -> store::Session {
         compacted_until: -1,
         context_window: 0,
         permissions: vec![],
+        sandbox_grants: vec![],
         created_at: String::new(),
         updated_at: String::new(),
     }
@@ -587,4 +589,68 @@ fn responses_request_matches_the_documented_body() {
     assert_eq!(json["max_output_tokens"], 131072);
     // Nothing else is sent: the endpoint rejects unknown control fields.
     assert_eq!(json.as_object().unwrap().len(), 3);
+}
+
+#[test]
+fn a_directory_grant_lets_the_builtin_tools_use_it() {
+    use permissions::{AccessGrant, Action, Verdict};
+
+    let mut session = session_at("/var/tmp/project", "You are a test.");
+    session.permissions = permissions::default_session_rules();
+    tools::sandbox::set_access_grants(Vec::new());
+
+    // The builder profile denies every absolute path, so this is the same wall
+    // the model hits before it asks for access.
+    let denied = crate::turn::policy_for_session(&session);
+    assert_eq!(
+        denied.allows(&Action::write_file("/var/tmp/out/x")).unwrap(),
+        Verdict::Denied
+    );
+
+    tools::sandbox::set_access_grants(vec![AccessGrant::write("/var/tmp/out")]);
+    let granted = crate::turn::policy_for_session(&session);
+    assert_eq!(
+        granted.allows(&Action::write_file("/var/tmp/out/x")).unwrap(),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        granted.allows(&Action::read_file("/var/tmp/out/x")).unwrap(),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        granted.allows(&Action::write_file("/etc/passwd")).unwrap(),
+        Verdict::Denied
+    );
+
+    tools::sandbox::set_access_grants(Vec::new());
+}
+
+#[test]
+fn an_unrestricted_session_still_asks_for_directory_access() {
+    // A session with no rules uses `Policy::allow_all`, which must not turn the
+    // consent request into an automatic grant. The turn forces the ask; this
+    // pins the policy half of that, and `request_access` is not in the path
+    // map, so only the tool axis sees it.
+    use permissions::{Action, Verdict};
+
+    let session = session_at("/var/tmp/project", "You are a test.");
+    assert!(session.permissions.is_empty());
+    let policy = crate::turn::policy_for_session(&session);
+    assert_eq!(
+        policy.allows(&Action::tool("request_access")).unwrap(),
+        Verdict::Allowed
+    );
+    assert!(crate::turn::action_for_tool("request_access", &serde_json::json!({})).is_none());
+    // Malformed and ungrantable requests must reach the tool (and its error)
+    // without consuming a permission prompt first.
+    assert!(
+        crate::turn::access_grant_for_args(&serde_json::json!({"path": "/", "access": "write"}))
+            .is_none()
+    );
+    assert!(
+        crate::turn::access_grant_for_args(
+            &serde_json::json!({"path": "/var/tmp", "access": "execute"})
+        )
+        .is_none()
+    );
 }

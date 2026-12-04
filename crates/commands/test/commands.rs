@@ -86,6 +86,28 @@ fn parses_known_commands_and_toggle_values() {
         Command::parse("/stream maybe"),
         Some(Command::Stream(ToggleArg::Invalid("maybe".to_string())))
     );
+    // `/mouse` mirrors `/stream`: it shares `parse_toggle`, so every accepted
+    // spelling is the same for both.
+    assert_eq!(
+        Command::parse("/mouse"),
+        Some(Command::Mouse(ToggleArg::Toggle))
+    );
+    for value in ["on", "true", "1"] {
+        assert_eq!(
+            Command::parse(&format!("/mouse {}", value)),
+            Some(Command::Mouse(ToggleArg::On))
+        );
+    }
+    for value in ["off", "false", "0"] {
+        assert_eq!(
+            Command::parse(&format!("/mouse {}", value)),
+            Some(Command::Mouse(ToggleArg::Off))
+        );
+    }
+    assert_eq!(
+        Command::parse("/mouse maybe"),
+        Some(Command::Mouse(ToggleArg::Invalid("maybe".to_string())))
+    );
     assert_eq!(
         Command::parse("/nope"),
         Some(Command::Unknown("/nope".to_string()))
@@ -244,6 +266,58 @@ fn handle_returns_provider_and_models_for_the_binary() {
     }
 }
 
+/// Opens a throwaway database with one session, for tests that need `handle`.
+fn temp_store_and_session() -> (Store, store::Session, std::path::PathBuf) {
+    let path = std::env::temp_dir().join(format!(
+        "my-rust-harness-commands-test-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut store = Store::open(&path).unwrap();
+    let session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: "http://localhost/v1",
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "You are a test.",
+            options_json: "{}",
+            context_window: 0,
+            permissions: &[],
+        })
+        .unwrap();
+    (store, session, path)
+}
+
+fn remove_db(path: &std::path::Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+    }
+}
+
+#[test]
+fn mouse_command_is_tui_only_in_the_repl() {
+    let (mut store, session, path) = temp_store_and_session();
+    let mut options = SessionOptions::default();
+    let history = Vec::new();
+
+    // The REPL hands the mouse to the terminal for its whole lifetime, so the
+    // command must explain itself rather than pretend to toggle anything.
+    for input in ["/mouse", "/mouse off", "/mouse on"] {
+        assert_eq!(
+            handle(input, &mut options, &mut store, &session, &history).unwrap(),
+            Handled::Done,
+            "{input} should be a no-op in the REPL"
+        );
+    }
+
+    drop(store);
+    remove_db(&path);
+}
+
 #[test]
 fn thinking_is_toggled_by_a_key_not_a_command() {
     assert_eq!(
@@ -296,7 +370,7 @@ fn dream_command_parses() {
 fn new_commands_appear_in_help_and_the_palette() {
     // `COMMANDS` feeds both `/help` and the TUI palette, so a spec that is missing
     // means a command nobody can discover.
-    for name in ["/memory", "/dream"] {
+    for name in ["/memory", "/dream", "/mouse"] {
         assert!(
             COMMANDS.iter().any(|spec| spec.name == name),
             "{name} is missing from COMMANDS"

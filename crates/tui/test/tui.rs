@@ -123,6 +123,10 @@ fn ctrl_g_releases_mouse_capture_for_terminal_selection() {
     draw(&mut buffer, &mut app, 120, 10).unwrap();
     let rendered = String::from_utf8_lossy(&buffer);
     assert!(rendered.contains("mouse:off"), "{rendered}");
+    // With capture released the hint must advertise the ways back/home: the
+    // command to re-arm and the bypass that needs neither.
+    assert!(rendered.contains("/mouse on"), "{rendered}");
+    assert!(rendered.contains("Shift+drag copy"), "{rendered}");
 
     // Ctrl-G restores TUI mouse handling.
     assert_eq!(
@@ -130,6 +134,14 @@ fn ctrl_g_releases_mouse_capture_for_terminal_selection() {
         Some(Action::ToggleMouseCapture)
     );
     assert!(app.mouse_capture());
+
+    // Capture on: the hint advertises the discoverable command instead of the
+    // editor-colliding key it used to name alone.
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 120, 10).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(!rendered.contains("mouse:off"), "{rendered}");
+    assert!(rendered.contains("/mouse select"), "{rendered}");
 }
 
 #[test]
@@ -181,6 +193,11 @@ fn commands_app() -> App {
             name: "/agents".to_string(),
             arguments: "[<name>|add|remove|show|edit]".to_string(),
             description: "manage and switch assistant agents".to_string(),
+        },
+        CommandEntry {
+            name: "/mouse".to_string(),
+            arguments: "[on|off]".to_string(),
+            description: "toggle terminal mouse capture".to_string(),
         },
     ]);
     app
@@ -265,6 +282,28 @@ fn palette_keeps_the_description_visible_with_a_long_argument_hint() {
     assert!(
         rendered.contains("manage and switch"),
         "long arguments hid the description: {rendered}"
+    );
+}
+
+#[test]
+fn the_mouse_command_is_offered_by_the_palette_and_runs_on_enter() {
+    let mut app = commands_app();
+    app.set_input("/mou");
+    let menu = app.command_menu().expect("the palette should match /mouse");
+    assert_eq!(menu.items[menu.selected].name, "/mouse");
+    assert_eq!(menu.items[menu.selected].arguments, "[on|off]");
+
+    // The argument hint is optional, so Enter runs the command instead of
+    // completing it with a trailing space — the user can then add `off`.
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/mouse".to_string()))
+    );
+    // Typing the argument is preserved and submitted as-is.
+    app.set_input("/mouse off");
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/mouse off".to_string()))
     );
 }
 

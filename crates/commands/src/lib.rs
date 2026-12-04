@@ -50,6 +50,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "toggle response streaming",
     },
     CommandSpec {
+        name: "/mouse",
+        arguments: "[on|off]",
+        description: "toggle terminal mouse capture (off = drag to select and copy)",
+    },
+    CommandSpec {
         name: "/history",
         arguments: "",
         description: "show recent turns",
@@ -163,6 +168,9 @@ pub enum Command {
     Init,
     Review(Option<String>),
     Stream(ToggleArg),
+    /// Release or re-acquire terminal mouse capture. The terminal itself owns
+    /// the state, so `commands` only parses the request.
+    Mouse(ToggleArg),
     History,
     Sessions,
     Skill(SkillSubcommand),
@@ -238,6 +246,7 @@ impl Command {
             "/init" => Command::Init,
             "/review" => Command::Review(parts.next().map(|p| p.to_string())),
             "/stream" => Command::Stream(parse_toggle(parts.next())),
+            "/mouse" => Command::Mouse(parse_toggle(parts.next())),
             "/history" => Command::History,
             "/sessions" => Command::Sessions,
             n if n == "/skill" || n.starts_with("/skill:") => {
@@ -716,6 +725,17 @@ pub fn handle(
         }
         Some(Command::Stream(ToggleArg::Invalid(value))) => {
             println!("Unknown value '{}'. Usage: /stream [on|off]", value);
+            Ok(Handled::Done)
+        }
+        // Mouse capture is a terminal-level mode owned by the TUI; the REPL hands
+        // the mouse to the terminal for its whole lifetime, so there is nothing
+        // to toggle here. Saying so beats silently doing nothing.
+        Some(Command::Mouse(ToggleArg::Invalid(value))) => {
+            println!("Unknown value '{}'. Usage: /mouse [on|off]", value);
+            Ok(Handled::Done)
+        }
+        Some(Command::Mouse(_)) => {
+            println!("Mouse capture is only meaningful in the TUI (--tui).");
             Ok(Handled::Done)
         }
         Some(Command::History) => {

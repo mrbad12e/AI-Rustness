@@ -415,8 +415,19 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
     }
 
     if !app.busy() {
+        // The mouse hint leads the line: the rest of the hints are clipped on
+        // narrow terminals, and the old `Ctrl-G select` tail was exactly what
+        // got clipped — which is why the feature looked undiscoverable. `/mouse`
+        // and Shift+drag are also the two paths that cannot collide with an
+        // editor's Ctrl-G.
         spans.push(Span::new(
-            "  Ctrl-S sessions  Ctrl-T thinking  Ctrl-O tools  Ctrl-K/F4 todos  Ctrl-B shells  Ctrl-G select",
+            if app.mouse_capture() {
+                "  /mouse select  Ctrl-S sessions  Ctrl-T thinking  Ctrl-K/F4 todos  Ctrl-B shells"
+            } else {
+                // With capture released the mouse belongs to the terminal, so
+                // name the bypass instead of only the key that re-arms it.
+                "  /mouse on  Shift+drag copy  Ctrl-S sessions  Ctrl-T thinking"
+            },
             base,
         ));
     } else {

@@ -71,13 +71,18 @@ pub fn tools() -> &'static [ToolSpec] {
 			},
 			ToolSpec {
 				name: "bash",
-				description: "Run a shell command in the launch working directory. Each call starts a fresh shell, so a `cd` does not persist to the next bash call and the file tools never see it; change directory inside the same command (`cd sub && cargo test`) instead of relying on state. Use the dedicated file tools for reading and editing. Commands are killed after 5 minutes and stdin is closed. If you start a background process, redirect both streams (`nohup cmd >/tmp/cmd.log 2>&1 &`); a child that keeps stdout open delays the result until it exits.",
+				description: "Run a shell command in the launch working directory. Each call starts a fresh shell, so a `cd` does not persist to the next bash call and the file tools never see it; change directory inside the same command (`cd sub && cargo test`) instead of relying on state. Use the dedicated file tools for reading and editing. Write access is limited to the launch directory and /tmp; call request_access first for any other directory. Commands are killed after 5 minutes and stdin is closed. If you start a background process, redirect both streams (`nohup cmd >/tmp/cmd.log 2>&1 &`); a child that keeps stdout open delays the result until it exits.",
 				parameters: json!({"type":"object","properties":{"command":{"type":"string","description":"Command line passed to bash -c."}},"required":["command"],"additionalProperties":false}),
 			},
 			ToolSpec {
 				name: "execute",
-				description: "Run a program with arguments in the configured working directory. The program is killed after 5 minutes and stdin is closed.",
+				description: "Run a program with arguments in the configured working directory. Write access is limited to the launch directory and /tmp; call request_access first for any other directory. The program is killed after 5 minutes and stdin is closed.",
 				parameters: json!({"type":"object","properties":{"program":{"type":"string","description":"Program to run."},"args":{"type":"array","items":{"type":"string"},"description":"Arguments passed to the program."}},"required":["program","args"],"additionalProperties":false}),
+			},
+			ToolSpec {
+				name: "request_access",
+				description: "Ask the user to make an existing directory outside the launch directory and /tmp available to bash and execute. A write grant also allows reading. The user chooses whether the grant lasts one turn or the rest of the session, so ask once when a copy, move, or build output targets another directory instead of reporting the task impossible.",
+				parameters: json!({"type":"object","properties":{"path":{"type":"string","description":"Existing directory to grant."},"access":{"type":"string","enum":["read","write"],"description":"'read' (default) or 'write' (read and write)."}},"required":["path"],"additionalProperties":false}),
 			},
 			ToolSpec {
 				name: "web_search",
@@ -251,6 +256,30 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 				.ok_or("execute: missing 'args' array argument")?;
 			let args: Vec<&str> = tool_args.iter().filter_map(|v| v.as_str()).collect();
 			run_command(program, &args).map_err(|e| e.to_string())
+		}
+		"request_access" => {
+			let path = args
+				.get("path")
+				.and_then(Value::as_str)
+				.ok_or("request_access: missing 'path' argument")?;
+			let access = args.get("access").and_then(Value::as_str).unwrap_or("read");
+			let write = match access {
+				"read" => false,
+				"write" => true,
+				other => {
+					return Err(format!(
+						"request_access: 'access' must be 'read' or 'write', got '{other}'"
+					));
+				}
+			};
+			let grant = sandbox::grant_directory(path, write)?;
+			let message = format!(
+				"{} access to {} is granted; bash and execute can use it now. A one-turn approval ends with this turn, while a session approval is kept on resume.",
+				grant.mode_label(),
+				grant.path
+			);
+			sandbox::add_access_grant(grant);
+			Ok(message)
 		}
 		"web_search" => {
 			let query = args
