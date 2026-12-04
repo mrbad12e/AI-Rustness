@@ -896,7 +896,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         system_prompt: &system_prompt,
         options_json: &options_json,
         context_window: target.context_window.map_or(0, |window| window as i64),
-        // Read-only across the project; writes, commands, and network stay denied.
+        // The builder profile: project reads, asks before writes, shell replacements
+        // denied, web tools allowed for the leader.
         permissions: &permissions::default_session_rules(&cwd),
         ..NewSession::default()
     })?;

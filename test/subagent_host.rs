@@ -171,3 +171,41 @@ fn a_parent_that_denies_absolute_paths_does_not_lend_the_scope() {
         Verdict::Allowed
     );
 }
+#[test]
+fn a_web_agent_gets_network_only_when_the_parent_permits_it() {
+    // The default profile now allows web_fetch/web_search for the leader, so a
+    // scouter or scraper child can be useful. The agent must still carry its own
+    // allow_network rule: allows are not inherited, only denies are.
+    let parent = permissions::default_session_rules("/repo");
+    let agent = vec![
+        Rule::allow_tool("web_fetch"),
+        Rule::allow_tool("web_search"),
+        Rule::allow_network("**"),
+    ];
+    let bounded = bounded_rules(&parent, &agent, "/repo");
+    assert_eq!(
+        allows(&bounded, &Action::tool("web_fetch")),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        allows(&bounded, &Action::network("https://example.com")),
+        Verdict::Allowed
+    );
+
+    // A leader that really denies the network keeps the child offline, even
+    // when the named agent asks for it.
+    let locked_parent = vec![
+        Rule::deny_tool("web_fetch"),
+        Rule::deny_tool("web_search"),
+        Rule::deny_network("**"),
+    ];
+    let bounded = bounded_rules(&locked_parent, &agent, "/repo");
+    assert_eq!(
+        allows(&bounded, &Action::tool("web_fetch")),
+        Verdict::Denied
+    );
+    assert_eq!(
+        allows(&bounded, &Action::network("https://example.com")),
+        Verdict::Denied
+    );
+}

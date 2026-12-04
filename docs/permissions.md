@@ -234,16 +234,22 @@ Read it as five groups, in evaluation order.
 
 `read_file`, `read_lines`, `list_dir`, `find_files`, `grep`, `bash`,
 `execute`, every `todo_*`, `recall`, `note_add`, `note_search`, `memory_add`,
-`memory_search`.
+`memory_search`, `web_fetch`, `web_search`.
+
+The web tools are allowed so the session can be the leader of a research
+delegation. They use the harness's own HTTP client; `bash` stays
+network-isolated, so `curl` in the shell still cannot reach the internet.
 
 ### 2. Tools that ask
 
 `str_replace`, `write_file` — every edit and every whole-file write prompts —
 then `ask_tool("*")` as the catch-all for tools that do not exist yet.
 
-### 3. Tools denied
+### 3. Network targets
 
-`web_fetch`, `web_search` — the model has no network by default.
+`allow_network("**")` matches the URL or query the web tools carry. A
+sub-agent must repeat this rule in its own file: allow rules are not inherited
+from the parent, only denies are.
 
 ### 4. Read and write targets
 
@@ -309,7 +315,7 @@ line is matched first): `cargo test`, `cargo build`, `cargo check`,
 Finally `ask_command("*")`: anything else asks, and the user can approve it for
 the session.
 
-Network has no rule at all in this profile, so the default `Denied` applies.
+Network has `allow_network("**")` for the web tools; the shell is still isolated.
 
 ## The empty-policy trap
 

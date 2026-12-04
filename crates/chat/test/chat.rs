@@ -272,10 +272,16 @@ fn default_session_policy_permits_builtins_and_gates_shell() {
         Verdict::Allowed
     );
 
-    // A denied tool cannot be rescued by its target.
+    // Web research is allowed for the leader; the shell is still isolated.
     assert_eq!(
         policy.allows(&Action::tool("web_fetch")).unwrap(),
-        Verdict::Denied
+        Verdict::Allowed
+    );
+    assert_eq!(
+        policy
+            .allows(&Action::network("https://example.com"))
+            .unwrap(),
+        Verdict::Allowed
     );
 }
 

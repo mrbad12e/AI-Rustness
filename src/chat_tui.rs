@@ -1329,8 +1329,8 @@ fn create_new_session(
         system_prompt: &system_prompt,
         options_json: &options_json,
         context_window: current.context_window,
-        // A fresh session can read the whole project and use the TODO list;
-        // writes, commands, and network stay denied.
+        // A fresh session gets the builder profile: project reads, asks before
+        // writes, shell replacements denied, web tools allowed for the leader.
         permissions: &permissions::default_session_rules(&cwd),
         ..store::NewSession::default()
     })?;

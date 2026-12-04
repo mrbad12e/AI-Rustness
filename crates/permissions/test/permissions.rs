@@ -98,7 +98,7 @@ fn default_session_rules_allow_project_reads() {
 
 	assert_eq!(
 		policy.allows(&Action::network("https://example.com")).unwrap(),
-		Verdict::Denied
+		Verdict::Allowed
 	);
 }
 
@@ -131,7 +131,15 @@ fn default_tool_axis_uses_builtins_and_asks_before_writes() {
 	}
 	assert_eq!(
 		policy.allows(&Action::tool("web_fetch")).unwrap(),
-		Verdict::Denied
+		Verdict::Allowed
+	);
+	assert_eq!(
+		policy.allows(&Action::tool("web_search")).unwrap(),
+		Verdict::Allowed
+	);
+	assert_eq!(
+		policy.allows(&Action::network("https://example.com")).unwrap(),
+		Verdict::Allowed
 	);
 }
 

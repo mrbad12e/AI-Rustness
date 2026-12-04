@@ -805,7 +805,9 @@ fn looks_like_assignment(word: &str) -> bool {
 /// allowed, whole-file writes and edits ask first, and shell commands are gated
 /// per program so the shell replacements for the built-ins (`sed`, `cat`,
 /// `grep`, `find`, `ls`, ...) are denied while builds, tests, git, and python
-/// remain usable. Network access is denied.
+/// remain usable. Network access is allowed for the `web_fetch`/`web_search`
+/// tools; the shell itself stays network-isolated, so `bash` cannot reach the
+/// internet.
 ///
 /// `cwd` is the launch directory. Its absolute form and `/tmp` are part of the
 /// read/write grant, because the sandbox already makes both writable: the old
@@ -844,10 +846,16 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		// what this session may touch. Asking first made every delegation open a
 		// prompt, which is exactly what a user delegating work to avoid.
 		Rule::allow_tool("subagent"),
-		Rule::deny_tool("web_fetch"),
-		Rule::deny_tool("web_search"),
+		// Web research is part of the leader's work: an external scouter or
+		// scraper has nothing to do if the session cannot fetch a page. Only the
+		// harness's HTTP tools get this; `bash` is still `--unshare-net`.
+		Rule::allow_tool("web_fetch"),
+		Rule::allow_tool("web_search"),
 		// A future tool has to be named; do not let it inherit "allow".
 		Rule::ask_tool("*"),
+		// The target axis for web tools. A sub-agent's own rules must repeat
+		// this: allows are not inherited from the parent (see `bounded_rules`).
+		Rule::allow_network("**"),
 		// ---- read targets ----
 		Rule::deny_read("**/.."),
 		Rule::deny_read("**/../**"),
