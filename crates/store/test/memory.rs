@@ -53,7 +53,7 @@ fn memory_round_trips_and_scopes() {
 		path.display(),
 		dir.display()
 	);
-	assert_eq!(path.file_name().unwrap().to_string_lossy().split('.').next_back(), Some("json"));
+	assert_eq!(path.file_name().unwrap().to_string_lossy().split('.').next_back(), Some("md"));
 }
 
 #[test]
@@ -121,7 +121,8 @@ fn update_preserves_header_keys_this_version_does_not_know() {
 	let entry = memory.add("project", "fact", "original", "", None).unwrap();
 	let mut file = MemoryFile::parse(&std::fs::read_to_string(&entry.path).unwrap()).unwrap();
 	let mut text = file.write();
-	text = text.replace("\"kind\"", "\"ticket\": \"ABC-1\",\n  \"kind\"");
+	// A key this version does not own, added to the front matter by hand.
+	text = text.replace("kind:", "ticket: ABC-1\nkind:");
 	std::fs::write(&entry.path, &text).unwrap();
 	file = MemoryFile::parse(&text).unwrap();
 	assert_eq!(file.write().contains("ABC-1"), true);
@@ -198,6 +199,68 @@ fn a_hand_written_markdown_file_is_read_as_a_fact() {
 }
 
 #[test]
+fn a_dot_md_file_is_read_like_a_dot_json_one() {
+	// Regression: the module promised a hand-written Markdown file would be read,
+	// but only `.json` was discovered, so `memory/notes.md` was silently ignored.
+	// `.md` is the name a user reaches for when writing prose by hand.
+	let dir = project();
+	let memory_dir = crate::memory_dir("project", &dir.to_string_lossy()).unwrap();
+	std::fs::create_dir_all(&memory_dir).unwrap();
+	std::fs::write(
+		memory_dir.join("build-step.md"),
+		"# Build\n\nUse `cargo test -p store` for the fast loop.\n",
+	)
+	.unwrap();
+
+	let all = store_for(&dir).all();
+	assert_eq!(all.len(), 1, "{all:?}");
+	assert!(all[0].body.contains("cargo test -p store"), "{:?}", all[0].body);
+	assert_eq!(all[0].kind, "fact");
+	// The path is what `/memory` prints, so it must name the file that was found.
+	assert!(all[0].path.ends_with("build-step.md"), "{}", all[0].path);
+}
+
+#[test]
+fn a_dot_md_file_with_a_header_keeps_its_fields() {
+	// The extension is only a hint: a `.md` file may still carry the JSON header,
+	// which is how a `.json` entry looks after a user renames it.
+	let dir = project();
+	let memory_dir = crate::memory_dir("project", &dir.to_string_lossy()).unwrap();
+	std::fs::create_dir_all(&memory_dir).unwrap();
+	std::fs::write(
+		memory_dir.join("headed.md"),
+		"{\n  \"id\": \"headed-1\",\n  \"kind\": \"gotcha\",\n  \"subject\": \"crates/store\"\n}\n\n\
+		 Tabs, not spaces, in the store crate.\n",
+	)
+	.unwrap();
+
+	let all = store_for(&dir).all();
+	assert_eq!(all.len(), 1, "{all:?}");
+	assert_eq!(all[0].id, "headed-1");
+	assert_eq!(all[0].kind, "gotcha");
+	assert_eq!(all[0].subject, "crates/store");
+	assert_eq!(all[0].body, "Tabs, not spaces, in the store crate.");
+}
+
+#[test]
+fn files_that_are_not_memory_are_ignored() {
+	// Only the exact `json`/`md` extensions are read, so an editor backup or a
+	// scratch note in the directory cannot inject itself into the prompt.
+	let dir = project();
+	let memory_dir = crate::memory_dir("project", &dir.to_string_lossy()).unwrap();
+	std::fs::create_dir_all(&memory_dir).unwrap();
+	for name in ["notes.md.bak", "scratch.txt", "notes.markdown", "draft.md.tmp"] {
+		std::fs::write(memory_dir.join(name), "not a memory\n").unwrap();
+	}
+	std::fs::write(memory_dir.join("real.md"), "a real fact\n").unwrap();
+
+	let (memories, unreadable) = store_for(&dir).all_reported();
+	assert_eq!(memories.len(), 1, "{memories:?}");
+	assert_eq!(memories[0].body, "a real fact");
+	assert!(unreadable.is_empty(), "{unreadable:?}");
+}
+
+#[test]
 fn a_file_keeps_its_body_verbatim_including_blank_lines() {
 	let dir = project();
 	let memory = store_for(&dir);
@@ -218,6 +281,145 @@ fn a_broken_file_is_reported_not_silently_dropped() {
 	assert_eq!(memories.len(), 1, "the good file still loads");
 	assert_eq!(unreadable.len(), 1, "{unreadable:?}");
 	assert!(unreadable[0].contains("bad.json"), "{unreadable:?}");
+}
+
+#[test]
+fn a_written_file_is_markdown_with_front_matter() {
+	// The file is a document, not a JSON blob: front matter, then the fact. This is
+	// the format `/dream` and `memory_add` produce, so it is what a user opens.
+	let dir = project();
+	let memory = store_for(&dir);
+	let entry = memory
+		.add("project", "gotcha", "uses bwrap for bash", "", None)
+		.unwrap();
+	let text = std::fs::read_to_string(&entry.path).unwrap();
+
+	assert!(text.starts_with("---\n"), "{text}");
+	assert!(text.contains("id: "), "{text}");
+	assert!(text.contains("kind: gotcha"), "{text}");
+	// The body follows the closing fence, separated by a blank line.
+	let body = text.split_once("\n---\n").expect("closing fence").1;
+	assert_eq!(body.trim(), "uses bwrap for bash");
+	assert!(!text.contains('{'), "no JSON in the written form: {text}");
+}
+
+#[test]
+fn front_matter_round_trips_through_parse() {
+	// Every field the renderer/injector depends on must survive a write+read, or an
+	// edit silently demotes the entry to a default fact.
+	let dir = project();
+	let memory = store_for(&dir);
+	let entry = memory
+		.add("project", "decision", "body text", "crates/store", Some("note-7"))
+		.unwrap();
+	let parsed = MemoryFile::parse(&std::fs::read_to_string(&entry.path).unwrap()).unwrap();
+	let again = parsed.to_memory("project", &dir.to_string_lossy(), &PathBuf::from(&entry.path));
+	assert_eq!(again.id, entry.id);
+	assert_eq!(again.kind, "decision");
+	assert_eq!(again.body, "body text");
+	assert_eq!(again.subject, "crates/store");
+	assert_eq!(again.source_note.as_deref(), Some("note-7"));
+	assert_eq!(again.created_at, entry.created_at);
+}
+
+#[test]
+fn a_value_that_looks_like_another_type_stays_a_string() {
+	// YAML would otherwise read `123` as a number and `true` as a bool, and the
+	// timestamp/quoting logic is exactly where that bites.
+	let mut memory = Memory {
+		id: "12345".to_string(),
+		scope: "global".to_string(),
+		project: String::new(),
+		kind: "true".to_string(),
+		body: "a fact".to_string(),
+		subject: "yes".to_string(),
+		source_note: None,
+		created_at: "2026-12-04T09:31:07.447Z".to_string(),
+		updated_at: String::new(),
+		path: String::new(),
+	};
+	memory.updated_at = memory.created_at.clone();
+	let text = MemoryFile::from_memory(&memory).write();
+	let parsed = MemoryFile::parse(&text).unwrap().to_memory("global", "", &PathBuf::from("x"));
+	assert_eq!(parsed.id, "12345");
+	assert_eq!(parsed.kind, "true");
+	assert_eq!(parsed.subject, "yes");
+	assert_eq!(parsed.created_at, "2026-12-04T09:31:07.447Z");
+}
+
+#[test]
+fn a_newline_in_a_header_value_cannot_break_the_fence() {
+	// A subject taken from a note could contain a newline; it must not be able to
+	// inject a line that closes the front matter early.
+	let memory = Memory {
+		id: "n1".to_string(),
+		scope: "global".to_string(),
+		project: String::new(),
+		kind: "fact".to_string(),
+		body: "the body".to_string(),
+		subject: "line one\n---\nline two".to_string(),
+		source_note: None,
+		created_at: "2026-01-01T00:00:00.000Z".to_string(),
+		updated_at: "2026-01-01T00:00:00.000Z".to_string(),
+		path: String::new(),
+	};
+	let text = MemoryFile::from_memory(&memory).write();
+	let parsed = MemoryFile::parse(&text).unwrap().to_memory("global", "", &PathBuf::from("x"));
+	// The body is still the body, so the fence was not closed by the subject.
+	assert_eq!(parsed.body, "the body");
+	assert!(!parsed.subject.contains('\n'), "{:?}", parsed.subject);
+}
+
+#[test]
+fn an_old_json_header_file_is_still_read() {
+	// Files written before the front-matter change must keep working: no migration
+	// is forced on a directory the user owns.
+	let dir = project();
+	let memory_dir = crate::memory_dir("project", &dir.to_string_lossy()).unwrap();
+	std::fs::create_dir_all(&memory_dir).unwrap();
+	std::fs::write(
+		memory_dir.join("legacy.json"),
+		"{\n  \"id\": \"legacy-1\",\n  \"kind\": \"gotcha\",\n  \"subject\": \"crates/store\"\n}\n\n\
+		 tabs, not spaces\n",
+	)
+	.unwrap();
+
+	let all = store_for(&dir).all();
+	assert_eq!(all.len(), 1, "{all:?}");
+	assert_eq!(all[0].id, "legacy-1");
+	assert_eq!(all[0].kind, "gotcha");
+	assert_eq!(all[0].body, "tabs, not spaces");
+}
+
+#[test]
+fn updating_an_old_json_file_rewrites_it_as_markdown() {
+	// An edit is where the format converges: the entry keeps its file and history,
+	// and the next write is in the current format.
+	let dir = project();
+	let memory_dir = crate::memory_dir("project", &dir.to_string_lossy()).unwrap();
+	std::fs::create_dir_all(&memory_dir).unwrap();
+	let path = memory_dir.join("legacy.json");
+	std::fs::write(
+		&path,
+		"{\n  \"id\": \"legacy-2\",\n  \"kind\": \"fact\"\n}\n\nold body\n",
+	)
+	.unwrap();
+
+	let memory = store_for(&dir);
+	memory.update("legacy-2", "new body", None).unwrap();
+	let text = std::fs::read_to_string(&path).unwrap();
+	assert!(text.starts_with("---\n"), "{text}");
+	assert!(text.contains("new body"), "{text}");
+	assert!(!text.contains("{\n  \"id\""), "rewritten as front matter: {text}");
+}
+
+#[test]
+fn an_unterminated_fence_is_treated_as_body_text() {
+	// A file that starts with `---` but never closes it is not front matter; the
+	// fact must still be injected rather than swallowed into a broken header.
+	let parsed = MemoryFile::parse("---\nkind: fact\n\nno closing fence\n").unwrap();
+	let memory = parsed.to_memory("global", "", &PathBuf::from("x"));
+	assert!(memory.body.contains("no closing fence"), "{:?}", memory.body);
 }
 
 #[test]

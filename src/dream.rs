@@ -67,7 +67,10 @@ pub async fn run_dream(
         // A reply this pass cannot parse must not be treated as "nothing to do":
         // that would look identical to a successful quiet night.
         anyhow::bail!(
-            "the model's reply contained no usable verdicts; nothing was changed. Reply was:\n{}",
+            "the model's reply contained no usable verdicts; nothing was changed. \
+             Expected one `PROMOTE <n> | <kind> | <fact>`, `MERGE <n> INTO <id> | <kind> | <fact>` \
+             or `DISCARD <n> | <reason>` line per note (JSON with the same fields is also accepted). \
+             Reply was:\n{}",
             reply.chars().take(500).collect::<String>()
         );
     }

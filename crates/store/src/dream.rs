@@ -19,6 +19,8 @@
 //! dreaming can be undone by reading the note it replaced.
 
 use anyhow::{Context, Result};
+use serde_json::{Map, Value};
+
 use crate::{Memory, MemoryStore, Note, Store};
 
 /// How many notes one pass will consider. Curation quality drops as the list
@@ -179,6 +181,18 @@ pub fn build_prompt(candidates: &[Candidate]) -> String {
 /// Unknown or malformed lines are skipped rather than inferred: a pass that
 /// guessed would turn a garbled reply into permanent memory. A note with no
 /// verdict is simply not promoted this time, which is the safe default.
+///
+/// The line format is what [`DREAM_SYSTEM_PROMPT`] asks for, but a model that
+/// answers in JSON is a normal failure and not a reason to lose an entire pass, so
+/// when no line parses the reply is retried as JSON (see [`parse_json_verdicts`]).
+/// Line parsing wins when both could work, because it is the instructed format.
+///
+/// Candidates are positional, so both forms refer to a note by its **1-based index**
+/// in the prompt as well as by its id.
+///
+/// Returns an empty list when neither form applies; the caller reports that rather
+/// than treating it as "nothing to curate". While both parses fail, the reply is
+/// left intact because a guess here is written to permanent memory.
 pub fn parse_verdicts(reply: &str, candidates: &[Candidate]) -> Vec<Verdict> {
     let mut verdicts = Vec::new();
     for line in reply.lines() {
@@ -194,7 +208,220 @@ pub fn parse_verdicts(reply: &str, candidates: &[Candidate]) -> Vec<Verdict> {
             }
         }
     }
+    if verdicts.is_empty() {
+        return parse_json_verdicts(reply, candidates);
+    }
     verdicts
+}
+
+/// Read a JSON answer, for the models that ignore the line format.
+///
+/// Accepted shapes, because they are all things a model actually emits:
+///
+/// ```text
+/// [{"note": 1, "action": "promote", "kind": "fact", "body": "..."}]
+/// {"verdicts": [ ... ]}                 // or "results" / "notes" / "memory"
+/// {"1": "promote", "2": "discard"}      // compact maps, keyed by note index or id
+/// ```
+///
+/// `note` (aka `id`, `note_id`, `index`) selects the candidate: an index or a
+/// candidate id, so either handle the model can see in the prompt works. `action`
+/// (aka `verdict`, `decision`, `type`) is case-insensitive. A `merge`/`update`
+/// with a known target updates it; a merge with no target, or an unknown one, adds
+/// the fact instead of silently doing nothing — the body was still judged durable.
+pub fn parse_json_verdicts(reply: &str, candidates: &[Candidate]) -> Vec<Verdict> {
+    let Some(value) = json_value_in(reply) else {
+        return Vec::new();
+    };
+    let mut verdicts: Vec<Verdict> = Vec::new();
+    collect_json_verdicts(&value, candidates, &mut verdicts);
+    // First verdict per note wins, as in the line format.
+    let mut seen = Vec::new();
+    verdicts.retain(|verdict| {
+        let fresh = !seen.contains(&verdict.note_id().to_string());
+        seen.push(verdict.note_id().to_string());
+        fresh
+    });
+    verdicts
+}
+
+/// The JSON value embedded in `text`, if there is one.
+///
+/// A reply often wraps its JSON in a fenced block or a sentence, so the whole text
+/// is tried first and then each fenced block in turn.
+fn json_value_in(text: &str) -> Option<Value> {
+    if let Ok(value) = serde_json::from_str::<Value>(text.trim()) {
+        return Some(value);
+    }
+    let mut rest = text;
+    while let Some(start) = rest.find("```") {
+        let after = &rest[start + 3..];
+        let body = after.split("```").next().unwrap_or_default();
+        // Drop a language tag such as `json` on the fence line.
+        let body = match body.split_once('\n') {
+            Some((first, rest)) if !first.contains(['{', '[']) => rest,
+            _ => body,
+        };
+        if let Ok(value) = serde_json::from_str::<Value>(body.trim()) {
+            return Some(value);
+        }
+        rest = &after[body.len().min(after.len())..];
+    }
+    None
+}
+
+fn collect_json_verdicts(value: &Value, candidates: &[Candidate], out: &mut Vec<Verdict>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_json_verdicts(item, candidates, out);
+            }
+        }
+        Value::Object(map) => {
+            // A wrapper object holds the list under one of these keys; anything
+            // else is either one verdict itself or a map of note -> decision.
+            for key in ["verdicts", "results", "notes", "memory", "memory_notes"] {
+                if let Some(inner) = map.get(key) {
+                    collect_json_verdicts(inner, candidates, out);
+                    return;
+                }
+            }
+            if map.keys().any(|key| {
+                matches!(
+                    key.to_lowercase().as_str(),
+                    "note" | "id" | "note_id" | "index" | "action" | "verdict" | "decision"
+                )
+            }) {
+                if let Some(verdict) = json_verdict(map, candidates) {
+                    out.push(verdict);
+                }
+                return;
+            }
+            for (key, decision) in map {
+                let Some(candidate) = find_candidate(key, candidates) else {
+                    continue;
+                };
+                // `{"1": "promote"}` / `{"1": {"action": "discard", "reason": "…"}}`
+                let fields = match decision {
+                    Value::String(action) => {
+                        let mut fields = Map::new();
+                        fields.insert("action".to_string(), Value::String(action.clone()));
+                        fields
+                    }
+                    Value::Object(fields) => fields.clone(),
+                    _ => continue,
+                };
+                let mut fields = fields;
+                fields
+                    .entry("note".to_string())
+                    .or_insert_with(|| Value::String(candidate.note.id.clone()));
+                if let Some(verdict) = json_verdict(&fields, candidates) {
+                    out.push(verdict);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One verdict object, if it names a note this pass knows and an action it can act
+/// on. Anything else is skipped, matching the line parser's conservatism.
+fn json_verdict(fields: &Map<String, Value>, candidates: &[Candidate]) -> Option<Verdict> {
+    let note = ["note", "note_id", "id", "index"]
+        .iter()
+        .find_map(|key| fields.get(*key))
+        .and_then(json_scalar)?;
+    let candidate = find_candidate(&note, candidates)?;
+    let action = ["action", "verdict", "decision", "type"]
+        .iter()
+        .find_map(|key| fields.get(*key))
+        .and_then(|value| json_scalar(value))
+        .unwrap_or_default()
+        .to_lowercase();
+    let body = ["body", "fact", "memory", "text", "content", "summary"]
+        .iter()
+        .find_map(|key| fields.get(*key))
+        .and_then(|value| value.as_str())
+        .map(|body| body.trim().to_string())
+        .filter(|body| !body.is_empty());
+    let kind = ["kind", "category", "label"]
+        .iter()
+        .find_map(|key| fields.get(*key))
+        .and_then(|value| value.as_str())
+        .map(|kind| kind.trim())
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or("fact")
+        .to_string();
+
+    match action.as_str() {
+        "promote" | "add" | "keep" | "create" | "remember" => Some(Verdict::Promote {
+            note_id: candidate.note.id.clone(),
+            body: body?,
+            kind,
+            merge_into: None,
+        }),
+        "merge" | "update" | "correct" | "amend" => {
+            // Without a usable target there is nothing to rewrite, so the fact is
+            // added rather than dropped: the model did judge it durable.
+            let target = ["merge_into", "merge", "into", "target", "memory_id"]
+                .iter()
+                .find_map(|key| fields.get(*key))
+                .and_then(|value| json_scalar(value))
+                .filter(|target| !target.trim().is_empty())
+                .map(|target| target.trim().to_string());
+            Some(Verdict::Promote {
+                note_id: candidate.note.id.clone(),
+                body: body?,
+                kind,
+                merge_into: target,
+            })
+        }
+        "discard" | "skip" | "drop" | "reject" | "ignore" | "no" => {
+            let reason = ["reason", "why", "message", "note_reason"]
+                .iter()
+                .find_map(|key| fields.get(*key))
+                .and_then(|value| value.as_str())
+                .unwrap_or("discarded by the curation pass")
+                .trim()
+                .to_string();
+            Some(Verdict::Discard {
+                note_id: candidate.note.id.clone(),
+                reason,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// A JSON value used as a note reference, as text.
+fn json_scalar(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+/// Resolve a note reference: a 1-based index into the prompt, or a candidate id
+/// (whole or as a prefix, since a model may echo the short handle it was shown).
+fn find_candidate<'a>(reference: &str, candidates: &'a [Candidate]) -> Option<&'a Candidate> {
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return None;
+    }
+    if let Ok(index) = reference.parse::<usize>() {
+        if let Some(candidate) = candidates.get(index.checked_sub(1)?) {
+            return Some(candidate);
+        }
+    }
+    candidates
+        .iter()
+        .find(|candidate| candidate.note.id == reference)
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|candidate| candidate.note.id.starts_with(reference))
+        })
 }
 
 fn parse_line(line: &str, candidates: &[Candidate]) -> Option<Verdict> {

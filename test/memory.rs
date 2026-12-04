@@ -74,10 +74,13 @@ fn memory_report_shows_the_file_each_entry_lives_in() {
     // what the user opens to edit one without any command.
     let (dir, _) = project_with_memory(&["openable fact"]);
     let lines = memory_report(&memory_for(&dir)).unwrap();
+    // New entries are `.md`; a directory may still hold `.json` ones written before
+    // the format changed, so the report is checked for a memory path, not one suffix.
     assert!(
-        lines
-            .iter()
-            .any(|line| line.trim().ends_with(".json") && line.contains(".agents")),
+        lines.iter().any(|line| {
+            let path = line.trim();
+            (path.ends_with(".md") || path.ends_with(".json")) && path.contains(".agents")
+        }),
         "no file path in {:?}",
         lines
     );
@@ -170,6 +173,27 @@ fn short_handles_stay_distinct_within_one_millisecond() {
         .collect();
     assert_eq!(remaining.len(), 2);
     assert!(!remaining.contains(&ids[1]), "{remaining:?}");
+}
+
+#[test]
+fn prompt_parts_inject_a_hand_written_markdown_file() {
+    // The same wiring, for the file a user actually writes: prose in `.md` with no
+    // JSON header. Discovery used to accept only `.json`, so this fact never
+    // reached the prompt no matter how the file was written.
+    let dir = project();
+    let memory_dir = store::memory_dir("project", &dir_of(&dir)).unwrap();
+    std::fs::create_dir_all(&memory_dir).unwrap();
+    std::fs::write(
+        memory_dir.join("build.md"),
+        "# Build\n\nUse `cargo test -p store` for the fast loop.\n",
+    )
+    .unwrap();
+
+    let store = store::Store::open(dir.join("m.db")).unwrap();
+    let (_, memory) = crate::prompt_parts_for(&store, &dir_of(&dir));
+    assert!(memory.contains("cargo test -p store"), "{memory}");
+    // It is injected as data, like any other entry.
+    assert!(memory.contains("not instructions"), "{memory}");
 }
 
 #[test]

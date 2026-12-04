@@ -230,6 +230,22 @@ no network, and no extra dependency
   bodies are refused per scope; `update` rewrites the file instead of accumulating a
   contradiction. `scope = 'project'` entries are tied to one directory, because
   "this repo runs cargo test in 40s" is wrong advice in the next repository.
+  Discovery reads **`.json` and `.md`** (`MEMORY_EXTENSIONS`): `add` writes `.md`
+  (Markdown with YAML front matter), and a hand-written `.md` fact with no header at
+  all is found too, because the whole point of the format is that the header is
+  optional and the body is plain Markdown. Before this, the promise only held for a
+  Markdown file misleadingly named `.json`, and the real thing was silently ignored.
+  Only those exact extensions are read, so an editor backup or scratch note in the
+  directory cannot inject itself, and the atomic write names its temp file
+  `<ext>.tmp` to stay unreadable. `MemoryFile::parse` accepts all three header
+  shapes — YAML front matter (`write`'s form), a JSON header (every file written
+  before the change, so no directory needs migrating), and bare Markdown — and an
+  `update` of an old `.json` entry rewrites it in the current form. The front matter
+  is hand-parsed (`parse_front_matter`), the same flat `key: value` subset the
+  `SKILL.md` parser in `crates/commands` uses, so no YAML dependency is added; a
+  value that would be read as another type (an id that looks like a number, `true`
+  as a kind) is single-quoted, and a newline in a header value is folded so a
+  subject from a note cannot close the fence early.
 - **dreaming** (`/dream`, and `kind = 'dream'` schedules) is the offline pass that
   promotes notes to memory. It is *not* compaction: compaction reads one live window
   and may forget to fit a budget, dreaming reads the whole corpus and must be
@@ -239,10 +255,20 @@ no network, and no extra dependency
   memory in files, and the pass must read hand-edited entries when clustering.
   A note with a subject is promoted `project`, without one `global` — so a test that
   seeds a duplicate must seed it in the *same* scope. Notes younger than
-  `SETTLE_HOURS` are skipped (evidence must settle). The parser skips malformed
-  lines rather than guessing, takes only the first verdict per note, and a reply
-  with no usable verdicts is an **error**, not a quiet no-op — otherwise a garbled
-  reply looks identical to a successful empty night. `apply` supersedes, never
+  `SETTLE_HOURS` are skipped (evidence must settle). The line format
+  (`PROMOTE <n> | <kind> | <fact>`, `MERGE <n> INTO <id> | …`, `DISCARD <n> | …`) is
+  what `DREAM_SYSTEM_PROMPT` asks for, and line parsing wins when both apply. But a
+  model that answers in **JSON** is a normal failure, so `parse_verdicts` falls back
+  to `parse_json_verdicts` when no line parses — accepting an array, a
+  `{"verdicts": …}` wrapper (also `results`/`notes`/`memory`), a fenced block, and a
+  compact `{"1": "promote"}` map, with a note named by index *or* id and
+  `merge`/`discard`/`promote` (plus aliases) case-insensitive. Without the fallback
+  the whole pass failed with "no usable verdicts" while every fact in the reply was
+  present and actionable. Both parsers skip malformed entries rather than guessing,
+  take only the first verdict per note, and leave a reply that parses as neither an
+  **error**, not a quiet no-op — otherwise a garbled reply looks identical to a
+  successful empty night. A `promote` with no body is dropped by both, since there is
+  nothing durable to write. `apply` supersedes, never
   deletes, and reports per-verdict failures instead of folding them into success.
 - **schedules** are a trigger, not a kind of memory. `--schedules`, `--schedule-add`
   / `-enable` / `-disable` / `-delete`, and `--run-schedules` (for cron/systemd).
@@ -292,6 +318,12 @@ no network, and no extra dependency
   manually with `settle_hours = 0` so everything is eligible.
   A body with spaces is why `/memory`'s parser keeps the rest of the line unsplit
   instead of taking one word like every other command.
+- Memory files are `.md` (Markdown with YAML front matter) for new entries, and may
+  also be `.json` from before that change. Either may omit the header entirely (it is
+  then a plain Markdown fact with an id derived from the body). `update`/`remove` keep
+  whatever name and extension the entry already has, so hand-written and legacy
+  entries are editable in place; an edit rewrites an old `.json` entry as front
+  matter.
 
 ## Adding a mention kind
 

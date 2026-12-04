@@ -7,13 +7,19 @@
 //!
 //! | scope | file |
 //! | --- | --- |
-//! | `project` | `<project>/.agents/memory/*.json` |
-//! | `global` | `<home>/.agents/memory/*.json` |
+//! | `project` | `<project>/.agents/memory/*.md` |
+//! | `global` | `<home>/.agents/memory/*.md` |
 //!
-//! Every file is a [`MemoryFile`]: a JSON header (`kind`, `scope`, `subject`, …)
+//! Every file is a [`MemoryFile`]: YAML front matter (`id`, `kind`, `subject`, …)
 //! followed by the fact in plain Markdown. The body is the point, so it stays
 //! readable: a human editing the file never has to escape a newline, and a diff
 //! shows the sentence that changed. `write` is the inverse and round-trips.
+//!
+//! The header is optional, and the extension is only a hint: a `.md` file (or a
+//! `.json` one) holding nothing but prose is read as a fact, with its id derived
+//! from the body. Files written before the front-matter change carry a JSON header
+//! and are still read as-is, so no directory needs migrating. That is what keeps
+//! "memory is Markdown files you own" true for a user who never reads this module.
 //!
 //! The distinction from [`crate::notes`] is still cost, not content. A note costs
 //! nothing until it is searched for; every memory entry costs context in *every*
@@ -180,11 +186,21 @@ impl MemoryFile {
         }
     }
 
-    /// Serialize back to the on-disk form: pretty JSON header, blank line, body.
+    /// Serialize back to the on-disk form: YAML front matter, blank line, body.
+    ///
+    /// Front matter rather than a JSON header because the file is a Markdown
+    /// document the user reads and edits: `---` fences render as a table in most
+    /// editors, a diff shows the sentence that changed, and the fact is not
+    /// wrapped in punctuation. It is still machine-readable, which the id, kind,
+    /// and timestamps have to be — see [`MemoryFile::parse`].
     pub fn write(&self) -> String {
-        let mut out = serde_json::to_string_pretty(&Value::Object(self.header.clone()))
-            .unwrap_or_else(|_| "{}".to_string());
-        out.push_str("\n\n");
+        let mut out = String::from("---\n");
+        for (key, value) in &self.header {
+            if let Some(text) = front_matter_value(value) {
+                out.push_str(&format!("{key}: {text}\n"));
+            }
+        }
+        out.push_str("---\n\n");
         out.push_str(self.body.trim_end());
         out.push('\n');
         out
@@ -192,12 +208,19 @@ impl MemoryFile {
 
     /// Parse the on-disk form.
     ///
-    /// Also accepts a file with **no header at all** (just Markdown): a user who
-    /// writes `memory/notes.md` by hand should get their fact injected, not an
-    /// error. The kind/timestamps default, and the id is derived from the body.
+    /// Three shapes are accepted, because all three occur in a directory the user
+    /// owns:
+    ///
+    /// * YAML front matter — what [`MemoryFile::write`] emits;
+    /// * a JSON header — every file written before the front-matter change;
+    /// * no header at all, just Markdown — a file the user wrote by hand. The
+    ///   kind/timestamps default and the id is derived from the body.
     pub fn parse(text: &str) -> Result<Self> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let trimmed = text.trim_start();
+        if let Some((header, body)) = parse_front_matter(trimmed) {
+            return Ok(Self::new(header, body));
+        }
         if !trimmed.starts_with('{') {
             return Ok(Self::new(Map::new(), text.to_string()));
         }
@@ -209,6 +232,129 @@ impl MemoryFile {
             .context("parsing the JSON header")?;
         Ok(Self::new(header, trimmed[close + 1..].to_string()))
     }
+}
+
+/// One front-matter value, rendered the way YAML reads it back.
+///
+/// Everything this module writes is a string, a number, or a bool, so the only
+/// interesting case is a string that would be misread as another type: an id or
+/// timestamp is emitted bare because it is unambiguous, while a body-ish value
+/// that could look like a number gets quoted. Multi-line values are folded onto
+/// one line, because the header is metadata and a fact belongs in the body.
+fn front_matter_value(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::Bool(flag) => Some(flag.to_string()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::String(text) => {
+            // Collapse newlines: a header line is one line by definition, and an
+            // embedded newline would be an injection point for a hand-crafted body.
+            let text = text.replace(['\n', '\r'], " ");
+            Some(front_matter_string(&text))
+        }
+        // Arrays/objects are the user's own additions; keep them as JSON on one
+        // line rather than inventing a YAML flow style for every shape.
+        other => serde_json::to_string(other).ok(),
+    }
+}
+
+/// A YAML scalar for `text`, quoted only when leaving it bare would change its type.
+fn front_matter_string(text: &str) -> String {
+    let needs_quotes = text.is_empty()
+        || text
+            .chars()
+            .any(|c| matches!(c, ':' | '#' | '\'' | '"' | '{' | '}' | '[' | ']' | ',' | '&' | '*' | '!' | '|' | '>' | '%' | '@' | '`'))
+        || text.trim() != text
+        // A bare value YAML would read as a bool, null, or number.
+        || matches!(
+            text.to_ascii_lowercase().as_str(),
+            "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "~"
+        )
+        || text.parse::<f64>().is_ok();
+    if !needs_quotes {
+        return text.to_string();
+    }
+    // Single quotes: YAML only needs `''` escaped inside them, and timestamps and
+    // paths (the common quoted cases) contain no single quotes at all.
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// Parse YAML front matter at the top of `text`.
+///
+/// Returns `None` when the document does not start with a `---` fence, and
+/// `Some((header, body))` otherwise. Only the flat `key: value` subset this module
+/// writes is understood; an unparseable line is skipped rather than failing the
+/// whole file, matching [`MemoryStore::all`]'s "one bad entry must not cost the
+/// user their other memories".
+///
+/// The same shape as the `SKILL.md` front matter parser in `crates/commands`, which
+/// is the format the rest of the harness already uses for Markdown metadata — and
+/// no YAML dependency is pulled in for it.
+fn parse_front_matter(text: &str) -> Option<(Map<String, Value>, String)> {
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return None;
+    }
+    let mut header = Map::new();
+    let mut consumed = text.lines().next().map(str::len).unwrap_or(0);
+    let mut closed = false;
+    for line in lines {
+        let trimmed = line.trim();
+        // Advance past this line, keeping the byte offset for the body slice.
+        consumed += line.len() + 1;
+        if trimmed == "---" {
+            closed = true;
+            break;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        header.insert(key.to_string(), front_matter_scalar(value.trim()));
+    }
+    if !closed {
+        // An unterminated fence is not front matter; treat it as body text so the
+        // fact is still injected instead of disappearing into a broken header.
+        return None;
+    }
+    Some((header, text[consumed.min(text.len())..].to_string()))
+}
+
+/// One front-matter value as a [`Value`], reversing [`front_matter_string`].
+fn front_matter_scalar(raw: &str) -> Value {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Value::String(String::new());
+    }
+    if let Some(inner) = raw.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')) {
+        return Value::String(inner.replace("''", "'"));
+    }
+    if let Some(inner) = raw.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+        return Value::String(inner.replace("\\\"", "\""));
+    }
+    // A bare `[...]`/`{...}` is what `front_matter_value` emits for the shapes it
+    // does not model natively.
+    if (raw.starts_with('[') && raw.ends_with(']')) || (raw.starts_with('{') && raw.ends_with('}')) {
+        if let Ok(value) = serde_json::from_str::<Value>(raw) {
+            return value;
+        }
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "true" => return Value::Bool(true),
+        "false" => return Value::Bool(false),
+        "null" | "~" => return Value::Null,
+        _ => {}
+    }
+    if let Ok(number) = raw.parse::<i64>() {
+        return Value::from(number);
+    }
+    Value::String(raw.to_string())
 }
 
 /// Byte offset of the `}` that closes the header object.
@@ -269,7 +415,18 @@ fn home_dir() -> Result<PathBuf> {
     }
 }
 
-fn json_files(dir: &Path) -> Result<Vec<PathBuf>> {
+/// Extensions a memory file may use.
+///
+/// `.json` is what [`MemoryStore::add`] writes. `.md` is here because the whole
+/// point of the format is that the body is plain Markdown and the JSON header is
+/// optional: a user who writes `memory/build-step.md` by hand must get that fact
+/// injected, and a file named `.md` is the name they will reach for. Without this,
+/// the module's promise that such a file works held only for a Markdown file
+/// misleadingly named `.json`, and the real thing was silently ignored.
+const MEMORY_EXTENSIONS: &[&str] = &["json", "md"];
+
+/// Files in a memory directory that this module can read.
+fn memory_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         // A missing directory is "no memory", not an error: the common case is a
@@ -282,7 +439,12 @@ fn json_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in entries {
         let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "json") && path.is_file() {
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| MEMORY_EXTENSIONS.contains(&ext))
+        {
             paths.push(path);
         }
     }
@@ -425,7 +587,10 @@ impl MemoryStore {
             path: String::new(),
         };
         let dir = self.dir_for(&scope)?;
-        let path = dir.join(format!("{}.json", memory.id));
+        // `.md` rather than `.json`: the file is a Markdown document with front
+        // matter, so the extension should say so. `metadata_files` still reads the
+        // `.json` entries written before this changed.
+        let path = dir.join(format!("{}.md", memory.id));
         write_memory(&path, &MemoryFile::from_memory(&memory))?;
         Ok(Memory {
             path: path.to_string_lossy().to_string(),
@@ -597,7 +762,7 @@ fn read_scope(
     out: &mut Vec<Memory>,
     unreadable: &mut Vec<String>,
 ) {
-    let Ok(paths) = json_files(dir) else {
+    let Ok(paths) = memory_files(dir) else {
         return;
     };
     for path in paths {
@@ -626,8 +791,14 @@ fn write_memory(path: &Path, file: &MemoryFile) -> Result<()> {
     }
     let text = file.write();
     // Write then rename so an interrupted write cannot leave a half-file that the
-    // next history build would skip.
-    let temporary = path.with_extension("json.tmp");
+    // next history build would skip. The temp name keeps the target's own
+    // extension (`.json.tmp` / `.md.tmp`), so it is never picked up as a memory
+    // itself: only the exact `json`/`md` extensions are read.
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("json");
+    let temporary = path.with_extension(format!("{extension}.tmp"));
     fs::write(&temporary, text).with_context(|| format!("writing {}", temporary.display()))?;
     fs::rename(&temporary, path).with_context(|| format!("renaming into {}", path.display()))?;
     Ok(())
