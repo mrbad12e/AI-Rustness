@@ -21,6 +21,7 @@ mod commands;
 mod input;
 mod mentions;
 mod panel;
+mod permission;
 mod picker;
 mod shells;
 mod table;
@@ -31,6 +32,7 @@ mod agent_form;
 
 use commands::draw_commands;
 use input::draw_input;
+use permission::draw_permission;
 use picker::draw_picker;
 use shells::draw_shells;
 use todos::{draw_todos, todos_status};
@@ -183,6 +185,9 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     if app.todos_panel() {
         draw_todos(out, app, width, status_y)?;
     }
+    if app.permission_prompt().is_some() {
+        draw_permission(out, app, width, status_y)?;
+    }
     // The menus hide themselves while a picker or the shells panel is open.
     if command_rows > 0 {
         draw_commands(out, app, width, menu_start_y, command_rows)?;
@@ -269,6 +274,15 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
     if app.todos_panel() {
         return vec![Span::new(
             clip_to_width("TODOs  ·  Ctrl-K/Esc close", width),
+            base,
+        )];
+    }
+    if app.permission_prompt().is_some() {
+        return vec![Span::new(
+            clip_to_width(
+                "Permission  ·  y allow once  ·  a allow for this session  ·  n deny",
+                width,
+            ),
             base,
         )];
     }

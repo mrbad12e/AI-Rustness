@@ -106,6 +106,47 @@ impl ChatObserver for TuiObserver {
     }
 }
 
+/// Asks the TUI for permission to run a tool.
+///
+/// The turn future polls this every 20 ms, so the UI event loop stays live and
+/// `y`/`a`/`n` can answer the prompt. `requested` makes the panel appear once per
+/// question instead of on every poll.
+struct TuiApprover {
+    tx: Sender<Update>,
+    answers: std::sync::mpsc::Receiver<permissions::Approval>,
+    requested: bool,
+}
+
+impl TuiApprover {
+    fn new(tx: Sender<Update>) -> (Self, std::sync::mpsc::Sender<permissions::Approval>) {
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+        (
+            Self {
+                tx,
+                answers: answer_rx,
+                requested: false,
+            },
+            answer_tx,
+        )
+    }
+}
+
+impl permissions::Approver for TuiApprover {
+    fn poll(
+        &mut self,
+        request: &permissions::ApprovalRequest<'_>,
+    ) -> Option<permissions::Approval> {
+        if !self.requested {
+            self.requested = true;
+            let _ = self.tx.send(Update::Permission {
+                tool: request.tool.to_string(),
+                summary: request.summary(),
+            });
+        }
+        self.answers.try_recv().ok()
+    }
+}
+
 /// The session's provider-reported window, or the conservative fallback for
 /// sessions created before metadata detection (or providers that omit it).
 fn session_context_window(session: &Session) -> usize {
@@ -307,6 +348,8 @@ fn poll_ui(
                         polled.agent_form_done = true;
                         break;
                     }
+                    // No turn is running here, so there is nothing to answer.
+                    Some(Action::Permission(_)) => {}
                     None => {}
                 }
             }
@@ -892,7 +935,7 @@ pub async fn run_chat(
                     CommandOutcome::Review(path) => {
                         let quit = run_ui_review(
                             client,
-                            &session,
+                            &mut session,
                             &api_key,
                             &mut options,
                             &mut history,
@@ -927,7 +970,7 @@ pub async fn run_chat(
                 let prompt = parts.join("\n\n");
                 let quit = run_ui_turn(
                     client,
-                    &session,
+                    &mut session,
                     &api_key,
                     &options,
                     &mut history,
@@ -1242,7 +1285,7 @@ enum TurnOutcome {
 #[allow(clippy::too_many_arguments)]
 async fn run_ui_turn(
     client: &Client,
-    session: &Session,
+    session: &mut Session,
     api_key: &str,
     options: &SessionOptions,
     history: &mut Vec<ChatMessage>,
@@ -1264,6 +1307,7 @@ async fn run_ui_turn(
     let mut observer = TuiObserver {
         tx: updates_tx.clone(),
     };
+    let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
     let turn = run_once_with(
         client,
         session,
@@ -1274,6 +1318,7 @@ async fn run_ui_turn(
         store,
         text,
         &mut observer,
+        &mut approver,
         steering,
     );
     tokio::pin!(turn);
@@ -1320,6 +1365,9 @@ async fn run_ui_turn(
                                 Some(Action::ToggleCollapse(index)) => {
                                     app.toggle_collapse(index);
                                     dirty = true;
+                                }
+                                Some(Action::Permission(answer)) => {
+                                    let _ = permission_tx.send(answer);
                                 }
                                 _other => {}
                             }
@@ -1434,7 +1482,7 @@ async fn run_ui_compact(
 #[allow(clippy::too_many_arguments)]
 async fn run_ui_review(
     client: &Client,
-    session: &Session,
+    session: &mut Session,
     api_key: &str,
     options: &SessionOptions,
     history: &mut Vec<ChatMessage>,
@@ -1495,6 +1543,7 @@ async fn run_ui_review(
     let mut observer = TuiObserver {
         tx: updates_tx.clone(),
     };
+    let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
     // `/review` owns its input prompt, so nothing steers it mid-review.
     let steering = Steering::default();
     let turn = crate::repl::run_once_with(
@@ -1507,6 +1556,7 @@ async fn run_ui_review(
         store,
         &review_prompt,
         &mut observer,
+        &mut approver,
         &steering,
     );
     tokio::pin!(turn);
@@ -1534,6 +1584,9 @@ async fn run_ui_review(
                                 }
                                 Some(Action::ToggleCollapse(index)) => {
                                     app.toggle_collapse(index);
+                                }
+                                Some(Action::Permission(answer)) => {
+                                    let _ = permission_tx.send(answer);
                                 }
                                 _other => {}
                             }

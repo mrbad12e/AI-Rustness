@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use chat_protocol::{ChatMessage, ChatObserver, SessionOptions, ThinkingKwargs};
-use permissions::{Action, Policy, Verdict};
+use permissions::{
+    combine, Action, Approval, ApprovalRequest, Approver, Policy, Rule, Verdict,
+};
 use reqwest::Client;
 use serde_json::Value;
 use store::{NewMessage, Session, Store};
@@ -77,13 +79,14 @@ impl Steering {
 #[allow(clippy::too_many_arguments)]
 pub async fn run_turn(
     client: &Client,
-    session: &Session,
+    session: &mut Session,
     api_key: &str,
     options: &SessionOptions,
     history: &mut Vec<ChatMessage>,
     next_seq: &mut i64,
     store: &mut Store,
     observer: &mut dyn ChatObserver,
+    approver: &mut dyn Approver,
     steering: &Steering,
 ) -> Result<()> {
     let clean_base = session.base_url.trim_end_matches('/');
@@ -207,27 +210,92 @@ pub async fn run_turn(
             let tool_name = call.function.name.clone();
 
             // Permission check: a session with no stored rules stays
-            // unrestricted (the historical behavior), while a session whose
-            // rules came from an activated agent is evaluated deny-by-default.
-            let action = action_for_tool(&tool_name, &args);
+            // unrestricted (the historical behavior). Otherwise the policy is
+            // evaluated on two axes: whether this tool may run, and what the
+            // call touches (a path, a command line, or a URL).
+            let tool_action = Action::tool(&tool_name);
+            let target_action = action_for_tool(&tool_name, &args);
+            let command = command_for_tool(&tool_name, &args);
 
             let policy = if session.permissions.is_empty() {
                 Policy::allow_all()
             } else {
-                session
-                    .permissions
-                    .iter()
-                    .cloned()
-                    .fold(Policy::new(), |policy, rule| policy.with_rule(rule))
+                Policy::new().with_rules(session.permissions.iter().cloned())
             };
-            let denial = match policy.allows(&action) {
-                Ok(Verdict::Allowed) => None,
-                Ok(Verdict::Denied) => Some(format!(
-                    "permission denied: {} {}",
-                    action.kind_label(),
-                    action.target
-                )),
-                Err(error) => Some(format!("permission check failed: {error}")),
+
+            let mut asked: Vec<Action> = Vec::new();
+            let tool_verdict = policy.allows(&tool_action).unwrap_or(Verdict::Denied);
+            if tool_verdict == Verdict::Ask {
+                asked.push(tool_action.clone());
+            }
+            let target_verdict = match &command {
+                Some(command) => match policy.allows_bash(command) {
+                    Ok(result) => {
+                        asked.extend(result.asks);
+                        result.verdict
+                    }
+                    Err(_) => Verdict::Denied,
+                },
+                None => match &target_action {
+                    Some(action) => {
+                        let verdict = policy.allows(action).unwrap_or(Verdict::Denied);
+                        if verdict == Verdict::Ask {
+                            asked.push(action.clone());
+                        }
+                        verdict
+                    }
+                    None => Verdict::Allowed,
+                },
+            };
+            let verdict = combine(tool_verdict, target_verdict);
+
+            let denial = match verdict {
+                Verdict::Allowed => None,
+                Verdict::Denied => Some(match &target_action {
+                    Some(action) => format!(
+                        "permission denied: {} {}",
+                        action.kind_label(),
+                        action.target
+                    ),
+                    None => format!("permission denied: tool {}", tool_name),
+                }),
+                Verdict::Ask => {
+                    let request = ApprovalRequest {
+                        tool: &tool_name,
+                        actions: &asked,
+                        target: target_action.as_ref(),
+                    };
+                    // `poll` lets the UI answer on its own event loop instead of
+                    // blocking the turn thread; the sleep only paces the retry.
+                    let approval = loop {
+                        if let Some(approval) = approver.poll(&request) {
+                            break approval;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    };
+                    match approval {
+                        Approval::Once => None,
+                        Approval::Session => {
+                            // Rules are first-match-wins, so a session grant has
+                            // to precede the ask that produced it.
+                            for action in &asked {
+                                session.permissions.insert(0, Rule::allow_action(action));
+                            }
+                            if let Err(error) =
+                                store.update_permissions(&session.id, &session.permissions)
+                            {
+                                observer.warning(&format!(
+                                    "could not save the session permission grant: {error:#}"
+                                ));
+                            }
+                            None
+                        }
+                        Approval::Deny => Some(format!(
+                            "permission denied by the user: {}",
+                            request.summary()
+                        )),
+                    }
+                }
             };
             if let Some(reason) = denial {
                 let result_str = format!("[tool error: {}]\n{}", call.function.name, reason);
@@ -282,33 +350,65 @@ pub async fn run_turn(
     Ok(())
 }
 
-/// Maps a tool call to the permission action it represents.
+/// Maps a tool call to the target action it represents, if any.
 ///
 /// Path-based tools are checked against the path they touch (defaulting to the
-/// working directory when the argument is omitted). Tools added later fall
-/// through as commands, so they still go through the policy instead of
-/// bypassing it on restricted sessions or being denied on unrestricted ones.
-pub(crate) fn action_for_tool(tool_name: &str, args: &Value) -> Action {
+/// working directory when the argument is omitted). Tools with no filesystem,
+/// command, or network target (the knowledge tools) return `None`: the tool
+/// axis decides them, and inventing a command target would deny them by
+/// accident.
+pub(crate) fn action_for_tool(tool_name: &str, args: &Value) -> Option<Action> {
     let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
     let path_or_cwd = |key: &str| match arg(key) {
         "" => ".",
         path => path,
     };
     match tool_name {
-        "read_file" | "read_lines" => Action::read_file(arg("path")),
-        "list_dir" | "grep" => Action::read_file(path_or_cwd("path")),
-        "find_files" => Action::read_file(path_or_cwd("base")),
-        "write_file" | "str_replace" => Action::write_file(arg("path")),
-        "bash" => Action::run_command(arg("command")),
-        "execute" => Action::run_command(arg("program")),
-        "web_fetch" => Action::network(arg("url")),
-        "web_search" => Action::network(arg("query")),
+        "read_file" | "read_lines" => Some(Action::read_file(arg("path"))),
+        "list_dir" | "grep" => Some(Action::read_file(path_or_cwd("path"))),
+        "find_files" => Some(Action::read_file(path_or_cwd("base"))),
+        "write_file" | "str_replace" => Some(Action::write_file(arg("path"))),
+        "bash" => Some(Action::run_command(arg("command"))),
+        "execute" => Some(Action::run_command(arg("program"))),
+        "web_fetch" => Some(Action::network(arg("url"))),
+        "web_search" => Some(Action::network(arg("query"))),
         // TODO items live in session memory, not on disk, so they use a
         // synthetic `todo:todos` target under the normal read/write kinds.
-        "todo_list" => Action::read_file(TODO_TARGET),
+        "todo_list" => Some(Action::read_file(TODO_TARGET)),
         "todo_add" | "todo_toggle" | "todo_rename" | "todo_remove" => {
-            Action::write_file(TODO_TARGET)
+            Some(Action::write_file(TODO_TARGET))
         }
-        _ => Action::run_command(tool_name),
+        // The knowledge tools have no target axis; the tool axis governs them.
+        "recall" | "note_add" | "note_search" | "memory_add" | "memory_search" => None,
+        _ => None,
+    }
+}
+
+/// The full command line for the tools that run one, so the shell policy can
+/// inspect every program in it.
+pub(crate) fn command_for_tool(tool_name: &str, args: &Value) -> Option<String> {
+    let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
+    match tool_name {
+        "bash" => Some(arg("command").to_string()),
+        "execute" => {
+            let program = arg("program");
+            let args = args
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            Some(if args.is_empty() {
+                program.to_string()
+            } else {
+                format!("{program} {args}")
+            })
+        }
+        _ => None,
     }
 }

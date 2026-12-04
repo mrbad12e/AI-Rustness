@@ -8,6 +8,7 @@ use chat::{
     run_turn,
 };
 use commands::{Handled, handle, is_command, is_exit, print_history};
+use permissions::{Approval, ApprovalRequest, Approver, DenyApprover};
 use reqwest::Client;
 use store::{NewMessage, NewSession, Session, Store};
 
@@ -16,6 +17,7 @@ use crate::mentions::expand_with_installed_agents;
 use crate::models::fetch_models_timeout;
 use crate::prompt::prompt;
 use std::fs;
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 fn short_session_id(id: &str) -> &str {
@@ -38,7 +40,7 @@ const RETRY_MAX_MS: u64 = 1000;
 #[allow(clippy::too_many_arguments)]
 pub async fn run_once(
     client: &Client,
-    session: &Session,
+    session: &mut Session,
     api_key: &str,
     options: &SessionOptions,
     history: &mut Vec<ChatMessage>,
@@ -46,6 +48,8 @@ pub async fn run_once(
     store: &mut Store,
     text: &str,
 ) -> Result<()> {
+    // `--prompt` never reads stdin, so an `ask` verdict fails closed here.
+    let mut approver = DenyApprover;
     run_once_with(
         client,
         session,
@@ -56,6 +60,7 @@ pub async fn run_once(
         store,
         text,
         &mut PrintObserver::default(),
+        &mut approver,
         &Steering::default(),
     )
     .await
@@ -66,7 +71,7 @@ pub async fn run_once(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_once_with(
     client: &Client,
-    session: &Session,
+    session: &mut Session,
     api_key: &str,
     options: &SessionOptions,
     history: &mut Vec<ChatMessage>,
@@ -74,6 +79,7 @@ pub async fn run_once_with(
     store: &mut Store,
     text: &str,
     observer: &mut dyn ChatObserver,
+    approver: &mut dyn Approver,
     steering: &Steering,
 ) -> Result<()> {
     // Resolve `@<name>` against the installed agents, not just the filesystem:
@@ -97,9 +103,29 @@ pub async fn run_once_with(
     *next_seq += 1;
 
     run_turn(
-        client, session, api_key, options, history, next_seq, store, observer, steering,
+        client, session, api_key, options, history, next_seq, store, observer, approver, steering,
     )
     .await
+}
+
+/// Reads a `y`/`a`/`n` answer from stdin for an `ask` verdict.
+struct StdinApprover;
+
+impl Approver for StdinApprover {
+    fn poll(&mut self, request: &ApprovalRequest<'_>) -> Option<Approval> {
+        println!("\nPermission required: {}", request.summary());
+        print!("  [y] allow once   [a] allow for this session   [n] deny: ");
+        let _ = io::stdout().flush();
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).unwrap_or(0) == 0 {
+            return Some(Approval::Deny);
+        }
+        Some(match answer.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => Approval::Once,
+            "a" | "always" => Approval::Session,
+            _ => Approval::Deny,
+        })
+    }
 }
 
 /// Replaces older turns with a model-written summary so the next request fits
@@ -359,9 +385,10 @@ pub async fn run_chat(
                     .await;
                 }
                 Handled::Review(path) => {
+                    let mut approver = StdinApprover;
                     review_code(
                         client,
-                        &current_session,
+                        &mut current_session,
                         api_key.as_str(),
                         &mut options,
                         &mut history,
@@ -369,6 +396,7 @@ pub async fn run_chat(
                         store,
                         path.as_deref(),
                         &mut PrintObserver::default(),
+                        &mut approver,
                     )
                     .await?;
                 }
@@ -419,15 +447,19 @@ pub async fn run_chat(
             continue;
         }
 
-        run_once(
+        let mut approver = StdinApprover;
+        run_once_with(
             client,
-            &current_session,
+            &mut current_session,
             api_key.as_str(),
             &options,
             &mut history,
             &mut next_seq,
             store,
             &user_msg,
+            &mut PrintObserver::default(),
+            &mut approver,
+            &Steering::default(),
         )
         .await?;
     }
@@ -847,7 +879,7 @@ async fn list_models_command(
 /// `expand_with_installed_agents` so they are attached exactly like `@path` content.
 async fn review_code(
     client: &Client,
-    session: &Session,
+    session: &mut Session,
     api_key: &str,
     options: &SessionOptions,
     history: &mut Vec<ChatMessage>,
@@ -855,6 +887,7 @@ async fn review_code(
     store: &mut Store,
     target: Option<&str>,
     observer: &mut dyn ChatObserver,
+    approver: &mut dyn Approver,
 ) -> Result<()> {
     let target = target.unwrap_or(".");
     let cwd = std::env::current_dir()
@@ -906,6 +939,7 @@ async fn review_code(
         next_seq,
         store,
         observer,
+        approver,
         &Steering::default(),
     )
     .await
@@ -938,13 +972,14 @@ fn is_transient_error(error: &dyn std::error::Error) -> bool {
 /// waits RETRY_BASE_MS * 2 (max RETRY_MAX_MS).
 pub async fn run_turn_with_retry(
     client: &Client,
-    session: &Session,
+    session: &mut Session,
     api_key: &str,
     options: &SessionOptions,
     history: &mut Vec<ChatMessage>,
     next_seq: &mut i64,
     store: &mut Store,
     observer: &mut dyn ChatObserver,
+    approver: &mut dyn Approver,
     steering: &Steering,
 ) -> Result<(), String> {
     let mut attempt = 0;
@@ -963,6 +998,7 @@ pub async fn run_turn_with_retry(
             store,
             "",
             observer,
+            approver,
             steering,
         )
         .await

@@ -8,7 +8,7 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
-use permissions::Rule;
+use permissions::{Approval, Decision, Rule};
 use shells::Shells;
 use crate::markdown::{self, Block};
 use crate::render::RenderedLine;
@@ -549,6 +549,16 @@ pub enum Update {
     /// A steering message actually reached the model; rendered where it landed
     /// in the transcript.
     Steered { text: String },
+    /// A tool call is waiting for permission. The caller answers with
+    /// [`Action::Permission`].
+    Permission { tool: String, summary: String },
+}
+
+/// An `ask` permission prompt waiting for a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionPrompt {
+    pub tool: String,
+    pub summary: String,
 }
 
 /// The TODO list as the panel draws it.
@@ -632,6 +642,8 @@ pub enum Action {
     /// Release (or re-acquire) mouse capture so the terminal's own drag-select
     /// and copy shortcuts work instead of being consumed by the TUI.
     ToggleMouseCapture,
+    /// Answer an open permission prompt.
+    Permission(Approval),
 }
 
 /// Keep memory bounded for very long sessions; the scrollback is best-effort.
@@ -671,6 +683,8 @@ pub struct App {
     todos_panel: bool,
     /// The interactive agent creation form, when `/agents add` is active.
     agent_form: Option<AgentForm>,
+    /// A model tool call waiting on an `ask` permission rule.
+    permission: Option<PermissionPrompt>,
     tick: u64,
     picker: Option<Picker>,
     /// Commands available to the input autocomplete, set by the binary.
@@ -718,6 +732,7 @@ impl App {
             todos: Todos::default(),
             todos_panel: false,
             agent_form: None,
+            permission: None,
             tick: 0,
             picker: None,
             commands: Vec::new(),
@@ -917,10 +932,31 @@ impl App {
     /// Returns `true` when an agent form, picker, shells panel, or TODO panel
     /// is open.
     pub fn has_overlay(&self) -> bool {
-        self.agent_form.is_some()
+        self.permission.is_some()
+            || self.agent_form.is_some()
             || self.picker.is_some()
             || self.shells_panel.is_some()
             || self.todos_panel
+    }
+
+    /// The open permission prompt, if a tool is waiting for an answer.
+    pub fn permission_prompt(&self) -> Option<&PermissionPrompt> {
+        self.permission.as_ref()
+    }
+
+    /// Opens a permission prompt. It takes over the screen from other overlays
+    /// so the answer cannot be typed into something else by accident.
+    pub fn show_permission(&mut self, tool: impl Into<String>, summary: impl Into<String>) {
+        self.picker = None;
+        self.shells_panel = None;
+        self.agent_form = None;
+        self.todos_panel = false;
+        self.command_dismissed = true;
+        self.mention_dismissed = true;
+        self.permission = Some(PermissionPrompt {
+            tool: tool.into(),
+            summary: summary.into(),
+        });
     }
 
     /// Starts the agent creation form on its own screen.
@@ -1151,6 +1187,8 @@ impl App {
 
     pub fn set_busy(&mut self, busy: bool) {
         self.busy = busy;
+        // A prompt belongs to the turn; a stale one must not outlive it.
+        self.permission = None;
         if busy {
             self.answer_started = false;
             self.close_picker();
@@ -1189,6 +1227,7 @@ impl App {
         self.todos_panel = false;
         self.todos = Todos::default();
         self.agent_form = None;
+        self.permission = None;
         self.context_usage = None;
         self.command_selected = 0;
         self.command_dismissed = false;
@@ -1345,7 +1384,11 @@ impl App {
                 KeyCode::Char(' ') => {
                     let form = self.agent_form.as_mut()?;
                     if let Some(rule) = form.permissions.get_mut(form.permission_selected) {
-                        rule.allow = !rule.allow;
+                        rule.decision = if rule.is_allow() {
+                            Decision::Deny
+                        } else {
+                            Decision::Allow
+                        };
                     }
                     None
                 }
@@ -1632,6 +1675,7 @@ impl App {
             Update::CloseSessions => self.close_picker(),
             Update::Busy(busy) => self.set_busy(busy),
             Update::Todos(todos) => self.set_todos(todos),
+            Update::Permission { tool, summary } => self.show_permission(tool, summary),
             Update::Steered { text } => {
                 self.push(Role::User, format!("(steering)\n{}", text));
             }
@@ -1899,6 +1943,16 @@ impl App {
         if key.code == KeyCode::Char('g') && control {
             self.mouse_capture = !self.mouse_capture;
             return Some(Action::ToggleMouseCapture);
+        }
+        if self.permission.is_some() {
+            let answer = match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => Approval::Once,
+                KeyCode::Char('a') | KeyCode::Char('A') => Approval::Session,
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Approval::Deny,
+                _ => return None,
+            };
+            self.permission = None;
+            return Some(Action::Permission(answer));
         }
         if self.picker.is_some() {
             return self.handle_picker_key(key);

@@ -1,0 +1,35 @@
+//! Permission prompt: a tool call is waiting on an `ask` rule.
+//!
+//! The panel is the only place an answer can be typed while it is open, so a
+//! `y` cannot accidentally land in the chat input.
+
+use std::io::{self, Write};
+
+use crate::app::App;
+
+use super::panel::draw_panel;
+
+pub(super) fn draw_permission(
+    out: &mut impl Write,
+    app: &App,
+    width: usize,
+    bottom_row: usize,
+) -> io::Result<()> {
+    let Some(prompt) = app.permission_prompt() else {
+        return Ok(());
+    };
+    let rows = vec![
+        format!("{}: {}", prompt.tool, prompt.summary),
+        String::new(),
+        "[y] allow once   [a] allow for this session   [n] deny".to_string(),
+    ];
+    draw_panel(
+        out,
+        " Permission required ",
+        &rows,
+        usize::MAX,
+        "",
+        width,
+        bottom_row,
+    )
+}

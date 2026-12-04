@@ -257,7 +257,7 @@ fn validate_rules_accepts_a_real_rule_set() {
 	assert_eq!(rules.len(), 2);
 	assert_eq!(rules[0].kind, permissions::ActionKind::ReadFile);
 	assert_eq!(rules[0].pattern, "**");
-	assert!(rules[0].allow);
+	assert!(rules[0].is_allow());
 }
 
 #[test]

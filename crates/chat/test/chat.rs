@@ -97,72 +97,59 @@ fn stored_history_replays_tool_calls_and_drops_reasoning() {
 
 #[test]
 fn tool_calls_map_to_permission_actions() {
-    use crate::turn::action_for_tool;
+    use crate::turn::{action_for_tool, command_for_tool};
     use permissions::Action;
     use serde_json::json;
 
+    let action = |name: &str, args: &serde_json::Value| action_for_tool(name, args).unwrap();
+
     // Read-only tools resolve to the file/directory they touch.
     let path = json!({"path": "src/main.rs"});
-    assert_eq!(
-        action_for_tool("read_file", &path),
-        Action::read_file("src/main.rs")
-    );
-    assert_eq!(
-        action_for_tool("read_lines", &path),
-        Action::read_file("src/main.rs")
-    );
-    assert_eq!(
-        action_for_tool("write_file", &path),
-        Action::write_file("src/main.rs")
-    );
-    assert_eq!(
-        action_for_tool("str_replace", &path),
-        Action::write_file("src/main.rs")
-    );
+    assert_eq!(action("read_file", &path), Action::read_file("src/main.rs"));
+    assert_eq!(action("read_lines", &path), Action::read_file("src/main.rs"));
+    assert_eq!(action("write_file", &path), Action::write_file("src/main.rs"));
+    assert_eq!(action("str_replace", &path), Action::write_file("src/main.rs"));
 
     // Path-based search/list tools fall back to the working directory.
+    assert_eq!(action("list_dir", &json!({})), Action::read_file("."));
     assert_eq!(
-        action_for_tool("list_dir", &json!({})),
+        action("grep", &json!({"pattern": "x"})),
         Action::read_file(".")
     );
     assert_eq!(
-        action_for_tool("grep", &json!({"pattern": "x"})),
-        Action::read_file(".")
-    );
-    assert_eq!(
-        action_for_tool("grep", &json!({"pattern": "x", "path": "src"})),
+        action("grep", &json!({"pattern": "x", "path": "src"})),
         Action::read_file("src")
     );
     assert_eq!(
-        action_for_tool("find_files", &json!({"pattern": "**/*.rs", "base": "src"})),
+        action("find_files", &json!({"pattern": "**/*.rs", "base": "src"})),
         Action::read_file("src")
     );
     assert_eq!(
-        action_for_tool("find_files", &json!({"pattern": "**/*.rs"})),
+        action("find_files", &json!({"pattern": "**/*.rs"})),
         Action::read_file(".")
     );
 
     // Command and network tools carry their target.
     assert_eq!(
-        action_for_tool("bash", &json!({"command": "cargo test"})),
+        action("bash", &json!({"command": "cargo test"})),
         Action::run_command("cargo test")
     );
     assert_eq!(
-        action_for_tool("execute", &json!({"program": "rg", "args": ["x"]})),
+        action("execute", &json!({"program": "rg", "args": ["x"]})),
         Action::run_command("rg")
     );
     assert_eq!(
-        action_for_tool("web_fetch", &json!({"url": "https://example.com"})),
+        action("web_fetch", &json!({"url": "https://example.com"})),
         Action::network("https://example.com")
     );
     assert_eq!(
-        action_for_tool("web_search", &json!({"query": "rust"})),
+        action("web_search", &json!({"query": "rust"})),
         Action::network("rust")
     );
 
     // TODO tools use a synthetic in-memory target under read/write.
     assert_eq!(
-        action_for_tool("todo_list", &json!({})),
+        action("todo_list", &json!({})),
         Action::read_file("todo:todos")
     );
     for (name, args) in [
@@ -171,23 +158,32 @@ fn tool_calls_map_to_permission_actions() {
         ("todo_rename", json!({"id": "x", "title": "y"})),
         ("todo_remove", json!({"id": "x"})),
     ] {
-        assert_eq!(
-            action_for_tool(name, &args),
-            Action::write_file("todo:todos")
-        );
+        assert_eq!(action(name, &args), Action::write_file("todo:todos"));
     }
 
-    // A tool added later still goes through the policy.
+    // Tools with no target axis are governed by the tool axis alone.
+    for name in ["recall", "note_add", "note_search", "memory_add", "memory_search"] {
+        assert_eq!(action_for_tool(name, &json!({})), None, "{name}");
+    }
+    assert_eq!(action_for_tool("future_tool", &json!({})), None);
+
+    // The full command line is what the shell policy inspects.
     assert_eq!(
-        action_for_tool("future_tool", &json!({})),
-        Action::run_command("future_tool")
+        command_for_tool("bash", &json!({"command": "cargo test"})).as_deref(),
+        Some("cargo test")
     );
+    assert_eq!(
+        command_for_tool("execute", &json!({"program": "rg", "args": ["x", "y"]}))
+            .as_deref(),
+        Some("rg x y")
+    );
+    assert_eq!(command_for_tool("read_file", &path), None);
 }
 
 #[test]
-fn default_session_policy_permits_exploration_but_not_commands() {
-    use crate::turn::action_for_tool;
-    use permissions::{Policy, Verdict};
+fn default_session_policy_permits_builtins_and_gates_shell() {
+    use crate::turn::{action_for_tool, command_for_tool};
+    use permissions::{Action, Policy, Verdict};
     use serde_json::json;
 
     let policy = Policy::new().with_rules(permissions::default_session_rules());
@@ -201,35 +197,85 @@ fn default_session_policy_permits_exploration_but_not_commands() {
         ("read_file", json!({"path": "crates/permissions/src/lib.rs"})),
         ("read_file", json!({"path": "src/main.rs"})),
     ] {
-        let action = action_for_tool(name, &args);
         assert_eq!(
-            policy.allows(&action).unwrap(),
+            policy.allows(&Action::tool(name)).unwrap(),
             Verdict::Allowed,
             "{name} should be allowed on a fresh session"
         );
-    }
-
-    // The default is still read-only.
-    for (name, args) in [
-        ("bash", json!({"command": "ls"})),
-        ("execute", json!({"program": "ls", "args": []})),
-        ("write_file", json!({"path": "src/main.rs", "content": "x"})),
-        ("web_fetch", json!({"url": "https://example.com"})),
-    ] {
-        let action = action_for_tool(name, &args);
+        let action = action_for_tool(name, &args).unwrap();
         assert_eq!(
             policy.allows(&action).unwrap(),
-            Verdict::Denied,
-            "{name} should be denied on a fresh session"
+            Verdict::Allowed,
+            "{name} target should be allowed on a fresh session"
         );
     }
+
+    // Writes ask at the tool axis but the target axis allows them in-repo.
+    let write = action_for_tool("write_file", &json!({"path": "src/main.rs"})).unwrap();
+    assert_eq!(
+        policy.allows(&Action::tool("write_file")).unwrap(),
+        Verdict::Ask
+    );
+    assert_eq!(policy.allows(&write).unwrap(), Verdict::Allowed);
+    assert_eq!(
+        policy
+            .allows(&action_for_tool("str_replace", &json!({"path": "src/x.rs"})).unwrap())
+            .unwrap(),
+        Verdict::Allowed
+    );
+
+    // The shell replacements for the built-ins are denied, including through
+    // a pipeline, a wrapper, or `sh -c`.
+    for command in [
+        "ls",
+        "cat Cargo.toml",
+        "sed -i s/a/b/ x",
+        "find . -name '*.rs'",
+        "sh -c 'grep x y'",
+        "xargs sed -i",
+    ] {
+        let command = command_for_tool("bash", &json!({"command": command})).unwrap();
+        assert_eq!(
+            policy.allows_bash(&command).unwrap().verdict,
+            Verdict::Denied,
+            "{command} should be denied"
+        );
+    }
+
+    // Builds, tests, git, and python still run.
+    for command in ["cargo test", "cargo build", "python3 script.py"] {
+        let command = command_for_tool("bash", &json!({"command": command})).unwrap();
+        assert_eq!(
+            policy.allows_bash(&command).unwrap().verdict,
+            Verdict::Allowed,
+            "{command} should be allowed"
+        );
+    }
+
+    // An unrecognised program asks, with the program named for the grant.
+    let unknown = command_for_tool("bash", &json!({"command": "rm -rf target"})).unwrap();
+    let evaluation = policy.allows_bash(&unknown).unwrap();
+    assert_eq!(evaluation.verdict, Verdict::Ask);
+    assert_eq!(evaluation.asks, vec![Action::run_command("rm")]);
 
     // TODO mutations are allowed; their target is not a real file.
     assert_eq!(
         policy
-            .allows(&action_for_tool("todo_add", &json!({"title": "x"})))
+            .allows(&Action::tool("todo_add"))
             .unwrap(),
         Verdict::Allowed
+    );
+    assert_eq!(
+        policy
+            .allows(&action_for_tool("todo_add", &json!({"title": "x"})).unwrap())
+            .unwrap(),
+        Verdict::Allowed
+    );
+
+    // A denied tool cannot be rescued by its target.
+    assert_eq!(
+        policy.allows(&Action::tool("web_fetch")).unwrap(),
+        Verdict::Denied
     );
 }
 

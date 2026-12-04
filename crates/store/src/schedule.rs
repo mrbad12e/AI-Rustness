@@ -127,11 +127,11 @@ pub struct Run {
 /// denials would silently behave like the policy default for everything else.
 pub fn validate_rules(rules_json: &str) -> Result<Vec<permissions::Rule>> {
 	let rules: Vec<permissions::Rule> = serde_json::from_str(rules_json)
-		.context("rules must be a JSON array of {\"kind\", \"pattern\", \"allow\"} objects")?;
+		.context("rules must be a JSON array of {\"kind\", \"pattern\", \"allow\"} objects, where allow is true, false, or \"ask\"")?;
 	if rules.is_empty() {
 		anyhow::bail!("a rule set must not be empty: an empty set means unrestricted access");
 	}
-	if !rules.iter().any(|rule| rule.allow) {
+	if !rules.iter().any(|rule| rule.is_allow()) {
 		anyhow::bail!(
 			"a rule set with no allow rule grants nothing; add at least one rule to permit"
 		);

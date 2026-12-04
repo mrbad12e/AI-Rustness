@@ -144,7 +144,7 @@ async fn apply(
     schedule: &Schedule,
     api_key: &str,
 ) -> Result<RunOutcome> {
-    let session = ensure_session(store, schedule)?;
+    let mut session = ensure_session(store, schedule)?;
     let mut history = chat::initial_history(
         &session,
         &chat::PromptParts {
@@ -154,15 +154,18 @@ async fn apply(
     );
     let mut next_seq = 1;
     let mut observer = SilentObserver;
+    // An unattended run cannot answer an `ask`: fail closed.
+    let mut approver = permissions::DenyApprover;
     chat::run_turn(
         client,
-        &session,
+        &mut session,
         api_key,
         &chat::SessionOptions::default(),
         &mut history,
         &mut next_seq,
         store,
         &mut observer,
+        &mut approver,
         &chat::Steering::default(),
     )
     .await

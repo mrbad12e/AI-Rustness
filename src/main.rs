@@ -750,7 +750,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let cfg = load_config()?;
 
     if let Some(target) = cli.resume.as_deref() {
-        let loaded = store.load_session(target)?;
+        let mut loaded = store.load_session(target)?;
         let provider = loaded.session.provider.clone();
         let mut api_key = cfg
             .get(&provider)
@@ -818,7 +818,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             Some(text) => {
                 run_once(
                     &client,
-                    &loaded.session,
+                    &mut loaded.session,
                     &api_key,
                     &options,
                     &mut history,
@@ -869,7 +869,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     let options_json = options.to_json();
     let cwd = env::current_dir()?.canonicalize()?.display().to_string();
-    let session = store.create_session(NewSession {
+    let mut session = store.create_session(NewSession {
         provider: &target.provider,
         base_url: &target.base_url,
         model: &target.model,
@@ -899,7 +899,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some(text) => {
             run_once(
                 &client,
-                &session,
+                &mut session,
                 &target.api_key,
                 &options,
                 &mut history,

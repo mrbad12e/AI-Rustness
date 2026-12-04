@@ -112,7 +112,7 @@ fn apply_mode_with_a_rule_file_is_allowed() {
     assert_eq!(rules.len(), 4);
     // Order is preserved, which is what makes the `.github` denial effective.
     assert_eq!(rules[2].pattern, ".github/**");
-    assert!(!rules[2].allow);
+    assert!(!rules[2].is_allow());
 }
 
 #[test]

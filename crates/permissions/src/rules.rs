@@ -1,5 +1,7 @@
 //! Action kinds, rules, and policy storage.
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 use crate::{glob_matches, Verdict};
 
 /// Kinds of actions the model can request permission for.
@@ -13,10 +15,12 @@ pub enum ActionKind {
 	RunCommand,
 	/// Make a network request to `url`.
 	Network,
+	/// Use a built-in tool by name, regardless of what it touches.
+	Tool,
 }
 
 /// A concrete permission request: an action kind plus its target (path,
-/// command, or URL).
+/// command, URL, or tool name).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Action {
 	pub kind: ActionKind,
@@ -31,6 +35,7 @@ impl Action {
 			ActionKind::WriteFile => "write",
 			ActionKind::RunCommand => "command",
 			ActionKind::Network => "network",
+			ActionKind::Tool => "tool",
 		}
 	}
 
@@ -65,88 +70,140 @@ impl Action {
 			target: url.into(),
 		}
 	}
+
+	/// Use the built-in tool named `name`.
+	pub fn tool(name: impl Into<String>) -> Self {
+		Self {
+			kind: ActionKind::Tool,
+			target: name.into(),
+		}
+	}
 }
 
-/// A single permission rule: an action kind, a glob pattern, and whether it
-/// grants or denies access.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// What a rule says about a matching action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+	Allow,
+	Deny,
+	Ask,
+}
+
+impl Decision {
+	/// The verdict this decision produces.
+	pub fn verdict(self) -> Verdict {
+		match self {
+			Decision::Allow => Verdict::Allowed,
+			Decision::Deny => Verdict::Denied,
+			Decision::Ask => Verdict::Ask,
+		}
+	}
+}
+
+/// A single permission rule: an action kind, a glob pattern, and a decision.
+///
+/// Stored JSON keeps the historical `{"kind", "pattern", "allow": true|false}`
+/// shape; `"allow": "ask"` adds the third decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
 	pub kind: ActionKind,
 	pub pattern: String,
-	pub allow: bool,
+	pub decision: Decision,
 }
 
 impl Rule {
+	/// Builds a rule from its parts.
+	pub fn new(kind: ActionKind, pattern: impl Into<String>, decision: Decision) -> Self {
+		Self {
+			kind,
+			pattern: pattern.into(),
+			decision,
+		}
+	}
+
+	/// Returns true when this rule grants access.
+	pub fn is_allow(&self) -> bool {
+		self.decision == Decision::Allow
+	}
+
 	/// Allow matching reads.
 	pub fn allow_read(pattern: impl Into<String>) -> Self {
-		Self {
-			kind: ActionKind::ReadFile,
-			pattern: pattern.into(),
-			allow: true,
-		}
+		Self::new(ActionKind::ReadFile, pattern, Decision::Allow)
 	}
 
 	/// Deny matching reads.
 	pub fn deny_read(pattern: impl Into<String>) -> Self {
-		Self {
-			kind: ActionKind::ReadFile,
-			pattern: pattern.into(),
-			allow: false,
-		}
+		Self::new(ActionKind::ReadFile, pattern, Decision::Deny)
+	}
+
+	/// Ask before matching reads.
+	pub fn ask_read(pattern: impl Into<String>) -> Self {
+		Self::new(ActionKind::ReadFile, pattern, Decision::Ask)
 	}
 
 	/// Allow matching writes.
 	pub fn allow_write(pattern: impl Into<String>) -> Self {
-		Self {
-			kind: ActionKind::WriteFile,
-			pattern: pattern.into(),
-			allow: true,
-		}
+		Self::new(ActionKind::WriteFile, pattern, Decision::Allow)
 	}
 
 	/// Deny matching writes.
 	pub fn deny_write(pattern: impl Into<String>) -> Self {
-		Self {
-			kind: ActionKind::WriteFile,
-			pattern: pattern.into(),
-			allow: false,
-		}
+		Self::new(ActionKind::WriteFile, pattern, Decision::Deny)
+	}
+
+	/// Ask before matching writes.
+	pub fn ask_write(pattern: impl Into<String>) -> Self {
+		Self::new(ActionKind::WriteFile, pattern, Decision::Ask)
 	}
 
 	/// Allow matching commands.
 	pub fn allow_command(pattern: impl Into<String>) -> Self {
-		Self {
-			kind: ActionKind::RunCommand,
-			pattern: pattern.into(),
-			allow: true,
-		}
+		Self::new(ActionKind::RunCommand, pattern, Decision::Allow)
 	}
 
 	/// Deny matching commands.
 	pub fn deny_command(pattern: impl Into<String>) -> Self {
-		Self {
-			kind: ActionKind::RunCommand,
-			pattern: pattern.into(),
-			allow: false,
-		}
+		Self::new(ActionKind::RunCommand, pattern, Decision::Deny)
+	}
+
+	/// Ask before matching commands.
+	pub fn ask_command(pattern: impl Into<String>) -> Self {
+		Self::new(ActionKind::RunCommand, pattern, Decision::Ask)
 	}
 
 	/// Allow matching network requests.
 	pub fn allow_network(pattern: impl Into<String>) -> Self {
-		Self {
-			kind: ActionKind::Network,
-			pattern: pattern.into(),
-			allow: true,
-		}
+		Self::new(ActionKind::Network, pattern, Decision::Allow)
 	}
 
 	/// Deny matching network requests.
 	pub fn deny_network(pattern: impl Into<String>) -> Self {
-		Self {
-			kind: ActionKind::Network,
-			pattern: pattern.into(),
-			allow: false,
-		}
+		Self::new(ActionKind::Network, pattern, Decision::Deny)
+	}
+
+	/// Ask before matching network requests.
+	pub fn ask_network(pattern: impl Into<String>) -> Self {
+		Self::new(ActionKind::Network, pattern, Decision::Ask)
+	}
+
+	/// Allow a named tool.
+	pub fn allow_tool(pattern: impl Into<String>) -> Self {
+		Self::new(ActionKind::Tool, pattern, Decision::Allow)
+	}
+
+	/// Deny a named tool.
+	pub fn deny_tool(pattern: impl Into<String>) -> Self {
+		Self::new(ActionKind::Tool, pattern, Decision::Deny)
+	}
+
+	/// Ask before a named tool.
+	pub fn ask_tool(pattern: impl Into<String>) -> Self {
+		Self::new(ActionKind::Tool, pattern, Decision::Ask)
+	}
+
+	/// Build an allow rule that repeats the exact action, used for an
+	/// "allow in this session" grant.
+	pub fn allow_action(action: &Action) -> Self {
+		Self::new(action.kind.clone(), action.target.clone(), Decision::Allow)
 	}
 
 	/// Returns true if this rule's kind and glob pattern match `action`.
@@ -155,36 +212,97 @@ impl Rule {
 	}
 }
 
-/// The rule set installed on a new interactive session.
-///
-/// It grants read-only access to the whole launch directory (so the file tools
-/// can read, list, and search it) and write access to the in-memory TODO list,
-/// and nothing else. There is deliberately no write, command, or network rule,
-/// so the deny-by-default policy still blocks all three.
-///
-/// The path rules are matched against the raw argument the model supplied, so
-/// the leading deny rules keep `..` and absolute paths out of the read grant: a
-/// policy that means "read this repository" must not also mean "read `/etc`"
-/// just because the model can type that path.
-pub fn default_session_rules() -> Vec<Rule> {
-	vec![
-		// Keep reads inside the launch directory. Rules are first-match-wins, so
-		// every deny must come before the broad allow below.
-		Rule::deny_read("/**"),
-		Rule::deny_read("**/.."),
-		Rule::deny_read("**/../**"),
-		// Read anything in the project: sources, crates, tests, docs, and the
-		// directory roots that list_dir/find_files/grep default to (".").
-		Rule::allow_read("**"),
-		// TODO items live in session memory, not on disk. The read is already
-		// covered by "**"; keeping it explicit documents the intent.
-		Rule::allow_read("todo:todos"),
-		Rule::allow_write("todo:todos"),
-	]
+impl Serialize for Rule {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		#[derive(Serialize)]
+		struct Repr<'a> {
+			kind: &'a ActionKind,
+			pattern: &'a str,
+			allow: AllowValue<'a>,
+		}
+		#[derive(Serialize)]
+		#[serde(untagged)]
+		enum AllowValue<'a> {
+			Bool(bool),
+			Word(&'a str),
+		}
+
+		let allow = match self.decision {
+			Decision::Allow => AllowValue::Bool(true),
+			Decision::Deny => AllowValue::Bool(false),
+			Decision::Ask => AllowValue::Word("ask"),
+		};
+		Repr {
+			kind: &self.kind,
+			pattern: &self.pattern,
+			allow,
+		}
+		.serialize(serializer)
+	}
+}
+
+impl<'de> Deserialize<'de> for Rule {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		#[derive(Deserialize)]
+		struct Repr {
+			kind: ActionKind,
+			pattern: String,
+			allow: AllowValue,
+		}
+		#[derive(Deserialize)]
+		#[serde(untagged)]
+		enum AllowValue {
+			Bool(bool),
+			Word(String),
+		}
+
+		let repr = Repr::deserialize(deserializer)?;
+		let decision = match repr.allow {
+			AllowValue::Bool(true) => Decision::Allow,
+			AllowValue::Bool(false) => Decision::Deny,
+			AllowValue::Word(word) if word.eq_ignore_ascii_case("ask") => Decision::Ask,
+			AllowValue::Word(word) => {
+				return Err(serde::de::Error::custom(format!(
+					"permission rule 'allow' must be true, false, or \"ask\", got {word:?}"
+				)));
+			}
+		};
+		Ok(Self {
+			kind: repr.kind,
+			pattern: repr.pattern,
+			decision,
+		})
+	}
+}
+
+/// The result of evaluating a shell command against a policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BashVerdict {
+	/// The combined verdict for the whole command.
+	pub verdict: Verdict,
+	/// The individual actions that asked for confirmation, used to build a
+	/// session grant when the user approves.
+	pub asks: Vec<Action>,
+}
+
+/// Combines two verdicts, with deny winning over ask and ask over allow.
+pub fn combine(left: Verdict, right: Verdict) -> Verdict {
+	if left == Verdict::Denied || right == Verdict::Denied {
+		Verdict::Denied
+	} else if left == Verdict::Ask || right == Verdict::Ask {
+		Verdict::Ask
+	} else {
+		Verdict::Allowed
+	}
 }
 
 /// A collection of rules. When no rule matches, `default` decides the verdict;
 /// `Policy::new()` defaults to deny, `Policy::allow_all()` defaults to allow.
+///
+/// `ActionKind::Tool` is the exception: a policy that says nothing about a tool
+/// (every agent written before the tool axis existed) allows it, so adding the
+/// axis cannot silently strip tools from existing agents. A default policy
+/// closes that hole with its own `Tool("*")` rule.
 #[derive(Debug, Clone)]
 pub struct Policy {
 	rules: Vec<Rule>,
@@ -230,24 +348,430 @@ impl Policy {
 		&self.rules
 	}
 
-	/// Checks whether `action` is permitted. Returns `Ok(Verdict::Allowed)` or
-	/// `Ok(Verdict::Denied)`.
+	/// Checks whether `action` is permitted. Returns the first matching rule's
+	/// verdict, or the policy default when nothing matches.
 	pub fn allows(&self, action: &Action) -> anyhow::Result<Verdict> {
 		for rule in &self.rules {
 			if rule.matches(action) {
-				return Ok(if rule.allow {
-					Verdict::Allowed
-				} else {
-					Verdict::Denied
-				});
+				return Ok(rule.decision.verdict());
 			}
 		}
+		if action.kind == ActionKind::Tool {
+			return Ok(Verdict::Allowed);
+		}
 		Ok(self.default)
+	}
+
+	/// Evaluates a shell command.
+	///
+	/// Two kinds of `RunCommand` rules are considered:
+	/// - **command rules** (a pattern containing whitespace or shell syntax) are
+	///   matched against the whole command, so `allow_command("cargo test")`
+	///   keeps working;
+	/// - **program rules** (a bare name such as `sed`, `cargo`, or `*`) are
+	///   matched against every program the command invokes, so a deny for `sed`
+	///   also catches `cd x && sed -i ...` and `sh -c 'sed ...'`.
+	///
+	/// The verdicts are combined with deny winning over ask and ask over allow.
+	pub fn allows_bash(&self, command: &str) -> anyhow::Result<BashVerdict> {
+		let mut verdict: Option<Verdict> = None;
+		let mut asks = Vec::new();
+
+		for rule in &self.rules {
+			if rule.kind != ActionKind::RunCommand || !is_command_pattern(&rule.pattern) {
+				continue;
+			}
+			if glob_matches(&rule.pattern, command) {
+				let decision = rule.decision.verdict();
+				if decision == Verdict::Ask {
+					asks.push(Action::run_command(command));
+				}
+				verdict = Some(decision);
+				break;
+			}
+		}
+
+		for program in parse_programs(command) {
+			let rule = self.rules.iter().find(|rule| {
+				rule.kind == ActionKind::RunCommand
+					&& is_program_pattern(&rule.pattern)
+					&& glob_matches(&rule.pattern, &program)
+			});
+			let Some(rule) = rule else { continue };
+			let decision = rule.decision.verdict();
+			if decision == Verdict::Ask {
+				asks.push(Action::run_command(&program));
+			}
+			verdict = Some(match verdict {
+				Some(current) => combine(current, decision),
+				None => decision,
+			});
+		}
+
+		Ok(BashVerdict {
+			verdict: verdict.unwrap_or(self.default),
+			asks,
+		})
 	}
 }
 
 impl Default for Policy {
 	fn default() -> Self {
 		Self::new()
+	}
+}
+
+/// A pattern that names a program, not a whole command line.
+fn is_program_pattern(pattern: &str) -> bool {
+	!pattern.is_empty()
+		&& !pattern.chars().any(|c| {
+			c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '/')
+		})
+}
+
+/// A pattern that describes a whole command line.
+fn is_command_pattern(pattern: &str) -> bool {
+	!is_program_pattern(pattern)
+}
+
+/// Splits a shell command into the program names it invokes.
+///
+/// This is a heuristic that backs a nudge, not a shell parser. It handles the
+/// common `a && b`, `a | b`, `a; b`, `sudo`, `env`, `xargs`, and `sh -c` forms.
+/// Obfuscation (`eval`, encoded strings, aliases) can still bypass it; the
+/// sandbox remains the real boundary.
+pub fn parse_programs(command: &str) -> Vec<String> {
+	let mut programs = Vec::new();
+	for segment in split_segments(command) {
+		collect_programs(&segment, &mut programs, 0);
+	}
+	programs
+}
+
+fn split_segments(command: &str) -> Vec<String> {
+	let mut segments = Vec::new();
+	let mut current = String::new();
+	let mut quote: Option<char> = None;
+	let mut escaped = false;
+
+	for ch in command.chars() {
+		if escaped {
+			current.push(ch);
+			escaped = false;
+			continue;
+		}
+		if ch == '\\' && quote != Some('\'') {
+			current.push(ch);
+			escaped = true;
+			continue;
+		}
+		if let Some(active) = quote {
+			current.push(ch);
+			if ch == active {
+				quote = None;
+			}
+			continue;
+		}
+		if ch == '\'' || ch == '"' {
+			quote = Some(ch);
+			current.push(ch);
+			continue;
+		}
+		if matches!(ch, ';' | '|' | '&' | '\n' | '(' | ')') {
+			if !current.trim().is_empty() {
+				segments.push(std::mem::take(&mut current));
+			}
+			continue;
+		}
+		current.push(ch);
+	}
+	if !current.trim().is_empty() {
+		segments.push(current);
+	}
+	segments
+}
+
+fn collect_programs(segment: &str, out: &mut Vec<String>, depth: usize) {
+	if depth > 4 {
+		return;
+	}
+	let words = shell_words(segment);
+	let mut index = 0;
+
+	// Skip leading `VAR=value` assignments.
+	while index < words.len() && looks_like_assignment(&words[index]) {
+		index += 1;
+	}
+
+	// Skip wrappers (`sudo`, `env`, `timeout`, ...) and their options.
+	while index < words.len() {
+		let wrapper = basename(&words[index]);
+		if !matches!(
+			wrapper.as_str(),
+			"sudo"
+				| "env"
+				| "command"
+				| "exec"
+				| "time"
+				| "nohup"
+				| "nice"
+				| "stdbuf"
+				| "timeout"
+				| "builtin"
+		) {
+			break;
+		}
+		index += 1;
+		while index < words.len() && words[index].starts_with('-') {
+			index += 1;
+		}
+		if wrapper == "timeout" && index < words.len() {
+			index += 1;
+		}
+		while index < words.len() && looks_like_assignment(&words[index]) {
+			index += 1;
+		}
+	}
+
+	let Some(program) = words.get(index) else {
+		return;
+	};
+	let program = basename(program);
+	if program.is_empty() {
+		return;
+	}
+
+	if matches!(
+		program.as_str(),
+		"sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"
+	) {
+		out.push(program);
+		if let Some(position) = words.iter().position(|word| word == "-c") {
+			if let Some(script) = words.get(position + 1) {
+				for inner in split_segments(script) {
+					collect_programs(&inner, out, depth + 1);
+				}
+			}
+		}
+		return;
+	}
+
+	if program == "xargs" {
+		let mut next = index + 1;
+		while next < words.len() && words[next].starts_with('-') {
+			if matches!(
+				words[next].as_str(),
+				"-n" | "-I" | "-P" | "-d" | "-L" | "-s" | "--max-args" | "--replace"
+			) {
+				next += 1;
+			}
+			next += 1;
+		}
+		if let Some(word) = words.get(next) {
+			out.push(basename(word));
+		}
+		return;
+	}
+
+	out.push(program);
+}
+
+fn shell_words(segment: &str) -> Vec<String> {
+	let mut words = Vec::new();
+	let mut current = String::new();
+	let mut quote: Option<char> = None;
+	let mut escaped = false;
+
+	for ch in segment.chars() {
+		if escaped {
+			current.push(ch);
+			escaped = false;
+			continue;
+		}
+		if ch == '\\' && quote != Some('\'') {
+			escaped = true;
+			continue;
+		}
+		if let Some(active) = quote {
+			if ch == active {
+				quote = None;
+			} else {
+				current.push(ch);
+			}
+			continue;
+		}
+		if ch == '\'' || ch == '"' {
+			quote = Some(ch);
+			continue;
+		}
+		if ch.is_whitespace() {
+			if !current.is_empty() {
+				words.push(std::mem::take(&mut current));
+			}
+			continue;
+		}
+		current.push(ch);
+	}
+	if !current.is_empty() {
+		words.push(current);
+	}
+	words
+}
+
+fn basename(word: &str) -> String {
+	word.rsplit('/').next().unwrap_or(word).to_string()
+}
+
+fn looks_like_assignment(word: &str) -> bool {
+	let Some((name, _)) = word.split_once('=') else {
+		return false;
+	};
+	let mut chars = name.chars();
+	let Some(first) = chars.next() else {
+		return false;
+	};
+	(first.is_ascii_alphabetic() || first == '_')
+		&& chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// The rule set installed on a new interactive session: a "builder" profile.
+///
+/// The built-in tools are the preferred way to work. Reads and the TODO list are
+/// allowed, whole-file writes and edits ask first, and shell commands are gated
+/// per program so the shell replacements for the built-ins (`sed`, `cat`,
+/// `grep`, `find`, `ls`, ...) are denied while builds, tests, git, and python
+/// remain usable. Network access is denied.
+///
+/// The read/write patterns are matched against the raw argument the model
+/// supplied, so the leading deny rules keep `..` and absolute paths out of the
+/// grant: a policy that means "this repository" must not also mean "read `/etc`".
+pub fn default_session_rules() -> Vec<Rule> {
+	vec![
+		// ---- tool axis ----
+		Rule::allow_tool("read_file"),
+		Rule::allow_tool("read_lines"),
+		Rule::allow_tool("list_dir"),
+		Rule::allow_tool("find_files"),
+		Rule::allow_tool("grep"),
+		Rule::ask_tool("str_replace"),
+		Rule::ask_tool("write_file"),
+		Rule::allow_tool("bash"),
+		Rule::allow_tool("execute"),
+		Rule::allow_tool("todo_add"),
+		Rule::allow_tool("todo_list"),
+		Rule::allow_tool("todo_toggle"),
+		Rule::allow_tool("todo_rename"),
+		Rule::allow_tool("todo_remove"),
+		Rule::allow_tool("recall"),
+		Rule::allow_tool("note_add"),
+		Rule::allow_tool("note_search"),
+		Rule::allow_tool("memory_add"),
+		Rule::allow_tool("memory_search"),
+		Rule::deny_tool("web_fetch"),
+		Rule::deny_tool("web_search"),
+		// A future tool has to be named; do not let it inherit "allow".
+		Rule::ask_tool("*"),
+		// ---- read targets ----
+		Rule::deny_read("/**"),
+		Rule::deny_read("**/.."),
+		Rule::deny_read("**/../**"),
+		Rule::allow_read("**"),
+		Rule::allow_read("todo:todos"),
+		// ---- write targets (the tool axis asks before these run) ----
+		Rule::deny_write("/**"),
+		Rule::deny_write("**/.."),
+		Rule::deny_write("**/../**"),
+		Rule::allow_write("**"),
+		Rule::allow_write("todo:todos"),
+		// ---- bash programs: use the built-in instead of these ----
+		Rule::deny_command("sed"),
+		Rule::deny_command("awk"),
+		Rule::deny_command("cat"),
+		Rule::deny_command("head"),
+		Rule::deny_command("tail"),
+		Rule::deny_command("grep"),
+		Rule::deny_command("find"),
+		Rule::deny_command("ls"),
+		Rule::deny_command("wc"),
+		Rule::deny_command("sort"),
+		Rule::deny_command("uniq"),
+		Rule::deny_command("cut"),
+		Rule::deny_command("tr"),
+		Rule::deny_command("touch"),
+		Rule::deny_command("more"),
+		Rule::deny_command("less"),
+		Rule::deny_command("nl"),
+		// ---- bash programs the builder needs ----
+		Rule::allow_command("cargo"),
+		Rule::allow_command("rustc"),
+		Rule::allow_command("git"),
+		Rule::allow_command("python3"),
+		Rule::allow_command("python"),
+		Rule::allow_command("cd"),
+		Rule::allow_command("pwd"),
+		Rule::allow_command("echo"),
+		Rule::allow_command("printf"),
+		Rule::allow_command("test"),
+		Rule::allow_command("true"),
+		Rule::allow_command("false"),
+		Rule::allow_command("["),
+		// Command-level rules must precede the wildcard program rule.
+		Rule::allow_command("cargo test"),
+		Rule::allow_command("cargo build"),
+		Rule::allow_command("cargo check"),
+		Rule::allow_command("cargo clippy"),
+		Rule::allow_command("cargo fmt"),
+		// Everything else asks; the user can approve it for the session.
+		Rule::ask_command("*"),
+	]
+}
+
+/// How the user answered an `ask` rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approval {
+	/// Allow this call only.
+	Once,
+	/// Allow this action for the rest of the session.
+	Session,
+	/// Refuse the call.
+	Deny,
+}
+
+/// What the approver is shown when a call needs confirmation.
+pub struct ApprovalRequest<'a> {
+	/// The tool that requested the call.
+	pub tool: &'a str,
+	/// The concrete action(s) that asked.
+	pub actions: &'a [Action],
+	/// The target action, when there is one, for display.
+	pub target: Option<&'a Action>,
+}
+
+impl ApprovalRequest<'_> {
+	/// A one-line description for the prompt.
+	pub fn summary(&self) -> String {
+		match self.target {
+			Some(action) => format!("{} {}", action.kind_label(), action.target),
+			None => format!("tool {}", self.tool),
+		}
+	}
+}
+
+/// Resolves `ask` verdicts.
+///
+/// `poll` is called repeatedly while the turn waits, so a UI can show a prompt
+/// and answer it without blocking its own event loop. Returning `None` means
+/// "not answered yet"; the caller yields and polls again.
+pub trait Approver: Send {
+	fn poll(&mut self, request: &ApprovalRequest<'_>) -> Option<Approval>;
+}
+
+/// An approver for non-interactive runs: every `ask` becomes a denial.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DenyApprover;
+
+impl Approver for DenyApprover {
+	fn poll(&mut self, _request: &ApprovalRequest<'_>) -> Option<Approval> {
+		Some(Approval::Deny)
 	}
 }

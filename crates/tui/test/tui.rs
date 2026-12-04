@@ -1378,7 +1378,7 @@ fn agent_form_starts_at_name_and_steps_through() {
     // Toggle a permission and save.
     assert_eq!(app.handle_key(key(KeyCode::Char(' '))), None);
     let form = app.agent_form().unwrap();
-    assert!(!form.permissions[0].allow); // toggled from allow to deny
+    assert!(!form.permissions[0].is_allow()); // toggled from allow to deny
     assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
     let form = app.agent_form().unwrap();
     assert_eq!(form.step, AgentFormStep::Done);
@@ -1391,7 +1391,7 @@ fn agent_form_starts_at_name_and_steps_through() {
     assert_eq!(agent.model.as_deref(), Some("model-x"));
     assert_eq!(agent.provider, None);
     assert_eq!(agent.permissions.len(), 8);
-    assert!(!agent.permissions[0].allow);
+    assert!(!agent.permissions[0].is_allow());
     assert!(app.agent_form().is_none());
 }
 
@@ -1568,7 +1568,7 @@ fn agent_form_permissions_toggle_and_save() {
     app.handle_key(key(KeyCode::Char(' ')));
     let form = app.agent_form().unwrap();
     assert_eq!(form.permission_selected, 1);
-    assert!(!form.permissions[1].allow);
+    assert!(!form.permissions[1].is_allow());
 
     // Save.
     app.handle_key(key(KeyCode::Enter));
@@ -1576,7 +1576,7 @@ fn agent_form_permissions_toggle_and_save() {
     assert_eq!(form.step, AgentFormStep::Done);
 
     let agent = app.take_agent_form().unwrap();
-    assert!(!agent.permissions[1].allow);
+    assert!(!agent.permissions[1].is_allow());
 }
 
 #[test]
@@ -2097,4 +2097,42 @@ fn mouse_capture_enable_and_disable_are_symmetric() {
         assert!(disable.contains(&format!("\x1b[?{mode}l")), "{disable:?}");
         assert!(restore.contains(&format!("\x1b[?{mode}l")), "{restore:?}");
     }
+}
+
+#[test]
+fn permission_prompt_owns_the_keyboard_until_answered() {
+    let mut app = App::new("t");
+    app.show_permission("write_file", "write src/main.rs");
+    assert!(app.has_overlay());
+    assert_eq!(app.permission_prompt().unwrap().tool, "write_file");
+    assert_eq!(app.permission_prompt().unwrap().summary, "write src/main.rs");
+
+    // An unrelated key must not dismiss the prompt or reach the input.
+    assert_eq!(app.handle_key(key(KeyCode::Char('x'))), None);
+    assert!(app.permission_prompt().is_some());
+
+    assert_eq!(
+        app.handle_key(key(KeyCode::Char('a'))),
+        Some(Action::Permission(permissions::Approval::Session))
+    );
+    assert!(app.permission_prompt().is_none());
+    assert!(!app.has_overlay());
+}
+
+#[test]
+fn permission_prompt_denies_with_escape() {
+    let mut app = App::new("t");
+    app.show_permission("bash", "command rm -rf target");
+    assert_eq!(
+        app.handle_key(key(KeyCode::Esc)),
+        Some(Action::Permission(permissions::Approval::Deny))
+    );
+}
+
+#[test]
+fn set_busy_clears_a_stale_permission_prompt() {
+    let mut app = App::new("t");
+    app.show_permission("bash", "command cargo test");
+    app.set_busy(false);
+    assert!(app.permission_prompt().is_none());
 }
