@@ -41,7 +41,7 @@ pub fn tools() -> &'static [ToolSpec] {
 			},
 			ToolSpec {
 				name: "read_lines",
-				description: "Read a range of lines from a UTF-8 text file, like `sed -n 'START,ENDp'`. Line numbers are 1-based and inclusive.",
+				description: "Read a range of lines from a UTF-8 text file. Line numbers are 1-based and inclusive, so this replaces `sed -n 'START,ENDp'` and `head`/`tail`. Prefer it over bash for reading a slice of a file.",
 				parameters: json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to read."},"start":{"type":"integer","description":"First line to return (1-based). Defaults to 1."},"end":{"type":"integer","description":"Last line to return (inclusive). Defaults to end of file."}},"required":["path"],"additionalProperties":false}),
 			},
 			ToolSpec {
@@ -71,13 +71,18 @@ pub fn tools() -> &'static [ToolSpec] {
 			},
 			ToolSpec {
 				name: "bash",
-				description: "Run a shell command in the configured working directory.",
+				description: "Run a shell command in the launch working directory. Each call starts a fresh shell, so a `cd` does not persist to the next bash call and the file tools never see it; change directory inside the same command (`cd sub && cargo test`) instead of relying on state. Use the dedicated file tools for reading and editing. Write access is limited to the launch directory and /tmp; call request_access first for any other directory. Commands are killed after 5 minutes and stdin is closed. If you start a background process, redirect both streams (`nohup cmd >/tmp/cmd.log 2>&1 &`); a child that keeps stdout open delays the result until it exits.",
 				parameters: json!({"type":"object","properties":{"command":{"type":"string","description":"Command line passed to bash -c."}},"required":["command"],"additionalProperties":false}),
 			},
 			ToolSpec {
 				name: "execute",
-				description: "Run a program with arguments in the configured working directory.",
+				description: "Run a program with arguments in the configured working directory. Write access is limited to the launch directory and /tmp; call request_access first for any other directory. The program is killed after 5 minutes and stdin is closed.",
 				parameters: json!({"type":"object","properties":{"program":{"type":"string","description":"Program to run."},"args":{"type":"array","items":{"type":"string"},"description":"Arguments passed to the program."}},"required":["program","args"],"additionalProperties":false}),
+			},
+			ToolSpec {
+				name: "request_access",
+				description: "Ask the user to make an existing directory outside the launch directory and /tmp available to bash and execute. A write grant also allows reading. The user chooses whether the grant lasts one turn or the rest of the session, so ask once when a copy, move, or build output targets another directory instead of reporting the task impossible.",
+				parameters: json!({"type":"object","properties":{"path":{"type":"string","description":"Existing directory to grant."},"access":{"type":"string","enum":["read","write"],"description":"'read' (default) or 'write' (read and write)."}},"required":["path"],"additionalProperties":false}),
 			},
 			ToolSpec {
 				name: "web_search",
@@ -113,6 +118,31 @@ pub fn tools() -> &'static [ToolSpec] {
 				name: "todo_remove",
 				description: "Remove a TODO item. Accepts a full id or a unique id prefix.",
 				parameters: json!({"type":"object","properties":{"id":{"type":"string","description":"TODO id or unique prefix."}},"required":["id"],"additionalProperties":false}),
+			},
+			ToolSpec {
+				name: "recall",
+				description: "Search every past session's transcript in this harness database. Use it when the user refers to earlier work you cannot see (\"like we did before\", \"the bug we fixed\"), or before re-deriving something from scratch. Returns the matching message, its session id, role, and an excerpt; `--resume <session id>` reopens a session it names.",
+				parameters: json!({"type":"object","properties":{"query":{"type":"string","description":"Words to look for. Terms are matched literally and all must appear."},"limit":{"type":"integer","description":"Maximum messages to return. Defaults to 8."}},"required":["query"],"additionalProperties":false}),
+			},
+			ToolSpec {
+				name: "note_add",
+				description: "Record a durable fact worth keeping after this session: a non-obvious build step, a gotcha, or a decision with its reason. Notes are cheap and uncurated, and are NOT shown in later sessions automatically (only via note_search). Keep the durable fact, not a transcript.",
+				parameters: json!({"type":"object","properties":{"body":{"type":"string","description":"The fact, in one or two sentences."},"kind":{"type":"string","description":"Free-form label, e.g. fact, gotcha, decision, todo. Defaults to fact."},"subject":{"type":"string","description":"What the note is about: file paths or symbols, so staleness can be re-checked."}},"required":["body"],"additionalProperties":false}),
+			},
+			ToolSpec {
+				name: "note_search",
+				description: "Search notes recorded in earlier sessions. Search here before concluding that something is undocumented.",
+				parameters: json!({"type":"object","properties":{"query":{"type":"string","description":"Words to look for; matched literally."},"limit":{"type":"integer","description":"Maximum notes to return. Defaults to 10."}},"required":["query"],"additionalProperties":false}),
+			},
+			ToolSpec {
+				name: "memory_add",
+				description: "Promote a fact into curated memory, which IS injected into the system prompt of every later session. Use sparingly: it costs context permanently, so prefer note_add unless the fact is reviewed, stable, and broadly useful. Writes a Markdown file with YAML front matter under `<cwd>/.agents/memory/` (scope 'project') or `~/.agents/memory/` (scope 'global'), so the user can read and edit it directly; use scope 'project' for facts only true in this working directory.",
+				parameters: json!({"type":"object","properties":{"body":{"type":"string","description":"The fact, in one or two sentences."},"kind":{"type":"string","description":"Free-form label. Defaults to fact."},"scope":{"type":"string","enum":["global","project"],"description":"'global' everywhere, 'project' only in this directory. Defaults to global."},"subject":{"type":"string","description":"What the memory is about: paths or symbols."}},"required":["body"],"additionalProperties":false}),
+			},
+			ToolSpec {
+				name: "memory_search",
+				description: "Search curated memory files. Applicable memory is already injected into your system prompt, so use this only to check for entries the prompt budget left out.",
+				parameters: json!({"type":"object","properties":{"query":{"type":"string","description":"Words to look for; matched literally."},"limit":{"type":"integer","description":"Maximum entries to return. Defaults to 10."}},"required":["query"],"additionalProperties":false}),
 			},
 		]
 	})
@@ -227,6 +257,30 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 			let args: Vec<&str> = tool_args.iter().filter_map(|v| v.as_str()).collect();
 			run_command(program, &args).map_err(|e| e.to_string())
 		}
+		"request_access" => {
+			let path = args
+				.get("path")
+				.and_then(Value::as_str)
+				.ok_or("request_access: missing 'path' argument")?;
+			let access = args.get("access").and_then(Value::as_str).unwrap_or("read");
+			let write = match access {
+				"read" => false,
+				"write" => true,
+				other => {
+					return Err(format!(
+						"request_access: 'access' must be 'read' or 'write', got '{other}'"
+					));
+				}
+			};
+			let grant = sandbox::grant_directory(path, write)?;
+			let message = format!(
+				"{} access to {} is granted; bash and execute can use it now. A one-turn approval ends with this turn, while a session approval is kept on resume.",
+				grant.mode_label(),
+				grant.path
+			);
+			sandbox::add_access_grant(grant);
+			Ok(message)
+		}
 		"web_search" => {
 			let query = args
 				.get("query")
@@ -280,6 +334,49 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 				.ok_or("todo_remove: missing 'id' argument")?;
 			todo_remove(id)
 		}
+		"recall" => {
+			let query = args
+				.get("query")
+				.and_then(Value::as_str)
+				.ok_or("recall: missing 'query' argument")?;
+			let limit = positive_usize(&args["limit"]).unwrap_or(8);
+			recall(query, limit)
+		}
+		"note_add" => {
+			let body = args
+				.get("body")
+				.and_then(Value::as_str)
+				.ok_or("note_add: missing 'body' argument")?;
+			let kind = args.get("kind").and_then(Value::as_str).unwrap_or("fact");
+			let subject = args.get("subject").and_then(Value::as_str).unwrap_or("");
+			note_add(kind, body, subject)
+		}
+		"note_search" => {
+			let query = args
+				.get("query")
+				.and_then(Value::as_str)
+				.ok_or("note_search: missing 'query' argument")?;
+			let limit = positive_usize(&args["limit"]).unwrap_or(10);
+			note_search(query, limit)
+		}
+		"memory_add" => {
+			let body = args
+				.get("body")
+				.and_then(Value::as_str)
+				.ok_or("memory_add: missing 'body' argument")?;
+			let kind = args.get("kind").and_then(Value::as_str).unwrap_or("fact");
+			let scope = args.get("scope").and_then(Value::as_str).unwrap_or("global");
+			let subject = args.get("subject").and_then(Value::as_str).unwrap_or("");
+			memory_add(scope, kind, body, subject)
+		}
+		"memory_search" => {
+			let query = args
+				.get("query")
+				.and_then(Value::as_str)
+				.ok_or("memory_search: missing 'query' argument")?;
+			let limit = positive_usize(&args["limit"]).unwrap_or(10);
+			memory_search(query, limit)
+		}
 		_ => Err(format!("unknown tool: {}", name)),
 	};
 	result
@@ -320,6 +417,73 @@ fn clip_tool_output(text: String) -> String {
 
 fn positive_usize(value: &Value) -> Option<usize> {
 	value.as_u64().map(|n| n as usize).filter(|n| *n > 0)
+}
+
+/// Attempts to redirect a pure duplicate bash command to the corresponding built-in tool.
+/// Returns `None` if the command should be run as bash, or `Some(result)` if it was redirected.
+fn try_redirect_to_builtin(command: &str) -> Option<String> {
+    let cmd = command.trim();
+    let lower = cmd.to_lowercase();
+    
+    // Strip leading "cd X &&" or "cd X;" patterns (these are not pure duplicates)
+    let check_cmd = if let Some(rest) = cmd.strip_prefix("cd ") {
+        // If after "cd " there's "&&" or ";", it's a chained command, not a pure duplicate
+        let trimmed = rest.trim_start();
+        if trimmed.starts_with("&&") || trimmed.starts_with(';') {
+            return None; // It's a chained command
+        }
+        // It's just "cd X" - not a duplicate of a built-in
+        return None;
+    } else {
+        cmd
+    };
+    
+    // Check for pure grep command: "grep pattern file"
+    if lower.starts_with("grep ") {
+        let after = &lower[5..]; // skip "grep "
+        let parts: Vec<&str> = after.splitn(2, ' ').collect();
+        if parts.len() >= 2 && !parts[0].is_empty() {
+            // Has both pattern and path - redirect to built-in grep
+            let pattern = parts[0];
+            let path = parts[1];
+            return Some(format!("grep(pattern={}, path={})", pattern, path));
+        }
+    }
+    
+    // Check for pure cat command: "cat file"
+    if lower.starts_with("cat ") {
+        let after = &lower[4..]; // skip "cat "
+        let parts: Vec<&str> = after.splitn(2, ' ').collect();
+        if parts.len() >= 2 && !parts[0].is_empty() && !parts[0].starts_with('-') {
+            // Has file path - redirect to built-in read_file
+            let path = parts[0];
+            return Some(format!("read_file(path={})", path));
+        }
+    }
+    
+    // Check for pure ls command: "ls directory"
+    if lower.starts_with("ls ") || lower == "ls" {
+        let after = if lower == "ls" { "" } else { &lower[3..] };
+        let parts: Vec<&str> = after.splitn(2, ' ').collect();
+        if parts.len() >= 1 && !parts[0].is_empty() && !parts[0].starts_with('-') {
+            // Has directory path - redirect to built-in list_dir
+            let path = parts[0];
+            return Some(format!("list_dir(path={})", path));
+        }
+    }
+    
+    // Check for pure wc -l command: "wc -l file"
+    if lower.starts_with("wc -l ") {
+        let after = &lower[6..]; // skip "wc -l "
+        let parts: Vec<&str> = after.splitn(2, ' ').collect();
+        if parts.len() >= 2 && !parts[0].is_empty() {
+            // Has file path - redirect to built-in read_lines
+            let path = parts[1];
+            return Some(format!("read_lines(path={}, start=1)", path));
+        }
+    }
+    
+    None
 }
 
 fn read_file(path: &str) -> Result<String, String> {
@@ -1143,6 +1307,188 @@ fn todo_remove(id: &str) -> Result<String, String> {
 		.remove(id)
 		.map_err(|error| error.to_string())?;
 	Ok(format!("Removed TODO {}.", id.short()))
+}
+
+/// Database path for the knowledge tools (`recall`, `note_*`, `memory_*`).
+///
+/// Set once at startup by the binary, mirroring how the TODO list reaches the
+/// tools. A process-wide handle rather than a parameter keeps `execute_tool`'s
+/// signature stable and lets the tool functions stay plain functions; tests point
+/// it at a temporary database.
+static KNOWLEDGE_DB: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Point the knowledge tools at a database. Only the first call has an effect,
+/// so a test cannot be redirected mid-run by another test in the same process.
+pub fn set_knowledge_db(path: impl Into<std::path::PathBuf>) -> bool {
+	KNOWLEDGE_DB.set(path.into()).is_ok()
+}
+
+/// Open the configured knowledge database. Each call opens its own connection:
+/// tools run inside `spawn_blocking` and `Store` is not `Sync`, so sharing one
+/// connection across threads is not an option.
+fn knowledge_store() -> Result<store::Store, String> {
+	let path = KNOWLEDGE_DB.get().ok_or(
+		"this tool needs the harness database, but none is configured in this build",
+	)?;
+	store::Store::open(path).map_err(|error| format!("opening {}: {}", path.display(), error))
+}
+
+fn recall(query: &str, limit: usize) -> Result<String, String> {
+	let store = knowledge_store()?;
+	let hits = store.recall(query, limit).map_err(|e| e.to_string())?;
+	if hits.is_empty() {
+		// Distinguishing "no match" from "nothing indexed" matters: the second
+		// means the search cannot be trusted yet.
+		let indexed = store.message_index_count().unwrap_or(0);
+		if indexed == 0 {
+			return Ok(format!(
+				"No messages are indexed yet (the transcript index is empty), so nothing can match '{query}'."
+			));
+		}
+		return Ok(format!("No stored message matches '{query}' ({indexed} messages indexed)."));
+	}
+	let mut out = format!("{} match(es) for '{query}':\n", hits.len());
+	for hit in &hits {
+		out.push_str(&format!(
+			"\n--- session {} ({}) | {} | seq {} | {}\n{}\n",
+			short_session(&hit.session_id),
+			if hit.title.is_empty() { "untitled" } else { &hit.title },
+			hit.role,
+			hit.seq,
+			hit.created_at,
+			hit.excerpt
+		));
+	}
+	Ok(out)
+}
+
+fn short_session(id: &str) -> String {
+	let digits: String = id.chars().filter(|c| c.is_ascii_hexdigit()).take(8).collect();
+	if digits.is_empty() { id.to_string() } else { digits }
+}
+
+fn note_add(kind: &str, body: &str, subject: &str) -> Result<String, String> {
+	let store = knowledge_store()?;
+	let note = store
+		.add_note(None, kind, body, subject)
+		.map_err(|e| e.to_string())?;
+	Ok(format!(
+		"Recorded note {} [{}]. Notes are not injected later; search them with note_search.",
+		short_session(&note.id),
+		note.kind
+	))
+}
+
+fn note_search(query: &str, limit: usize) -> Result<String, String> {
+	let store = knowledge_store()?;
+	let hits = store.search_notes(query, limit).map_err(|e| e.to_string())?;
+	if hits.is_empty() {
+		let total = store.count_notes().unwrap_or(0);
+		return Ok(format!(
+			"No note matches '{query}' ({total} notes stored)."
+		));
+	}
+	let mut out = format!("{} note(s) match '{query}':\n", hits.len());
+	for hit in &hits {
+		out.push_str(&format!(
+			"\n- {} [{}]{}: {}\n",
+			short_session(&hit.note.id),
+			hit.note.kind,
+			if hit.note.subject.is_empty() {
+				String::new()
+			} else {
+				format!(" ({})", hit.note.subject)
+			},
+			hit.note.body
+		));
+	}
+	Ok(out)
+}
+
+/// Roots for the memory tools: the project directory (`<root>/.agents/memory/`) and
+/// the directory that owns global memory (`<home>/.agents/memory/`).
+///
+/// Set once at startup by the binary, like `KNOWLEDGE_DB`, so `execute_tool` keeps
+/// its signature. Tests point it at a temp directory instead: memory is now real
+/// files on disk, and a tool test must never write into the developer's repo or
+/// `$HOME` (which may be read-only).
+static MEMORY_ROOTS: OnceLock<(std::path::PathBuf, std::path::PathBuf)> = OnceLock::new();
+
+/// Point the memory tools at `project` and `home`. Only the first call has an
+/// effect, so one test cannot redirect another mid-run.
+pub fn set_memory_roots(
+	project: impl Into<std::path::PathBuf>,
+	home: impl Into<std::path::PathBuf>,
+) -> bool {
+	MEMORY_ROOTS.set((project.into(), home.into())).is_ok()
+}
+
+/// The project directory memory entries are written under, falling back to the
+/// process CWD when no roots were configured (the binary always configures them,
+/// and `current_dir` is the same directory every other tool resolves against).
+fn memory_project() -> String {
+	match MEMORY_ROOTS.get() {
+		Some((project, _)) => project.to_string_lossy().to_string(),
+		None => std::env::current_dir()
+			.map(|dir| dir.to_string_lossy().to_string())
+			.unwrap_or_default(),
+	}
+}
+
+fn memory_store() -> store::MemoryStore {
+	match MEMORY_ROOTS.get() {
+		Some((project, home)) => store::MemoryStore::with_home(
+			project.to_string_lossy().to_string(),
+			home,
+		),
+		None => store::MemoryStore::new(memory_project()),
+	}
+}
+
+fn memory_add(scope: &str, kind: &str, body: &str, subject: &str) -> Result<String, String> {
+	// Memory is files, not rows, so this needs no database. A `project` entry lands
+	// next to the code it describes, in `<cwd>/.agents/memory/`, and a `global` one in
+	// `~/.agents/memory/`, so the user can read and edit either with any editor.
+	let memory = memory_store()
+		.add(scope, kind, body, subject, None)
+		.map_err(|e| format!("{:#}", e))?;
+	Ok(format!(
+		"Added {} memory {} at {}. It will be injected into the system prompt of later sessions{}.",
+		memory.scope,
+		store::short_id(&memory.id),
+		memory.path,
+		if memory.scope == "project" {
+			format!(" in {}", memory.project)
+		} else {
+			String::new()
+		}
+	))
+}
+
+fn memory_search(query: &str, limit: usize) -> Result<String, String> {
+	let memories = memory_store();
+	let hits = memories.search(query, limit);
+	if hits.is_empty() {
+		let total = memories.count();
+		return Ok(format!(
+			"No memory matches '{query}' ({total} entries; the applicable ones are already in the system prompt)."
+		));
+	}
+	let mut out = format!("{} memory match(es) for '{query}':\n", hits.len());
+	for hit in &hits {
+		// The shared handle, not `short_session`: memory ids are shown by their tail
+		// (`store::short_id`), and a handle the user cannot paste into `/memory` is
+		// useless. The leading digits are a UUIDv7 timestamp shared by every entry in
+		// the same ~49-day window.
+		out.push_str(&format!(
+			"\n- {} [{}] {}: {}\n",
+			store::short_id(&hit.memory.id),
+			hit.memory.scope,
+			hit.memory.kind,
+			hit.memory.body
+		));
+	}
+	Ok(out)
 }
 
 #[cfg(test)]

@@ -30,6 +30,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "summarize older messages to free context",
     },
     CommandSpec {
+        name: "/memory",
+        arguments: "[list|edit <id> [text]|remove <id>|path]",
+        description: "show, edit, or prune the curated memory files injected into every session",
+    },
+    CommandSpec {
+        name: "/dream",
+        arguments: "",
+        description: "curate old notes into memory (one model request)",
+    },
+    CommandSpec {
         name: "/rewind",
         arguments: "",
         description: "jump back to an earlier turn in the TUI",
@@ -38,6 +48,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "/stream",
         arguments: "[on|off]",
         description: "toggle response streaming",
+    },
+    CommandSpec {
+        name: "/mouse",
+        arguments: "[on|off]",
+        description: "toggle terminal mouse capture (off = drag to select and copy)",
     },
     CommandSpec {
         name: "/history",
@@ -136,13 +151,36 @@ pub enum AgentSubcommand {
     Unknown(String),
 }
 
+/// What `/memory` should do. Parsed here so the REPL and the TUI share the rules
+/// without either owning the store.
+///
+/// Memory entries are files (`<project>/.agents/memory/*.json`), so `Edit` rewrites
+/// a file body in place and `Path` shows where the entries live.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryAction {
+    List,
+    Remove(String),
+    /// Replace the body of the entry `id`. The text is everything after the id on
+    /// the line, so it may contain spaces.
+    Edit(String, String),
+    /// The id only, for a front end that opens `$EDITOR` on the file instead of
+    /// taking the new body inline.
+    EditFile(String),
+    Path,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Compact,
+    Memory(MemoryAction),
+    Dream,
     Rewind,
     Init,
     Review(Option<String>),
     Stream(ToggleArg),
+    /// Release or re-acquire terminal mouse capture. The terminal itself owns
+    /// the state, so `commands` only parses the request.
+    Mouse(ToggleArg),
     History,
     Sessions,
     Skill(SkillSubcommand),
@@ -176,6 +214,11 @@ pub enum SkillSubcommand {
 pub enum Handled {
     Done,
     Compact,
+    /// Curate stale notes into memory; the caller owns the model request and the
+    /// store, `commands` owns only the parsing.
+    Dream,
+    /// Show or prune curated memory; the caller owns the store.
+    Memory(MemoryAction),
     New,
     /// Activate an agent; the caller applies its system prompt (and possibly
     /// recreates the session if model/provider differ). Carries the agent name.
@@ -207,10 +250,23 @@ impl Command {
         let name = parts.next()?;
         let command = match name {
             "/compact" => Command::Compact,
+            "/dream" => Command::Dream,
+            "/memory" => {
+                // The body of `/memory edit` may contain spaces, so the rest of the
+                // line is passed through unsplit instead of taking one word.
+                let rest = input[name.len()..].trim_start();
+                let (verb, tail) = match rest.split_once(char::is_whitespace) {
+                    Some((verb, tail)) => (Some(verb), tail.trim_start()),
+                    None if rest.is_empty() => (None, ""),
+                    None => (Some(rest), ""),
+                };
+                Command::Memory(parse_memory_action(verb, tail))
+            }
             "/rewind" => Command::Rewind,
             "/init" => Command::Init,
             "/review" => Command::Review(parts.next().map(|p| p.to_string())),
             "/stream" => Command::Stream(parse_toggle(parts.next())),
+            "/mouse" => Command::Mouse(parse_toggle(parts.next())),
             "/history" => Command::History,
             "/sessions" => Command::Sessions,
             n if n == "/skill" || n.starts_with("/skill:") => {
@@ -334,6 +390,33 @@ fn parse_agent(mut parts: std::str::SplitWhitespace<'_>) -> AgentSubcommand {
             None => AgentSubcommand::Unknown("/agents edit <name>".to_string()),
         },
         Some(name) => AgentSubcommand::Activate(name.to_string()),
+    }
+}
+
+/// Parse `/memory`'s optional argument. `Done`-style errors are avoided by
+/// returning an explicit `List` for an unknown word: printing help is friendlier
+/// than failing a command whose only real argument is an id.
+///
+/// `rest` holds everything after the subcommand verb, unsplit, because an edited
+/// body contains spaces: `/memory edit abc123 the build is quiet`.
+fn parse_memory_action(sub: Option<&str>, rest: &str) -> MemoryAction {
+    let rest = rest.trim();
+    match sub {
+        Some("remove") => match rest.split_whitespace().next() {
+            Some(id) => MemoryAction::Remove(id.to_string()),
+            None => MemoryAction::List,
+        },
+        Some("path") => MemoryAction::Path,
+        Some("edit") => match rest.split_once(char::is_whitespace) {
+            // An id with no body opens an editor rather than writing an empty body
+            // over a fact the user cannot see from here. No id at all falls back to
+            // the list, which is the only useful answer to a bare `/memory edit`.
+            None if rest.is_empty() => MemoryAction::List,
+            None => MemoryAction::EditFile(rest.to_string()),
+            Some((id, body)) if id.is_empty() => MemoryAction::EditFile(body.trim().to_string()),
+            Some((id, body)) => MemoryAction::Edit(id.to_string(), body.trim().to_string()),
+        },
+        _ => MemoryAction::List,
     }
 }
 
@@ -657,6 +740,8 @@ pub fn handle(
 ) -> Result<Handled> {
     match Command::parse(input) {
         Some(Command::Compact) => Ok(Handled::Compact),
+        Some(Command::Dream) => Ok(Handled::Dream),
+        Some(Command::Memory(action)) => Ok(Handled::Memory(action)),
         Some(Command::Rewind) => {
             println!("Rewind is available in the TUI (/rewind).");
             Ok(Handled::Done)
@@ -677,6 +762,17 @@ pub fn handle(
         }
         Some(Command::Stream(ToggleArg::Invalid(value))) => {
             println!("Unknown value '{}'. Usage: /stream [on|off]", value);
+            Ok(Handled::Done)
+        }
+        // Mouse capture is a terminal-level mode owned by the TUI; the REPL hands
+        // the mouse to the terminal for its whole lifetime, so there is nothing
+        // to toggle here. Saying so beats silently doing nothing.
+        Some(Command::Mouse(ToggleArg::Invalid(value))) => {
+            println!("Unknown value '{}'. Usage: /mouse [on|off]", value);
+            Ok(Handled::Done)
+        }
+        Some(Command::Mouse(_)) => {
+            println!("Mouse capture is only meaningful in the TUI (--tui).");
             Ok(Handled::Done)
         }
         Some(Command::History) => {

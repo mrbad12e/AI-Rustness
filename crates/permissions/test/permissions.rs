@@ -43,6 +43,251 @@ fn allow_all_permits_everything() {
 }
 
 #[test]
+fn default_session_rules_allow_project_reads() {
+	let policy = Policy::new().with_rules(default_session_rules());
+
+	for target in [
+		".",
+		"src/main.rs",
+		"crates/permissions/src/lib.rs",
+		"test/schedule_cli.rs",
+		"AGENTS.md",
+		"Cargo.toml",
+	] {
+		assert_eq!(
+			policy.allows(&Action::read_file(target)).unwrap(),
+			Verdict::Allowed,
+			"expected read of {target} to be allowed"
+		);
+	}
+
+	for target in ["..", "../secret", "crates/../../secret", "/etc/passwd"] {
+		assert_eq!(
+			policy.allows(&Action::read_file(target)).unwrap(),
+			Verdict::Denied,
+			"expected read of {target} to be denied"
+		);
+	}
+
+	// The in-memory TODO list is allowed by both axes.
+	assert_eq!(
+		policy.allows(&Action::read_file("todo:todos")).unwrap(),
+		Verdict::Allowed
+	);
+	assert_eq!(
+		policy.allows(&Action::write_file("todo:todos")).unwrap(),
+		Verdict::Allowed
+	);
+
+	// Writes inside the project are allowed by the target axis; the tool axis
+	// is what asks before a write. Escaping writes stay denied.
+	assert_eq!(
+		policy.allows(&Action::write_file("src/main.rs")).unwrap(),
+		Verdict::Allowed
+	);
+	assert_eq!(
+		policy
+			.allows(&Action::write_file("crates/permissions/src/lib.rs"))
+			.unwrap(),
+		Verdict::Allowed
+	);
+	assert_eq!(
+		policy.allows(&Action::write_file("../outside")).unwrap(),
+		Verdict::Denied
+	);
+
+	assert_eq!(
+		policy.allows(&Action::network("https://example.com")).unwrap(),
+		Verdict::Denied
+	);
+}
+
+#[test]
+fn default_tool_axis_uses_builtins_and_asks_before_writes() {
+	let policy = Policy::new().with_rules(default_session_rules());
+	for tool in [
+		"read_file",
+		"read_lines",
+		"list_dir",
+		"find_files",
+		"grep",
+		"bash",
+		"execute",
+		"todo_add",
+		"recall",
+	] {
+		assert_eq!(
+			policy.allows(&Action::tool(tool)).unwrap(),
+			Verdict::Allowed,
+			"expected tool {tool} to be allowed"
+		);
+	}
+	for tool in ["str_replace", "write_file", "future_tool"] {
+		assert_eq!(
+			policy.allows(&Action::tool(tool)).unwrap(),
+			Verdict::Ask,
+			"expected tool {tool} to ask"
+		);
+	}
+	assert_eq!(
+		policy.allows(&Action::tool("web_fetch")).unwrap(),
+		Verdict::Denied
+	);
+}
+
+#[test]
+fn tool_axis_does_not_strip_tools_from_a_policy_that_never_mentions_them() {
+	// Agents written before the tool axis only carry path rules. They must keep
+	// every tool, or adding the axis would break every existing agent.
+	let policy = Policy::new().with_rule(Rule::allow_read("src/**"));
+	assert_eq!(
+		policy.allows(&Action::tool("bash")).unwrap(),
+		Verdict::Allowed
+	);
+	// The target axis is still deny-by-default.
+	assert_eq!(
+		policy.allows(&Action::read_file("README.md")).unwrap(),
+		Verdict::Denied
+	);
+}
+
+#[test]
+fn default_shell_policy_denies_builtin_replacements() {
+	let policy = Policy::new().with_rules(default_session_rules());
+
+	let sed = policy.allows_bash("sed -n '1,20p' src/main.rs").unwrap();
+	assert_eq!(sed.verdict, Verdict::Denied);
+	assert!(sed.asks.is_empty());
+
+	let pipeline = policy.allows_bash("cat Cargo.toml | grep name").unwrap();
+	assert_eq!(pipeline.verdict, Verdict::Denied);
+
+	let build = policy.allows_bash("cd crates/tools && cargo test").unwrap();
+	assert_eq!(build.verdict, Verdict::Allowed);
+
+	let python = policy.allows_bash("python3 -c 'print(1)'").unwrap();
+	assert_eq!(python.verdict, Verdict::Allowed);
+
+	// A program with no rule asks and reports what to grant.
+	let unknown = policy.allows_bash("rm -rf target").unwrap();
+	assert_eq!(unknown.verdict, Verdict::Ask);
+	assert_eq!(unknown.asks, vec![Action::run_command("rm")]);
+
+	// `sh -c` is parsed so the inner program is still checked.
+	let inner = policy.allows_bash("sh -c 'sed -i s/a/b/ x'").unwrap();
+	assert_eq!(inner.verdict, Verdict::Denied);
+}
+
+#[test]
+fn parse_programs_handles_pipelines_wrappers_and_shell_c() {
+	assert_eq!(parse_programs("cargo test"), vec!["cargo"]);
+	assert_eq!(
+		parse_programs("cd x && cargo build"),
+		vec!["cd", "cargo"]
+	);
+	assert_eq!(
+		parse_programs("cat a | grep b | wc -l"),
+		vec!["cat", "grep", "wc"]
+	);
+	assert_eq!(
+		parse_programs("sudo env FOO=1 python3 script.py"),
+		vec!["python3"]
+	);
+	assert_eq!(
+		parse_programs("xargs -n 1 sed -i"),
+		vec!["sed"]
+	);
+	assert_eq!(
+		parse_programs("sh -c 'cargo test && sed -n 1p x'"),
+		vec!["sh", "cargo", "sed"]
+	);
+	assert_eq!(
+		parse_programs("echo 'sed is not a program here'"),
+		vec!["echo"]
+	);
+}
+
+#[test]
+fn parse_programs_skips_shell_keywords_and_redirect_targets() {
+	// Keywords are syntax, not programs. `for` and `done` used to contribute
+	// their own asks, so one loop raised three separate permission questions.
+	assert_eq!(
+		parse_programs("for i in 1 2 3; do echo $i; done"),
+		vec!["echo"]
+	);
+	assert_eq!(
+		parse_programs("if true; then echo ok; else echo no; fi"),
+		vec!["true", "echo", "echo"]
+	);
+	assert_eq!(
+		parse_programs("while test -f x; do sleep 1; done"),
+		vec!["test", "sleep"]
+	);
+	assert_eq!(parse_programs("! grep x y"), vec!["grep"]);
+
+	// The `1` in `2>&1` is a redirect target split off by `&`.
+	assert_eq!(
+		parse_programs("nohup sleep 8 >/tmp/x 2>&1 &"),
+		vec!["sleep"]
+	);
+}
+
+#[test]
+fn grant_summary_names_the_actions_a_session_allow_would_store() {
+	let actions = vec![
+		Action::run_command("mkdir"),
+		Action::run_command("sleep"),
+		Action::run_command("sleep"),
+	];
+	let target = Action::run_command("mkdir -p /tmp/x; sleep 1");
+	let request = ApprovalRequest {
+		tool: "bash",
+		actions: &actions,
+		target: Some(&target),
+	};
+
+	assert_eq!(request.summary(), "command mkdir -p /tmp/x; sleep 1");
+	// A session grant is per program, so the prompt must not pretend it covers
+	// only the command line the user was shown.
+	assert_eq!(request.grant_summary(), "command mkdir, command sleep");
+}
+
+#[test]
+fn rule_serde_accepts_allow_and_ask() {
+	let allow: Rule = serde_json::from_str(r#"{"kind":"ReadFile","pattern":"src/**","allow":true}"#)
+		.unwrap();
+	assert_eq!(allow.decision, Decision::Allow);
+	let deny: Rule = serde_json::from_str(r#"{"kind":"WriteFile","pattern":"src/**","allow":false}"#)
+		.unwrap();
+	assert_eq!(deny.decision, Decision::Deny);
+	let ask: Rule = serde_json::from_str(r#"{"kind":"Tool","pattern":"bash","allow":"ask"}"#)
+		.unwrap();
+	assert_eq!(ask.decision, Decision::Ask);
+
+	let round_trip = serde_json::to_string(&ask).unwrap();
+	assert!(round_trip.contains(r#""allow":"ask""#), "{round_trip}");
+	assert_eq!(
+		serde_json::from_str::<Rule>(&round_trip).unwrap().decision,
+		Decision::Ask
+	);
+
+	let bad = serde_json::from_str::<Rule>(r#"{"kind":"Tool","pattern":"bash","allow":"maybe"}"#)
+		.unwrap_err()
+		.to_string();
+	assert!(bad.contains("true, false, or \"ask\""), "{bad}");
+}
+
+#[test]
+fn allow_action_repeats_the_exact_action() {
+	let action = Action::tool("write_file");
+	let grant = Rule::allow_action(&action);
+	assert_eq!(grant.kind, ActionKind::Tool);
+	assert_eq!(grant.pattern, "write_file");
+	assert_eq!(grant.decision, Decision::Allow);
+	assert!(grant.matches(&action));
+}
+
+#[test]
 fn explicit_allow_rule_matches() {
 	let policy = Policy::new().with_rule(Rule::allow_read("src/*.rs"));
 	assert_eq!(
@@ -146,17 +391,21 @@ fn action_kind_debug_and_equality() {
 	assert_eq!(ActionKind::ReadFile, ActionKind::ReadFile);
 	assert_ne!(ActionKind::ReadFile, ActionKind::WriteFile);
 	let _ = format!("{:?}", ActionKind::Network);
+	let _ = format!("{:?}", ActionKind::Tool);
 }
 
 #[test]
-fn rule_constructors_set_kind_and_allow() {
+fn rule_constructors_set_kind_and_decision() {
 	assert!(matches!(Rule::allow_read("x").kind, ActionKind::ReadFile));
-	assert!(Rule::allow_read("x").allow);
-	assert!(!Rule::deny_read("x").allow);
+	assert!(Rule::allow_read("x").is_allow());
+	assert!(!Rule::deny_read("x").is_allow());
+	assert_eq!(Rule::ask_read("x").decision, Decision::Ask);
 	assert!(matches!(Rule::allow_write("x").kind, ActionKind::WriteFile));
 	assert!(matches!(Rule::allow_command("x").kind, ActionKind::RunCommand));
 	assert!(matches!(Rule::allow_network("x").kind, ActionKind::Network));
-	assert!(!Rule::deny_network("x").allow);
+	assert!(!Rule::deny_network("x").is_allow());
+	assert_eq!(Rule::ask_tool("bash").kind, ActionKind::Tool);
+	assert!(Rule::allow_tool("read_file").is_allow());
 }
 
 #[test]
@@ -196,4 +445,62 @@ fn matching_long_commands_is_iterative() {
 	assert!(!glob_matches("*b", &command));
 	assert!(glob_matches("**", &command));
 	assert!(!glob_matches("a*a*a*a*a*a*a*a*a*a*b", &command));
+}
+
+#[test]
+fn session_grant_precedes_the_ask_it_overrides() {
+    // The grant is inserted at the front because rules are first-match-wins;
+    // appending it would leave the earlier ask in control.
+    let tool = Action::tool("write_file");
+    let mut rules = default_session_rules();
+    assert_eq!(
+        Policy::new().with_rules(rules.clone()).allows(&tool).unwrap(),
+        Verdict::Ask
+    );
+    rules.insert(0, Rule::allow_action(&tool));
+    assert_eq!(
+        Policy::new().with_rules(rules).allows(&tool).unwrap(),
+        Verdict::Allowed
+    );
+
+    let mut rules = default_session_rules();
+    assert_eq!(
+        Policy::new()
+            .with_rules(rules.clone())
+            .allows_bash("rm -rf target")
+            .unwrap()
+            .verdict,
+        Verdict::Ask
+    );
+    rules.insert(0, Rule::allow_action(&Action::run_command("rm")));
+    assert_eq!(
+        Policy::new()
+            .with_rules(rules)
+            .allows_bash("rm -rf target")
+            .unwrap()
+            .verdict,
+        Verdict::Allowed
+    );
+}
+
+#[test]
+fn access_grants_cover_nested_paths_and_keep_their_mode() {
+	let parent = AccessGrant::write("/var/tmp/work");
+	assert!(parent.covers(&AccessGrant::read("/var/tmp/work")));
+	assert!(parent.covers(&AccessGrant::write("/var/tmp/work/sub")));
+	assert!(parent.covers(&AccessGrant::read("/var/tmp/work/sub/deep")));
+
+	// A read grant cannot satisfy a write request, and a sibling is not covered.
+	let read = AccessGrant::read("/var/tmp/work");
+	assert!(!read.covers(&AccessGrant::write("/var/tmp/work/sub")));
+	assert!(!parent.covers(&AccessGrant::write("/var/tmp/workshop")));
+	assert!(!parent.covers(&AccessGrant::write("/var/tmp")));
+
+	// Grants serialize into the session row and read back unchanged.
+	let grants = vec![read, AccessGrant::write("/var/tmp/out")];
+	let json = serde_json::to_string(&grants).unwrap();
+	assert_eq!(
+		serde_json::from_str::<Vec<AccessGrant>>(&json).unwrap(),
+		grants
+	);
 }

@@ -25,7 +25,10 @@ pub use chat_protocol::{
     ChatMessage, ChatObserver, FunctionCall, SessionOptions, ThinkingKwargs, ToolCall,
 };
 pub use complete::complete;
-pub use history::{history_from_session, history_from_stored, initial_history};
+pub use history::{
+    PromptParts, compose_system_prompt, history_from_session, history_from_stored, initial_history,
+    launch_dir, with_launch_dir,
+};
 pub use observer::PrintObserver;
 pub use responses::complete_responses;
 pub use turn::{Steering, run_turn};
@@ -45,6 +48,17 @@ pub fn system_prompt() -> String {
         tool cannot express (building, testing, git, package managers, pipelines). Never \
         use cat, sed, awk, or python just to read or edit a file when a built-in tool can \
         do it. Put scratch files in /tmp, not in the repository.\n\n\
+        The file tools (read_file, read_lines, write_file, str_replace, list_dir, \
+        find_files, grep) take paths relative to the launch directory and resolve them \
+        there. Your bash calls do not share state: a `cd`, an exported variable, or a \
+        modified PATH disappears with that call, so `cd sub && cat x` is never a shortcut \
+        for reading a file. Pass a repo-root-relative path such as \
+        crates/todo/src/lib.rs to the tools and to `cargo` alike.\n\n\
+        The command sandbox can only write inside the launch directory and /tmp. When a \
+        task needs another directory (copying a build result to a sibling project, for \
+        example), call request_access with that directory and the access it needs instead \
+        of reporting the task impossible; the user approves it, and the file tools then \
+        accept the same directory.\n\n\
         Do not over-think. When the fix looks obvious, write the code first and refine \
         it afterwards instead of planning at length up front.\n\n\
         For multi-step tasks, keep a plan with the todo_add and todo_list tools, and mark \

@@ -1,15 +1,104 @@
 //! Converts between persisted message rows and API-shaped history.
+//!
+//! This module also owns the *generated* parts of the system prompt. They are
+//! appended here, at history-build time, rather than stored in `sessions`, because
+//! they describe the process that is running now: the working directory it resolves
+//! paths against and the memory that is currently applicable. Storing them would
+//! freeze one run's state into every later resume.
 
 use anyhow::Result;
 use chat_protocol::{ChatMessage, ToolCall};
 use store::{Session, StoredMessage};
 
+/// Marks the generated launch-directory note inside the system message. An HTML
+/// comment is invisible when the prompt is rendered as Markdown, and is far less
+/// likely to appear in a hand-written agent prompt than a bare heading.
+const CWD_NOTE_MARKER: &str = "\n\n<!-- harness:launch-dir -->\n";
+
+/// Marks the generated memory block. Rendered by `store::render_memory_block`,
+/// which owns the budget and the data-not-instructions framing.
+const MEMORY_MARKER: &str = "\n\n<!-- harness:memory -->";
+
+/// Everything appended to a stored system prompt at history-build time.
+///
+/// One struct rather than positional arguments: the number of injections will
+/// grow, and callers (the binary's REPL and TUI) build them the same way.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PromptParts<'a> {
+    /// The directory the tools resolve relative paths against.
+    pub launch_dir: &'a str,
+    /// Curated memory block, empty when nothing applies.
+    pub memory: &'a str,
+}
+
+/// Compose the final system message from the stored prompt plus the generated
+/// parts.
+///
+/// Any previously generated part is stripped first, so this is idempotent and a
+/// stale block from another directory or an older memory set is replaced rather
+/// than accumulated.
+pub fn compose_system_prompt(base: &str, parts: &PromptParts<'_>) -> String {
+    let mut prompt = strip_generated(base).to_string();
+    if !parts.launch_dir.is_empty() {
+        prompt.push_str(&format!(
+            "{CWD_NOTE_MARKER}The harness was launched in `{}`. Every tool resolves \
+             relative paths against that directory, and each `bash` call starts a fresh \
+             shell there (a `cd` does not carry over to the next call or to the file \
+             tools), so pass paths relative to it, such as `crates/todo/src/lib.rs`, \
+             instead of prefixing commands with `cd`.\n",
+            parts.launch_dir
+        ));
+    }
+    let memory = parts.memory.trim();
+    if !memory.is_empty() {
+        // The renderer emits the body only; the marker lives here so stripping and
+        // appending stay in one place.
+        prompt.push_str(&format!("{MEMORY_MARKER}\n{memory}\n"));
+    }
+    prompt
+}
+
+/// Drop every generated section, leaving only the stored prompt.
+///
+/// Both markers are searched and the earliest wins, so the result does not depend
+/// on the order the sections were appended in.
+fn strip_generated(prompt: &str) -> &str {
+    let cut = [CWD_NOTE_MARKER, MEMORY_MARKER]
+        .iter()
+        .filter_map(|marker| prompt.find(marker))
+        .min()
+        .unwrap_or(prompt.len());
+    prompt[..cut].trim_end()
+}
+
+/// The directory the tools resolve relative paths against: the process working
+/// directory. Callers pass it in explicitly so the chat crate carries no ambient
+/// state and the behaviour stays testable.
+pub fn launch_dir() -> String {
+    std::env::current_dir()
+        .map(|dir| dir.to_string_lossy().to_string())
+        .unwrap_or_else(|_| ".".to_string())
+}
+
+/// Convenience wrapper for callers that inject only the launch directory.
+pub fn with_launch_dir(prompt: &str, cwd: &str) -> String {
+    compose_system_prompt(
+        prompt,
+        &PromptParts {
+            launch_dir: cwd,
+            memory: "",
+        },
+    )
+}
+
 /// Builds the initial history for a brand-new session. The matching system
-/// message is already persisted by `Store::create_session` at `seq = 0`.
-pub fn initial_history(session: &Session) -> Vec<ChatMessage> {
+/// message is already persisted by `Store::create_session` at `seq = 0`, without
+/// the generated parts: those are composed here so they always describe this run,
+/// and are never frozen into stored history.
+pub fn initial_history(session: &Session, parts: &PromptParts<'_>) -> Vec<ChatMessage> {
     vec![ChatMessage {
         role: "system".to_string(),
-        content: Some(session.system_prompt.clone()),
+        content: Some(compose_system_prompt(&session.system_prompt, parts)),
         tool_call_id: None,
         tool_calls: None,
     }]
@@ -21,8 +110,15 @@ pub fn initial_history(session: &Session) -> Vec<ChatMessage> {
 pub fn history_from_session(
     session: &Session,
     messages: &[StoredMessage],
+    parts: &PromptParts<'_>,
 ) -> Result<(Vec<ChatMessage>, i64)> {
     let (mut history, next_seq) = history_from_stored(messages)?;
+    // A resumed session may run in a different directory with different applicable
+    // memory, so the generated parts are rebuilt from what is true now.
+    if let Some(system) = history.first_mut().filter(|m| m.role == "system") {
+        let prompt = system.content.as_deref().unwrap_or_default();
+        system.content = Some(compose_system_prompt(prompt, parts));
+    }
     if !session.context_summary.is_empty() {
         let index = usize::from(
             history

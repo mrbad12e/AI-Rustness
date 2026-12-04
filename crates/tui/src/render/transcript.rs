@@ -1,6 +1,6 @@
 use crossterm::style::Color;
 
-use crate::app::{Entry, Role};
+use crate::app::{Command, Entry, Role, ToolView, TypedView};
 use crate::markdown::{self, Block, Span, Style};
 
 use super::table::render_table;
@@ -33,57 +33,119 @@ pub fn wrapped_lines(
     let mut previous: Option<Role> = None;
 
     for (entry_index, entry) in entries.iter().enumerate() {
-        if entry.role == Role::Tool && !show_tool_output {
+        let role = entry.role;
+        if role == Role::Tool && !show_tool_output {
             continue;
         }
-
-        let gap = !lines.is_empty()
-            && (entry.role == Role::User
-                || (entry.role == Role::Assistant
-                    && matches!(previous, Some(Role::Tool | Role::ToolCall | Role::Thinking)))
-                || (entry.role == Role::ToolCall && previous == Some(Role::Assistant)));
-
-        if entry.role == Role::Thinking && entry.collapsed {
-            if gap {
-                lines.push(RenderedLine::blank());
-                entry_indices.push(entry_index);
+        push_gap(role, &mut lines, &mut entry_indices, entry_index, &previous);
+        if !hidden_thinking(entry, &mut lines, &mut entry_indices, entry_index) {
+            if role != Role::ToolCall
+                || !render_tool_call(entry, width, show_tool_output, &mut lines)
+            {
+                let base = role_style(role);
+                render_blocks(&entry.blocks, role, base, width, &mut lines);
             }
-            lines.push(RenderedLine {
-                spans: vec![Span::new(
-                    "│ (thinking collapsed — click to expand)".to_string(),
-                    role_style(Role::Thinking),
-                )],
-            });
-            entry_indices.push(entry_index);
-            previous = Some(entry.role);
-            continue;
         }
-
-        if gap {
-            lines.push(RenderedLine::blank());
-            entry_indices.push(entry_index);
-        }
-
-        let base = role_style(entry.role);
-        if entry.role != Role::ToolCall
-            || !render_tool_call(entry, width, show_tool_output, &mut lines)
-        {
-            render_blocks(&entry.blocks, entry.role, base, width, &mut lines);
-        }
-
-        // Ensure entry_indices stays aligned with lines.
-        while entry_indices.len() < lines.len() {
-            entry_indices.push(entry_index);
-        }
-        previous = Some(entry.role);
+        fill_entry_indices(&mut entry_indices, lines.len(), entry_index);
+        previous = Some(role);
     }
 
+    trim_trailing_blanks(&mut lines, &mut entry_indices);
+    (lines, entry_indices)
+}
+
+/// Same as [`wrapped_lines`], but records each entry's wrapped lines on the way
+/// so the next frame can reuse them.
+///
+/// This is the path `render::draw` uses. The borrowing `&[Entry]` version above
+/// stays for tests and for callers that cannot mutate.
+pub fn cached_wrapped_lines(
+    entries: &mut [Entry],
+    width: usize,
+    show_tool_output: bool,
+) -> (Vec<RenderedLine>, Vec<usize>) {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut entry_indices = Vec::new();
+    let mut previous: Option<Role> = None;
+
+    for (entry_index, entry) in entries.iter_mut().enumerate() {
+        let role = entry.role;
+        if role == Role::Tool && !show_tool_output {
+            continue;
+        }
+        push_gap(role, &mut lines, &mut entry_indices, entry_index, &previous);
+        if !hidden_thinking(entry, &mut lines, &mut entry_indices, entry_index) {
+            if let Some(hit) = entry.layout(width, show_tool_output) {
+                lines.extend_from_slice(hit);
+            } else {
+                let start = lines.len();
+                if role != Role::ToolCall
+                    || !render_tool_call(entry, width, show_tool_output, &mut lines)
+                {
+                    let base = role_style(role);
+                    render_blocks(&entry.blocks, role, base, width, &mut lines);
+                }
+                let own = lines[start..].to_vec();
+                entry.store_layout(width, show_tool_output, own);
+            }
+        }
+        fill_entry_indices(&mut entry_indices, lines.len(), entry_index);
+        previous = Some(role);
+    }
+
+    trim_trailing_blanks(&mut lines, &mut entry_indices);
+    (lines, entry_indices)
+}
+
+/// Separates two entries that should not run together.
+fn push_gap(
+    role: Role,
+    lines: &mut Vec<RenderedLine>,
+    entry_indices: &mut Vec<usize>,
+    entry_index: usize,
+    previous: &Option<Role>,
+) {
+    let gap = !lines.is_empty()
+        && (role == Role::User
+            || (role == Role::Assistant
+                && matches!(previous, Some(Role::Tool | Role::ToolCall | Role::Thinking)))
+            || (role == Role::ToolCall && *previous == Some(Role::Assistant)));
+    if gap {
+        lines.push(RenderedLine::blank());
+        entry_indices.push(entry_index);
+    }
+}
+
+/// Emits the single marker row for a collapsed reasoning block.
+///
+/// Returns whether it did, so the caller can skip the entry's own rendering.
+fn hidden_thinking(
+    entry: &Entry,
+    lines: &mut Vec<RenderedLine>,
+    entry_indices: &mut Vec<usize>,
+    entry_index: usize,
+) -> bool {
+    if entry.role == Role::Thinking && entry.collapsed {
+        lines.push(collapsed_thinking_line());
+        entry_indices.push(entry_index);
+        return true;
+    }
+    false
+}
+
+/// Keeps `entry_indices` aligned with `lines` after an entry was rendered.
+fn fill_entry_indices(entry_indices: &mut Vec<usize>, line_count: usize, entry_index: usize) {
+    while entry_indices.len() < line_count {
+        entry_indices.push(entry_index);
+    }
+}
+
+fn trim_trailing_blanks(lines: &mut Vec<RenderedLine>, entry_indices: &mut Vec<usize>) {
     while lines.last().is_some_and(|line| line.spans.is_empty()) {
         lines.pop();
         entry_indices.pop();
     }
-
-    (lines, entry_indices)
 }
 
 fn render_blocks(
@@ -256,6 +318,16 @@ fn render_hard_lines(
     }
 }
 
+/// The single row drawn in place of a collapsed reasoning block.
+fn collapsed_thinking_line() -> RenderedLine {
+    RenderedLine {
+        spans: vec![Span::new(
+            "\u{2502} (thinking collapsed \u{2014} click to expand)".to_string(),
+            role_style(Role::Thinking),
+        )],
+    }
+}
+
 fn role_style(role: Role) -> Style {
     match role {
         Role::User => Style::fg(Color::Green),
@@ -277,9 +349,13 @@ fn role_style(role: Role) -> Style {
     }
 }
 
-/// Draws a tool request compactly instead of dumping its JSON arguments.
-/// Returns false for tools that have no compact view, so the caller falls back
-/// to the generic `→ name(args)` paragraph.
+/// Draws a tool request from its pre-built [`ToolView`].
+///
+/// The view was prepared when the update arrived, so nothing here parses JSON:
+/// re-parsing a `write_file` body or a `bash` script on every frame was the
+/// most expensive part of a repaint.
+///
+/// Returns `false` when the drawing should fall back to the generic paragraph.
 fn render_tool_call(
     entry: &Entry,
     width: usize,
@@ -289,12 +365,40 @@ fn render_tool_call(
     let Some(tool) = entry.tool.as_ref() else {
         return false;
     };
-    match tool.name.as_str() {
-        "str_replace" => render_str_replace(entry, width, out),
-        "write_file" => render_write_file(&tool.arguments, width, show_tool_output, out),
-        "bash" => render_command_call("bash", &tool.arguments, width, show_tool_output, out),
-        "execute" => render_execute(&tool.arguments, width, show_tool_output, out),
-        _ => false,
+    let ToolView::Typed(view) = &tool.view else {
+        return false;
+    };
+    match view {
+        TypedView::StrReplace {
+            path,
+            removed,
+            added,
+        } => {
+            render_str_replace(path, removed, added, width, out);
+            true
+        }
+        TypedView::WriteFile {
+            path,
+            lines,
+            bytes,
+            preview,
+        } => {
+            render_write_file(path, *lines, *bytes, preview.as_deref(), width, show_tool_output, out);
+            true
+        }
+        TypedView::Bash { command } => {
+            render_command_header("bash", command, width, show_tool_output, out);
+            true
+        }
+        TypedView::Execute { program, args } => {
+            let text = if args.is_empty() {
+                program.clone()
+            } else {
+                format!("{} {}", program, args.join(" "))
+            };
+            render_command_header("execute", &Command::new(text), width, show_tool_output, out);
+            true
+        }
     }
 }
 
@@ -302,60 +406,25 @@ fn render_tool_call(
 /// the content: a 4 KiB source file would otherwise fill the transcript. Ctrl-O
 /// expands a capped preview under the same toggle as tool results.
 fn render_write_file(
-    arguments: &str,
+    path: &str,
+    lines: usize,
+    bytes: usize,
+    preview: Option<&[String]>,
     width: usize,
     show_tool_output: bool,
     out: &mut Vec<RenderedLine>,
-) -> bool {
-    let Some((path, content)) = parse_write_file(arguments) else {
-        return false;
-    };
+) {
     push_tool_header(&format!("→ write_file {}", path), width, out);
-    let lines = content.lines().count();
     let note = format!(
         "  +{} {}, {} bytes",
         lines,
         if lines == 1 { "line" } else { "lines" },
-        format_count(content.len())
+        format_count(bytes)
     );
     push_tool_note(&note, width, out);
-    if show_tool_output && !content.is_empty() {
-        let preview: Vec<String> = content.lines().map(str::to_string).collect();
-        render_diff_side("+ ", Style::fg(Color::Green), &preview, width, out);
+    if let Some(preview) = preview.filter(|preview| show_tool_output && !preview.is_empty()) {
+        render_diff_side("+ ", Style::fg(Color::Green), preview, width, out);
     }
-    true
-}
-
-fn render_command_call(
-    name: &str,
-    arguments: &str,
-    width: usize,
-    show_tool_output: bool,
-    out: &mut Vec<RenderedLine>,
-) -> bool {
-    let Some(command) = parse_string_field(arguments, "command") else {
-        return false;
-    };
-    render_command_header(name, &command, width, show_tool_output, out);
-    true
-}
-
-fn render_execute(
-    arguments: &str,
-    width: usize,
-    show_tool_output: bool,
-    out: &mut Vec<RenderedLine>,
-) -> bool {
-    let Some((program, args)) = parse_execute(arguments) else {
-        return false;
-    };
-    let text = if args.is_empty() {
-        program
-    } else {
-        format!("{} {}", program, args.join(" "))
-    };
-    render_command_header("execute", &text, width, show_tool_output, out);
-    true
 }
 
 /// A shell command is summarized by its first line. Multi-line scripts (heredocs,
@@ -363,76 +432,51 @@ fn render_execute(
 /// long one-liner is clipped with an ellipsis. Ctrl-O expands the body.
 fn render_command_header(
     name: &str,
-    command: &str,
+    command: &Command,
     width: usize,
     show_tool_output: bool,
     out: &mut Vec<RenderedLine>,
 ) {
-    let first = command.lines().next().unwrap_or("");
-    let lines: Vec<&str> = command.lines().collect();
-    let line_count = lines.len();
-    let total_chars = command.chars().count();
-    let header = if first.is_empty() {
+    let header = if command.first.is_empty() {
         format!("→ {}", name)
     } else {
-        format!("→ {} {}", name, first)
+        format!("→ {} {}", name, command.first)
     };
     let clipped = clip_to_width(&header, width) != header;
     push_tool_header(&header, width, out);
 
-    if line_count > 1 {
+    if command.line_count > 1 {
         let note = format!(
             "  … {} lines, {} chars",
-            line_count,
-            format_count(total_chars)
+            command.line_count,
+            format_count(command.total_chars)
         );
         push_tool_note(&note, width, out);
     } else if clipped {
-        push_tool_note(&format!("  … {} chars", format_count(total_chars)), width, out);
+        push_tool_note(
+            &format!("  … {} chars", format_count(command.total_chars)),
+            width,
+            out,
+        );
     }
 
     if !show_tool_output {
         return;
     }
-    let body = if line_count > 1 {
-        &lines[1..]
-    } else if clipped {
-        &lines[..]
-    } else {
+    // The stored body is already capped to `DIFF_LINES`, so this cannot grow
+    // with the size of the script.
+    let body = command.body_lines();
+    if body.is_empty() {
         return;
-    };
-    let style = Style::fg(Color::DarkGrey);
-    let shown = body.len().min(DIFF_LINES);
-    let rendered: Vec<String> = body[..shown].iter().map(|line| line.to_string()).collect();
-    render_hard_lines(&rendered, width, "│ ", style, style, out);
-    if shown < body.len() {
-        push_tool_note(&format!("  … {} more lines", body.len() - shown), width, out);
     }
-}
-
-fn parse_write_file(arguments: &str) -> Option<(String, String)> {
-    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
-    Some((
-        value.get("path")?.as_str()?.to_string(),
-        value.get("content")?.as_str()?.to_string(),
-    ))
-}
-
-fn parse_execute(arguments: &str) -> Option<(String, Vec<String>)> {
-    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
-    let program = value.get("program")?.as_str()?.to_string();
-    let args = value
-        .get("args")?
-        .as_array()?
-        .iter()
-        .filter_map(|arg| arg.as_str().map(str::to_string))
-        .collect();
-    Some((program, args))
-}
-
-fn parse_string_field(arguments: &str, key: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
-    value.get(key)?.as_str().map(str::to_string)
+    let style = Style::fg(Color::DarkGrey);
+    render_hard_lines(body, width, "│ ", style, style, out);
+    let undrawn = command
+        .line_count
+        .saturating_sub(1 + body.len());
+    if undrawn > 0 {
+        push_tool_note(&format!("  … {} more lines", undrawn), width, out);
+    }
 }
 
 fn push_tool_header(text: &str, width: usize, out: &mut Vec<RenderedLine>) {
@@ -472,39 +516,20 @@ fn format_count(value: usize) -> String {
     }
 }
 
-/// Lines drawn from each side of a `str_replace`. Whole-file arguments would
-/// otherwise push the rest of the turn off screen.
-const DIFF_LINES: usize = 8;
-
-/// Draws `str_replace` as its path plus `-`/`+` lines. Returns false when the
-/// arguments are not the expected JSON, so the caller falls back to the raw
-/// `→ name(args)` paragraph.
-fn render_str_replace(entry: &Entry, width: usize, out: &mut Vec<RenderedLine>) -> bool {
-    let Some(tool) = entry.tool.as_ref() else {
-        return false;
-    };
-    let Some((path, removed, added)) = parse_str_replace(&tool.arguments) else {
-        return false;
-    };
-
+/// Draws `str_replace` as its path plus `-`/`+` lines, from the pre-parsed view.
+fn render_str_replace(
+    path: &str,
+    removed: &[String],
+    added: &[String],
+    width: usize,
+    out: &mut Vec<RenderedLine>,
+) {
     push_tool_header(&format!("→ str_replace {}", path), width, out);
 
     // The model sends one old/new pair rather than a contextual diff, so the
     // removed block comes first and the added block after it.
-    render_diff_side("- ", Style::fg(Color::Red), &removed, width, out);
-    render_diff_side("+ ", Style::fg(Color::Green), &added, width, out);
-    true
-}
-
-fn parse_str_replace(arguments: &str) -> Option<(String, Vec<String>, Vec<String>)> {
-    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
-    let field = |key: &str| value.get(key)?.as_str().map(str::to_string);
-    let lines = |text: String| text.lines().map(str::to_string).collect();
-    Some((
-        field("path")?,
-        lines(field("old_str")?),
-        lines(field("new_str")?),
-    ))
+    render_diff_side("- ", Style::fg(Color::Red), removed, width, out);
+    render_diff_side("+ ", Style::fg(Color::Green), added, width, out);
 }
 
 fn render_diff_side(
@@ -514,7 +539,7 @@ fn render_diff_side(
     width: usize,
     out: &mut Vec<RenderedLine>,
 ) {
-    let shown = lines.len().min(DIFF_LINES);
+    let shown = lines.len().min(crate::app::DIFF_LINES);
     render_hard_lines(&lines[..shown], width, marker, style, style, out);
     if shown < lines.len() {
         let note = format!("  … {} more lines", lines.len() - shown);

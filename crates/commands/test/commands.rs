@@ -86,6 +86,28 @@ fn parses_known_commands_and_toggle_values() {
         Command::parse("/stream maybe"),
         Some(Command::Stream(ToggleArg::Invalid("maybe".to_string())))
     );
+    // `/mouse` mirrors `/stream`: it shares `parse_toggle`, so every accepted
+    // spelling is the same for both.
+    assert_eq!(
+        Command::parse("/mouse"),
+        Some(Command::Mouse(ToggleArg::Toggle))
+    );
+    for value in ["on", "true", "1"] {
+        assert_eq!(
+            Command::parse(&format!("/mouse {}", value)),
+            Some(Command::Mouse(ToggleArg::On))
+        );
+    }
+    for value in ["off", "false", "0"] {
+        assert_eq!(
+            Command::parse(&format!("/mouse {}", value)),
+            Some(Command::Mouse(ToggleArg::Off))
+        );
+    }
+    assert_eq!(
+        Command::parse("/mouse maybe"),
+        Some(Command::Mouse(ToggleArg::Invalid("maybe".to_string())))
+    );
     assert_eq!(
         Command::parse("/nope"),
         Some(Command::Unknown("/nope".to_string()))
@@ -244,6 +266,58 @@ fn handle_returns_provider_and_models_for_the_binary() {
     }
 }
 
+/// Opens a throwaway database with one session, for tests that need `handle`.
+fn temp_store_and_session() -> (Store, store::Session, std::path::PathBuf) {
+    let path = std::env::temp_dir().join(format!(
+        "my-rust-harness-commands-test-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut store = Store::open(&path).unwrap();
+    let session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: "http://localhost/v1",
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "You are a test.",
+            options_json: "{}",
+            context_window: 0,
+            permissions: &[],
+        })
+        .unwrap();
+    (store, session, path)
+}
+
+fn remove_db(path: &std::path::Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+    }
+}
+
+#[test]
+fn mouse_command_is_tui_only_in_the_repl() {
+    let (mut store, session, path) = temp_store_and_session();
+    let mut options = SessionOptions::default();
+    let history = Vec::new();
+
+    // The REPL hands the mouse to the terminal for its whole lifetime, so the
+    // command must explain itself rather than pretend to toggle anything.
+    for input in ["/mouse", "/mouse off", "/mouse on"] {
+        assert_eq!(
+            handle(input, &mut options, &mut store, &session, &history).unwrap(),
+            Handled::Done,
+            "{input} should be a no-op in the REPL"
+        );
+    }
+
+    drop(store);
+    remove_db(&path);
+}
+
 #[test]
 fn thinking_is_toggled_by_a_key_not_a_command() {
     assert_eq!(
@@ -263,4 +337,71 @@ fn identifies_commands_and_quit() {
     // Bare `exit` is a normal prompt now; only the slash command quits.
     assert!(!is_exit("exit"));
     assert!(!is_exit("/exit"));
+}
+
+#[test]
+fn memory_command_parses_list_and_remove() {
+    assert_eq!(
+        Command::parse("/memory"),
+        Some(Command::Memory(MemoryAction::List))
+    );
+    assert_eq!(
+        Command::parse("/memory list"),
+        Some(Command::Memory(MemoryAction::List))
+    );
+    assert_eq!(
+        Command::parse("/memory remove abc123"),
+        Some(Command::Memory(MemoryAction::Remove("abc123".to_string())))
+    );
+    // `remove` without an id is not a removal: show the list instead of failing,
+    // because the user almost certainly wanted to see the ids.
+    assert_eq!(
+        Command::parse("/memory remove"),
+        Some(Command::Memory(MemoryAction::List))
+    );
+}
+
+#[test]
+fn memory_command_parses_edit_and_path() {
+    // An edited body contains spaces, so everything after the id is the new text.
+    assert_eq!(
+        Command::parse("/memory edit abc123 the build is quiet now"),
+        Some(Command::Memory(MemoryAction::Edit(
+            "abc123".to_string(),
+            "the build is quiet now".to_string()
+        )))
+    );
+    // An id with no text cannot be a write: it opens the file in an editor instead
+    // of blanking a fact the user cannot see from the prompt.
+    assert_eq!(
+        Command::parse("/memory edit abc123"),
+        Some(Command::Memory(MemoryAction::EditFile("abc123".to_string())))
+    );
+    assert_eq!(
+        Command::parse("/memory path"),
+        Some(Command::Memory(MemoryAction::Path))
+    );
+    // An unknown word still lists, so a typo shows the ids rather than an error.
+    assert_eq!(
+        Command::parse("/memory edit"),
+        Some(Command::Memory(MemoryAction::List))
+    );
+}
+
+#[test]
+fn dream_command_parses() {
+    assert_eq!(Command::parse("/dream"), Some(Command::Dream));
+}
+
+#[test]
+fn new_commands_appear_in_help_and_the_palette() {
+    // `COMMANDS` feeds both `/help` and the TUI palette, so a spec that is missing
+    // means a command nobody can discover.
+    for name in ["/memory", "/dream", "/mouse"] {
+        assert!(
+            COMMANDS.iter().any(|spec| spec.name == name),
+            "{name} is missing from COMMANDS"
+        );
+        assert!(help_text().contains(name), "{name} is missing from /help");
+    }
 }

@@ -80,12 +80,20 @@ fn terminal_mouse_capture_can_be_released_and_restored() {
     let mut buffer = Vec::new();
     terminal::mouse_capture_sequence(&mut buffer, true).unwrap();
     let sequence = String::from_utf8_lossy(&buffer);
-    for mode in ["1000", "1002", "1003", "1015", "1006"] {
+    for mode in ["1000", "1002", "1006"] {
         assert!(
             sequence.contains(&format!("\x1b[?{mode}h")),
             "restore must enable mouse mode {mode}: {sequence:?}"
         );
     }
+    // Any-motion tracking (`?1003h`) is deliberately *not* requested: it reports
+    // every pointer movement, and each such event used to force a full
+    // transcript relayout, so moving the mouse pegged the UI on a long session.
+    // Click-to-collapse and the wheel only need button events.
+    assert!(
+        !sequence.contains("\x1b[?1003h"),
+        "mouse capture must not enable any-motion tracking: {sequence:?}"
+    );
 }
 
 #[test]
@@ -115,6 +123,10 @@ fn ctrl_g_releases_mouse_capture_for_terminal_selection() {
     draw(&mut buffer, &mut app, 120, 10).unwrap();
     let rendered = String::from_utf8_lossy(&buffer);
     assert!(rendered.contains("mouse:off"), "{rendered}");
+    // With capture released the hint must advertise the ways back/home: the
+    // command to re-arm and the bypass that needs neither.
+    assert!(rendered.contains("/mouse on"), "{rendered}");
+    assert!(rendered.contains("Shift+drag copy"), "{rendered}");
 
     // Ctrl-G restores TUI mouse handling.
     assert_eq!(
@@ -122,6 +134,14 @@ fn ctrl_g_releases_mouse_capture_for_terminal_selection() {
         Some(Action::ToggleMouseCapture)
     );
     assert!(app.mouse_capture());
+
+    // Capture on: the hint advertises the discoverable command instead of the
+    // editor-colliding key it used to name alone.
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 120, 10).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(!rendered.contains("mouse:off"), "{rendered}");
+    assert!(rendered.contains("/mouse select"), "{rendered}");
 }
 
 #[test]
@@ -173,6 +193,11 @@ fn commands_app() -> App {
             name: "/agents".to_string(),
             arguments: "[<name>|add|remove|show|edit]".to_string(),
             description: "manage and switch assistant agents".to_string(),
+        },
+        CommandEntry {
+            name: "/mouse".to_string(),
+            arguments: "[on|off]".to_string(),
+            description: "toggle terminal mouse capture".to_string(),
         },
     ]);
     app
@@ -257,6 +282,28 @@ fn palette_keeps_the_description_visible_with_a_long_argument_hint() {
     assert!(
         rendered.contains("manage and switch"),
         "long arguments hid the description: {rendered}"
+    );
+}
+
+#[test]
+fn the_mouse_command_is_offered_by_the_palette_and_runs_on_enter() {
+    let mut app = commands_app();
+    app.set_input("/mou");
+    let menu = app.command_menu().expect("the palette should match /mouse");
+    assert_eq!(menu.items[menu.selected].name, "/mouse");
+    assert_eq!(menu.items[menu.selected].arguments, "[on|off]");
+
+    // The argument hint is optional, so Enter runs the command instead of
+    // completing it with a trailing space — the user can then add `off`.
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/mouse".to_string()))
+    );
+    // Typing the argument is preserved and submitted as-is.
+    app.set_input("/mouse off");
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/mouse off".to_string()))
     );
 }
 
@@ -1370,7 +1417,7 @@ fn agent_form_starts_at_name_and_steps_through() {
     // Toggle a permission and save.
     assert_eq!(app.handle_key(key(KeyCode::Char(' '))), None);
     let form = app.agent_form().unwrap();
-    assert!(!form.permissions[0].allow); // toggled from allow to deny
+    assert!(!form.permissions[0].is_allow()); // toggled from allow to deny
     assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
     let form = app.agent_form().unwrap();
     assert_eq!(form.step, AgentFormStep::Done);
@@ -1383,7 +1430,7 @@ fn agent_form_starts_at_name_and_steps_through() {
     assert_eq!(agent.model.as_deref(), Some("model-x"));
     assert_eq!(agent.provider, None);
     assert_eq!(agent.permissions.len(), 8);
-    assert!(!agent.permissions[0].allow);
+    assert!(!agent.permissions[0].is_allow());
     assert!(app.agent_form().is_none());
 }
 
@@ -1560,7 +1607,7 @@ fn agent_form_permissions_toggle_and_save() {
     app.handle_key(key(KeyCode::Char(' ')));
     let form = app.agent_form().unwrap();
     assert_eq!(form.permission_selected, 1);
-    assert!(!form.permissions[1].allow);
+    assert!(!form.permissions[1].is_allow());
 
     // Save.
     app.handle_key(key(KeyCode::Enter));
@@ -1568,7 +1615,7 @@ fn agent_form_permissions_toggle_and_save() {
     assert_eq!(form.step, AgentFormStep::Done);
 
     let agent = app.take_agent_form().unwrap();
-    assert!(!agent.permissions[1].allow);
+    assert!(!agent.permissions[1].is_allow());
 }
 
 #[test]
@@ -1811,130 +1858,177 @@ fn todos_from_json_rejects_malformed_input() {
 }
 
 #[test]
-fn ctrl_k_opens_the_todo_panel_only_when_there_are_todos() {
+fn todo_pane_is_ambient_while_the_model_has_a_plan() {
     let mut app = App::new("t");
-    // Nothing to show yet: Ctrl-K is a no-op instead of opening an empty box.
-    assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
+    assert_eq!(app.todos_pane(), TodosPane::Auto);
     assert!(!app.todos_panel());
 
+    // No keypress needed: a plan makes the pane appear. That is the fix for
+    // "Ctrl-K does nothing" when the model never had a list.
     app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
-    assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
     assert!(app.todos_panel());
 
-    // Ctrl-K toggles it back off.
+    // Ctrl-K collapses it for this session.
     assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
+    assert_eq!(app.todos_pane(), TodosPane::Hidden);
+    assert!(!app.todos_panel());
+
+    // Ctrl-K brings it back; F4 is the unambiguous alias.
+    assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
+    assert!(app.todos_panel());
+    assert_eq!(app.handle_key(key(KeyCode::F(4))), None);
     assert!(!app.todos_panel());
 }
 
 #[test]
-fn esc_closes_the_todo_panel() {
+fn ctrl_k_on_an_empty_list_explains_what_would_fill_it() {
+    // The old silent no-op was indistinguishable from a dead key, and the loop
+    // repainted the same screen. A message is the difference.
+    let mut app = App::new("t");
+    assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
+    assert!(!app.todos_panel());
+    let rendered = rendered(&app);
+    assert!(rendered.contains("No TODOs yet"), "{rendered}");
+    assert!(rendered.contains("todo_add"), "{rendered}");
+}
+
+#[test]
+fn esc_does_not_close_the_todo_pane_and_still_interrupts() {
+    // The pane is ambient, not modal: Esc must reach the turn.
     let mut app = App::new("t");
     app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
-    app.handle_key(ctrl(KeyCode::Char('k')));
     assert!(app.todos_panel());
 
     assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
-    assert!(!app.todos_panel());
-}
-
-#[test]
-fn emptying_the_list_closes_the_panel() {
-    let mut app = App::new("t");
-    app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
-    app.handle_key(ctrl(KeyCode::Char('k')));
     assert!(app.todos_panel());
 
-    // The model finished and cleared its list while the panel was open.
-    app.apply(Update::Todos(Todos::default()));
-    assert!(!app.todos_panel());
+    app.set_busy(true);
+    assert_eq!(app.handle_key(key(KeyCode::Esc)), Some(Action::Interrupt));
 }
 
 #[test]
-fn reset_clears_the_todo_list_for_a_new_session() {
+fn emptying_the_list_returns_the_pane_to_ambient() {
     let mut app = App::new("t");
     app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
     app.handle_key(ctrl(KeyCode::Char('k')));
+    assert_eq!(app.todos_pane(), TodosPane::Hidden);
 
-    app.reset("other session");
+    // The model finished and cleared its list.
+    app.apply(Update::Todos(Todos::default()));
+    assert_eq!(app.todos_pane(), TodosPane::Auto);
     assert!(!app.todos_panel());
-    assert_eq!(app.todos().total, 0);
+
+    // A later plan appears without a keypress, because the pane re-armed.
+    app.apply(Update::Todos(todos(&[("bbbb2222", "next plan", false)])));
+    assert!(app.todos_panel());
 }
 
 #[test]
-fn todo_panel_draws_items_ids_and_progress() {
+fn reset_rearms_the_todo_pane_for_a_new_session() {
+    let mut app = App::new("t");
+    app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
+    app.handle_key(ctrl(KeyCode::Char('k')));
+    assert_eq!(app.todos_pane(), TodosPane::Hidden);
+
+    app.reset("other session");
+    assert_eq!(app.todos_pane(), TodosPane::Auto);
+    assert!(!app.todos_panel());
+    assert_eq!(app.todos().total, 0);
+
+    app.apply(Update::Todos(todos(&[("cccc3333", "new plan", false)])));
+    assert!(app.todos_panel());
+}
+
+#[test]
+fn todo_pane_draws_items_ids_and_progress_beside_the_transcript() {
     let mut app = App::new("t");
     app.apply(Update::Todos(todos(&[
         ("aaaa1111", "done task", true),
         ("bbbb2222", "open task", false),
     ])));
-    app.handle_key(ctrl(KeyCode::Char('k')));
 
     let mut buffer = Vec::new();
-    draw(&mut buffer, &mut app, 80, 24).unwrap();
+    draw(&mut buffer, &mut app, 100, 24).unwrap();
     let rendered = String::from_utf8_lossy(&buffer);
 
     assert!(rendered.contains("TODOs 1/2"), "{rendered}");
-    assert!(rendered.contains("[##########----------] 1/2 (50%)"), "{rendered}");
+    // Pane content is 31 columns, so the bar shrinks to 19 while the count and
+    // percentage still fit (the old fixed 20-column bar was clipped mid-count).
+    assert!(rendered.contains("[##########---------] 1/2 (50%)"), "{rendered}");
     assert!(rendered.contains("☑ aaaa1111  done task"), "{rendered}");
     assert!(rendered.contains("☐ bbbb2222  open task"), "{rendered}");
-    assert!(rendered.contains("Ctrl-K/Esc close"), "{rendered}");
+
+    // 100 columns: pane 33, body 66, so the separator sits at column 66 and the
+    // pane starts at 68. `MoveTo` is 1-based, hence 67/69.
+    assert!(rendered.contains("\x1b[2;67H"), "separator column: {rendered}");
+    assert!(rendered.contains("\x1b[2;69H"), "pane column: {rendered}");
+    assert!(!rendered.contains("Ctrl-K/Esc close"), "{rendered}");
 }
 
 #[test]
-fn todo_gauge_is_on_the_status_line_without_the_panel() {
+fn todo_gauge_leads_the_status_line_and_survives_narrow_terminals() {
     let mut app = App::new("t");
     app.apply(Update::Todos(todos(&[
         ("aaaa1111", "done task", true),
         ("bbbb2222", "open task", false),
     ])));
 
+    // Below the split breakpoint the pane is skipped, but the gauge remains and
+    // sits before the mode flags so it is never the part that gets clipped.
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 60, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    let gauge = rendered.find("todos 1/2").expect("gauge must be visible");
+    let modes = rendered.find("thinking:ON").expect("mode flags");
+    assert!(gauge < modes, "{rendered}");
+    assert!(!rendered.contains("aaaa1111"), "pane must be skipped: {rendered}");
+
+    // Hiding the pane keeps the gauge: progress stays visible without it.
+    app.handle_key(ctrl(KeyCode::Char('k')));
     let mut buffer = Vec::new();
     draw(&mut buffer, &mut app, 120, 24).unwrap();
     let rendered = String::from_utf8_lossy(&buffer);
     assert!(rendered.contains("todos 1/2"), "{rendered}");
-
-    // The panel itself stays closed until asked for.
-    assert!(!app.todos_panel());
+    assert!(!rendered.contains("aaaa1111"), "{rendered}");
 }
 
 #[test]
-fn overlay_state_tracks_the_todo_panel() {
+fn the_todo_pane_is_not_an_overlay() {
     let mut app = App::new("t");
     assert!(!app.has_overlay());
     app.apply(Update::Todos(todos(&[("aaaa1111", "task", false)])));
-    app.handle_key(ctrl(KeyCode::Char('k')));
-    assert!(app.has_overlay());
+    assert!(app.todos_panel());
+    // Click-to-collapse and the other has_overlay-gated behaviours must keep
+    // working while the model has a plan.
+    assert!(!app.has_overlay());
 }
 
 #[test]
-fn opening_a_picker_closes_the_todo_panel() {
+fn opening_a_picker_keeps_the_todo_pane() {
     let mut app = App::new("t");
     app.apply(Update::Todos(todos(&[("aaaa1111", "task", false)])));
-    app.handle_key(ctrl(KeyCode::Char('k')));
     assert!(app.todos_panel());
 
     app.open_sessions(Vec::new());
-    assert!(!app.todos_panel());
+    assert!(app.has_overlay());
+    // The picker floats over the docked pane; it does not destroy its state.
+    assert!(app.todos_panel());
 }
 
 #[test]
-fn todo_panel_has_no_selection_marker() {
-    // `draw_panel` clamps the selection with `min()`, so passing usize::MAX to
-    // mean "read-only" collapsed onto the last row and drew a ▸ there, making a
-    // static list look like it had a movable cursor.
+fn todo_pane_has_no_selection_marker() {
     let mut app = App::new("t");
     app.apply(Update::Todos(todos(&[
         ("aaaa1111", "first", false),
         ("bbbb2222", "second", false),
     ])));
-    app.handle_key(ctrl(KeyCode::Char('k')));
 
     let mut buffer = Vec::new();
-    draw(&mut buffer, &mut app, 80, 24).unwrap();
+    draw(&mut buffer, &mut app, 100, 24).unwrap();
     let rendered = String::from_utf8_lossy(&buffer);
     assert!(
         !rendered.contains("▸ ☐ bbbb2222"),
-        "the TODO panel is read-only: {rendered}"
+        "the TODO pane is read-only: {rendered}"
     );
 }
 
@@ -1959,4 +2053,172 @@ fn pickers_still_highlight_their_selection() {
     draw(&mut buffer, &mut app, 80, 24).unwrap();
     let rendered = String::from_utf8_lossy(&buffer);
     assert!(rendered.contains("▸"), "{rendered}");
+}
+
+#[test]
+fn pointer_motion_and_key_release_do_not_repaint() {
+    // The TUI repaints on any event, and `?1003h` mouse tracking reports every
+    // pointer movement. A moving mouse therefore used to trigger a full
+    // transcript relayout per motion event, which is unusable on a long session.
+    let mut app = App::new("t");
+    assert!(!app.event_changes_screen(&mouse(MouseEventKind::Moved, 5)));
+    let mut released = key(KeyCode::Char('a'));
+    released.kind = KeyEventKind::Release;
+    assert!(!app.event_changes_screen(&Event::Key(released)));
+
+    // Real presses, wheel scrolling, typing, and resizes still repaint.
+    assert!(app.event_changes_screen(&mouse(MouseEventKind::Down(MouseButton::Left), 5)));
+    assert!(app.event_changes_screen(&mouse(MouseEventKind::ScrollUp, 5)));
+    assert!(app.event_changes_screen(&Event::Key(key(KeyCode::Char('a')))));
+    assert!(app.event_changes_screen(&Event::Resize(80, 24)));
+
+    // With capture released the terminal owns the mouse, so its events are moot.
+    app.handle_key(ctrl(KeyCode::Char('g')));
+    assert!(!app.mouse_capture());
+    assert!(!app.event_changes_screen(&mouse(MouseEventKind::Down(MouseButton::Left), 5)));
+}
+
+#[test]
+fn cached_layout_matches_uncached_rendering() {
+    // The draw path memoizes each entry's wrapped lines. If the cache disagrees
+    // with a fresh wrap the transcript would silently show stale text, so pin
+    // the two against each other across the mutations that must invalidate.
+    let mut app = App::new("t");
+    app.apply(Update::User("hello".to_string()));
+    app.apply(Update::Assistant("first answer".to_string()));
+    app.apply(Update::Thinking("reasoning".to_string()));
+    app.apply(Update::ToolCall {
+        name: "write_file".to_string(),
+        arguments: serde_json::json!({"path": "src/lib.rs", "content": "a\nb\n"}).to_string(),
+    });
+
+    let assert_matches = |app: &mut App, label: &str| {
+        let show = app.shows_tool_output();
+        let uncached = wrapped_lines(app.entries(), 40, show)
+            .0
+            .iter()
+            .map(RenderedLine::text)
+            .collect::<Vec<_>>();
+        // The mutate-in-place path is what `draw` uses, so populate and read it
+        // with the same function the renderer calls.
+        let cached = cached_wrapped_lines(app.entries_mut(), 40, show)
+            .0
+            .iter()
+            .map(RenderedLine::text)
+            .collect::<Vec<_>>();
+        assert_eq!(cached, uncached, "cached layout drifted after {label}");
+    };
+
+    assert_matches(&mut app, "initial render");
+
+    app.apply(Update::AssistantDelta(" more".to_string()));
+    assert_matches(&mut app, "streamed delta");
+
+    app.handle_key(ctrl(KeyCode::Char('o')));
+    assert_matches(&mut app, "tool output toggle");
+
+    // Collapsing reasoning changes its single line, so it must invalidate too.
+    let thinking = app
+        .entries()
+        .iter()
+        .position(|entry| entry.role == Role::Thinking)
+        .expect("a thinking entry");
+    app.toggle_collapse(thinking);
+    assert_matches(&mut app, "collapse toggle");
+
+    // A resize changes the width, which is part of the cache key.
+    assert_matches(&mut app, "resize");
+}
+
+#[test]
+fn huge_tool_arguments_are_summarized_not_dumped() {
+    // Tools without a compact view fall back to `name(args)`. Rebuilding and
+    // clipping a 20 KiB argument blob every frame was the single most expensive
+    // thing the renderer did, so the row is clipped once, when it is created.
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "no_compact_view".to_string(),
+        arguments: "x".repeat(20_000),
+    });
+
+    let entry = &app.entries()[0];
+    assert!(
+        entry.text.chars().count() < 260,
+        "row kept {} chars instead of the 240-char clip",
+        entry.text.chars().count()
+    );
+    assert!(entry.text.starts_with("no_compact_view(xxx"), "{}", entry.text);
+    // Clipped inside the parentheses, before the closing one.
+    assert!(entry.text.ends_with("…)"), "{}", entry.text);
+
+    // Small arguments are still shown in full.
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "read_file".to_string(),
+        arguments: r#"{"path":"x"}"#.to_string(),
+    });
+    assert_eq!(app.entries()[0].text, r#"read_file({"path":"x"})"#);
+}
+
+#[test]
+fn mouse_capture_enable_and_disable_are_symmetric() {
+    // The enable path no longer comes from crossterm's `EnableMouseCapture`, so
+    // pin that the modes it turns on are exactly the modes `restore_sequence`
+    // and `mouse_capture_sequence(_, false)` turn back off. A mode left enabled
+    // leaks mouse reports into the cooked shell after the TUI exits.
+    let mut enable = Vec::new();
+    terminal::mouse_capture_sequence(&mut enable, true).unwrap();
+    let enable = String::from_utf8_lossy(&enable).to_string();
+
+    let mut disable = Vec::new();
+    terminal::mouse_capture_sequence(&mut disable, false).unwrap();
+    let disable = String::from_utf8_lossy(&disable).to_string();
+
+    let mut restore = Vec::new();
+    terminal::restore_sequence(&mut restore);
+    let restore = String::from_utf8_lossy(&restore).to_string();
+
+    for mode in ["1000", "1002", "1006"] {
+        assert!(enable.contains(&format!("\x1b[?{mode}h")), "{enable:?}");
+        assert!(disable.contains(&format!("\x1b[?{mode}l")), "{disable:?}");
+        assert!(restore.contains(&format!("\x1b[?{mode}l")), "{restore:?}");
+    }
+}
+
+#[test]
+fn permission_prompt_owns_the_keyboard_until_answered() {
+    let mut app = App::new("t");
+    app.show_permission("write_file", "write src/main.rs");
+    assert!(app.has_overlay());
+    assert_eq!(app.permission_prompt().unwrap().tool, "write_file");
+    assert_eq!(app.permission_prompt().unwrap().summary, "write src/main.rs");
+
+    // An unrelated key must not dismiss the prompt or reach the input.
+    assert_eq!(app.handle_key(key(KeyCode::Char('x'))), None);
+    assert!(app.permission_prompt().is_some());
+
+    assert_eq!(
+        app.handle_key(key(KeyCode::Char('a'))),
+        Some(Action::Permission(permissions::Approval::Session))
+    );
+    assert!(app.permission_prompt().is_none());
+    assert!(!app.has_overlay());
+}
+
+#[test]
+fn permission_prompt_denies_with_escape() {
+    let mut app = App::new("t");
+    app.show_permission("bash", "command rm -rf target");
+    assert_eq!(
+        app.handle_key(key(KeyCode::Esc)),
+        Some(Action::Permission(permissions::Approval::Deny))
+    );
+}
+
+#[test]
+fn set_busy_clears_a_stale_permission_prompt() {
+    let mut app = App::new("t");
+    app.show_permission("bash", "command cargo test");
+    app.set_busy(false);
+    assert!(app.permission_prompt().is_none());
 }

@@ -1,9 +1,14 @@
-//! TODO panel: the model's plan, opened with `Ctrl-K`.
+//! Docked TODO pane: the model's plan, shown beside the transcript.
 //!
-//! One row per item with a completion box and the handle `todo_list` prints, so
-//! the same ids can be pasted back into `todo_toggle`. A progress bar heads the
-//! list: watching a long task advance is the point of the panel, and a "3/8"
-//! count answers "how much is left" faster than counting boxes.
+//! The pane is ambient while the model has a list (`TodosPane::Auto`), not a
+//! modal: it shares the screen with the transcript instead of covering it. One
+//! row per item with a completion box and the handle `todo_list` prints, so the
+//! same ids can be pasted back into `todo_toggle`. A progress bar heads the
+//! list: watching a long task advance is the point, and a "3/8" count answers
+//! "how much is left" faster than counting boxes.
+//!
+//! Below the width breakpoint the pane is skipped and the status-line gauge is
+//! the fallback.
 
 use std::io::{self, Write};
 
@@ -12,46 +17,109 @@ use crossterm::style::Color;
 use crate::app::App;
 use crate::markdown::Style;
 
-use super::panel::draw_panel;
+use super::draw_text_at;
+use super::wrap::text_width;
 
 /// Width of the progress bar drawn beside the count.
 const BAR_WIDTH: usize = 20;
 
-pub(super) fn draw_todos(out: &mut impl Write, app: &App, width: usize, bottom_row: usize) -> io::Result<()> {
+/// Draws the pane in columns `x..x+width` and rows `top_row..=bottom_row`.
+///
+/// It writes at an explicit column and never clears, so the transcript beside it
+/// is untouched. Callers clap the geometry for the transcript-only rows (the
+/// title and status line span the full terminal).
+pub(super) fn draw_todos_pane(
+    out: &mut impl Write,
+    app: &App,
+    x: usize,
+    width: usize,
+    top_row: usize,
+    bottom_row: usize,
+) -> io::Result<()> {
     let todos = app.todos();
-    let rows: Vec<String> = todos
-        .items
-        .iter()
-        .map(|item| {
-            let box_char = if item.completed { '☑' } else { '☐' };
-            format!("{} {}  {}", box_char, item.id, item.title)
-        })
-        .collect();
+    // `total == 0` means there is nothing to describe. A skewed snapshot with
+    // items but a zero total must not draw a bare title and a blank progress
+    // row; treating it as empty is the same choice `/memory`'s test pins for the
+    // modal's old empty state.
+    if todos.total == 0 || width < 8 || bottom_row < top_row {
+        return Ok(());
+    }
 
     let title = match todos.done_of() {
-        Some((completed, total)) => format!(" TODOs {completed}/{total} "),
-        None => " TODOs ".to_string(),
+        Some((completed, total)) => format!("TODOs {completed}/{total}"),
+        None => "TODOs".to_string(),
     };
-
-    // The progress line is a pseudo-row: `draw_panel` only highlights a row when
-    // one is selected, and `usize::MAX` selects nothing, so the header never
-    // looks clickable.
-    let mut all_rows = Vec::with_capacity(rows.len() + 1);
-    all_rows.push(progress_row(todos.completed, todos.total));
-    all_rows.extend(rows);
-
-    draw_panel(
+    draw_text_at(
         out,
-        &title,
-        &all_rows,
-        usize::MAX,
-        "No TODOs. The model adds them with todo_add.",
+        x,
+        top_row,
         width,
-        bottom_row,
-    )
+        Style {
+            fg: Some(Color::Cyan),
+            bold: true,
+            ..Style::default()
+        },
+        &title,
+    )?;
+
+    let mut row = top_row + 1;
+    if row <= bottom_row {
+        // The full 20-column bar where it fits; shrink it only for the narrow
+        // pane widths where the fixed bar would clip the count.
+        let full = progress_row(todos.completed, todos.total);
+        let progress = if text_width(&full) <= width {
+            full
+        } else {
+            progress_row_fitted(todos.completed, todos.total, width)
+        };
+        draw_text_at(
+            out,
+            x,
+            row,
+            width,
+            Style::fg(Color::DarkGrey),
+            &progress,
+        )?;
+        row += 1;
+    }
+
+    let item_rows = bottom_row.saturating_sub(row).saturating_add(1);
+    let overflow = todos.items.len() > item_rows;
+    let shown = if overflow {
+        item_rows.saturating_sub(1)
+    } else {
+        item_rows.min(todos.items.len())
+    };
+    for item in todos.items.iter().take(shown) {
+        let box_char = if item.completed { '☑' } else { '☐' };
+        draw_text_at(
+            out,
+            x,
+            row,
+            width,
+            Style::default(),
+            &format!("{} {}  {}", box_char, item.id, item.title),
+        )?;
+        row += 1;
+    }
+    if overflow && row <= bottom_row {
+        draw_text_at(
+            out,
+            x,
+            row,
+            width,
+            Style {
+                fg: Some(Color::DarkGrey),
+                italic: true,
+                ..Style::default()
+            },
+            &format!("… {} more", todos.items.len() - shown),
+        )?;
+    }
+    Ok(())
 }
 
-/// `[#####-----] 5/10 (50%)`, sized to fit a panel row.
+/// `[#####-----] 5/10 (50%)`, sized to fit a pane row.
 fn progress_row(completed: usize, total: usize) -> String {
     if total == 0 {
         return String::new();
@@ -69,8 +137,24 @@ fn progress_row(completed: usize, total: usize) -> String {
     )
 }
 
+/// Like [`progress_row`], but shrinks the bar so the whole row fits `width`.
+/// The pane can be as narrow as 22 content columns, where the fixed 20-column
+/// bar plus the count would be clipped.
+fn progress_row_fitted(completed: usize, total: usize, width: usize) -> String {
+    if total == 0 {
+        return String::new();
+    }
+    let ratio = completed as f64 / total as f64;
+    let percent = (ratio * 100.0).round() as usize;
+    let suffix = format!(" {completed}/{total} ({percent}%)");
+    let bar = width.saturating_sub(suffix.len() + 2).clamp(1, BAR_WIDTH);
+    let filled = ((ratio * bar as f64).round() as usize).min(bar);
+    format!("[{}{}]{}", "#".repeat(filled), "-".repeat(bar - filled), suffix)
+}
+
 /// The status-line gauge: `todos 3/8` in the same dim style as the mode flags,
-/// green once everything is done.
+/// green once everything is done. Drawn even when the pane is hidden, so the
+/// narrow-terminal fallback and a user-hidden pane still report progress.
 pub(super) fn todos_status(app: &App) -> Option<(String, Style)> {
     let todos = app.todos();
     let (completed, total) = todos.done_of()?;
@@ -91,7 +175,19 @@ pub(super) fn todos_status(app: &App) -> Option<(String, Style)> {
 #[cfg(test)]
 mod todo_panel_tests {
     use super::*;
+    use crate::app::{App, TodosPane};
     use crate::render::wrap::text_width;
+
+    fn app_with_todos() -> App {
+        let mut app = App::new("t");
+        let snapshot = format!(
+            r#"{{"items":[{{"id":"aaaa1111","title":"first","completed":true}},{{"id":"bbbb2222","title":"second","completed":false}}],"total":2,"active":1,"completed":1}}"#
+        );
+        app.apply(crate::app::Update::Todos(
+            crate::app::Todos::from_json(&snapshot).expect("snapshot"),
+        ));
+        app
+    }
 
     #[test]
     fn progress_row_shows_count_and_percent() {
@@ -106,10 +202,79 @@ mod todo_panel_tests {
     }
 
     #[test]
+    fn progress_row_fitted_shrinks_to_the_pane_width() {
+        let row = progress_row_fitted(1, 2, 22);
+        assert_eq!(text_width(&row), 22, "{row}");
+        assert!(row.contains("1/2 (50%)"), "{row}");
+        assert_eq!(progress_row_fitted(0, 0, 22), "");
+    }
+
+    #[test]
     fn progress_row_never_overflows_the_bar() {
         // More completed than total (stale snapshot) must not panic or widen.
         let row = progress_row(9, 4);
         assert_eq!(text_width(&row), text_width(&progress_row(4, 4)));
         assert!(row.contains("(225%)"), "{row}");
+    }
+
+    #[test]
+    fn pane_draws_at_a_column_without_clearing_the_row() {
+        // The transcript is drawn first; a pane that clears from column 0 would
+        // erase it, and a pane that clears at all would wipe the separator.
+        let app = app_with_todos();
+        assert_eq!(app.todos_pane(), TodosPane::Auto);
+        let mut buffer = Vec::new();
+        draw_todos_pane(&mut buffer, &app, 50, 30, 2, 10).unwrap();
+        let rendered = String::from_utf8_lossy(&buffer);
+        assert!(rendered.contains("\x1b[3;51H"), "pane must start at x=50: {rendered:?}");
+        assert!(
+            !rendered.contains("\x1b[K"),
+            "pane must not clear to end of line: {rendered:?}"
+        );
+        assert!(rendered.contains("TODOs 1/2"), "{rendered:?}");
+        assert!(rendered.contains("☑ aaaa1111  first"), "{rendered:?}");
+    }
+
+    #[test]
+    fn pane_reports_a_truncated_list() {
+        let mut app = App::new("t");
+        let mut items = Vec::new();
+        for index in 0..20 {
+            items.push(format!(
+                r#"{{"id":"id{index:08}","title":"task {index}","completed":false}}"#
+            ));
+        }
+        let snapshot = format!(
+            r#"{{"items":[{}],"total":20,"active":20,"completed":0}}"#,
+            items.join(",")
+        );
+        app.apply(crate::app::Update::Todos(
+            crate::app::Todos::from_json(&snapshot).expect("snapshot"),
+        ));
+
+        let mut buffer = Vec::new();
+        draw_todos_pane(&mut buffer, &app, 50, 30, 2, 8).unwrap();
+        let rendered = String::from_utf8_lossy(&buffer);
+        assert!(rendered.contains("more"), "{rendered:?}");
+    }
+
+    #[test]
+    fn pane_ignores_a_zero_total_snapshot() {
+        // 3 items but total 0: the old title showed a bare " TODOs " over a blank
+        // progress row. The pane must treat it as empty instead.
+        let mut app = App::new("t");
+        app.apply(crate::app::Update::Todos(crate::app::Todos {
+            items: vec![crate::app::TodoRow {
+                id: "aaaa1111".to_string(),
+                title: "task".to_string(),
+                completed: false,
+            }],
+            total: 0,
+            active: 0,
+            completed: 0,
+        }));
+        let mut buffer = Vec::new();
+        draw_todos_pane(&mut buffer, &app, 50, 30, 2, 10).unwrap();
+        assert!(buffer.is_empty(), "{:?}", String::from_utf8_lossy(&buffer));
     }
 }

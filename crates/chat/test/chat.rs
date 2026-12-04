@@ -53,6 +53,16 @@ fn system_prompt_discourages_over_thinking() {
 }
 
 #[test]
+fn system_prompt_explains_that_bash_state_does_not_persist() {
+    // Observed in ~/.agents/harness.db: bash calls overwhelmingly started with
+    // `cd <dir> && ...`, because the model assumed the change carried over to the
+    // file tools. The prompt has to state that each call is a fresh shell.
+    let prompt = system_prompt();
+    assert!(prompt.contains("do not share state"), "{}", prompt);
+    assert!(prompt.contains("repo-root-relative"), "{}", prompt);
+}
+
+#[test]
 fn stored_history_replays_tool_calls_and_drops_reasoning() {
     let calls = r#"[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"x\"}"}}]"#;
 
@@ -87,72 +97,59 @@ fn stored_history_replays_tool_calls_and_drops_reasoning() {
 
 #[test]
 fn tool_calls_map_to_permission_actions() {
-    use crate::turn::action_for_tool;
+    use crate::turn::{action_for_tool, command_for_tool};
     use permissions::Action;
     use serde_json::json;
 
+    let action = |name: &str, args: &serde_json::Value| action_for_tool(name, args).unwrap();
+
     // Read-only tools resolve to the file/directory they touch.
     let path = json!({"path": "src/main.rs"});
-    assert_eq!(
-        action_for_tool("read_file", &path),
-        Action::read_file("src/main.rs")
-    );
-    assert_eq!(
-        action_for_tool("read_lines", &path),
-        Action::read_file("src/main.rs")
-    );
-    assert_eq!(
-        action_for_tool("write_file", &path),
-        Action::write_file("src/main.rs")
-    );
-    assert_eq!(
-        action_for_tool("str_replace", &path),
-        Action::write_file("src/main.rs")
-    );
+    assert_eq!(action("read_file", &path), Action::read_file("src/main.rs"));
+    assert_eq!(action("read_lines", &path), Action::read_file("src/main.rs"));
+    assert_eq!(action("write_file", &path), Action::write_file("src/main.rs"));
+    assert_eq!(action("str_replace", &path), Action::write_file("src/main.rs"));
 
     // Path-based search/list tools fall back to the working directory.
+    assert_eq!(action("list_dir", &json!({})), Action::read_file("."));
     assert_eq!(
-        action_for_tool("list_dir", &json!({})),
+        action("grep", &json!({"pattern": "x"})),
         Action::read_file(".")
     );
     assert_eq!(
-        action_for_tool("grep", &json!({"pattern": "x"})),
-        Action::read_file(".")
-    );
-    assert_eq!(
-        action_for_tool("grep", &json!({"pattern": "x", "path": "src"})),
+        action("grep", &json!({"pattern": "x", "path": "src"})),
         Action::read_file("src")
     );
     assert_eq!(
-        action_for_tool("find_files", &json!({"pattern": "**/*.rs", "base": "src"})),
+        action("find_files", &json!({"pattern": "**/*.rs", "base": "src"})),
         Action::read_file("src")
     );
     assert_eq!(
-        action_for_tool("find_files", &json!({"pattern": "**/*.rs"})),
+        action("find_files", &json!({"pattern": "**/*.rs"})),
         Action::read_file(".")
     );
 
     // Command and network tools carry their target.
     assert_eq!(
-        action_for_tool("bash", &json!({"command": "cargo test"})),
+        action("bash", &json!({"command": "cargo test"})),
         Action::run_command("cargo test")
     );
     assert_eq!(
-        action_for_tool("execute", &json!({"program": "rg", "args": ["x"]})),
+        action("execute", &json!({"program": "rg", "args": ["x"]})),
         Action::run_command("rg")
     );
     assert_eq!(
-        action_for_tool("web_fetch", &json!({"url": "https://example.com"})),
+        action("web_fetch", &json!({"url": "https://example.com"})),
         Action::network("https://example.com")
     );
     assert_eq!(
-        action_for_tool("web_search", &json!({"query": "rust"})),
+        action("web_search", &json!({"query": "rust"})),
         Action::network("rust")
     );
 
     // TODO tools use a synthetic in-memory target under read/write.
     assert_eq!(
-        action_for_tool("todo_list", &json!({})),
+        action("todo_list", &json!({})),
         Action::read_file("todo:todos")
     );
     for (name, args) in [
@@ -161,16 +158,124 @@ fn tool_calls_map_to_permission_actions() {
         ("todo_rename", json!({"id": "x", "title": "y"})),
         ("todo_remove", json!({"id": "x"})),
     ] {
+        assert_eq!(action(name, &args), Action::write_file("todo:todos"));
+    }
+
+    // Tools with no target axis are governed by the tool axis alone.
+    for name in ["recall", "note_add", "note_search", "memory_add", "memory_search"] {
+        assert_eq!(action_for_tool(name, &json!({})), None, "{name}");
+    }
+    assert_eq!(action_for_tool("future_tool", &json!({})), None);
+
+    // The full command line is what the shell policy inspects.
+    assert_eq!(
+        command_for_tool("bash", &json!({"command": "cargo test"})).as_deref(),
+        Some("cargo test")
+    );
+    assert_eq!(
+        command_for_tool("execute", &json!({"program": "rg", "args": ["x", "y"]}))
+            .as_deref(),
+        Some("rg x y")
+    );
+    assert_eq!(command_for_tool("read_file", &path), None);
+}
+
+#[test]
+fn default_session_policy_permits_builtins_and_gates_shell() {
+    use crate::turn::{action_for_tool, command_for_tool};
+    use permissions::{Action, Policy, Verdict};
+    use serde_json::json;
+
+    let policy = Policy::new().with_rules(permissions::default_session_rules());
+
+    // Regression: the previous default allowed only `src/**`, so the model could
+    // not even list the repository it was asked about (denied `read .`).
+    for (name, args) in [
+        ("list_dir", json!({})),
+        ("grep", json!({"pattern": "permission"})),
+        ("find_files", json!({"pattern": "**/*.rs"})),
+        ("read_file", json!({"path": "crates/permissions/src/lib.rs"})),
+        ("read_file", json!({"path": "src/main.rs"})),
+    ] {
         assert_eq!(
-            action_for_tool(name, &args),
-            Action::write_file("todo:todos")
+            policy.allows(&Action::tool(name)).unwrap(),
+            Verdict::Allowed,
+            "{name} should be allowed on a fresh session"
+        );
+        let action = action_for_tool(name, &args).unwrap();
+        assert_eq!(
+            policy.allows(&action).unwrap(),
+            Verdict::Allowed,
+            "{name} target should be allowed on a fresh session"
         );
     }
 
-    // A tool added later still goes through the policy.
+    // Writes ask at the tool axis but the target axis allows them in-repo.
+    let write = action_for_tool("write_file", &json!({"path": "src/main.rs"})).unwrap();
     assert_eq!(
-        action_for_tool("future_tool", &json!({})),
-        Action::run_command("future_tool")
+        policy.allows(&Action::tool("write_file")).unwrap(),
+        Verdict::Ask
+    );
+    assert_eq!(policy.allows(&write).unwrap(), Verdict::Allowed);
+    assert_eq!(
+        policy
+            .allows(&action_for_tool("str_replace", &json!({"path": "src/x.rs"})).unwrap())
+            .unwrap(),
+        Verdict::Allowed
+    );
+
+    // The shell replacements for the built-ins are denied, including through
+    // a pipeline, a wrapper, or `sh -c`.
+    for command in [
+        "ls",
+        "cat Cargo.toml",
+        "sed -i s/a/b/ x",
+        "find . -name '*.rs'",
+        "sh -c 'grep x y'",
+        "xargs sed -i",
+    ] {
+        let command = command_for_tool("bash", &json!({"command": command})).unwrap();
+        assert_eq!(
+            policy.allows_bash(&command).unwrap().verdict,
+            Verdict::Denied,
+            "{command} should be denied"
+        );
+    }
+
+    // Builds, tests, git, and python still run.
+    for command in ["cargo test", "cargo build", "python3 script.py"] {
+        let command = command_for_tool("bash", &json!({"command": command})).unwrap();
+        assert_eq!(
+            policy.allows_bash(&command).unwrap().verdict,
+            Verdict::Allowed,
+            "{command} should be allowed"
+        );
+    }
+
+    // An unrecognised program asks, with the program named for the grant.
+    let unknown = command_for_tool("bash", &json!({"command": "rm -rf target"})).unwrap();
+    let evaluation = policy.allows_bash(&unknown).unwrap();
+    assert_eq!(evaluation.verdict, Verdict::Ask);
+    assert_eq!(evaluation.asks, vec![Action::run_command("rm")]);
+
+    // TODO mutations are allowed; their target is not a real file.
+    assert_eq!(
+        policy
+            .allows(&Action::tool("todo_add"))
+            .unwrap(),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        policy
+            .allows(&action_for_tool("todo_add", &json!({"title": "x"})).unwrap())
+            .unwrap(),
+        Verdict::Allowed
+    );
+
+    // A denied tool cannot be rescued by its target.
+    assert_eq!(
+        policy.allows(&Action::tool("web_fetch")).unwrap(),
+        Verdict::Denied
     );
 }
 
@@ -189,6 +294,7 @@ fn resumed_history_replays_the_compaction_summary() {
         compacted_until: 2,
         context_window: 0,
         permissions: vec![],
+        sandbox_grants: vec![],
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -197,11 +303,28 @@ fn resumed_history_replays_the_compaction_summary() {
         stored(3, "user", Some("new question")),
     ];
 
-    let (history, next_seq) = history_from_session(&session, &messages).unwrap();
+    let (history, next_seq) = history_from_session(
+        &session,
+        &messages,
+        &PromptParts {
+            launch_dir: "/tmp",
+            memory: "",
+        },
+    )
+    .unwrap();
 
     assert_eq!(next_seq, 4);
     assert_eq!(history.len(), 3);
-    assert_eq!(history[0].content.as_deref(), Some("You are a test."));
+    // The stored prompt is kept; the generated note is appended after it.
+    assert!(
+        history[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .starts_with("You are a test."),
+        "{:?}",
+        history[0].content
+    );
     assert!(
         history[1]
             .content
@@ -210,6 +333,82 @@ fn resumed_history_replays_the_compaction_summary() {
             .contains("the user asked an old question")
     );
     assert_eq!(history[2].content.as_deref(), Some("new question"));
+}
+
+fn session_at(cwd: &str, system_prompt: &str) -> store::Session {
+    store::Session {
+        id: "s".to_string(),
+        title: String::new(),
+        provider: "test".to_string(),
+        base_url: "http://localhost/v1".to_string(),
+        model: "model-a".to_string(),
+        cwd: cwd.to_string(),
+        system_prompt: system_prompt.to_string(),
+        options_json: "{}".to_string(),
+        context_summary: String::new(),
+        compacted_until: -1,
+        context_window: 0,
+        permissions: vec![],
+        sandbox_grants: vec![],
+        created_at: String::new(),
+        updated_at: String::new(),
+    }
+}
+
+#[test]
+fn launch_dir_note_is_appended_and_idempotent() {
+    let once = with_launch_dir("You are a test.", "/work/project");
+    assert!(once.starts_with("You are a test."), "{}", once);
+    assert!(once.contains("/work/project"), "{}", once);
+    // Re-applying must replace the note instead of stacking a second copy, so a
+    // resumed session that rebuilds history does not grow the prompt each time.
+    let twice = with_launch_dir(&once, "/work/project");
+    assert_eq!(once, twice);
+    assert_eq!(twice.matches("harness:launch-dir").count(), 1, "{}", twice);
+}
+
+#[test]
+fn launch_dir_note_rewrites_a_stale_directory() {
+    // `--resume` from another directory: the note must describe where the tools
+    // actually resolve paths, never the directory the session was created in.
+    let stale = with_launch_dir("You are a test.", "/old/place");
+    let fresh = with_launch_dir(&stale, "/new/place");
+    assert!(fresh.contains("/new/place"), "{}", fresh);
+    assert!(!fresh.contains("/old/place"), "{}", fresh);
+}
+
+#[test]
+fn launch_dir_note_is_omitted_without_a_directory() {
+    assert_eq!(with_launch_dir("You are a test.", ""), "You are a test.");
+}
+
+#[test]
+fn initial_history_carries_the_launch_dir_note() {
+    let session = session_at("/work/project", "You are a test.");
+    let history = initial_history(&session, &PromptParts { launch_dir: "/work/project", memory: "" });
+    let system = history[0].content.as_deref().unwrap();
+    assert!(system.contains("/work/project"), "{}", system);
+}
+
+#[test]
+fn resumed_history_replaces_a_disagreeing_stored_note() {
+    // A stored system row can hold a note from another directory (an old prompt,
+    // or a session resumed elsewhere). The rebuilt history must not trust it.
+    let session = session_at("/new/place", "You are a test.");
+    let stale = with_launch_dir("You are a test.", "/old/place");
+    let messages = vec![stored(0, "system", Some(&stale))];
+    let (history, _) = history_from_session(
+        &session,
+        &messages,
+        &PromptParts {
+            launch_dir: "/new/place",
+            memory: "",
+        },
+    )
+    .unwrap();
+    let system = history[0].content.as_deref().unwrap();
+    assert!(!system.contains("/old/place"), "{}", system);
+    assert_eq!(system.matches("harness:launch-dir").count(), 1, "{}", system);
 }
 
 #[derive(Default)]
@@ -390,4 +589,68 @@ fn responses_request_matches_the_documented_body() {
     assert_eq!(json["max_output_tokens"], 131072);
     // Nothing else is sent: the endpoint rejects unknown control fields.
     assert_eq!(json.as_object().unwrap().len(), 3);
+}
+
+#[test]
+fn a_directory_grant_lets_the_builtin_tools_use_it() {
+    use permissions::{AccessGrant, Action, Verdict};
+
+    let mut session = session_at("/var/tmp/project", "You are a test.");
+    session.permissions = permissions::default_session_rules();
+    tools::sandbox::set_access_grants(Vec::new());
+
+    // The builder profile denies every absolute path, so this is the same wall
+    // the model hits before it asks for access.
+    let denied = crate::turn::policy_for_session(&session);
+    assert_eq!(
+        denied.allows(&Action::write_file("/var/tmp/out/x")).unwrap(),
+        Verdict::Denied
+    );
+
+    tools::sandbox::set_access_grants(vec![AccessGrant::write("/var/tmp/out")]);
+    let granted = crate::turn::policy_for_session(&session);
+    assert_eq!(
+        granted.allows(&Action::write_file("/var/tmp/out/x")).unwrap(),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        granted.allows(&Action::read_file("/var/tmp/out/x")).unwrap(),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        granted.allows(&Action::write_file("/etc/passwd")).unwrap(),
+        Verdict::Denied
+    );
+
+    tools::sandbox::set_access_grants(Vec::new());
+}
+
+#[test]
+fn an_unrestricted_session_still_asks_for_directory_access() {
+    // A session with no rules uses `Policy::allow_all`, which must not turn the
+    // consent request into an automatic grant. The turn forces the ask; this
+    // pins the policy half of that, and `request_access` is not in the path
+    // map, so only the tool axis sees it.
+    use permissions::{Action, Verdict};
+
+    let session = session_at("/var/tmp/project", "You are a test.");
+    assert!(session.permissions.is_empty());
+    let policy = crate::turn::policy_for_session(&session);
+    assert_eq!(
+        policy.allows(&Action::tool("request_access")).unwrap(),
+        Verdict::Allowed
+    );
+    assert!(crate::turn::action_for_tool("request_access", &serde_json::json!({})).is_none());
+    // Malformed and ungrantable requests must reach the tool (and its error)
+    // without consuming a permission prompt first.
+    assert!(
+        crate::turn::access_grant_for_args(&serde_json::json!({"path": "/", "access": "write"}))
+            .is_none()
+    );
+    assert!(
+        crate::turn::access_grant_for_args(
+            &serde_json::json!({"path": "/var/tmp", "access": "execute"})
+        )
+        .is_none()
+    );
 }

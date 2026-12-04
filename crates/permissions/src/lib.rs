@@ -23,12 +23,16 @@
 
 mod rules;
 
-pub use rules::{Action, ActionKind, Policy, Rule};
+pub use rules::{
+	combine, default_session_rules, parse_programs, AccessGrant, Action, ActionKind, Approval,
+	ApprovalRequest, Approver, BashVerdict, Decision, DenyApprover, Policy, Rule,
+};
 
 /// Result of a permission check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Verdict {
 	Allowed,
+	Ask,
 	Denied,
 }
 

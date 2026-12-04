@@ -8,26 +8,39 @@ use chat::{
     run_turn,
 };
 use commands::{Handled, handle, is_command, is_exit, print_history};
+use permissions::{Approval, ApprovalRequest, Approver, DenyApprover};
 use reqwest::Client;
 use store::{NewMessage, NewSession, Session, Store};
 
 use crate::config::{AgentsConfig, load_config, save_provider_config};
-use crate::mentions::{expand_mentions, expand_with_installed_agents};
+use crate::mentions::expand_with_installed_agents;
 use crate::models::fetch_models_timeout;
-use crate::prompt::prompt;
+use crate::prompt::{prompt, prompt_or_eof};
 use std::fs;
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 fn short_session_id(id: &str) -> &str {
     id.get(..16).unwrap_or(id)
 }
 
+// Maximum number of retry attempts for transient errors
+const MAX_RETRY_ATTEMPTS: u32 = 3;
+
+// Base delay in milliseconds for exponential backoff
+const RETRY_BASE_MS: u64 = 250;
+
+// Maximum delay in milliseconds between retries
+const RETRY_MAX_MS: u64 = 1000;
+
+
+
 /// Appends one user message and runs the tool loop with plain stdout output.
 /// Shared by the REPL and the `--prompt` one-shot mode.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_once(
     client: &Client,
-    session: &Session,
+    session: &mut Session,
     api_key: &str,
     options: &SessionOptions,
     history: &mut Vec<ChatMessage>,
@@ -35,6 +48,8 @@ pub async fn run_once(
     store: &mut Store,
     text: &str,
 ) -> Result<()> {
+    // `--prompt` never reads stdin, so an `ask` verdict fails closed here.
+    let mut approver = DenyApprover;
     run_once_with(
         client,
         session,
@@ -45,6 +60,7 @@ pub async fn run_once(
         store,
         text,
         &mut PrintObserver::default(),
+        &mut approver,
         &Steering::default(),
     )
     .await
@@ -55,7 +71,7 @@ pub async fn run_once(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_once_with(
     client: &Client,
-    session: &Session,
+    session: &mut Session,
     api_key: &str,
     options: &SessionOptions,
     history: &mut Vec<ChatMessage>,
@@ -63,9 +79,15 @@ pub async fn run_once_with(
     store: &mut Store,
     text: &str,
     observer: &mut dyn ChatObserver,
+    approver: &mut dyn Approver,
     steering: &Steering,
 ) -> Result<()> {
-    let expanded = expand_mentions(text);
+    // Resolve `@<name>` against the installed agents, not just the filesystem:
+    // this is the path every normal turn takes, so using the plain expander here
+    // made `@explorer` warn "no file, directory, or agent" even though the agent
+    // existed and the `@` palette offered it.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let expanded = expand_with_installed_agents(text, &cwd);
     for warning in &expanded.warnings {
         observer.warning(warning);
     }
@@ -81,15 +103,132 @@ pub async fn run_once_with(
     *next_seq += 1;
 
     run_turn(
-        client, session, api_key, options, history, next_seq, store, observer, steering,
+        client, session, api_key, options, history, next_seq, store, observer, approver, steering,
     )
     .await
+}
+
+/// Reads a `y`/`a`/`n` answer from stdin for an `ask` verdict.
+struct StdinApprover;
+
+impl Approver for StdinApprover {
+    fn poll(&mut self, request: &ApprovalRequest<'_>) -> Option<Approval> {
+        println!("\nPermission required: {}", request.summary());
+        let grant = request.grant_summary();
+        if grant != request.summary() {
+            println!("  allow for this session grants: {grant}");
+        }
+        print!("  [y] allow once   [a] allow for this session   [n] deny: ");
+        let _ = io::stdout().flush();
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).unwrap_or(0) == 0 {
+            return Some(Approval::Deny);
+        }
+        Some(match answer.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => Approval::Once,
+            "a" | "always" => Approval::Session,
+            _ => Approval::Deny,
+        })
+    }
 }
 
 /// Replaces older turns with a model-written summary so the next request fits
 /// the context window. The store keeps the raw rows; only the compaction point
 /// and summary are persisted, and the summary is replayed on resume.
 #[allow(clippy::too_many_arguments)]
+/// Outcome of one `/dream` curation pass, for either front end to report.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DreamReport {
+    pub considered: usize,
+    pub promoted: usize,
+    pub merged: usize,
+    pub discarded: usize,
+    /// Verdicts that could not be applied, with the reason.
+    pub failed: Vec<String>,
+}
+
+/// Render the curated-memory list plus its budget usage.
+///
+/// The budget is shown because it is the real constraint: memory competes with the
+/// transcript for the same window, so "38 entries, 1.9k/2.0k chars" is the
+/// information a user needs to decide what to prune. Each row also names its file,
+/// because the files are the source of truth and the point of moving memory out of
+/// the database is that the user can open one.
+pub fn memory_report(memory: &store::MemoryStore) -> Result<Vec<String>> {
+    let project = memory.project().to_string();
+    let (memories, unreadable) = memory.all_reported();
+    if memories.is_empty() && unreadable.is_empty() {
+        return Ok(vec![format!(
+            "No curated memory. The model can add some with memory_add, or `/dream` can promote old notes. \
+             Entries are files under {} or $HOME/.agents/memory/.",
+            store::memory_dir("project", &project)
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_else(|_| ".agents/memory/".to_string()),
+        )]);
+    }
+    let block = store::render_memory_block(&memories);
+    let chars = block.chars().count();
+    let mut lines = vec![format!(
+        "{} memor{} for this directory ({}/{} chars of the prompt budget):",
+        memories.len(),
+        if memories.len() == 1 { "y" } else { "ies" },
+        chars,
+        store::MEMORY_INJECT_MAX_CHARS
+    )];
+    for memory in &memories {
+        lines.push(format!(
+            "  {} [{}]{} {}",
+            short_id(&memory.id),
+            memory.scope,
+            if memory.subject.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", memory.subject)
+            },
+            memory.body
+        ));
+        lines.push(format!("      {}", memory.path));
+    }
+    // A file that cannot be parsed would otherwise just be missing, and the user
+    // would edit the others wondering why this one has no effect.
+    for problem in &unreadable {
+        lines.push(format!("  ! could not read {}", problem));
+    }
+    Ok(lines)
+}
+
+/// Remove a memory by unique id prefix, so a user can act on the short handle
+/// `/memory` prints without copying the whole UUID. An ambiguous prefix is an
+/// error that names the candidates, matching the TODO tools' behaviour.
+///
+/// `MemoryStore::find` accepts both ends of the id, since the printed handle is the
+/// tail (see [`store::short_id`]) and a hand-written file may carry any id.
+pub fn remove_memory_by_prefix(memory: &store::MemoryStore, prefix: &str) -> Result<String> {
+    let removed = memory.remove(prefix.trim())?;
+    Ok(removed.id)
+}
+
+/// Edit a memory's body in place, by unique id prefix.
+///
+/// Editing is the operation files make possible: the id, the file path, and every
+/// field this version does not know about are preserved, so a correction keeps its
+/// place in `git` history instead of arriving as a new entry plus an old one.
+pub fn edit_memory_by_prefix(
+    memory: &store::MemoryStore,
+    prefix: &str,
+    body: &str,
+) -> Result<String> {
+    let entry = memory.update(prefix.trim(), body, None)?;
+    Ok(entry.id)
+}
+
+/// The handle a memory is shown by; see [`store::short_id`] for why it is taken
+/// from the end of the id. Kept as a wrapper so both front ends and the tests
+/// share one spelling.
+pub fn short_id(id: &str) -> String {
+    store::short_id(id)
+}
+
 pub async fn compact_history(
     client: &Client,
     session: &Session,
@@ -159,7 +298,11 @@ pub async fn run_chat(
     );
 
     loop {
-        let user_msg = prompt("\nYou: ")?;
+        // A closed stdin ends the session the same way `/quit` does. Treating
+        // EOF as a blank line made scripted runs print `You:` forever.
+        let Some(user_msg) = prompt_or_eof("\nYou: ")? else {
+            break;
+        };
         if is_exit(&user_msg) {
             break;
         }
@@ -179,6 +322,84 @@ pub async fn run_chat(
                         &mut PrintObserver::default(),
                     )
                     .await?;
+                }
+                Handled::Memory(commands::MemoryAction::List) => {
+                    let memory = store::MemoryStore::new(chat::launch_dir());
+                    for line in memory_report(&memory)? {
+                        PrintObserver::default().info(&line);
+                    }
+                }
+                Handled::Memory(commands::MemoryAction::Path) => {
+                    for scope in ["project", "global"] {
+                        match store::memory_dir(scope, &chat::launch_dir()) {
+                            Ok(dir) => PrintObserver::default()
+                                .info(&format!("{} memory: {}", scope, dir.display())),
+                            Err(error) => PrintObserver::default()
+                                .error(&format!("{} memory: {:#}", scope, error)),
+                        }
+                    }
+                }
+                Handled::Memory(commands::MemoryAction::Edit(id, body)) => {
+                    let memory = store::MemoryStore::new(chat::launch_dir());
+                    match edit_memory_by_prefix(&memory, &id, &body) {
+                        Ok(edited) => PrintObserver::default().info(&format!(
+                            "Edited memory {}.",
+                            short_id(&edited)
+                        )),
+                        Err(error) => PrintObserver::default()
+                            .error(&format!("Could not edit memory: {:#}", error)),
+                    }
+                }
+                Handled::Memory(commands::MemoryAction::EditFile(id)) => {
+                    // The REPL has no editor loop, so it names the file: editing
+                    // memory does not require a command, only an editor.
+                    let memory = store::MemoryStore::new(chat::launch_dir());
+                    match memory.find(&id) {
+                        Ok(Some(entry)) => PrintObserver::default().info(&format!(
+                            "Edit {} in your editor, then it applies on the next turn.\n  {}",
+                            short_id(&entry.id),
+                            entry.path
+                        )),
+                        Ok(None) => PrintObserver::default().error(&format!(
+                            "no memory matches '{}'; run /memory to see the ids",
+                            id
+                        )),
+                        Err(error) => PrintObserver::default()
+                            .error(&format!("Could not resolve memory: {:#}", error)),
+                    }
+                }
+                Handled::Memory(commands::MemoryAction::Remove(id)) => {
+                    let memory = store::MemoryStore::new(chat::launch_dir());
+                    match remove_memory_by_prefix(&memory, &id) {
+                        Ok(removed) => PrintObserver::default().info(&format!(
+                            "Removed memory {}.",
+                            short_id(&removed)
+                        )),
+                        Err(error) => PrintObserver::default()
+                            .error(&format!("Could not remove memory: {:#}", error)),
+                    }
+                }
+                Handled::Dream => {
+                    let mut observer = PrintObserver::default();
+                    match crate::dream::run_dream(
+                        client,
+                        &current_session,
+                        api_key.as_str(),
+                        store,
+                        &chat::launch_dir(),
+                        0,
+                        &mut observer,
+                    )
+                    .await
+                    {
+                        Ok(report) => {
+                            for line in crate::dream::report_lines(&report) {
+                                observer.info(&line);
+                            }
+                        }
+                        Err(error) => observer
+                            .error(&format!("Dreaming failed: {:#}", error)),
+                    }
                 }
                 Handled::AgentActivated(agent_name) => {
                     activate_agent(
@@ -222,9 +443,10 @@ pub async fn run_chat(
                     .await;
                 }
                 Handled::Review(path) => {
+                    let mut approver = StdinApprover;
                     review_code(
                         client,
-                        &current_session,
+                        &mut current_session,
                         api_key.as_str(),
                         &mut options,
                         &mut history,
@@ -232,6 +454,7 @@ pub async fn run_chat(
                         store,
                         path.as_deref(),
                         &mut PrintObserver::default(),
+                        &mut approver,
                     )
                     .await?;
                 }
@@ -245,8 +468,9 @@ pub async fn run_chat(
                         system_prompt: &system_prompt,
                         options_json: &options.to_json(),
                         context_window: current_session.context_window,
-                        // A fresh session has no active agent, so it starts unrestricted.
-                        permissions: &[],
+                        // A fresh session can read the whole project and use the
+                        // TODO list; writes, commands, and network stay denied.
+                        permissions: &permissions::default_session_rules(),
                     })?;
                     let options_json = new_session.options_json.clone();
                     let options = SessionOptions::from_json(&options_json);
@@ -257,7 +481,14 @@ pub async fn run_chat(
                         new_session.id, short_id
                     );
                     current_session = new_session;
-                    history = initial_history(&current_session);
+                    let (launch_dir, memory) = crate::prompt_parts(store);
+                    history = initial_history(
+                        &current_session,
+                        &chat::PromptParts {
+                            launch_dir: &launch_dir,
+                            memory: &memory,
+                        },
+                    );
                     next_seq = 1;
                     println!(
                         "Chatting with model '{}' (session {}, thinking: {}, stream: {}, native tools: ON). Type /help for commands, /quit to exit.",
@@ -281,15 +512,19 @@ pub async fn run_chat(
             continue;
         }
 
-        run_once(
+        let mut approver = StdinApprover;
+        run_once_with(
             client,
-            &current_session,
+            &mut current_session,
             api_key.as_str(),
             &options,
             &mut history,
             &mut next_seq,
             store,
             &user_msg,
+            &mut PrintObserver::default(),
+            &mut approver,
+            &Steering::default(),
         )
         .await?;
     }
@@ -381,7 +616,14 @@ pub(crate) fn activate_agent(
             new_session.provider
         ));
         *current_session = new_session;
-        *history = initial_history(current_session);
+        let (launch_dir, memory) = crate::prompt_parts(store);
+        *history = initial_history(
+            current_session,
+            &chat::PromptParts {
+                launch_dir: &launch_dir,
+                memory: &memory,
+            },
+        );
         *next_seq = 1;
         return Ok(true);
     }
@@ -392,10 +634,21 @@ pub(crate) fn activate_agent(
     // agent places no restrictions on the session.
     store.update_permissions(&current_session.id, &agent.permissions)?;
     current_session.permissions = agent.permissions.clone();
+    // Rebuild the system message rather than overwriting it with the bare prompt:
+    // the generated launch-directory and memory sections must survive an agent
+    // activation.
+    let (launch_dir, memory) = crate::prompt_parts(store);
+    let parts = chat::PromptParts {
+        launch_dir: &launch_dir,
+        memory: &memory,
+    };
     if let Some(first) = history.first_mut()
         && first.role == "system"
     {
-        first.content = Some(current_session.system_prompt.clone());
+        first.content = Some(chat::compose_system_prompt(
+            &current_session.system_prompt,
+            &parts,
+        ));
     }
     observer.info(&format!(
         "Activated agent '{}'. System prompt updated.",
@@ -665,7 +918,14 @@ async fn handle_provider_command(
     })?;
     *api_key = new_key;
     *session = new_session;
-    *history = initial_history(session);
+    let (launch_dir, memory) = crate::prompt_parts(store);
+    *history = initial_history(
+        session,
+        &chat::PromptParts {
+            launch_dir: &launch_dir,
+            memory: &memory,
+        },
+    );
     *next_seq = 1;
     crate::remember_active(&session.provider, &session.base_url, &session.model);
     observer.info(&format!(
@@ -706,10 +966,10 @@ async fn list_models_command(
 
 /// Sends a code-review request for `target` (defaults to the current directory)
 /// to the model, appending the review as a user turn. Files are read with
-/// `expand_mentions_in` so they are attached exactly like `@path` content.
+/// `expand_with_installed_agents` so they are attached exactly like `@path` content.
 async fn review_code(
     client: &Client,
-    session: &Session,
+    session: &mut Session,
     api_key: &str,
     options: &SessionOptions,
     history: &mut Vec<ChatMessage>,
@@ -717,6 +977,7 @@ async fn review_code(
     store: &mut Store,
     target: Option<&str>,
     observer: &mut dyn ChatObserver,
+    approver: &mut dyn Approver,
 ) -> Result<()> {
     let target = target.unwrap_or(".");
     let cwd = std::env::current_dir()
@@ -768,12 +1029,99 @@ async fn review_code(
         next_seq,
         store,
         observer,
+        approver,
         &Steering::default(),
     )
     .await
 }
 
-/// Initializes project instructions by writing an `AGENTS.md` file in the
+/// Checks if an error is a transient network error (DNS, Connect, Temporary failure) that deserves a retry with backoff.
+fn is_transient_error(error: &dyn std::error::Error) -> bool {
+    let msg = error.to_string().to_lowercase();
+    // DNS resolution failures
+    msg.contains("temporary failure in name resolution")
+        || msg.contains("no such host")
+        || msg.contains("timed out")
+        || msg.contains("connection timed out")
+        || msg.contains("dns error")
+        // Connection-related transient errors
+        || msg.contains("connection reset")
+        || msg.contains("connection refused")
+        || msg.contains("broken pipe")
+        // Temporary/Throttling errors
+        || msg.contains("temporary failure")
+        || msg.contains("try again")
+        || msg.contains("overloaded")
+        || msg.contains("service unavailable")
+        || msg.contains("503")
+        || msg.contains("504")
+}
+
+/// Runs one chat turn with 3 attempts of exponential backoff for transient errors.
+/// The first attempt has no delay, the second waits RETRY_BASE_MS, and the third
+/// waits RETRY_BASE_MS * 2 (max RETRY_MAX_MS).
+pub async fn run_turn_with_retry(
+    client: &Client,
+    session: &mut Session,
+    api_key: &str,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    observer: &mut dyn ChatObserver,
+    approver: &mut dyn Approver,
+    steering: &Steering,
+) -> Result<(), String> {
+    let mut attempt = 0;
+
+    loop {
+        attempt += 1;
+
+        // Run the turn
+        match run_once_with(
+            client,
+            session,
+            api_key,
+            options,
+            history,
+            next_seq,
+            store,
+            "",
+            observer,
+            approver,
+            steering,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let error_str = error.to_string();
+                if !is_transient_error(&*error) || attempt >= 3 {
+                    // Not a transient error, or we've exhausted retries
+                    return Err(error_str);
+                }
+            }
+        }
+
+        // Apply backoff delay before retry (skip delay on first attempt)
+        if attempt < 3 {
+            let backoff = match attempt {
+                1 => RETRY_BASE_MS,
+                2 => RETRY_BASE_MS * 2,
+                _ => RETRY_MAX_MS,
+            };
+            let delay_ms = backoff.min(RETRY_MAX_MS);
+            observer.info(&format!(
+                "Transient error on attempt {}; retrying in {}ms (attempt {}/3)",
+                attempt - 1, delay_ms, attempt
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+    }
+}
+
+/// Initializes project instructions by writing an  file in the
+/// current working directory with a template for coding agents. instructions by writing an `AGENTS.md` file in the
 /// current working directory with a template for coding agents.
 pub(crate) fn init_project() -> Result<PathBuf> {
     let cwd = std::env::current_dir()?;

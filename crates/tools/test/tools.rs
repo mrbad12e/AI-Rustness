@@ -28,6 +28,14 @@ fn replace_all(path: &Path, old_str: &str, new_str: &str) -> Result<String, Stri
 	str_replace(path.to_str().expect("utf-8 path"), old_str, new_str, true)
 }
 
+/// The grant registry is process-wide (like the real turn loop's), so tests that
+/// install or clear grants must not overlap: one test's `set_access_grants(vec![])`
+/// would otherwise pull a directory out from under another test's command.
+fn grant_guard() -> std::sync::MutexGuard<'static, ()> {
+	static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+	LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[test]
 fn str_replace_reports_the_line_it_changed() {
 	let path = temp_dir("report").join("demo.rs");
@@ -192,6 +200,7 @@ fn clip_tool_output_leaves_small_results_alone() {
 
 #[test]
 fn execute_tool_caps_a_large_bash_result() {
+	let _guard = grant_guard();
 	let result = execute_tool(
 		"bash",
 		&serde_json::json!({"command": "head -c 200000 /dev/zero | tr '\\0' x"}),
@@ -204,13 +213,158 @@ fn execute_tool_caps_a_large_bash_result() {
 #[cfg(target_os = "linux")]
 #[test]
 fn sandboxed_commands_get_a_writable_tmp() {
+	let _guard = grant_guard();
 	// `--ro-bind / /` makes the host `/tmp` read-only too, which breaks cargo
-	// test and mktemp. The sandbox mounts a private tmpfs on /tmp to prevent it.
+	// test and mktemp. The sandbox binds the host `/tmp` through read-write.
 	let name = format!("my-rust-harness-tmp-probe-{}", process::id());
 	let command =
 		format!("echo probe > /tmp/{name} && cat /tmp/{name} && rm -f /tmp/{name}");
 	let output = sandbox::run_command("sh", &["-c", command.as_str()]).expect("writable /tmp");
 	assert_eq!(output.trim(), "probe");
+}
+
+#[test]
+fn request_access_grants_a_directory_for_the_session() {
+	let _guard = grant_guard();
+	let dir = temp_dir("access");
+	let canonical = dir.canonicalize().expect("canonical path");
+	let result = execute_tool(
+		"request_access",
+		&serde_json::json!({"path": canonical, "access": "write"}),
+	)
+	.expect("grant write access");
+	assert!(result.contains("read+write access"), "{result}");
+	assert!(
+		sandbox::access_grants()
+			.iter()
+			.any(|grant| grant.path == canonical.to_string_lossy() && grant.write),
+		"{:?}",
+		sandbox::access_grants()
+	);
+	sandbox::set_access_grants(Vec::new());
+}
+
+#[test]
+fn request_access_rejects_missing_paths_the_root_and_unknown_modes() {
+	let _guard = grant_guard();
+	let missing = execute_tool(
+		"request_access",
+		&serde_json::json!({"path": "/definitely/not/here"}),
+	)
+	.expect_err("missing path must be refused");
+	assert!(missing.contains("cannot be granted"), "{missing}");
+
+	let root = execute_tool("request_access", &serde_json::json!({"path": "/"}))
+		.expect_err("the root must be refused");
+	assert!(root.contains("whole filesystem"), "{root}");
+
+	let dir = temp_dir("access-mode");
+	let mode = execute_tool(
+		"request_access",
+		&serde_json::json!({"path": dir, "access": "execute"}),
+	)
+	.expect_err("unknown mode must be refused");
+	assert!(mode.contains("'read' or 'write'"), "{mode}");
+	assert!(sandbox::access_grants().is_empty());
+}
+
+#[test]
+fn grants_are_applied_widest_first_and_skip_missing_paths() {
+	let dir = temp_dir("grant-order");
+	let nested = dir.join("nested");
+	fs::create_dir_all(&nested).expect("nested dir");
+	let missing = dir.join("gone");
+	let ordered = sandbox::ordered_grants(&[
+		permissions::AccessGrant::write(missing.to_string_lossy()),
+		permissions::AccessGrant::write(nested.to_string_lossy()),
+		permissions::AccessGrant::read(dir.to_string_lossy()),
+	]);
+	assert_eq!(ordered.len(), 2, "{ordered:?}");
+	assert_eq!(ordered[0].path, dir.canonicalize().unwrap().to_string_lossy());
+	assert_eq!(
+		ordered[1].path,
+		nested.canonicalize().unwrap().to_string_lossy()
+	);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_granted_directory_becomes_writable_inside_the_sandbox() {
+	let _guard = grant_guard();
+	// /var/tmp is outside the sandbox's always-writable roots (the launch
+	// directory and /tmp), so this is the same failure the model hit when it
+	// copied a folder to a sibling project.
+	let base = Path::new("/var/tmp");
+	if !base.is_dir() {
+		return;
+	}
+	let dir = base.join(format!("my-rust-harness-grant-{}", process::id()));
+	let _ = fs::remove_dir_all(&dir);
+	// Existence is not enough: in a container `/var/tmp` can be mounted read-only,
+	// and then this test's own setup fails before it reaches the sandbox at all.
+	if fs::create_dir_all(&dir).is_err() {
+		return;
+	}
+
+	let mut probe = sandbox::SandboxedCommand::new("true", &[] as &[&str]).expect("probe command");
+	if !probe.is_sandboxed() {
+		let _ = fs::remove_dir_all(&dir);
+		return;
+	}
+
+	let command = format!("echo probe > {}/probe.txt", dir.display());
+	assert!(
+		sandbox::run_command("sh", &["-c", command.as_str()]).is_err(),
+		"an ungranted directory must stay read-only"
+	);
+
+	sandbox::set_access_grants(vec![permissions::AccessGrant::write(
+		dir.to_string_lossy(),
+	)]);
+	let output = sandbox::run_command("sh", &["-c", command.as_str()]).expect("granted write");
+	assert_eq!(output, "");
+	sandbox::set_access_grants(Vec::new());
+
+	assert_eq!(
+		fs::read_to_string(dir.join("probe.txt"))
+			.expect("probe file")
+			.trim(),
+		"probe"
+	);
+	fs::remove_dir_all(&dir).expect("remove probe dir");
+}
+
+#[test]
+fn a_backgrounded_child_does_not_delay_the_result() {
+	let _guard = grant_guard();
+	// The shell exits immediately, but `sleep` inherits stdout and holds the
+	// pipe open. `Command::output()` waited for that child (8s measured); the
+	// runner must return as soon as the shell exits.
+	let started = std::time::Instant::now();
+	let output = sandbox::run_command("sh", &["-c", "sleep 5 & echo launched"])
+		.expect("background child");
+	assert_eq!(output.trim(), "launched");
+	assert!(
+		started.elapsed() < std::time::Duration::from_secs(3),
+		"background child delayed the result: {:?}",
+		started.elapsed()
+	);
+}
+
+#[test]
+fn a_hung_command_is_killed_at_the_timeout() {
+	let _guard = grant_guard();
+	let mut command = sandbox::SandboxedCommand::new("sh", &["-c", "sleep 5"])
+		.expect("sandboxed command")
+		.with_timeout(std::time::Duration::from_millis(300));
+	let started = std::time::Instant::now();
+	let error = command.run().expect_err("must time out");
+	assert!(error.to_string().contains("timed out"), "{error}");
+	assert!(
+		started.elapsed() < std::time::Duration::from_secs(3),
+		"timeout took {:?}",
+		started.elapsed()
+	);
 }
 
 #[test]
@@ -407,18 +561,42 @@ fn todo_ambiguous_id_lists_candidates() {
 	)
 	.expect("reset");
 
-	// A prefix shared by both ids is ambiguous, and the message must name the
+	// A prefix that both ids start with is ambiguous, and the message must name the
 	// candidates and say what to do next.
-	let shared: String = shorts[0]
-		.chars()
-		.zip(shorts[1].chars())
-		.take_while(|(x, y)| x == y)
-		.map(|(x, _)| x)
-		.collect();
-	assert!(
-		!shared.is_empty(),
-		"the two short ids should share at least one leading char"
-	);
+	//
+	// Two UUIDv7 short handles may differ in their very first character: the handle
+	// is the trailing random hex, not the timestamp. Deriving the shared prefix from
+	// just these two items therefore flaked ~1 run in 16 ("the two short ids should
+	// share at least one leading char"). Keep adding items stamped with the same
+	// title until two handles do share a first character; 32 handles over 16
+	// possible characters must collide.
+	let mut shorts = shorts;
+	let mut shared: Option<String> = None;
+	for index in 0..32 {
+		if shared.is_some() {
+			break;
+		}
+		let added = execute_tool(
+			"todo_add",
+			&serde_json::json!({"title": format!("{stamp} extra {index}")}),
+		)
+		.expect("add");
+		let rest = added.strip_prefix("Added TODO ").expect("prefix");
+		let (short, _) = rest.split_once(": ").expect("id and title");
+		shorts.push(short.to_string());
+
+		let mut by_first: std::collections::HashMap<char, usize> = Default::default();
+		for handle in &shorts {
+			if let Some(first) = handle.chars().next() {
+				*by_first.entry(first).or_default() += 1;
+			}
+		}
+		shared = by_first
+			.iter()
+			.find(|(_, count)| **count >= 2)
+			.map(|(first, _)| first.to_string());
+	}
+	let shared = shared.expect("32 handles over 16 first characters must collide");
 
 	let error = execute_tool(
 		"todo_toggle",
@@ -454,4 +632,187 @@ fn todo_empty_id_is_rejected() {
 	let error = execute_tool("todo_remove", &serde_json::json!({"id": "   "}))
 		.expect_err("whitespace id must not resolve");
 	assert!(error.contains("empty TODO id"), "{}", error);
+}
+
+#[test]
+fn bash_description_states_that_cd_does_not_persist() {
+	// 295 of 366 recorded bash calls started with `cd <dir> && ...`, because the
+	// model assumed a `cd` carried over to the file tools. The schema is the only
+	// place the model is guaranteed to read, so the rule has to live there.
+	let bash = tools()
+		.iter()
+		.find(|spec| spec.name == "bash")
+		.expect("bash tool spec");
+	let description = bash.description.to_lowercase();
+	assert!(description.contains("fresh shell"), "{}", bash.description);
+	assert!(description.contains("cd"), "{}", bash.description);
+}
+
+#[test]
+fn read_lines_description_names_the_shell_commands_it_replaces() {
+	let read_lines = tools()
+		.iter()
+		.find(|spec| spec.name == "read_lines")
+		.expect("read_lines tool spec");
+	assert!(
+		read_lines.description.contains("sed -n"),
+		"{}",
+		read_lines.description
+	);
+}
+
+/// The knowledge tools share one process-wide database (a `OnceLock`), so the
+/// tests below point it at one temp file and then cooperate on its contents.
+fn knowledge_db() -> &'static std::path::Path {
+	static DB: OnceLock<PathBuf> = OnceLock::new();
+	DB.get_or_init(|| {
+		let dir = std::env::temp_dir().join(format!("harness-knowledge-{}", process::id()));
+		let _ = fs::create_dir_all(&dir);
+		let path = dir.join("k.db");
+		set_knowledge_db(&path);
+		// Memory is files now: point the roots at this temp dir as well, or the
+		// `project` tests would write a real `.agents/memory/` into the repository
+		// and the `global` ones into `$HOME` (which is often read-only).
+		let project = dir.join("project");
+		let home = dir.join("home");
+		let _ = fs::create_dir_all(&project);
+		let _ = fs::create_dir_all(&home);
+		set_memory_roots(&project, &home);
+		path
+	})
+}
+
+/// The project directory the memory tools were pointed at.
+fn memory_project_dir() -> PathBuf {
+	knowledge_db();
+	std::env::temp_dir()
+		.join(format!("harness-knowledge-{}", process::id()))
+		.join("project")
+}
+
+#[test]
+fn recall_tool_reports_when_nothing_is_indexed() {
+	knowledge_db();
+	let out = execute_tool("recall", &serde_json::json!({"query": "anything at all"}))
+		.expect("recall should succeed");
+	assert!(
+		out.contains("No stored message matches") || out.contains("No messages are indexed"),
+		"{}",
+		out
+	);
+}
+
+#[test]
+fn note_tools_round_trip_through_the_database() {
+	knowledge_db();
+	let out = execute_tool(
+		"note_add",
+		&serde_json::json!({
+			"body": "bwrap gives each bash call a private /tmp",
+			"kind": "gotcha",
+			"subject": "crates/tools/src/sandbox.rs"
+		}),
+	)
+	.expect("note_add");
+	assert!(out.contains("Recorded note"), "{}", out);
+	assert!(out.contains("not injected"), "{}", out);
+
+	let found = execute_tool("note_search", &serde_json::json!({"query": "bwrap private"}))
+		.expect("note_search");
+	assert!(found.contains("private /tmp"), "{}", found);
+	assert!(found.contains("gotcha"), "{}", found);
+}
+
+#[test]
+fn note_search_distinguishes_no_match_from_an_empty_store() {
+	knowledge_db();
+	let out = execute_tool("note_search", &serde_json::json!({"query": "nonexistentterm"}))
+		.expect("note_search");
+	assert!(out.contains("No note matches"), "{}", out);
+	assert!(out.contains("notes stored"), "{}", out);
+}
+
+#[test]
+fn memory_add_rejects_a_duplicate_and_names_the_scope() {
+	knowledge_db();
+	let body = "the workspace builds without warnings";
+	execute_tool("memory_add", &serde_json::json!({"body": body, "kind": "fact"}))
+		.expect("first memory_add");
+
+	let error = execute_tool("memory_add", &serde_json::json!({"body": body}))
+		.expect_err("a duplicate must be refused, not silently inserted");
+	assert!(error.contains("identical"), "{}", error);
+}
+
+#[test]
+fn memory_add_reports_the_shared_short_handle() {
+	// `/memory` and the tool must print the same handle, or a user cannot act on
+	// the id the tool just gave them.
+	let project = memory_project_dir();
+	let body = "memory_add prints the handle /memory lists";
+	let out = execute_tool(
+		"memory_add",
+		&serde_json::json!({"body": body, "scope": "project"}),
+	)
+	.expect("memory_add");
+	// Memory is a file now, so the result is checked against the file on disk
+	// rather than against a database row.
+	let memory = store::MemoryStore::new(project.to_string_lossy().to_string())
+		.all()
+		.into_iter()
+		.find(|memory| memory.body == body)
+		.expect("the memory_add body is written");
+	let handle = store::short_id(&memory.id);
+	assert!(out.contains(&handle), "{out} does not name {handle}");
+	// The result names the file the user can open, which is the whole point of
+	// moving memory out of the database.
+	assert!(out.contains(&memory.path), "{out} does not name {}", memory.path);
+}
+
+#[test]
+fn project_scoped_memory_records_the_launch_directory() {
+	let project = memory_project_dir();
+	let out = execute_tool(
+		"memory_add",
+		&serde_json::json!({"body": "this project uses tabs in store", "scope": "project"}),
+	)
+	.expect("memory_add project");
+	assert!(out.contains("project memory"), "{}", out);
+	// The directory is the one the tools were pointed at, so the path is under it.
+	assert!(
+		out.contains(&project.to_string_lossy().to_string()),
+		"{} does not mention {}",
+		out,
+		project.display()
+	);
+}
+
+#[test]
+fn memory_search_finds_what_was_added() {
+	knowledge_db();
+	execute_tool(
+		"memory_add",
+		&serde_json::json!({"body": "str_replace needs an exact single match"}),
+	)
+	.expect("memory_add");
+	let out = execute_tool("memory_search", &serde_json::json!({"query": "str_replace exact"}))
+		.expect("memory_search");
+	assert!(out.contains("str_replace needs an exact"), "{}", out);
+}
+
+#[test]
+fn knowledge_tools_registered_with_descriptions_the_model_can_use() {
+	for name in ["recall", "note_add", "note_search", "memory_add", "memory_search"] {
+		let spec = tools()
+			.iter()
+			.find(|spec| spec.name == name)
+			.unwrap_or_else(|| panic!("{name} spec missing"));
+		assert!(spec.description.len() > 60, "{name} needs a real description");
+	}
+	// The cost distinction has to be in the text or the model will default to the
+	// strongest option.
+	let memory = tools().iter().find(|s| s.name == "memory_add").unwrap();
+	assert!(memory.description.contains("costs context"), "{}", memory.description);
+	let note = tools().iter().find(|s| s.name == "note_add").unwrap();
+	assert!(note.description.contains("NOT shown"), "{}", note.description);
 }

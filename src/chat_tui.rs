@@ -106,6 +106,61 @@ impl ChatObserver for TuiObserver {
     }
 }
 
+/// Asks the TUI for permission to run a tool.
+///
+/// The turn future polls this every 20 ms, so the UI event loop stays live and
+/// `y`/`a`/`n` can answer the prompt. `asked` remembers the question currently
+/// on screen so the panel appears once per *question* instead of on every poll —
+/// a plain "already asked" flag raised the panel for the first `ask` of a turn
+/// and then swallowed every later one, leaving the next tool to wait out the
+/// 300 s approval timeout with nothing on screen.
+pub(crate) struct TuiApprover {
+    tx: Sender<Update>,
+    answers: std::sync::mpsc::Receiver<permissions::Approval>,
+    /// `(tool, summary)` of the prompt currently displayed, if any.
+    asked: Option<(String, String)>,
+}
+
+impl TuiApprover {
+    pub(crate) fn new(tx: Sender<Update>) -> (Self, std::sync::mpsc::Sender<permissions::Approval>) {
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+        (
+            Self {
+                tx,
+                answers: answer_rx,
+                asked: None,
+            },
+            answer_tx,
+        )
+    }
+}
+
+impl permissions::Approver for TuiApprover {
+    fn poll(
+        &mut self,
+        request: &permissions::ApprovalRequest<'_>,
+    ) -> Option<permissions::Approval> {
+        if let Some(answer) = self.answers.try_recv().ok() {
+            // The panel that produced this answer is gone; the next question
+            // (this one again, after a denial, or a different tool in the same
+            // turn) has to raise a fresh one.
+            self.asked = None;
+            return Some(answer);
+        }
+
+        let question = (request.tool.to_string(), request.summary());
+        if self.asked.as_ref() != Some(&question) {
+            self.asked = Some(question.clone());
+            let _ = self.tx.send(Update::Permission {
+                tool: question.0,
+                summary: question.1,
+                grant: request.grant_summary(),
+            });
+        }
+        None
+    }
+}
+
 /// The session's provider-reported window, or the conservative fallback for
 /// sessions created before metadata detection (or providers that omit it).
 fn session_context_window(session: &Session) -> usize {
@@ -265,7 +320,10 @@ fn poll_ui(
     loop {
         match events.try_recv() {
             Ok(event) => {
-                polled.changed = true;
+                // Only repaint for events that can change the screen; pointer
+                // motion and key releases would otherwise relayout the whole
+                // transcript for nothing.
+                polled.changed |= app.event_changes_screen(&event);
                 match app.handle_event(event) {
                     Some(Action::Submit(text)) => polled.submit = Some(text),
                     Some(Action::Steer(text)) => polled.steer = Some(text),
@@ -304,6 +362,8 @@ fn poll_ui(
                         polled.agent_form_done = true;
                         break;
                     }
+                    // No turn is running here, so there is nothing to answer.
+                    Some(Action::Permission(_)) => {}
                     None => {}
                 }
             }
@@ -494,22 +554,9 @@ pub async fn run_chat(
         }
 
         if polled.toggle_mouse_capture {
-            let enabled = app.mouse_capture();
-            match terminal.set_mouse_capture(enabled) {
-                Ok(()) => app.apply(Update::Info(if enabled {
-                    "Mouse capture ON: wheel scroll and click-to-collapse work; Ctrl-G releases the mouse for text selection.".to_string()
-                } else {
-                    "Mouse capture OFF: drag to select and copy text with the terminal; Ctrl-G restores wheel/click handling.".to_string()
-                })),
-                Err(error) => {
-                    // Keep the UI flag in sync if the terminal rejected the change.
-                    app.set_mouse_capture(!enabled);
-                    app.apply(Update::Error(format!(
-                        "Could not change mouse capture: {}",
-                        error
-                    )));
-                }
-            }
+            // Ctrl-G has already flipped `App::mouse_capture`; the helper keeps
+            // the terminal and the status line in step with it.
+            apply_mouse_capture(&mut app, &mut terminal);
             dirty = true;
         }
 
@@ -726,6 +773,7 @@ pub async fn run_chat(
                     &session,
                     &mut app,
                     history.len(),
+                    &mut terminal,
                 )?;
                 match outcome {
                     CommandOutcome::Compact => {
@@ -754,6 +802,111 @@ pub async fn run_chat(
                             session_context_window(&session),
                         );
                     }
+                    CommandOutcome::Memory(action) => {
+                        let memory = store::MemoryStore::new(chat::launch_dir());
+                        match action {
+                            commands::MemoryAction::List => {
+                                match crate::repl::memory_report(&memory) {
+                                    Ok(lines) => {
+                                        for line in lines {
+                                            app.apply(Update::Info(line));
+                                        }
+                                    }
+                                    Err(error) => app.apply(Update::Error(format!(
+                                        "Could not read memory: {:#}",
+                                        error
+                                    ))),
+                                }
+                            }
+                            commands::MemoryAction::Path => {
+                                for scope in ["project", "global"] {
+                                    match store::memory_dir(scope, &chat::launch_dir()) {
+                                        Ok(dir) => app.apply(Update::Info(format!(
+                                            "{} memory: {}",
+                                            scope,
+                                            dir.display()
+                                        ))),
+                                        Err(error) => app.apply(Update::Error(format!(
+                                            "{} memory: {:#}",
+                                            scope, error
+                                        ))),
+                                    }
+                                }
+                            }
+                            commands::MemoryAction::Edit(id, body) => {
+                                match crate::repl::edit_memory_by_prefix(&memory, &id, &body) {
+                                    Ok(edited) => app.apply(Update::Info(format!(
+                                        "Edited memory {}. It applies on the next history build.",
+                                        crate::repl::short_id(&edited)
+                                    ))),
+                                    Err(error) => app.apply(Update::Error(format!(
+                                        "Could not edit memory: {:#}",
+                                        error
+                                    ))),
+                                }
+                            }
+                            commands::MemoryAction::EditFile(id) => {
+                                // The TUI has no editor integration, so it names the
+                                // file path the same way the REPL does.
+                                match memory.find(&id) {
+                                    Ok(Some(memory)) => app.apply(Update::Info(format!(
+                                        "Edit {} in your editor, then it applies on the next turn.\n  {}",
+                                        crate::repl::short_id(&memory.id),
+                                        memory.path
+                                    ))),
+                                    Ok(None) => app.apply(Update::Error(format!(
+                                        "no memory matches '{}'; run /memory to see the ids",
+                                        id
+                                    ))),
+                                    Err(error) => app.apply(Update::Error(format!(
+                                        "Could not resolve memory: {:#}",
+                                        error
+                                    ))),
+                                }
+                            }
+                            commands::MemoryAction::Remove(id) => {
+                                match crate::repl::remove_memory_by_prefix(&memory, &id) {
+                                    Ok(removed) => app.apply(Update::Info(format!(
+                                        "Removed memory {}. It will not be injected into the next session.",
+                                        crate::repl::short_id(&removed)
+                                    ))),
+                                    Err(error) => app.apply(Update::Error(format!(
+                                        "Could not remove memory: {:#}",
+                                        error
+                                    ))),
+                                }
+                            }
+                        }
+                    }
+                    CommandOutcome::Dream => {
+                        // The pass reports progress through the same observer the chat
+                        // turn uses, so its "reviewing N notes" line lands in the
+                        // transcript instead of stdout.
+                        let mut observer = TuiObserver {
+                            tx: updates_tx.clone(),
+                        };
+                        match crate::dream::run_dream(
+                            client,
+                            &session,
+                            &api_key,
+                            store,
+                            &chat::launch_dir(),
+                            0,
+                            &mut observer,
+                        )
+                        .await
+                        {
+                            Ok(report) => {
+                                for line in crate::dream::report_lines(&report) {
+                                    app.apply(Update::Info(line));
+                                }
+                            }
+                            Err(error) => app.apply(Update::Error(format!(
+                                "Dreaming failed: {:#}",
+                                error
+                            ))),
+                        }
+                    }
                     CommandOutcome::New => {
                         // Create a new session and reset the TUI state.
                         let new_session = create_new_session(
@@ -774,7 +927,14 @@ pub async fn run_chat(
                         session = new_session;
                         api_key = provider.key.clone();
                         options = SessionOptions::from_json(&session.options_json);
-                        history = initial_history(&session);
+                        let (launch_dir, memory) = crate::prompt_parts(store);
+                        history = initial_history(
+                            &session,
+                            &chat::PromptParts {
+                                launch_dir: &launch_dir,
+                                memory: &memory,
+                            },
+                        );
                         next_seq = 1;
                         app.reset(session_title(&session));
                         app.set_thinking(options.thinking);
@@ -831,7 +991,7 @@ pub async fn run_chat(
                     CommandOutcome::Review(path) => {
                         let quit = run_ui_review(
                             client,
-                            &session,
+                            &mut session,
                             &api_key,
                             &mut options,
                             &mut history,
@@ -866,7 +1026,7 @@ pub async fn run_chat(
                 let prompt = parts.join("\n\n");
                 let quit = run_ui_turn(
                     client,
-                    &session,
+                    &mut session,
                     &api_key,
                     &options,
                     &mut history,
@@ -1101,7 +1261,14 @@ fn switch_session(
             loaded.provider
         )
     })?;
-    let (loaded_history, loaded_seq) = history_from_session(&loaded, &messages)?;
+    // Memory is re-read for the session being loaded: a switch re-applies the
+    // process's current memory instead of dropping the generated block.
+    let (launch_dir, memory) = crate::prompt_parts(store);
+    let parts = chat::PromptParts {
+        launch_dir: &launch_dir,
+        memory: &memory,
+    };
+    let (loaded_history, loaded_seq) = history_from_session(&loaded, &messages, &parts)?;
 
     *api_key = provider.key.clone();
     *options = SessionOptions::from_json(&loaded.options_json);
@@ -1158,8 +1325,9 @@ fn create_new_session(
         system_prompt: &system_prompt,
         options_json: &options_json,
         context_window: current.context_window,
-        // A fresh session has no active agent, so it starts unrestricted.
-        permissions: &[],
+        // A fresh session can read the whole project and use the TODO list;
+        // writes, commands, and network stay denied.
+        permissions: &permissions::default_session_rules(),
     })?;
     app.apply(Update::Info(format!(
         "Created new session {}.",
@@ -1179,7 +1347,7 @@ enum TurnOutcome {
 #[allow(clippy::too_many_arguments)]
 async fn run_ui_turn(
     client: &Client,
-    session: &Session,
+    session: &mut Session,
     api_key: &str,
     options: &SessionOptions,
     history: &mut Vec<ChatMessage>,
@@ -1201,6 +1369,7 @@ async fn run_ui_turn(
     let mut observer = TuiObserver {
         tx: updates_tx.clone(),
     };
+    let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
     let turn = run_once_with(
         client,
         session,
@@ -1211,6 +1380,7 @@ async fn run_ui_turn(
         store,
         text,
         &mut observer,
+        &mut approver,
         steering,
     );
     tokio::pin!(turn);
@@ -1227,8 +1397,9 @@ async fn run_ui_turn(
                     match events.try_recv() {
                         Ok(event) => {
                             // Any event can change scroll position or input
-                            // even when it returns no `Action`, so repaint.
-                            dirty = true;
+                            // even when it returns no `Action`, so repaint —
+                            // but not for one that provably cannot.
+                            dirty |= app.event_changes_screen(&event);
                             match app.handle_event(event) {
                                 Some(Action::Quit) => {
                                     app.apply(Update::Busy(false));
@@ -1256,6 +1427,9 @@ async fn run_ui_turn(
                                 Some(Action::ToggleCollapse(index)) => {
                                     app.toggle_collapse(index);
                                     dirty = true;
+                                }
+                                Some(Action::Permission(answer)) => {
+                                    let _ = permission_tx.send(answer);
                                 }
                                 _other => {}
                             }
@@ -1370,7 +1544,7 @@ async fn run_ui_compact(
 #[allow(clippy::too_many_arguments)]
 async fn run_ui_review(
     client: &Client,
-    session: &Session,
+    session: &mut Session,
     api_key: &str,
     options: &SessionOptions,
     history: &mut Vec<ChatMessage>,
@@ -1431,6 +1605,7 @@ async fn run_ui_review(
     let mut observer = TuiObserver {
         tx: updates_tx.clone(),
     };
+    let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
     // `/review` owns its input prompt, so nothing steers it mid-review.
     let steering = Steering::default();
     let turn = crate::repl::run_once_with(
@@ -1443,6 +1618,7 @@ async fn run_ui_review(
         store,
         &review_prompt,
         &mut observer,
+        &mut approver,
         &steering,
     );
     tokio::pin!(turn);
@@ -1470,6 +1646,9 @@ async fn run_ui_review(
                                 }
                                 Some(Action::ToggleCollapse(index)) => {
                                     app.toggle_collapse(index);
+                                }
+                                Some(Action::Permission(answer)) => {
+                                    let _ = permission_tx.send(answer);
                                 }
                                 _other => {}
                             }
@@ -1540,6 +1719,55 @@ fn set_stream(
     Ok(())
 }
 
+/// Reconciles the terminal's mouse reporting with the app's flag and says what
+/// changed.
+///
+/// Ctrl-G and `/mouse` both end up here, so the app flag, the terminal mode, and
+/// the message can never disagree: the flag is the single source of truth and the
+/// terminal is only ever told what the app already believes.
+fn apply_mouse_capture(app: &mut App, terminal: &mut Terminal) {
+    let enabled = app.mouse_capture();
+    match terminal.set_mouse_capture(enabled) {
+        Ok(()) => app.apply(Update::Info(if enabled {
+            "Mouse capture ON: wheel scroll and click-to-collapse work; Ctrl-G or /mouse off releases the mouse for text selection.".to_string()
+        } else {
+            // The bypass matters: most terminals select natively while a
+            // modifier is held, which is the option that never collides with an
+            // editor binding. Inside tmux the harness's requests are proxied and
+            // tmux keeps the drag for its own copy-mode, so Shift is required
+            // there — hence the explicit caveat rather than a bare "Shift+drag".
+            "Mouse capture OFF: drag to select and copy with the terminal; inside tmux hold Shift (tmux keeps the drag). /mouse on or Ctrl-G restores wheel/click handling.".to_string()
+        })),
+        Err(error) => {
+            // Keep the UI flag in sync if the terminal rejected the change.
+            app.set_mouse_capture(!enabled);
+            app.apply(Update::Error(format!(
+                "Could not change mouse capture: {}",
+                error
+            )));
+        }
+    }
+}
+
+/// Resolves a `/mouse [on|off]` argument against the current state and applies
+/// it.
+fn set_mouse_capture(request: ToggleArg, app: &mut App, terminal: &mut Terminal) {
+    let desired = match request {
+        ToggleArg::Toggle => !app.mouse_capture(),
+        ToggleArg::On => true,
+        ToggleArg::Off => false,
+        ToggleArg::Invalid(value) => {
+            app.apply(Update::Error(format!(
+                "Unknown value '{}'. Usage: /mouse [on|off]",
+                value
+            )));
+            return;
+        }
+    };
+    app.set_mouse_capture(desired);
+    apply_mouse_capture(app, terminal);
+}
+
 /// Applies one slash command to the UI. Returns `true` when the caller should
 /// run `/compact` (it needs the chat client and the live history).
 fn handle_command(
@@ -1549,6 +1777,7 @@ fn handle_command(
     session: &Session,
     app: &mut App,
     history_len: usize,
+    terminal: &mut Terminal,
 ) -> Result<CommandOutcome> {
     let Some(command) = Command::parse(input) else {
         return Ok(CommandOutcome::None);
@@ -1556,6 +1785,8 @@ fn handle_command(
 
     match command {
         Command::Compact => return Ok(CommandOutcome::Compact),
+        Command::Dream => return Ok(CommandOutcome::Dream),
+        Command::Memory(action) => return Ok(CommandOutcome::Memory(action)),
         Command::Rewind => open_rewind(store, &session.id, app),
         Command::Init => {
             match crate::repl::init_project() {
@@ -1656,7 +1887,7 @@ fn handle_command(
         }
         Command::Help => {
             app.apply(Update::Info(format!(
-                "{}\n\nTUI: Enter send · Shift-Enter newline · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-S sessions · Ctrl-T thinking · Ctrl-C quit · type / for commands",
+                "{}\n\nTUI: Enter send · Shift-Enter newline · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-S sessions · Ctrl-T thinking · Ctrl-C quit · type / for commands\nMouse: /mouse off (or Ctrl-G) releases capture so drag selects and copies; Shift+drag always bypasses capture, including inside tmux",
                 help_text()
             )));
         }
@@ -1675,6 +1906,7 @@ fn handle_command(
                 value
             )));
         }
+        Command::Mouse(request) => set_mouse_capture(request, app, terminal),
         Command::Provider => return Ok(CommandOutcome::Provider),
         Command::Models => return Ok(CommandOutcome::Models),
         Command::Unknown(name) => {
@@ -1869,7 +2101,14 @@ async fn advance_provider_flow(
             })?;
             *api_key = key;
             *session = new_session;
-            *history = initial_history(session);
+            let (launch_dir, memory) = crate::prompt_parts(store);
+            *history = initial_history(
+                session,
+                &chat::PromptParts {
+                    launch_dir: &launch_dir,
+                    memory: &memory,
+                },
+            );
             *next_seq = 1;
             crate::remember_active(&session.provider, &session.base_url, &session.model);
             app.reset(session_title(session));
@@ -2027,6 +2266,10 @@ fn agent_store_contains(name: &str) -> Result<bool> {
 enum CommandOutcome {
     None,
     Compact,
+    /// Curate notes into memory; the caller owns the model request.
+    Dream,
+    /// Show or prune curated memory; the caller owns the store.
+    Memory(commands::MemoryAction),
     New,
     /// Activate an agent; carries the agent name.
     AgentActivated(String),
@@ -2081,7 +2324,13 @@ fn rewind_chat(
 ) -> Result<()> {
     store.rewind_session(&session.id, seq)?;
     let loaded = store.load_session(&session.id)?;
-    let (rewound, seq_after) = history_from_session(&loaded.session, &loaded.messages)?;
+    let (launch_dir, memory) = crate::prompt_parts(store);
+    let parts = chat::PromptParts {
+        launch_dir: &launch_dir,
+        memory: &memory,
+    };
+    let (rewound, seq_after) =
+        history_from_session(&loaded.session, &loaded.messages, &parts)?;
     *session = loaded.session;
     *history = rewound;
     *next_seq = seq_after;

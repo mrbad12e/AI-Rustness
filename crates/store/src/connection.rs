@@ -26,8 +26,17 @@ impl Store {
 
 		let conn = Connection::open(path)
 			.with_context(|| format!("opening database {}", path.display()))?;
-		conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get::<_, String>(0))
-			.context("enabling WAL mode")?;
+		// The busy timeout has to be in place *before* the journal-mode switch, and
+		// the switch itself needs a retry loop on top of it: `PRAGMA journal_mode =
+		// WAL` needs a brief exclusive lock, and SQLite does not consistently consult
+		// the busy handler for it, so two connections opening the same database at
+		// once still race ("database is locked"). Retrying briefly converts that from
+		// a startup failure into a few milliseconds of waiting.
+		conn.busy_timeout(std::time::Duration::from_millis(5000))
+			.context("setting busy timeout")?;
+		enable_wal(&conn).with_context(|| {
+			format!("enabling WAL mode on {}", path.display())
+		})?;
 		Self::init(conn)
 	}
 
@@ -42,5 +51,34 @@ impl Store {
 		conn.pragma_update(None, "busy_timeout", 5000)?;
 		migrate(&mut conn)?;
 		Ok(Self { conn })
+	}
+}
+
+/// Switch the database to WAL, retrying while another connection holds the lock.
+///
+/// WAL is a persistent property of the file, so after the first successful switch
+/// this is a cheap no-op that cannot fail. Only the very first concurrent opens
+/// of a fresh database can contend.
+fn enable_wal(conn: &Connection) -> Result<()> {
+	let mut last = None;
+	for attempt in 0..50 {
+		match conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get::<_, String>(0)) {
+			Ok(_) => return Ok(()),
+			Err(error) => {
+				let lock_error = matches!(
+					error.sqlite_error_code(),
+					Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+				);
+				if !lock_error {
+					return Err(error).context("enabling WAL mode");
+				}
+				last = Some(error);
+				std::thread::sleep(std::time::Duration::from_millis(10 + attempt * 2));
+			}
+		}
+	}
+	match last {
+		Some(error) => Err(error).context("enabling WAL mode (still locked after retries)"),
+		None => Ok(()),
 	}
 }

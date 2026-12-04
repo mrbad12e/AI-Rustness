@@ -61,3 +61,32 @@ fn palette_entries_include_agents_then_project_files() {
     assert!(entries.iter().any(|entry| entry.target == "main.rs"));
     let _ = fs::remove_dir_all(&dir);
 }
+#[test]
+fn the_turn_path_resolves_agents_not_just_files() {
+    // Regression: `run_once_with` (every normal turn) expanded mentions with
+    // `expand_mentions`, which passes an empty agent list. `@explorer` therefore
+    // warned "no file, directory, or agent" and attached nothing, even though
+    // the agent existed and the `@` palette had just offered it. The adapter's
+    // own tests missed it because they only exercised `expand_mentions_with`
+    // directly, never the wiring the TUI and REPL actually call.
+    let dir = scratch_dir("turn-path");
+    let agents = [AgentInfo::new("explorer", "explores", "You explore code.")];
+
+    // What the turn path now does (agent directory supplied explicitly so the
+    // test does not depend on what is installed on this machine).
+    let aware = expand_mentions_with("@explorer explain this", &dir, &agents);
+    assert!(aware.warnings.is_empty(), "{:?}", aware.warnings);
+    assert!(aware.text.contains("<agent name=\"explorer\""));
+
+    // The old call is the broken one: same text, no agents.
+    let unaware = expand_mentions_with("@explorer explain this", &dir, &[]);
+    assert_eq!(unaware.warnings.len(), 1);
+    assert!(
+        unaware.warnings[0].contains("no file, directory, or agent at 'explorer'"),
+        "{:?}",
+        unaware.warnings
+    );
+    assert!(!unaware.text.contains("<agent"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

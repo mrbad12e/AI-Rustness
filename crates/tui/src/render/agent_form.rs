@@ -345,12 +345,17 @@ fn draw_form_body(
                     }
                     let is_selected = index == form.permission_selected;
                     let marker = if is_selected { "▸ " } else { "  " };
-                    let allow = if rule.allow { "✓" } else { "○" };
+                    let allow = match rule.decision {
+                        permissions::Decision::Allow => "✓",
+                        permissions::Decision::Ask => "?",
+                        permissions::Decision::Deny => "○",
+                    };
                     let kind_label = match rule.kind {
                         permissions::ActionKind::ReadFile => "read",
                         permissions::ActionKind::WriteFile => "write",
                         permissions::ActionKind::RunCommand => "command",
                         permissions::ActionKind::Network => "network",
+                        permissions::ActionKind::Tool => "tool",
                     };
                     let content = format!(
                         "{}{} [{}] {}",

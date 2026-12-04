@@ -54,9 +54,10 @@ pub(super) fn draw_panel(
     push_span_merged(&mut top_spans, Span::new("┐", border));
     draw_spans(out, top, width, &top_spans)?;
 
-    // `usize::MAX` means "no selection": a read-only list (the TODO panel) then
-    // draws without a highlight, instead of `min()` collapsing it onto the last
-    // row and making a static item look like the current cursor position.
+    // `usize::MAX` means "no selection": a read-only list (the permission
+    // prompt) then draws without a highlight, instead of `min()` collapsing it
+    // onto the last row and making a static item look like the current cursor
+    // position.
     let no_selection = selected == usize::MAX;
     let selected = if no_selection {
         0

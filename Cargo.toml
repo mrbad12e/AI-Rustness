@@ -32,12 +32,14 @@ chat = { path = "crates/chat" }
 commands = { path = "crates/commands" }
 context = { path = "crates/context" }
 mentions = { path = "crates/mentions" }
+permissions = { path = "crates/permissions" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 store = { path = "crates/store" }
 tokio.workspace = true
 todo = { path = "crates/todo" }
+tools = { path = "crates/tools" }
 tui = { path = "crates/tui" }
 
 [profile.release]

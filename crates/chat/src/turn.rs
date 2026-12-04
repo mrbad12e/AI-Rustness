@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use chat_protocol::{ChatMessage, ChatObserver, SessionOptions, ThinkingKwargs};
-use permissions::{Action, Policy, Verdict};
+use permissions::{
+    combine, AccessGrant, Action, Approval, ApprovalRequest, Approver, Policy, Rule, Verdict,
+};
 use reqwest::Client;
 use serde_json::Value;
 use store::{NewMessage, Session, Store};
@@ -15,6 +17,16 @@ use crate::wire::{ApiTool, ChatRequest};
 
 /// Synthetic permission target for the model's `todo_*` tools.
 pub(crate) const TODO_TARGET: &str = "todo:todos";
+
+/// The tool the model uses to ask for a directory the sandbox does not expose.
+pub(crate) const REQUEST_ACCESS_TOOL: &str = "request_access";
+
+/// How long a turn waits for a human `ask` answer. `poll` is answered by the
+/// UI's event loop. A person deciding needs minutes, so the cap is generous;
+/// but it is a *backstop* for an unanswered prompt (user walked away, terminal
+/// detached, or no panel was ever raised), so the wait is announced first and
+/// never runs forever.
+const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Steering messages typed while a turn is already running.
 ///
@@ -77,17 +89,23 @@ impl Steering {
 #[allow(clippy::too_many_arguments)]
 pub async fn run_turn(
     client: &Client,
-    session: &Session,
+    session: &mut Session,
     api_key: &str,
     options: &SessionOptions,
     history: &mut Vec<ChatMessage>,
     next_seq: &mut i64,
     store: &mut Store,
     observer: &mut dyn ChatObserver,
+    approver: &mut dyn Approver,
     steering: &Steering,
 ) -> Result<()> {
     let clean_base = session.base_url.trim_end_matches('/');
     let chat_url = format!("{}/chat/completions", clean_base);
+
+    // Directory grants belong to the session row, not to the process: reset the
+    // sandbox registry at every turn so a one-turn `y` approval from an earlier
+    // turn (or a different session) cannot linger.
+    tools::sandbox::set_access_grants(session.sandbox_grants.clone());
 
     let api_tools: Vec<ApiTool> = tools()
         .iter()
@@ -207,27 +225,166 @@ pub async fn run_turn(
             let tool_name = call.function.name.clone();
 
             // Permission check: a session with no stored rules stays
-            // unrestricted (the historical behavior), while a session whose
-            // rules came from an activated agent is evaluated deny-by-default.
-            let action = action_for_tool(&tool_name, &args);
-
-            let policy = if session.permissions.is_empty() {
-                Policy::allow_all()
+            // unrestricted (the historical behavior). Otherwise the policy is
+            // evaluated on two axes: whether this tool may run, and what the
+            // call touches (a path, a command line, or a URL).
+            let access_request = tool_name == REQUEST_ACCESS_TOOL;
+            let access_grant = if access_request {
+                access_grant_for_args(&args)
             } else {
-                session
-                    .permissions
-                    .iter()
-                    .cloned()
-                    .fold(Policy::new(), |policy, rule| policy.with_rule(rule))
+                None
             };
-            let denial = match policy.allows(&action) {
-                Ok(Verdict::Allowed) => None,
-                Ok(Verdict::Denied) => Some(format!(
-                    "permission denied: {} {}",
-                    action.kind_label(),
-                    action.target
-                )),
-                Err(error) => Some(format!("permission check failed: {error}")),
+            let tool_action = Action::tool(&tool_name);
+            // A directory request is decided by the user, not by the folder
+            // policy: the targets it names are exactly what the policy has not
+            // seen yet. The tool axis can still deny the tool outright.
+            let target_action = if access_request {
+                None
+            } else {
+                action_for_tool(&tool_name, &args)
+            };
+            let command = command_for_tool(&tool_name, &args);
+
+            let policy = policy_for_session(session);
+
+            let mut asked: Vec<Action> = Vec::new();
+            let tool_verdict = policy.allows(&tool_action).unwrap_or(Verdict::Denied);
+            if tool_verdict == Verdict::Ask {
+                asked.push(tool_action.clone());
+            }
+            let target_verdict = match &command {
+                Some(command) => match policy.allows_bash(command) {
+                    Ok(result) => {
+                        asked.extend(result.asks);
+                        result.verdict
+                    }
+                    Err(_) => Verdict::Denied,
+                },
+                None => match &target_action {
+                    Some(action) => {
+                        let verdict = policy.allows(action).unwrap_or(Verdict::Denied);
+                        if verdict == Verdict::Ask {
+                            asked.push(action.clone());
+                        }
+                        verdict
+                    }
+                    None => Verdict::Allowed,
+                },
+            };
+            let mut verdict = combine(tool_verdict, target_verdict);
+            // What the approver is shown, and what a session approval grants.
+            let display_action = access_grant.as_ref().map(|grant| {
+                if grant.write {
+                    Action::write_file(&grant.path)
+                } else {
+                    Action::read_file(&grant.path)
+                }
+            });
+            if access_request {
+                // Consent is the point of the tool, so a permissive policy
+                // (including an unrestricted session) must not skip the prompt.
+                // A path that is already covered needs no second answer, and
+                // malformed arguments fall through to the tool's own error.
+                verdict = if verdict == Verdict::Denied {
+                    Verdict::Denied
+                } else if access_grant
+                    .as_ref()
+                    .is_none_or(|grant| already_granted(grant))
+                {
+                    Verdict::Allowed
+                } else {
+                    Verdict::Ask
+                };
+                // The tool axis asks about `request_access`, but the user needs
+                // to see the directory and mode.
+                asked.clear();
+                if let Some(action) = &display_action {
+                    asked.push(action.clone());
+                }
+            }
+            let approval_target = if access_request {
+                display_action.as_ref()
+            } else {
+                target_action.as_ref()
+            };
+
+            let mut session_grant = false;
+            let denial = match verdict {
+                Verdict::Allowed => None,
+                Verdict::Denied => Some(match &target_action {
+                    Some(action) => format!(
+                        "permission denied: {} {}",
+                        action.kind_label(),
+                        action.target
+                    ),
+                    None => format!("permission denied: tool {}", tool_name),
+                }),
+                Verdict::Ask => {
+                    let request = ApprovalRequest {
+                        tool: &tool_name,
+                        actions: &asked,
+                        target: approval_target,
+                    };
+                    // Say which call is waiting before polling. A UI that fails
+                    // to raise a panel otherwise leaves the turn silent for
+                    // APPROVAL_TIMEOUT, with nothing on screen to explain it.
+                    observer.warning(&format!(
+                        "waiting for permission: {}",
+                        request.summary()
+                    ));
+                    // `poll` lets the UI answer on its own event loop instead of
+                    // blocking the turn thread; the sleep only paces the retry.
+                    let deadline = tokio::time::Instant::now() + APPROVAL_TIMEOUT;
+                    let approval = loop {
+                        if let Some(approval) = approver.poll(&request) {
+                            break Some(approval);
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            break None;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    };
+                    match approval {
+                        Some(Approval::Once) => None,
+                        Some(Approval::Session) => {
+                            if access_request {
+                                // The grant itself becomes the session's
+                                // permission (see `policy_for_session`), so no
+                                // rule is inserted here. Persisting happens after
+                                // the tool has validated the directory.
+                                session_grant = true;
+                            } else {
+                                // Rules are first-match-wins, so a session grant has
+                                // to precede the ask that produced it.
+                                for action in &asked {
+                                    session.permissions.insert(0, Rule::allow_action(action));
+                                }
+                                if let Err(error) =
+                                    store.update_permissions(&session.id, &session.permissions)
+                                {
+                                    observer.warning(&format!(
+                                        "could not save the session permission grant: {error:#}"
+                                    ));
+                                }
+                            }
+                            None
+                        }
+                        Some(Approval::Deny) => Some(format!(
+                            "permission denied by the user: {}",
+                            request.summary()
+                        )),
+                        None => {
+                            let seconds = APPROVAL_TIMEOUT.as_secs();
+                            observer.warning(&format!(
+                                "permission request not answered within {seconds}s; denying {}",
+                                request.summary()
+                            ));
+                            Some(format!(
+                                "permission denied: no answer within {seconds}s"
+                            ))
+                        }
+                    }
+                }
             };
             if let Some(reason) = denial {
                 let result_str = format!("[tool error: {}]\n{}", call.function.name, reason);
@@ -262,6 +419,31 @@ pub async fn run_turn(
             };
             observer.tool_result(&call.function.name, &result_str, is_error);
 
+            // The tool has validated the directory and installed the grant in the
+            // process-wide sandbox registry. Only a session approval makes it
+            // part of the row, and only *this* call's grant: an earlier `y`
+            // approval in the same turn stays one-turn.
+            if session_grant
+                && !is_error
+                && let Some(grant) = &access_grant
+            {
+                match session
+                    .sandbox_grants
+                    .iter_mut()
+                    .find(|existing| existing.path == grant.path)
+                {
+                    Some(existing) => existing.write |= grant.write,
+                    None => session.sandbox_grants.push(grant.clone()),
+                }
+                if let Err(error) =
+                    store.update_sandbox_grants(&session.id, &session.sandbox_grants)
+                {
+                    observer.warning(&format!(
+                        "could not save the session access grant: {error:#}"
+                    ));
+                }
+            }
+
             store.append_message(
                 &session.id,
                 *next_seq,
@@ -282,33 +464,130 @@ pub async fn run_turn(
     Ok(())
 }
 
-/// Maps a tool call to the permission action it represents.
+/// Maps a tool call to the target action it represents, if any.
 ///
 /// Path-based tools are checked against the path they touch (defaulting to the
-/// working directory when the argument is omitted). Tools added later fall
-/// through as commands, so they still go through the policy instead of
-/// bypassing it on restricted sessions or being denied on unrestricted ones.
-pub(crate) fn action_for_tool(tool_name: &str, args: &Value) -> Action {
+/// working directory when the argument is omitted). Tools with no filesystem,
+/// command, or network target (the knowledge tools) return `None`: the tool
+/// axis decides them, and inventing a command target would deny them by
+/// accident.
+pub(crate) fn action_for_tool(tool_name: &str, args: &Value) -> Option<Action> {
     let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
     let path_or_cwd = |key: &str| match arg(key) {
         "" => ".",
         path => path,
     };
     match tool_name {
-        "read_file" | "read_lines" => Action::read_file(arg("path")),
-        "list_dir" | "grep" => Action::read_file(path_or_cwd("path")),
-        "find_files" => Action::read_file(path_or_cwd("base")),
-        "write_file" | "str_replace" => Action::write_file(arg("path")),
-        "bash" => Action::run_command(arg("command")),
-        "execute" => Action::run_command(arg("program")),
-        "web_fetch" => Action::network(arg("url")),
-        "web_search" => Action::network(arg("query")),
+        "read_file" | "read_lines" => Some(Action::read_file(arg("path"))),
+        "list_dir" | "grep" => Some(Action::read_file(path_or_cwd("path"))),
+        "find_files" => Some(Action::read_file(path_or_cwd("base"))),
+        "write_file" | "str_replace" => Some(Action::write_file(arg("path"))),
+        "bash" => Some(Action::run_command(arg("command"))),
+        "execute" => Some(Action::run_command(arg("program"))),
+        "web_fetch" => Some(Action::network(arg("url"))),
+        "web_search" => Some(Action::network(arg("query"))),
+        // A directory request is answered by the user, not by the path policy;
+        // `run_turn` supplies the display action from the grant instead.
+        "request_access" => None,
         // TODO items live in session memory, not on disk, so they use a
         // synthetic `todo:todos` target under the normal read/write kinds.
-        "todo_list" => Action::read_file(TODO_TARGET),
+        "todo_list" => Some(Action::read_file(TODO_TARGET)),
         "todo_add" | "todo_toggle" | "todo_rename" | "todo_remove" => {
-            Action::write_file(TODO_TARGET)
+            Some(Action::write_file(TODO_TARGET))
         }
-        _ => Action::run_command(tool_name),
+        // The knowledge tools have no target axis; the tool axis governs them.
+        "recall" | "note_add" | "note_search" | "memory_add" | "memory_search" => None,
+        _ => None,
     }
+}
+
+/// The full command line for the tools that run one, so the shell policy can
+/// inspect every program in it.
+pub(crate) fn command_for_tool(tool_name: &str, args: &Value) -> Option<String> {
+    let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
+    match tool_name {
+        "bash" => Some(arg("command").to_string()),
+        "execute" => {
+            let program = arg("program");
+            let args = args
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            Some(if args.is_empty() {
+                program.to_string()
+            } else {
+                format!("{program} {args}")
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The permission policy for one tool call: the session's own rules, preceded
+/// by allow rules derived from its directory grants.
+///
+/// A grant is the sandbox counterpart of a rule. Without this, a directory the
+/// user approved for `bash` would still be rejected for `write_file`, because
+/// the default profile denies every absolute write before the generic allow
+/// rules are reached.
+pub(crate) fn policy_for_session(session: &Session) -> Policy {
+    if session.permissions.is_empty() {
+        return Policy::allow_all();
+    }
+    let mut rules = Vec::new();
+    for grant in tools::sandbox::access_grants() {
+        let path = grant.path.trim_end_matches('/').to_string();
+        rules.push(Rule::allow_read(path.clone()));
+        rules.push(Rule::allow_read(format!("{path}/**")));
+        if grant.write {
+            rules.push(Rule::allow_write(path.clone()));
+            rules.push(Rule::allow_write(format!("{path}/**")));
+        }
+    }
+    Policy::new()
+        .with_rules(rules)
+        .with_rules(session.permissions.iter().cloned())
+}
+
+/// The grant a `request_access` call asks for, or `None` when its arguments are
+/// malformed or the path does not exist. The tool reports those cases itself,
+/// so they must not produce a permission prompt.
+pub(crate) fn access_grant_for_args(args: &Value) -> Option<AccessGrant> {
+    let path = args.get("path").and_then(Value::as_str)?;
+    let write = match args
+        .get("access")
+        .and_then(Value::as_str)
+        .unwrap_or("read")
+    {
+        "read" => false,
+        "write" => true,
+        _ => return None,
+    };
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let canonical = canonical.to_string_lossy().to_string();
+    // The tool rejects these too; returning `None` here means the user is not
+    // asked to approve a directory that cannot be granted.
+    if canonical == "/" || !std::path::Path::new(&canonical).is_dir() {
+        return None;
+    }
+    Some(if write {
+        AccessGrant::write(canonical)
+    } else {
+        AccessGrant::read(canonical)
+    })
+}
+
+/// True when an existing grant already covers `wanted`, so asking again would
+/// only cost the user another prompt.
+fn already_granted(wanted: &AccessGrant) -> bool {
+    tools::sandbox::access_grants()
+        .iter()
+        .any(|grant| grant.covers(wanted))
 }
