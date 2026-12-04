@@ -300,7 +300,11 @@ fn a_granted_directory_becomes_writable_inside_the_sandbox() {
 	}
 	let dir = base.join(format!("my-rust-harness-grant-{}", process::id()));
 	let _ = fs::remove_dir_all(&dir);
-	fs::create_dir_all(&dir).expect("probe dir");
+	// Existence is not enough: in a container `/var/tmp` can be mounted read-only,
+	// and then this test's own setup fails before it reaches the sandbox at all.
+	if fs::create_dir_all(&dir).is_err() {
+		return;
+	}
 
 	let mut probe = sandbox::SandboxedCommand::new("true", &[] as &[&str]).expect("probe command");
 	if !probe.is_sandboxed() {
@@ -666,8 +670,24 @@ fn knowledge_db() -> &'static std::path::Path {
 		let _ = fs::create_dir_all(&dir);
 		let path = dir.join("k.db");
 		set_knowledge_db(&path);
+		// Memory is files now: point the roots at this temp dir as well, or the
+		// `project` tests would write a real `.agents/memory/` into the repository
+		// and the `global` ones into `$HOME` (which is often read-only).
+		let project = dir.join("project");
+		let home = dir.join("home");
+		let _ = fs::create_dir_all(&project);
+		let _ = fs::create_dir_all(&home);
+		set_memory_roots(&project, &home);
 		path
 	})
+}
+
+/// The project directory the memory tools were pointed at.
+fn memory_project_dir() -> PathBuf {
+	knowledge_db();
+	std::env::temp_dir()
+		.join(format!("harness-knowledge-{}", process::id()))
+		.join("project")
 }
 
 #[test]
@@ -728,33 +748,43 @@ fn memory_add_rejects_a_duplicate_and_names_the_scope() {
 fn memory_add_reports_the_shared_short_handle() {
 	// `/memory` and the tool must print the same handle, or a user cannot act on
 	// the id the tool just gave them.
-	let path = knowledge_db();
-	let store = store::Store::open(path).expect("open knowledge db");
-	let body = "memory_add prints the handle /memory uses";
-	let out = execute_tool("memory_add", &serde_json::json!({"body": body}))
-		.expect("memory_add");
-	let memory = store
-		.memories_for(&std::env::current_dir().unwrap().to_string_lossy())
-		.expect("list memories")
+	let project = memory_project_dir();
+	let body = "memory_add prints the handle /memory lists";
+	let out = execute_tool(
+		"memory_add",
+		&serde_json::json!({"body": body, "scope": "project"}),
+	)
+	.expect("memory_add");
+	// Memory is a file now, so the result is checked against the file on disk
+	// rather than against a database row.
+	let memory = store::MemoryStore::new(project.to_string_lossy().to_string())
+		.all()
 		.into_iter()
 		.find(|memory| memory.body == body)
-		.expect("the memory_add body is stored");
+		.expect("the memory_add body is written");
 	let handle = store::short_id(&memory.id);
 	assert!(out.contains(&handle), "{out} does not name {handle}");
+	// The result names the file the user can open, which is the whole point of
+	// moving memory out of the database.
+	assert!(out.contains(&memory.path), "{out} does not name {}", memory.path);
 }
 
 #[test]
 fn project_scoped_memory_records_the_launch_directory() {
-	knowledge_db();
+	let project = memory_project_dir();
 	let out = execute_tool(
 		"memory_add",
 		&serde_json::json!({"body": "this project uses tabs in store", "scope": "project"}),
 	)
 	.expect("memory_add project");
 	assert!(out.contains("project memory"), "{}", out);
-	// The directory is the one the tools resolve against, so it must be absolute.
-	let cwd = std::env::current_dir().unwrap().to_string_lossy().to_string();
-	assert!(out.contains(&cwd), "{} does not mention {}", out, cwd);
+	// The directory is the one the tools were pointed at, so the path is under it.
+	assert!(
+		out.contains(&project.to_string_lossy().to_string()),
+		"{} does not mention {}",
+		out,
+		project.display()
+	);
 }
 
 #[test]

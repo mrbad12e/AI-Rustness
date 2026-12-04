@@ -11,7 +11,8 @@
 //! - `dream`: the offline curation pass that promotes notes into memory.
 //! - `sessions`: session rows, lookup by id/prefix/`latest`, options, rename/delete.
 //! - `messages`: message rows, title derivation, interrupted-tool repair.
-//! - `memory`: curated, prompt-injected knowledge (plus its renderer).
+//! - `memory`: curated, prompt-injected knowledge, stored as JSON files under
+//!   `<project>/.agents/memory/` and `$HOME/.agents/memory/` (not in SQLite).
 //! - `notes`: uncurated, append-only notes (the inbox memory is promoted from).
 //! - `recall`: full-text search over the stored transcript.
 //! - `schedule`: scheduled jobs and their run log.
@@ -33,7 +34,10 @@ pub use dream::{
 	DREAM_SYSTEM_PROMPT, MAX_CANDIDATES, SETTLE_HOURS, Applied, Candidate, Verdict, apply,
 	build_prompt, parse_verdicts, select_candidates, settle_cutoff,
 };
-pub use memory::{MEMORY_INJECT_MAX_CHARS, Memory, MemoryHit, render_memory_block, short_id};
+pub use memory::{
+	MEMORY_DIR, MEMORY_INJECT_MAX_CHARS, MEMORY_KEYS, Memory, MemoryFile, MemoryHit, MemoryStore,
+	memory_dir, render_memory_block, short_id,
+};
 pub use notes::{NOTE_MAX_CHARS, Note, NoteHit};
 pub use recall::RecallHit;
 pub use schedule::{Kind, Mode, NewSchedule, Run, Schedule, validate_rules};

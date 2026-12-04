@@ -136,12 +136,12 @@ pub fn tools() -> &'static [ToolSpec] {
 			},
 			ToolSpec {
 				name: "memory_add",
-				description: "Promote a fact into curated memory, which IS injected into the system prompt of every later session. Use sparingly: it costs context permanently, so prefer note_add unless the fact is reviewed, stable, and broadly useful. Use scope 'project' for facts only true in this working directory.",
+				description: "Promote a fact into curated memory, which IS injected into the system prompt of every later session. Use sparingly: it costs context permanently, so prefer note_add unless the fact is reviewed, stable, and broadly useful. Writes a JSON file under `<cwd>/.agents/memory/` (scope 'project') or `~/.agents/memory/` (scope 'global'), so the user can read and edit it directly; use scope 'project' for facts only true in this working directory.",
 				parameters: json!({"type":"object","properties":{"body":{"type":"string","description":"The fact, in one or two sentences."},"kind":{"type":"string","description":"Free-form label. Defaults to fact."},"scope":{"type":"string","enum":["global","project"],"description":"'global' everywhere, 'project' only in this directory. Defaults to global."},"subject":{"type":"string","description":"What the memory is about: paths or symbols."}},"required":["body"],"additionalProperties":false}),
 			},
 			ToolSpec {
 				name: "memory_search",
-				description: "Search curated memory. Applicable memory is already injected into your system prompt, so use this only to check for entries the prompt budget left out.",
+				description: "Search curated memory files. Applicable memory is already injected into your system prompt, so use this only to check for entries the prompt budget left out.",
 				parameters: json!({"type":"object","properties":{"query":{"type":"string","description":"Words to look for; matched literally."},"limit":{"type":"integer","description":"Maximum entries to return. Defaults to 10."}},"required":["query"],"additionalProperties":false}),
 			},
 		]
@@ -1405,24 +1405,58 @@ fn note_search(query: &str, limit: usize) -> Result<String, String> {
 	Ok(out)
 }
 
-fn memory_add(scope: &str, kind: &str, body: &str, subject: &str) -> Result<String, String> {
-	let store = knowledge_store()?;
-	// Project-scoped memory is tied to the launch directory, which is the same
-	// directory every tool resolves against.
-	let project = if scope.trim() == "project" {
-		std::env::current_dir()
+/// Roots for the memory tools: the project directory (`<root>/.agents/memory/`) and
+/// the directory that owns global memory (`<home>/.agents/memory/`).
+///
+/// Set once at startup by the binary, like `KNOWLEDGE_DB`, so `execute_tool` keeps
+/// its signature. Tests point it at a temp directory instead: memory is now real
+/// files on disk, and a tool test must never write into the developer's repo or
+/// `$HOME` (which may be read-only).
+static MEMORY_ROOTS: OnceLock<(std::path::PathBuf, std::path::PathBuf)> = OnceLock::new();
+
+/// Point the memory tools at `project` and `home`. Only the first call has an
+/// effect, so one test cannot redirect another mid-run.
+pub fn set_memory_roots(
+	project: impl Into<std::path::PathBuf>,
+	home: impl Into<std::path::PathBuf>,
+) -> bool {
+	MEMORY_ROOTS.set((project.into(), home.into())).is_ok()
+}
+
+/// The project directory memory entries are written under, falling back to the
+/// process CWD when no roots were configured (the binary always configures them,
+/// and `current_dir` is the same directory every other tool resolves against).
+fn memory_project() -> String {
+	match MEMORY_ROOTS.get() {
+		Some((project, _)) => project.to_string_lossy().to_string(),
+		None => std::env::current_dir()
 			.map(|dir| dir.to_string_lossy().to_string())
-			.unwrap_or_default()
-	} else {
-		String::new()
-	};
-	let memory = store
-		.add_memory(scope, &project, kind, body, subject, None, None)
-		.map_err(|e| e.to_string())?;
+			.unwrap_or_default(),
+	}
+}
+
+fn memory_store() -> store::MemoryStore {
+	match MEMORY_ROOTS.get() {
+		Some((project, home)) => store::MemoryStore::with_home(
+			project.to_string_lossy().to_string(),
+			home,
+		),
+		None => store::MemoryStore::new(memory_project()),
+	}
+}
+
+fn memory_add(scope: &str, kind: &str, body: &str, subject: &str) -> Result<String, String> {
+	// Memory is files, not rows, so this needs no database. A `project` entry lands
+	// next to the code it describes, in `<cwd>/.agents/memory/`, and a `global` one in
+	// `~/.agents/memory/`, so the user can read and edit either with any editor.
+	let memory = memory_store()
+		.add(scope, kind, body, subject, None)
+		.map_err(|e| format!("{:#}", e))?;
 	Ok(format!(
-		"Added {} memory {}. It will be injected into the system prompt of later sessions{}.",
+		"Added {} memory {} at {}. It will be injected into the system prompt of later sessions{}.",
 		memory.scope,
 		store::short_id(&memory.id),
+		memory.path,
 		if memory.scope == "project" {
 			format!(" in {}", memory.project)
 		} else {
@@ -1432,19 +1466,23 @@ fn memory_add(scope: &str, kind: &str, body: &str, subject: &str) -> Result<Stri
 }
 
 fn memory_search(query: &str, limit: usize) -> Result<String, String> {
-	let store = knowledge_store()?;
-	let hits = store.search_memory(query, limit).map_err(|e| e.to_string())?;
+	let memories = memory_store();
+	let hits = memories.search(query, limit);
 	if hits.is_empty() {
-		let total = store.count_memory().unwrap_or(0);
+		let total = memories.count();
 		return Ok(format!(
 			"No memory matches '{query}' ({total} entries; the applicable ones are already in the system prompt)."
 		));
 	}
 	let mut out = format!("{} memory match(es) for '{query}':\n", hits.len());
 	for hit in &hits {
+		// The shared handle, not `short_session`: memory ids are shown by their tail
+		// (`store::short_id`), and a handle the user cannot paste into `/memory` is
+		// useless. The leading digits are a UUIDv7 timestamp shared by every entry in
+		// the same ~49-day window.
 		out.push_str(&format!(
 			"\n- {} [{}] {}: {}\n",
-			short_session(&hit.memory.id),
+			store::short_id(&hit.memory.id),
 			hit.memory.scope,
 			hit.memory.kind,
 			hit.memory.body

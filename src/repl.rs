@@ -151,14 +151,20 @@ pub struct DreamReport {
 ///
 /// The budget is shown because it is the real constraint: memory competes with the
 /// transcript for the same window, so "38 entries, 1.9k/2.0k chars" is the
-/// information a user needs to decide what to prune.
-pub fn memory_report(store: &Store, project: &str) -> Result<Vec<String>> {
-    let memories = store.memories_for(project)?;
-    if memories.is_empty() {
-        return Ok(vec![
-            "No curated memory. The model can add some with memory_add, or `/dream` can promote old notes."
-                .to_string(),
-        ]);
+/// information a user needs to decide what to prune. Each row also names its file,
+/// because the files are the source of truth and the point of moving memory out of
+/// the database is that the user can open one.
+pub fn memory_report(memory: &store::MemoryStore) -> Result<Vec<String>> {
+    let project = memory.project().to_string();
+    let (memories, unreadable) = memory.all_reported();
+    if memories.is_empty() && unreadable.is_empty() {
+        return Ok(vec![format!(
+            "No curated memory. The model can add some with memory_add, or `/dream` can promote old notes. \
+             Entries are files under {} or $HOME/.agents/memory/.",
+            store::memory_dir("project", &project)
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_else(|_| ".agents/memory/".to_string()),
+        )]);
     }
     let block = store::render_memory_block(&memories);
     let chars = block.chars().count();
@@ -181,6 +187,12 @@ pub fn memory_report(store: &Store, project: &str) -> Result<Vec<String>> {
             },
             memory.body
         ));
+        lines.push(format!("      {}", memory.path));
+    }
+    // A file that cannot be parsed would otherwise just be missing, and the user
+    // would edit the others wondering why this one has no effect.
+    for problem in &unreadable {
+        lines.push(format!("  ! could not read {}", problem));
     }
     Ok(lines)
 }
@@ -188,36 +200,26 @@ pub fn memory_report(store: &Store, project: &str) -> Result<Vec<String>> {
 /// Remove a memory by unique id prefix, so a user can act on the short handle
 /// `/memory` prints without copying the whole UUID. An ambiguous prefix is an
 /// error that names the candidates, matching the TODO tools' behaviour.
-pub fn remove_memory_by_prefix(store: &Store, prefix: &str) -> Result<String> {
-    let prefix = prefix.trim().to_ascii_lowercase();
-    if prefix.is_empty() {
-        anyhow::bail!("empty memory id; run /memory to see the ids");
-    }
-    let all = store.memories_for(&chat::launch_dir())?;
-    // Accept either a prefix of the full UUID or of the short handle `/memory`
-    // prints: the handle is taken from the *end* of the id, so it is not a
-    // prefix of the stored string.
-    let matches: Vec<&store::Memory> = all
-        .iter()
-        .filter(|memory| {
-            let id = memory.id.to_ascii_lowercase();
-            id.starts_with(&prefix) || short_id(&id).starts_with(&prefix)
-        })
-        .collect();
-    let id = match matches.as_slice() {
-        [single] => single.id.clone(),
-        [] => anyhow::bail!("no memory matches '{prefix}'; run /memory to see the ids"),
-        many => anyhow::bail!(
-            "'{prefix}' is ambiguous ({} memories match): {}; use more characters",
-            many.len(),
-            many.iter()
-                .map(|memory| short_id(&memory.id))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    };
-    store.remove_memory(&id)?;
-    Ok(id)
+///
+/// `MemoryStore::find` accepts both ends of the id, since the printed handle is the
+/// tail (see [`store::short_id`]) and a hand-written file may carry any id.
+pub fn remove_memory_by_prefix(memory: &store::MemoryStore, prefix: &str) -> Result<String> {
+    let removed = memory.remove(prefix.trim())?;
+    Ok(removed.id)
+}
+
+/// Edit a memory's body in place, by unique id prefix.
+///
+/// Editing is the operation files make possible: the id, the file path, and every
+/// field this version does not know about are preserved, so a correction keeps its
+/// place in `git` history instead of arriving as a new entry plus an old one.
+pub fn edit_memory_by_prefix(
+    memory: &store::MemoryStore,
+    prefix: &str,
+    body: &str,
+) -> Result<String> {
+    let entry = memory.update(prefix.trim(), body, None)?;
+    Ok(entry.id)
 }
 
 /// The handle a memory is shown by; see [`store::short_id`] for why it is taken
@@ -322,12 +324,53 @@ pub async fn run_chat(
                     .await?;
                 }
                 Handled::Memory(commands::MemoryAction::List) => {
-                    for line in memory_report(store, &chat::launch_dir())? {
+                    let memory = store::MemoryStore::new(chat::launch_dir());
+                    for line in memory_report(&memory)? {
                         PrintObserver::default().info(&line);
                     }
                 }
+                Handled::Memory(commands::MemoryAction::Path) => {
+                    for scope in ["project", "global"] {
+                        match store::memory_dir(scope, &chat::launch_dir()) {
+                            Ok(dir) => PrintObserver::default()
+                                .info(&format!("{} memory: {}", scope, dir.display())),
+                            Err(error) => PrintObserver::default()
+                                .error(&format!("{} memory: {:#}", scope, error)),
+                        }
+                    }
+                }
+                Handled::Memory(commands::MemoryAction::Edit(id, body)) => {
+                    let memory = store::MemoryStore::new(chat::launch_dir());
+                    match edit_memory_by_prefix(&memory, &id, &body) {
+                        Ok(edited) => PrintObserver::default().info(&format!(
+                            "Edited memory {}.",
+                            short_id(&edited)
+                        )),
+                        Err(error) => PrintObserver::default()
+                            .error(&format!("Could not edit memory: {:#}", error)),
+                    }
+                }
+                Handled::Memory(commands::MemoryAction::EditFile(id)) => {
+                    // The REPL has no editor loop, so it names the file: editing
+                    // memory does not require a command, only an editor.
+                    let memory = store::MemoryStore::new(chat::launch_dir());
+                    match memory.find(&id) {
+                        Ok(Some(entry)) => PrintObserver::default().info(&format!(
+                            "Edit {} in your editor, then it applies on the next turn.\n  {}",
+                            short_id(&entry.id),
+                            entry.path
+                        )),
+                        Ok(None) => PrintObserver::default().error(&format!(
+                            "no memory matches '{}'; run /memory to see the ids",
+                            id
+                        )),
+                        Err(error) => PrintObserver::default()
+                            .error(&format!("Could not resolve memory: {:#}", error)),
+                    }
+                }
                 Handled::Memory(commands::MemoryAction::Remove(id)) => {
-                    match remove_memory_by_prefix(store, &id) {
+                    let memory = store::MemoryStore::new(chat::launch_dir());
+                    match remove_memory_by_prefix(&memory, &id) {
                         Ok(removed) => PrintObserver::default().info(&format!(
                             "Removed memory {}.",
                             short_id(&removed)

@@ -790,9 +790,10 @@ pub async fn run_chat(
                         );
                     }
                     CommandOutcome::Memory(action) => {
+                        let memory = store::MemoryStore::new(chat::launch_dir());
                         match action {
                             commands::MemoryAction::List => {
-                                match crate::repl::memory_report(store, &chat::launch_dir()) {
+                                match crate::repl::memory_report(&memory) {
                                     Ok(lines) => {
                                         for line in lines {
                                             app.apply(Update::Info(line));
@@ -804,8 +805,54 @@ pub async fn run_chat(
                                     ))),
                                 }
                             }
+                            commands::MemoryAction::Path => {
+                                for scope in ["project", "global"] {
+                                    match store::memory_dir(scope, &chat::launch_dir()) {
+                                        Ok(dir) => app.apply(Update::Info(format!(
+                                            "{} memory: {}",
+                                            scope,
+                                            dir.display()
+                                        ))),
+                                        Err(error) => app.apply(Update::Error(format!(
+                                            "{} memory: {:#}",
+                                            scope, error
+                                        ))),
+                                    }
+                                }
+                            }
+                            commands::MemoryAction::Edit(id, body) => {
+                                match crate::repl::edit_memory_by_prefix(&memory, &id, &body) {
+                                    Ok(edited) => app.apply(Update::Info(format!(
+                                        "Edited memory {}. It applies on the next history build.",
+                                        crate::repl::short_id(&edited)
+                                    ))),
+                                    Err(error) => app.apply(Update::Error(format!(
+                                        "Could not edit memory: {:#}",
+                                        error
+                                    ))),
+                                }
+                            }
+                            commands::MemoryAction::EditFile(id) => {
+                                // The TUI has no editor integration, so it names the
+                                // file path the same way the REPL does.
+                                match memory.find(&id) {
+                                    Ok(Some(memory)) => app.apply(Update::Info(format!(
+                                        "Edit {} in your editor, then it applies on the next turn.\n  {}",
+                                        crate::repl::short_id(&memory.id),
+                                        memory.path
+                                    ))),
+                                    Ok(None) => app.apply(Update::Error(format!(
+                                        "no memory matches '{}'; run /memory to see the ids",
+                                        id
+                                    ))),
+                                    Err(error) => app.apply(Update::Error(format!(
+                                        "Could not resolve memory: {:#}",
+                                        error
+                                    ))),
+                                }
+                            }
                             commands::MemoryAction::Remove(id) => {
-                                match crate::repl::remove_memory_by_prefix(store, &id) {
+                                match crate::repl::remove_memory_by_prefix(&memory, &id) {
                                     Ok(removed) => app.apply(Update::Info(format!(
                                         "Removed memory {}. It will not be injected into the next session.",
                                         crate::repl::short_id(&removed)

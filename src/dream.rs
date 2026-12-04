@@ -31,7 +31,10 @@ pub async fn run_dream(
     let cutoff = store
         .settle_cutoff_iso(settle_hours)
         .context("computing the settle cutoff")?;
-    let candidates = store::select_candidates(store, &cutoff, store::MAX_CANDIDATES)
+    // Memory is files, so the pass needs its own handle: it must see entries the
+    // user edited by hand, not a snapshot from the database.
+    let memory = store::MemoryStore::new(project);
+    let candidates = store::select_candidates(store, &memory, &cutoff, store::MAX_CANDIDATES)
         .context("selecting notes to curate")?;
     if candidates.is_empty() {
         return Ok(DreamReport {
@@ -69,7 +72,7 @@ pub async fn run_dream(
         );
     }
 
-    let applied = store::apply(store, project, &candidates, &verdicts)?;
+    let applied = store::apply(store, &memory, &candidates, &verdicts)?;
     Ok(DreamReport {
         considered: candidates.len(),
         promoted: applied.promoted,

@@ -31,8 +31,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/memory",
-        arguments: "[list|remove <id>]",
-        description: "show or prune the curated memory injected into every session",
+        arguments: "[list|edit <id> [text]|remove <id>|path]",
+        description: "show, edit, or prune the curated memory files injected into every session",
     },
     CommandSpec {
         name: "/dream",
@@ -153,10 +153,20 @@ pub enum AgentSubcommand {
 
 /// What `/memory` should do. Parsed here so the REPL and the TUI share the rules
 /// without either owning the store.
+///
+/// Memory entries are files (`<project>/.agents/memory/*.json`), so `Edit` rewrites
+/// a file body in place and `Path` shows where the entries live.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryAction {
     List,
     Remove(String),
+    /// Replace the body of the entry `id`. The text is everything after the id on
+    /// the line, so it may contain spaces.
+    Edit(String, String),
+    /// The id only, for a front end that opens `$EDITOR` on the file instead of
+    /// taking the new body inline.
+    EditFile(String),
+    Path,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,7 +251,17 @@ impl Command {
         let command = match name {
             "/compact" => Command::Compact,
             "/dream" => Command::Dream,
-            "/memory" => Command::Memory(parse_memory_action(parts.next(), parts.next())),
+            "/memory" => {
+                // The body of `/memory edit` may contain spaces, so the rest of the
+                // line is passed through unsplit instead of taking one word.
+                let rest = input[name.len()..].trim_start();
+                let (verb, tail) = match rest.split_once(char::is_whitespace) {
+                    Some((verb, tail)) => (Some(verb), tail.trim_start()),
+                    None if rest.is_empty() => (None, ""),
+                    None => (Some(rest), ""),
+                };
+                Command::Memory(parse_memory_action(verb, tail))
+            }
             "/rewind" => Command::Rewind,
             "/init" => Command::Init,
             "/review" => Command::Review(parts.next().map(|p| p.to_string())),
@@ -376,9 +396,26 @@ fn parse_agent(mut parts: std::str::SplitWhitespace<'_>) -> AgentSubcommand {
 /// Parse `/memory`'s optional argument. `Done`-style errors are avoided by
 /// returning an explicit `List` for an unknown word: printing help is friendlier
 /// than failing a command whose only real argument is an id.
-fn parse_memory_action(sub: Option<&str>, id: Option<&str>) -> MemoryAction {
-    match (sub, id) {
-        (Some("remove"), Some(id)) => MemoryAction::Remove(id.to_string()),
+///
+/// `rest` holds everything after the subcommand verb, unsplit, because an edited
+/// body contains spaces: `/memory edit abc123 the build is quiet`.
+fn parse_memory_action(sub: Option<&str>, rest: &str) -> MemoryAction {
+    let rest = rest.trim();
+    match sub {
+        Some("remove") => match rest.split_whitespace().next() {
+            Some(id) => MemoryAction::Remove(id.to_string()),
+            None => MemoryAction::List,
+        },
+        Some("path") => MemoryAction::Path,
+        Some("edit") => match rest.split_once(char::is_whitespace) {
+            // An id with no body opens an editor rather than writing an empty body
+            // over a fact the user cannot see from here. No id at all falls back to
+            // the list, which is the only useful answer to a bare `/memory edit`.
+            None if rest.is_empty() => MemoryAction::List,
+            None => MemoryAction::EditFile(rest.to_string()),
+            Some((id, body)) if id.is_empty() => MemoryAction::EditFile(body.trim().to_string()),
+            Some((id, body)) => MemoryAction::Edit(id.to_string(), body.trim().to_string()),
+        },
         _ => MemoryAction::List,
     }
 }

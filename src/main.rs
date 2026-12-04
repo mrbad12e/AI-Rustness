@@ -259,8 +259,12 @@ fn database_path(cli: &Cli) -> Result<PathBuf, Box<dyn Error>> {
             return Ok(PathBuf::from(path));
         }
     }
-    let home = env::var("HOME")?;
-    Ok(PathBuf::from(home).join(".agents").join("harness.db"))
+    Ok(home_dir()?.join(".agents").join("harness.db"))
+}
+
+/// `$HOME`, the directory that owns global memory and the default database.
+fn home_dir() -> Result<PathBuf, Box<dyn Error>> {
+    Ok(PathBuf::from(env::var("HOME")?))
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -442,18 +446,24 @@ async fn run_due_schedules(
 /// Build the generated part of the system prompt for this run: the launch
 /// directory the tools resolve against, and the memory that applies to it.
 ///
-/// Memory is read fresh from the database each time a history is built, so
-/// `memory_add` during a session is visible to the next one without a restart,
-/// and a `--resume` elsewhere picks up that project's entries. A database that
+/// Memory is re-read from `<launch>/.agents/memory/` and `~/.agents/memory/` each
+/// time a history is built, so `memory_add` during a session is visible to the next
+/// one without a restart, an edit made in an editor is picked up by the next turn,
+/// and a `--resume` elsewhere picks up that project's entries. A directory that
 /// cannot be read degrades to "no memory" rather than failing the session: recall
 /// is an enhancement, not a prerequisite.
-pub(crate) fn prompt_parts(store: &Store) -> (String, String) {
-    let launch_dir = chat::launch_dir();
-    let memory = store
-        .memories_for(&launch_dir)
-        .map(|memories| store::render_memory_block(&memories))
-        .unwrap_or_default();
-    (launch_dir, memory)
+pub(crate) fn prompt_parts(_store: &Store) -> (String, String) {
+    prompt_parts_for(_store, &chat::launch_dir())
+}
+
+/// [`prompt_parts`] with an explicit directory, so a test can point it at a temp
+/// project instead of the real launch directory.
+pub(crate) fn prompt_parts_for(_store: &Store, launch_dir: &str) -> (String, String) {
+    let memory = store::MemoryStore::new(launch_dir);
+    (
+        launch_dir.to_string(),
+        store::render_memory_block(&memory.all()),
+    )
 }
 
 fn print_sessions(store: &Store) -> Result<(), Box<dyn Error>> {
@@ -684,6 +694,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // The model's knowledge tools (`recall`, `note_*`, `memory_*`) reach the same
     // database. Set before any session runs; a second call is a no-op.
     tools::set_knowledge_db(&db_path);
+    // Memory is files rather than rows, so the memory tools need their roots: the
+    // launch directory for `project` entries and `$HOME` for `global` ones. Passed
+    // explicitly so a test (or a future `--run-schedules` job with a different
+    // cwd) can point them somewhere else without mutating the process environment.
+    tools::set_memory_roots(chat::launch_dir(), home_dir()?);
 
     if cli.list {
         print_sessions(&store)?;

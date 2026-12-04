@@ -19,7 +19,7 @@
 //! dreaming can be undone by reading the note it replaced.
 
 use anyhow::{Context, Result};
-use crate::{Memory, Note, Store};
+use crate::{Memory, MemoryStore, Note, Store};
 
 /// How many notes one pass will consider. Curation quality drops as the list
 /// grows, and an unbounded pass can silently rewrite a large amount of memory.
@@ -66,8 +66,14 @@ impl Verdict {
 ///
 /// `cutoff_iso` is passed in rather than read from a clock so the selection is
 /// deterministic under test. Notes already superseded or already represented in
-/// memory are skipped.
-pub fn select_candidates(store: &Store, cutoff_iso: &str, limit: usize) -> Result<Vec<Candidate>> {
+/// memory are skipped. `memory` is the entry set that can be merged into, read from
+/// the files in `project` (the pass must see hand-edited entries too).
+pub fn select_candidates(
+    store: &Store,
+    memory: &MemoryStore,
+    cutoff_iso: &str,
+    limit: usize,
+) -> Result<Vec<Candidate>> {
     let limit = limit.min(MAX_CANDIDATES);
     let notes = store.list_promotable_notes(cutoff_iso, limit)?;
     let mut candidates = Vec::with_capacity(notes.len());
@@ -84,9 +90,8 @@ pub fn select_candidates(store: &Store, cutoff_iso: &str, limit: usize) -> Resul
         let related = if query.trim().is_empty() {
             Vec::new()
         } else {
-            store
-                .search_memory_any(&query, 3)
-                .unwrap_or_default()
+            memory
+                .search_any(&query, 3)
                 .into_iter()
                 .map(|hit| hit.memory)
                 .collect()
@@ -266,15 +271,15 @@ pub struct Applied {
     pub failed: Vec<String>,
 }
 
-/// Write the verdicts to the database.
+/// Write the verdicts to the memory files.
 ///
-/// Promotions create a memory from the note; merges update the target memory and
-/// keep the old body reachable through the note it replaced. Either way the note
-/// is superseded rather than deleted. Discards leave the note alone: it stays
+/// Promotions create a file from the note; merges rewrite the target file and keep
+/// the old body reachable through the note it replaced. Either way the note is
+/// superseded rather than deleted. Discards leave the note alone: it stays
 /// available to `note_search` and to a later pass.
 pub fn apply(
     store: &Store,
-    project: &str,
+    memory: &MemoryStore,
     candidates: &[Candidate],
     verdicts: &[Verdict],
 ) -> Result<Applied> {
@@ -303,24 +308,21 @@ pub fn apply(
                 } else {
                     "project"
                 };
-                let project = if scope == "project" { project } else { "" };
                 let result = match merge_into {
-                    Some(target) => store
-                        .update_memory(target, body, Some(kind))
+                    Some(target) => memory
+                        .update(target, body, Some(kind))
                         .map(|_| "merged"),
-                    None => store
-                        .add_memory(
+                    None => memory
+                        .add(
                             scope,
-                            project,
                             kind,
                             body,
                             &candidate.note.subject,
                             Some(&candidate.note.id),
-                            candidate.note.session_id.as_deref(),
                         )
-                        .map(|memory| {
+                        .map(|entry| {
                             // Supersede the note so it is not promoted again.
-                            let _ = store.supersede_note(&candidate.note.id, &memory.id);
+                            let _ = store.supersede_note(&candidate.note.id, &entry.id);
                             "promoted"
                         }),
                 };
@@ -335,7 +337,9 @@ pub fn apply(
                     Err(error) => applied.failed.push(format!(
                         "{}: {}",
                         candidate.note.id,
-                        error.to_string().replace('\n', " ")
+                        // A write failure names the path, which would be the whole
+                        // project directory on a permissions error; keep it short.
+                        format!("{:#}", error).replace('\n', " ")
                     )),
                 }
             }

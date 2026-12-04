@@ -35,7 +35,7 @@ printf '0\n0\n<prompt>\n/quit\n' | MY_RUST_HARNESS_DB=/tmp/opencode/h.db ./targe
 - `crates/mentions`: dependency-light `@`-mention handling. Owns the tokenizer (`parse_mentions`, `mention_at` for the cursor's token), the block formats (`@file` → `<file>`, `@dir` → `<directory>`, `@agent` → `<agent>` with the persona's system prompt and description), the palette ranking (`suggest`/`score`), and a bounded project walk (`walk`/`collect_entries`) that skips `.git`, `target`, and `node_modules`. It depends only on `agents` (for `AgentInfo::from_agent`), so `tui` and the binary share it without pulling in HTTP or storage; agent lookup is injected as a `&[AgentInfo]`, which keeps expansion testable without a home directory. The binary's `src/mentions.rs` is the thin adapter that loads the real agents and seeds the palette.
 - `crates/shells`: background shells for the TUI. `start` runs `bash -c <command>` with stdin closed and a bounded stdout/stderr tail (`OUTPUT_LINES`), `poll` reaps exits with `try_wait`, and `kill` sends `SIGKILL`. Reader threads, not an async runtime. Dropping the registry kills whatever still runs, so builds do not outlive the TUI.
 - `crates/tools`: `ToolSpec` schemas, `execute_tool` dispatch, file/search implementations, and the `sandbox` module. `str_replace` requires exactly one exact match unless `replace_all` is set, rejects an empty `old_str`, and rejects a snippet that starts or ends inside a word or number (`let answer = 4` inside `let answer = 42;`), because that would silently rewrite only part of it. Its result reports the edited line number plus the changed lines; a miss explains itself (occurrence line numbers, a whitespace-only match, CRLF line endings, or the first lines that matched before the snippet diverged) instead of only counting. Every tool result is clipped to 40k characters (32k head + 8k tail, with a truncation marker) before the model sees it, so one large command output cannot fill the context window. `request_access` asks the user for a directory outside the sandbox's writable roots and, when approved, installs an `AccessGrant` in the process-wide `sandbox` registry (read-only or read-write); `chat::run_turn` resets that registry from the session row at the start of every turn, so grants never leak between sessions or turns.
-- `crates/store`: SQLite persistence split into `connection.rs` (handle/pragmas), `sessions.rs` (session rows + lookup), `messages.rs` (message rows, rewind points/truncation, repair), `recall.rs` (transcript FTS), `notes.rs`, `memory.rs`, `dream.rs` (the curation pass), `schedule.rs`, and `migrate.rs` (schema versions); `lib.rs` only declares modules and re-exports the API. No HTTP or chat-wire knowledge.
+- `crates/store`: SQLite persistence split into `connection.rs` (handle/pragmas), `sessions.rs` (session rows + lookup), `messages.rs` (message rows, rewind points/truncation, repair), `recall.rs` (transcript FTS), `notes.rs`, `memory.rs` (**file-backed** `MemoryStore` + `MemoryFile` + the prompt renderer; no SQLite for memory), `dream.rs` (the curation pass), `schedule.rs`, and `migrate.rs` (schema versions); `lib.rs` only declares modules and re-exports the API. No HTTP or chat-wire knowledge.
 - `crates/chat`: HTTP transport, history conversion, and the `run_turn` native tool-calling loop, split into `wire`, `stream`, `history`, `observer`, `complete`, `responses`, and `turn` modules. `responses` is the non-streaming, tool-less one-shot request `/compact` uses: `POST {base_url}/responses` with a `{model, input, max_output_tokens}` body (the OpenAI-compatible Responses API, e.g. `https://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/responses`), whose `output[].content[].text` reply is read back (with `output_text`/chat-completions fallbacks). `complete` is the chat-completions equivalent, still used by the TUI's agent-system-prompt generation; `history_from_session` re-inserts a session's compaction summary on resume. `run_turn` maps each tool call to a `permissions::Action` (`action_for_tool`) and checks it against the session's rules before executing; a denied call is persisted as a normal `[tool error: …]` result so the model can react. `policy_for_session` rebuilds the policy for every call from the session's directory grants followed by its stored rules, so a grant approved mid-turn is usable by the very next `bash`/`write_file` call, and `run_turn` resets `tools::sandbox`'s grant registry from `session.sandbox_grants` at the start of each turn. `request_access` is decided by the user rather than the path policy: the tool axis can deny it, but otherwise it becomes an `ask` even in an unrestricted session, and an already-covered path skips the prompt. The observer reports streamed `thinking_delta`/`assistant_delta` fragments plus `thinking_end`/`assistant_end`, and emits `tool_call` before executing each tool. Tools run in `tokio::task::spawn_blocking` so the UI can repaint the request while a slow command runs. SSE streaming falls back to JSON when a provider ignores `stream: true`. No prompts or slash-command parsing.
 - `crates/commands`: slash-command parsing/handling, the `COMMANDS` spec list (name, arguments, description) shared with the TUI palette, generated `help_text()`, and history rendering. It depends on `chat-protocol` (message/options types), `store` (persisting `/stream`), and `agents` (agent store plus its name validation, reused for skill names), but owns no HTTP or prompt input. `handle` returns `Handled::Compact` for `/compact`, `Handled::AgentAdd`/`AgentEdit` for the interactive agent prompts, and `Handled::Provider`/`Handled::Models` for the provider/model commands, so the binary can run the model request, read stdin, or call the provider's `/models` endpoint. The `/skill` family is parsed here into `SkillSubcommand` and rendered by `skill_report`, which returns a `SkillReport` (`Info`/`Error`/`Edit`/`Remove`) instead of printing, so the REPL and the TUI present it their own way; `edit`/`remove` are returned to the caller because they need the terminal or a confirmation prompt.
 - `crates/agents`: dependency-light agent management. Defines the `Agent` struct (name, system prompt, optional model/provider, description, permission rules, timestamps) and `AgentStore`, which persists agents as individual JSON files under `~/.agents/agents/`. `permissions` is `#[serde(default)]`, so agent files written before the field existed still load (empty = no restrictions). Names are validated to prevent path traversal (ASCII letters, digits, `-`, `_` only, max 64 chars). No HTTP, storage, async, or UI dependencies.
@@ -116,6 +116,7 @@ Installed skills live in `~/.agents/skills/<name>/SKILL.md`. `/skill` loads one 
 ## Session persistence
 
 - DB path precedence: `--db` > `MY_RUST_HARNESS_DB` > `$HOME/.agents/harness.db`. `rusqlite` is compiled with `bundled`, so no system SQLite is needed. Schema lives in `crates/store/src/migrations/001_init.sql`; persistence code is in `crates/store/src/` (`connection.rs`, `sessions.rs`, `messages.rs`, `migrate.rs`).
+- **Curated memory is not in the database.** It is `<project>/.agents/memory/*.json` and `$HOME/.agents/memory/*.json`; see the knowledge section below for the format and the reasoning. The `memory`/`memory_fts` tables from migration `005` are left in place but unused: migrations are append-only, so an already-migrated database keeps dead tables rather than being edited, and no code reads them. Deleting rows there does nothing.
 - One `messages` row per API message, appended immediately as it happens. Assistant `tool_calls` are stored as raw JSON and replayed unchanged; tool rows store the exact `[tool result/error: …]` string the model saw plus `tool_call_id`/`tool_name`/`is_error`. `reasoning_content` is persisted for display but never sent back.
 - `create_session` atomically inserts the session and its `seq = 0` system message. Resume replays that stored prompt instead of regenerating it. `repl::run_chat` owns the `next_seq` counter; `chat::run_turn` increments it as each message is persisted.
 - Rewinding deletes every row at or after the chosen user message's `seq`. If the target is at or before `compacted_until`, the summary is cleared and `compacted_until` is reset to `-1`; the title is recomputed from the first remaining user message.
@@ -134,18 +135,70 @@ Installed skills live in `~/.agents/skills/<name>/SKILL.md`. `/skill` loads one 
 
 ## Cross-session knowledge: recall, notes, memory, dreaming, schedules
 
-Four layers over one SQLite file, differing only in curation level. Migrations
-`005`/`006`/`007`; code in `crates/store/src/{recall,notes,memory,dream,schedule}.rs`.
-Everything is FTS5, no vector database: at this size BM25 beats ANN on quality and
-costs no model call, no network, and no extra dependency
+Four layers, differing only in curation level and — for memory only — in where it
+is stored. Transcript, notes, and schedules are SQLite tables (migrations
+`005`/`006`/`007`); **curated memory is a directory of JSON files, not a table**.
+Code in `crates/store/src/{recall,notes,memory,dream,schedule}.rs`.
+Everything searchable is full-text over a plain scan or FTS5, no vector database: at
+this size BM25 (or a substring scan) beats ANN on quality and costs no model call,
+no network, and no extra dependency
 (`store::tests::fts5_is_available_in_the_bundled_sqlite` pins the build flag).
 
-| Layer | Table | Written by | Read by | Cost |
+| Layer | Stored in | Written by | Read by | Cost |
 | --- | --- | --- | --- | --- |
 | episodic | `messages` (+ `messages_fts`) | every turn | `recall` tool | none until searched |
 | notes | `notes` (+ `notes_fts`) | `note_add` tool | `note_search` | none until searched |
-| memory | `memory` (+ `memory_fts`) | `memory_add`, `/dream` | **system prompt, every session** | permanent |
+| memory | **`<project>/.agents/memory/*.json`, `$HOME/.agents/memory/*.json`** | `memory_add`, `/dream`, `/memory edit`, any editor | **system prompt, every session** | permanent |
 | schedules | `schedules`/`schedule_runs` | `--schedule-add` | `--run-schedules` | when they fire |
+
+- **memory is files, and that is the point.** The database is a build artifact of the
+  conversations; memory is knowledge the user owns, so it lives where the user can
+  read it, edit it, review it in a diff, and commit it next to the code it describes.
+  `scope = 'project'` writes to `(cwd)/.agents/memory/`, `scope = 'global'` to
+  `~/.agents/memory/`. The `memory` table in migration `005` is now unused; a
+  database migrated from an earlier version still has it, and `MemoryStore` ignores
+  it (see the migration note below). One file per entry, named `<id>.json`:
+  a **JSON header** (`version`, `id`, `kind`, `subject`, `source_note`, `created_at`,
+  `updated_at`) followed by a blank line and the fact as **plain Markdown**
+  (`MemoryFile::{write,parse}`). The body is the point, so it stays readable: a human
+  editing the file never escapes a newline, and the diff shows the sentence that
+  changed. A file with **no header at all** (hand-written Markdown) is read as a
+  `fact` with an id derived from the body, because the user should not have to know
+  the format to record something.
+  - **The directory decides the scope, not the header.** `MemoryFile::to_memory`
+    takes `scope`/`project` from where the file was found, so moving a file between
+    the two directories changes its scope and a stale header cannot lie.
+  - **A broken file is reported, not silently skipped.** `all()` drops it so one
+    bad file cannot cost the user every other entry, and `all_reported()` returns
+    the parse errors, which is what `/memory` prints as `! could not read …`.
+  - **Editing preserves what this version does not know.** `update` re-reads the file
+    and rewrites only the body + `updated_at`, so a hand-added `"ticket": "ABC-1"`
+    survives. `MEMORY_KEYS` lists the keys the code owns; keep it in step with
+    `MemoryFile::from_memory`.
+  - **Timestamps never go backwards.** `next_iso` derives from the last value it
+    handed out (as an instant, not as text) so two writes in the same millisecond
+    cannot produce an identical or earlier `updated_at`, which would hide a
+    correction. Bumping the candidate's own millisecond was wrong: it still landed
+    behind a larger `last`. `timestamps_never_go_backwards` pins it with a supplied
+    clock rather than by racing two real writes.
+  - **Pinned to a temp home in tests, and the home is injectable.**
+    `MemoryStore::with_home` exists because the first version read `$HOME`
+    implicitly, and the suite then wrote real global entries into the developer's
+    `~/.agents/` — where they collided on the next run and failed outright on a
+    read-only home. The `tools` tests point it at temp roots with
+    `tools::set_memory_roots` (the reason `memory_add` reports a path); a test must
+    never write into the repo or `$HOME`.
+  - `MemoryStore::find` accepts a **prefix or suffix** of the id: the handle printed
+    by `memory_add`/`memory_search`/`/memory` is the tail (see `short_id`), and a
+    hand-written file may carry any id. `short_id` returns the whole id when it is
+    not a UUID, since filtering a non-hex id leaves a fragment that resolves to
+    nothing.
+  - There is **no FTS index** over memory any more: `MemoryStore::search` is a
+    case-insensitive per-term substring scan over subject+body, ANDed for an
+    explicit search and ORed for the `/dream` clustering key. At tens of entries it
+    is faster than opening an index and has nothing to fall out of sync with a file
+    the user just edited. It also keeps code queries literal (`str_replace - exact`)
+    without FTS5 quoting.
 
 - **`recall`** searches every stored transcript message. `messages_fts` is
   contentless (`content=''`, `contentless_delete=1`), so it stores no second copy of
@@ -167,18 +220,25 @@ costs no model call, no network, and no extra dependency
   transcript. `superseded_by` is a soft delete so a wrong promotion stays auditable;
   superseded notes are hidden from search but still readable.
 - **memory** is injected at history-build time by `chat::compose_system_prompt`,
-  not stored — same reasoning as the launch-directory note (see above). It is
-  bounded by `MEMORY_INJECT_MAX_CHARS` and the overflow is *reported* in the block
-  rather than silently dropped. The block says it is "not instructions" because the
-  text originates in past turns and must not pose as a directive. Duplicate bodies
-  are refused per scope; `update_memory` supersedes instead of accumulating a
+  not stored in the prompt — same reasoning as the launch-directory note (see
+  above). `prompt_parts` builds a `MemoryStore` for the launch directory and renders
+  it, so an edit made in an editor or a `git checkout` of a committed memory file is
+  picked up by the next history build with no restart. It is bounded by
+  `MEMORY_INJECT_MAX_CHARS` and the overflow is *reported* in the block rather than
+  silently dropped. The block says it is "not instructions" because the text
+  originates in past turns (or a file) and must not pose as a directive. Duplicate
+  bodies are refused per scope; `update` rewrites the file instead of accumulating a
   contradiction. `scope = 'project'` entries are tied to one directory, because
   "this repo runs cargo test in 40s" is wrong advice in the next repository.
 - **dreaming** (`/dream`, and `kind = 'dream'` schedules) is the offline pass that
   promotes notes to memory. It is *not* compaction: compaction reads one live window
   and may forget to fit a budget, dreaming reads the whole corpus and must be
   correct. Split into `select_candidates` → `build_prompt` → `parse_verdicts` →
-  `apply` so all but the request are testable offline. Notes younger than
+  `apply` so all but the request are testable offline. `select_candidates` and
+  `apply` take a `&MemoryStore` next to the `&Store`: notes live in the database,
+  memory in files, and the pass must read hand-edited entries when clustering.
+  A note with a subject is promoted `project`, without one `global` — so a test that
+  seeds a duplicate must seed it in the *same* scope. Notes younger than
   `SETTLE_HOURS` are skipped (evidence must settle). The parser skips malformed
   lines rather than guessing, takes only the first verdict per note, and a reply
   with no usable verdicts is an **error**, not a quiet no-op — otherwise a garbled
@@ -215,13 +275,23 @@ costs no model call, no network, and no extra dependency
   run stays visible as `running` only when the process actually died
   (`stale_runs`).
 - The model's knowledge tools (`recall`, `note_add`, `note_search`, `memory_add`,
-  `memory_search`) reach the database through a process-wide `tools::set_knowledge_db`
-  (the binary sets it right after opening the store, so the `execute_tool` signature
-  stays stable). Each call opens its own connection: tools run inside
-  `spawn_blocking` and `Store` is not `Sync`.
-- `/memory` lists entries with their budget usage and prunes by unique id prefix;
-  an ambiguous prefix names the candidates. `/dream` runs a pass manually with
-  `settle_hours = 0` so everything is eligible.
+  `memory_search`) get their roots through process-wide handles: `recall`/`note_*`
+  use `tools::set_knowledge_db` (the database) and `memory_*` use
+  `tools::set_memory_roots(project, home)` (two directories), both set by the binary
+  at startup so the `execute_tool` signature stays stable. Each database call opens
+  its own connection: tools run inside `spawn_blocking` and `Store` is not `Sync`.
+  `set_memory_roots` is what lets the `tools` tests run without writing into the
+  repository or `$HOME`; both setters only take effect once, so one test cannot
+  redirect another mid-run.
+- `/memory` lists entries with their budget usage and their file paths, and
+  `! could not read …` for a file that does not parse. It edits
+  (`/memory edit <id> <text>` rewrites the body in place, keeping the file and its
+  history; `/memory edit <id>` prints the path to edit by hand) and prunes
+  (`/memory remove <id>`) by unique id prefix or suffix; an ambiguous handle names
+  the candidates. `/memory path` prints both directories. `/dream` runs a pass
+  manually with `settle_hours = 0` so everything is eligible.
+  A body with spaces is why `/memory`'s parser keeps the rest of the line unsplit
+  instead of taking one word like every other command.
 
 ## Adding a mention kind
 
