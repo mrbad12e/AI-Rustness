@@ -1,0 +1,328 @@
+use super::*;
+
+/// Bridge the `todo` crate's mutation listener to the TUI's update channel.
+///
+/// The listener runs inside whichever thread performs the mutation (a tool call
+/// runs on a blocking worker), so it only sends a snapshot: the UI parses it and
+/// repaints on its own thread, and a disconnected channel is ignored because
+/// the alternative is a panic on a thread that is merely finishing a tool call.
+pub(super) fn publish_todos(updates_tx: Sender<Update>) {
+    let tx = updates_tx;
+    todo::todo_api().set_listener(Some(std::sync::Arc::new(move |snapshot| {
+        if let Some(todos) = Todos::from_json(&snapshot.to_json()) {
+            let _ = tx.send(Update::Todos(todos));
+        }
+    })));
+}
+
+/// How long a cancelled turn gets to reach its next tool boundary and write
+/// its cancellation rows before the future is dropped.
+pub(super) const GRACE_PERIOD: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub(super) struct TuiObserver {
+    pub(super) tx: Sender<Update>,
+    /// The id of the sub-agent run whose events are currently being forwarded,
+    /// if any. `DelegationObserver` is child-scoped, so every event between
+    /// `subagent_started` and `subagent_finished` belongs to this child.
+    pub(super) current_child: Option<String>,
+}
+
+impl TuiObserver {
+    fn send(&self, update: Update) {
+        let _ = self.tx.send(update);
+    }
+}
+
+impl ChatObserver for TuiObserver {
+    fn attribution(&mut self, who: &str) {
+        self.send(Update::Attribution(who.to_string()));
+    }
+
+    fn attribution_end(&mut self) {
+        self.send(Update::AttributionEnd);
+    }
+
+    fn subagent_started(&mut self, child: &SubagentInfo) {
+        self.current_child = Some(child.id.clone());
+        self.send(Update::SubagentStarted(tui::SubagentRow {
+            id: child.id.clone(),
+            agent: child.agent.clone(),
+            provider: child.provider.clone(),
+            model: child.model.clone(),
+            task: child.task.clone(),
+            status: tui::SubagentStatus::Running,
+            steps: 0,
+            last: String::new(),
+        }));
+    }
+
+    fn subagent_event(&mut self, event: &SubagentEvent) {
+        let Some(id) = self.current_child.clone() else {
+            return;
+        };
+        match event {
+            SubagentEvent::ToolCall { tool, detail } => {
+                self.send(Update::SubagentEvent {
+                    id: id.clone(),
+                    event: tui::SubagentEventView::ToolCall {
+                        tool: tool.clone(),
+                        detail: detail.clone(),
+                    },
+                });
+            }
+            SubagentEvent::Message { text } => {
+                self.send(Update::SubagentEvent {
+                    id: id.clone(),
+                    event: tui::SubagentEventView::Message {
+                        text: text.clone(),
+                    },
+                });
+            }
+            SubagentEvent::Warning { text } => {
+                self.send(Update::SubagentEvent {
+                    id: id.clone(),
+                    event: tui::SubagentEventView::Warning {
+                        text: text.clone(),
+                    },
+                });
+            }
+        }
+    }
+
+    fn subagent_finished(&mut self, _child: &SubagentInfo, steps: usize, stopped: Option<&str>) {
+        let Some(id) = self.current_child.take() else {
+            return;
+        };
+        self.send(Update::SubagentFinished {
+            id,
+            steps,
+            stopped: stopped.map(str::to_string),
+        });
+    }
+
+    fn thinking(&mut self, text: &str) {
+        self.send(Update::Thinking(text.to_string()));
+    }
+
+    fn thinking_delta(&mut self, text: &str) {
+        self.send(Update::ThinkingDelta(text.to_string()));
+    }
+
+    fn thinking_end(&mut self) {
+        self.send(Update::ThinkingEnd);
+    }
+
+    fn assistant(&mut self, text: &str) {
+        self.send(Update::Assistant(text.to_string()));
+    }
+
+    fn assistant_delta(&mut self, text: &str) {
+        self.send(Update::AssistantDelta(text.to_string()));
+    }
+
+    fn assistant_end(&mut self) {
+        self.send(Update::AssistantEnd);
+    }
+
+    fn tool_call(&mut self, name: &str, arguments: &str) {
+        self.send(Update::ToolCall {
+            name: name.to_string(),
+            arguments: arguments.to_string(),
+        });
+    }
+
+    fn tool_result(&mut self, name: &str, text: &str, is_error: bool) {
+        self.send(Update::Tool {
+            name: name.to_string(),
+            text: text.to_string(),
+            is_error,
+        });
+    }
+
+    fn error(&mut self, text: &str) {
+        self.send(Update::Error(text.to_string()));
+    }
+
+    fn warning(&mut self, text: &str) {
+        self.send(Update::Warning(text.to_string()));
+    }
+
+    fn steering(&mut self, text: &str) {
+        self.send(Update::Steered {
+            text: text.to_string(),
+        });
+    }
+}
+
+/// Asks the TUI for permission to run a tool.
+///
+/// The turn future polls this every 20 ms, so the UI event loop stays live and
+/// `y`/`a`/`n` can answer the prompt. `asked` remembers the question currently
+/// on screen so the panel appears once per *question* instead of on every poll —
+/// a plain "already asked" flag raised the panel for the first `ask` of a turn
+/// and then swallowed every later one, leaving the next tool to wait out the
+/// 300 s approval timeout with nothing on screen.
+pub(crate) struct TuiApprover {
+    pub(super) tx: Sender<Update>,
+    answers: std::sync::mpsc::Receiver<permissions::Approval>,
+    /// `(tool, summary)` of the prompt currently displayed, if any.
+    asked: Option<(String, String)>,
+}
+
+impl TuiApprover {
+    pub(crate) fn new(tx: Sender<Update>) -> (Self, std::sync::mpsc::Sender<permissions::Approval>) {
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+        (
+            Self {
+                tx,
+                answers: answer_rx,
+                asked: None,
+            },
+            answer_tx,
+        )
+    }
+}
+
+impl permissions::Approver for TuiApprover {
+    fn poll(
+        &mut self,
+        request: &permissions::ApprovalRequest<'_>,
+    ) -> Option<permissions::Approval> {
+        if let Some(answer) = self.answers.try_recv().ok() {
+            // The panel that produced this answer is gone; the next question
+            // (this one again, after a denial, or a different tool in the same
+            // turn) has to raise a fresh one.
+            self.asked = None;
+            return Some(answer);
+        }
+
+        let question = (request.tool.to_string(), request.summary());
+        if self.asked.as_ref() != Some(&question) {
+            self.asked = Some(question.clone());
+            let _ = self.tx.send(Update::Permission {
+                tool: question.0,
+                summary: question.1,
+                grant: request.grant_summary(),
+            });
+        }
+        None
+    }
+}
+
+/// The session's provider-reported window, or the conservative fallback for
+/// sessions created before metadata detection (or providers that omit it).
+pub(super) fn session_context_window(session: &Session) -> usize {
+    usize::try_from(session.context_window)
+        .ok()
+        .filter(|window| *window > 0)
+        .unwrap_or(context::DEFAULT_CONTEXT_WINDOW)
+}
+
+/// Updates only the status-line gauge, without warning or triggering anything.
+pub(super) fn update_context_gauge(
+    app: &mut App,
+    history: &[ChatMessage],
+    window: usize,
+) -> context::ContextUsage {
+    let usage = context::ContextUsage::new(context::estimate_tokens(history), window);
+    // The UI crate has its own level enum so it stays independent of `context`.
+    let level = match usage.level() {
+        context::ContextLevel::Normal => ContextLevel::Normal,
+        context::ContextLevel::Warning => ContextLevel::Warning,
+        context::ContextLevel::Critical => ContextLevel::Critical,
+    };
+    app.apply(Update::ContextUsage(ContextUsage {
+        text: usage.label(),
+        level,
+    }));
+    usage
+}
+
+/// Updates the status-line gauge and warns once per severity crossing. Dropping
+/// back to normal (e.g. after a compaction) re-arms the warning for later.
+/// Returns `true` when usage just crossed upward into a warning level.
+pub(super) fn refresh_context_usage(
+    app: &mut App,
+    history: &[ChatMessage],
+    alert: &mut context::ContextAlert,
+    window: usize,
+) -> bool {
+    let usage = update_context_gauge(app, history, window);
+    let Some(level) = alert.observe(usage.level()) else {
+        return false;
+    };
+    // Compaction needs an older user turn to summarize. A single-turn session
+    // (for example one giant tool result) has nowhere to split, so promising to
+    // compact would only produce a "nothing to compact" no-op.
+    if context::split_index(history, context::DEFAULT_KEEP_RECENT).is_none() {
+        let headline = match level {
+            context::ContextLevel::Critical => "Context is almost full",
+            _ => "Context is getting full",
+        };
+        app.apply(Update::Warning(format!(
+            "{} ({}), but there is no older user turn to compact. Start a new session with /new or trim this one with /rewind.",
+            headline,
+            usage.label()
+        )));
+        return false;
+    }
+    match level {
+        context::ContextLevel::Warning => app.apply(Update::Warning(format!(
+            "Context is getting full ({}). Compacting older messages automatically.",
+            usage.label()
+        ))),
+        context::ContextLevel::Critical => app.apply(Update::Warning(format!(
+            "Context is almost full ({}). Compacting older messages now.",
+            usage.label()
+        ))),
+        context::ContextLevel::Normal => {}
+    }
+    true
+}
+
+/// Refreshes the gauge and, when usage has just crossed into warning territory,
+/// runs a compaction before the next request. Returns `true` if the user quit
+/// while it ran. A failed or useless compaction is not retried at the same
+/// level: the alert only re-arms once usage falls back below the threshold.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn auto_compact_on_threshold(
+    client: &Client,
+    session: &Session,
+    api_key: &str,
+    store: &mut Store,
+    history: &mut Vec<ChatMessage>,
+    next_seq: i64,
+    updates_tx: &Sender<Update>,
+    events: &Receiver<Event>,
+    updates: &Receiver<Update>,
+    app: &mut App,
+    terminal: &mut Terminal,
+    alert: &mut context::ContextAlert,
+) -> Result<bool> {
+    let window = session_context_window(session);
+    if !refresh_context_usage(app, history, alert, window) || app.busy() {
+        return Ok(false);
+    }
+
+    let quit = run_ui_compact(
+        client,
+        session,
+        api_key,
+        store,
+        history,
+        next_seq,
+        updates_tx,
+        events,
+        updates,
+        app,
+        terminal,
+    )
+    .await?;
+    if !quit {
+        // Recompute after compaction; this also re-arms the alert when usage
+        // fell back below the warning threshold.
+        refresh_context_usage(app, history, alert, window);
+    }
+    Ok(quit)
+}
+

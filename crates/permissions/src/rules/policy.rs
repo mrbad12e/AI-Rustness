@@ -1,0 +1,175 @@
+use super::*;
+
+/// The result of evaluating a shell command against a policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BashVerdict {
+	/// The combined verdict for the whole command.
+	pub verdict: Verdict,
+	/// The individual actions that asked for confirmation, used to build a
+	/// session grant when the user approves.
+	pub asks: Vec<Action>,
+}
+
+/// Combines two verdicts, with deny winning over ask and ask over allow.
+pub fn combine(left: Verdict, right: Verdict) -> Verdict {
+	if left == Verdict::Denied || right == Verdict::Denied {
+		Verdict::Denied
+	} else if left == Verdict::Ask || right == Verdict::Ask {
+		Verdict::Ask
+	} else {
+		Verdict::Allowed
+	}
+}
+
+/// A collection of rules. When no rule matches, `default` decides the verdict;
+/// `Policy::new()` defaults to deny, `Policy::allow_all()` defaults to allow.
+///
+/// `ActionKind::Tool` is the exception: a policy that says nothing about a tool
+/// (every agent written before the tool axis existed) allows it, so adding the
+/// axis cannot silently strip tools from existing agents. A default policy
+/// closes that hole with its own `Tool("*")` rule.
+#[derive(Debug, Clone)]
+pub struct Policy {
+	rules: Vec<Rule>,
+	default: Verdict,
+}
+
+impl Policy {
+	/// Creates an empty policy that denies everything by default.
+	pub fn new() -> Self {
+		Self {
+			rules: Vec::new(),
+			default: Verdict::Denied,
+		}
+	}
+
+	/// Creates a policy that allows everything by default.
+	pub fn allow_all() -> Self {
+		Self {
+			rules: Vec::new(),
+			default: Verdict::Allowed,
+		}
+	}
+
+	/// Adds a rule to the policy. Rules are evaluated in insertion order; the
+	/// first matching rule decides.
+	pub fn with_rule(mut self, rule: Rule) -> Self {
+		self.rules.push(rule);
+		self
+	}
+
+	/// Adds a whole rule set at once, preserving its order.
+	///
+	/// Order is significant, so this appends rather than replacing; callers that
+	/// reconstruct a policy from stored JSON (a scheduled job reloading its rules)
+	/// depend on the stored order being kept.
+	pub fn with_rules(mut self, rules: impl IntoIterator<Item = Rule>) -> Self {
+		self.rules.extend(rules);
+		self
+	}
+
+	/// The policy's rules, in evaluation order.
+	pub fn rules(&self) -> &[Rule] {
+		&self.rules
+	}
+
+	/// Checks whether `action` is permitted. Returns the first matching rule's
+	/// verdict, or the policy default when nothing matches.
+	pub fn allows(&self, action: &Action) -> anyhow::Result<Verdict> {
+		for rule in &self.rules {
+			if rule.matches(action) {
+				return Ok(rule.decision.verdict());
+			}
+		}
+		if action.kind == ActionKind::Tool {
+			return Ok(Verdict::Allowed);
+		}
+		Ok(self.default)
+	}
+
+	/// Evaluates a shell command.
+	///
+	/// Two kinds of `RunCommand` rules are considered:
+	/// - **command rules** (a pattern containing whitespace or shell syntax) are
+	///   matched against the whole command, so `allow_command("cargo test")`
+	///   keeps working;
+	/// - **program rules** (a bare name such as `sed`, `cargo`, or `*`) are
+	///   matched against every program the command invokes, so a deny for `sed`
+	///   also catches `cd x && sed -i ...` and `sh -c 'sed ...'`.
+	///
+	/// The verdicts are combined with deny winning over ask and ask over allow.
+	pub fn allows_bash(&self, command: &str) -> anyhow::Result<BashVerdict> {
+		let mut verdict: Option<Verdict> = None;
+		let mut asks = Vec::new();
+
+		for rule in &self.rules {
+			if rule.kind != ActionKind::RunCommand || !is_command_pattern(&rule.pattern) {
+				continue;
+			}
+			if glob_matches(&rule.pattern, command) {
+				let decision = rule.decision.verdict();
+				if decision == Verdict::Ask {
+					asks.push(Action::run_command(command));
+				}
+				verdict = Some(decision);
+				break;
+			}
+		}
+
+		let sites: Vec<(String, bool, Option<Verdict>)> = parse_program_sites(command)
+			.into_iter()
+			.map(|(program, piped)| {
+				let decision = self.program_verdict(&program);
+				(program, piped, decision)
+			})
+			.collect();
+
+		// A downstream filter (`... | head`, `... | grep`) is trimming the
+		// output of a program that is already allowed. Its read-replacement rule
+		// exists to stop a *file read* through the shell, so it must not veto the
+		// pipeline: `cargo build 2>&1 | tail -5` was denied because of `tail`.
+		// The producer has to be a non-filter program that is allowed outright,
+		// so `cat x | grep y` and `ls | head` keep their deny.
+		let producer_allowed = sites.iter().any(|(program, piped, decision)| {
+			!*piped && !is_output_filter(program) && *decision == Some(Verdict::Allowed)
+		});
+
+		for (program, piped, decision) in sites {
+			let Some(decision) = decision else { continue };
+			if piped && is_output_filter(&program) && producer_allowed {
+				continue;
+			}
+			if decision == Verdict::Ask {
+				asks.push(Action::run_command(&program));
+			}
+			verdict = Some(match verdict {
+				Some(current) => combine(current, decision),
+				None => decision,
+			});
+		}
+
+		Ok(BashVerdict {
+			verdict: verdict.unwrap_or(self.default),
+			asks,
+		})
+	}
+
+	/// The verdict of the first program-level rule that matches `program`.
+	fn program_verdict(&self, program: &str) -> Option<Verdict> {
+		self.rules
+			.iter()
+			.find(|rule| {
+				rule.kind == ActionKind::RunCommand
+					&& is_program_pattern(&rule.pattern)
+					&& glob_matches(&rule.pattern, program)
+			})
+			.map(|rule| rule.decision.verdict())
+	}
+}
+
+impl Default for Policy {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+

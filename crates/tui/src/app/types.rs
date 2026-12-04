@@ -1,0 +1,751 @@
+use super::*;
+
+/// How a transcript entry is styled and prefixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+    Thinking,
+    ToolCall,
+    Tool,
+    Error,
+    Warning,
+    Info,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub role: Role,
+    pub text: String,
+    /// Parsed once per entry. Wrapping still happens at draw time, so resizing
+    /// reflows without reparsing the Markdown.
+    pub(crate) blocks: Vec<Block>,
+    /// Set while streamed deltas are still being appended. Lets `apply` extend
+    /// the current entry instead of starting a new one.
+    pub(crate) streaming: bool,
+    /// The tool behind a request or result row. Kept so the transcript can
+    /// render tool-specific views instead of a clipped JSON argument dump.
+    pub(crate) tool: Option<Tool>,
+    /// User-set collapse state for thinking entries.
+    pub(crate) collapsed: bool,
+    /// Wrapped lines, reused while the entry, width, and tool toggle agree.
+    /// `None` means the entry needs (re)wrapping at the current width.
+    pub(crate) layout: Option<EntryLayout>,
+    /// The sub-agent whose streamed block produced this entry (`None` = the
+    /// session's own output). Stamped at creation from `App::current_owner`;
+    /// never changed afterwards, so a later attribution cannot restamp history.
+    pub(crate) owner: Option<String>,
+}
+
+/// Wrapped output for one entry, cached between frames.
+///
+/// Entries are immutable once a turn finishes, so re-wrapping them on every
+/// repaint was pure waste: a long transcript spent tens of milliseconds per
+/// frame computing the same lines. The cache is keyed by the width and the
+/// tool-output toggle, both of which select a different render path.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct EntryLayout {
+    pub(crate) width: usize,
+    pub(crate) show_tool_output: bool,
+    pub(crate) lines: Vec<RenderedLine>,
+}
+
+/// What the transcript draws for a tool row.
+///
+/// Prepared once when the row is created, because the alternative is parsing
+/// the argument JSON on every frame. A `write_file` body is ~10 KiB and a
+/// `bash` script can be more, so re-parsing them 30 times a second dominated
+/// the frame on any transcript that had written a few files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ToolView {
+    /// A compact view built from the arguments.
+    Typed(TypedView),
+    /// The tool has no compact view: `name(args)` for the named tool.
+    Plain { name: String },
+    /// A tool result. Only `name` is kept; the output is never shown here.
+    Result { name: String },
+}
+
+/// Display fields extracted from a tool call's arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TypedView {
+    StrReplace {
+        path: String,
+        removed: Vec<String>,
+        added: Vec<String>,
+    },
+    WriteFile {
+        path: String,
+        lines: usize,
+        bytes: usize,
+        /// The file body, kept for the Ctrl-O preview; `None` once capped.
+        preview: Option<Vec<String>>,
+    },
+    Bash {
+        command: Command,
+    },
+    Execute {
+        program: String,
+        args: Vec<String>,
+    },
+    /// A delegation: which agent, and the start of the task it was given.
+    Subagent {
+        agent: String,
+        task: Command,
+    },
+}
+
+/// A shell command shaped for display: the first line plus size counts, with
+/// the remaining body kept only when it is short enough to ever be drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Command {
+    pub(crate) first: String,
+    pub(crate) line_count: usize,
+    pub(crate) total_chars: usize,
+    /// Lines after the first, capped to what Ctrl-O can draw.
+    pub(crate) body: Vec<String>,
+}
+
+/// A tool request: the name plus its display view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tool {
+    pub(crate) name: String,
+    pub(crate) view: ToolView,
+}
+
+/// Lines drawn from each side of a `str_replace`. Whole-file arguments would
+/// otherwise push the rest of the turn off screen.
+pub(crate) const DIFF_LINES: usize = 8;
+
+/// Files larger than this are summarized without keeping the body for the
+/// Ctrl-O preview, so a huge `write_file` cannot pin megabytes in the App.
+pub(super) const PREVIEW_MAX_BYTES: usize = 64 * 1024;
+
+/// Builds the display view for a tool call. Runs when the update arrives, never
+/// per frame.
+pub(super) fn tool_view(name: &str, arguments: &str) -> ToolView {
+    let typed = match name {
+        "str_replace" => parse_str_replace(arguments).map(|(path, removed, added)| {
+            TypedView::StrReplace {
+                path,
+                removed,
+                added,
+            }
+        }),
+        "write_file" => parse_write_file(arguments).map(|(path, content)| {
+            let lines = content.lines().count();
+            let bytes = content.len();
+            TypedView::WriteFile {
+                path,
+                lines,
+                bytes,
+                preview: (bytes <= PREVIEW_MAX_BYTES)
+                    .then(|| content.lines().map(str::to_string).collect()),
+            }
+        }),
+        "bash" => parse_string_field(arguments, "command").map(|command| TypedView::Bash {
+            command: Command::new(command),
+        }),
+        "execute" => parse_execute(arguments).map(|(program, args)| TypedView::Execute {
+            program,
+            args,
+        }),
+        // A delegation is drawn as one line: the agent it went to and the first line
+        // of the task. The task is usually a paragraph, and the report that follows
+        // is where the useful text is.
+        "subagent" => parse_string_field(arguments, "task").map(|task| TypedView::Subagent {
+            agent: parse_string_field(arguments, "agent")
+                .filter(|agent| !agent.trim().is_empty())
+                .unwrap_or_else(|| "general".to_string()),
+            task: Command::new(task),
+        }),
+        _ => None,
+    };
+    match typed {
+        Some(view) => ToolView::Typed(view),
+        None => ToolView::Plain {
+            name: name.to_string(),
+        },
+    }
+}
+
+impl Command {
+    pub(crate) fn new(command: String) -> Self {
+        let lines: Vec<&str> = command.lines().collect();
+        let line_count = lines.len();
+        let total_chars = command.chars().count();
+        // Only the first `DIFF_LINES` body lines can ever be drawn, so a long
+        // script costs that many strings instead of its whole length.
+        let body: Vec<String> = lines
+            .iter()
+            .skip(1)
+            .take(DIFF_LINES)
+            .map(|line| line.to_string())
+            .collect();
+        Self {
+            first: lines.first().map(|line| line.to_string()).unwrap_or_default(),
+            line_count,
+            total_chars,
+            body,
+        }
+    }
+
+    /// The lines Ctrl-O draws: the rest of a multi-line script, or the whole of
+    /// a one-liner that was clipped in the header.
+    pub(crate) fn body_lines(&self) -> &[String] {
+        &self.body
+    }
+}
+
+/// The generic `name(args)` row for a tool without a compact view.
+///
+/// The arguments are clipped *before* being formatted: a 20 KiB `bash` body
+/// under a name with no typed view used to be rebuilt and re-clipped every
+/// frame, which was the single most expensive thing the renderer did.
+pub(super) fn tool_call_summary(name: &str, arguments: &str) -> String {
+    const MAX_ARGS_CHARS: usize = 240;
+    let clipped: String = arguments.chars().take(MAX_ARGS_CHARS).collect();
+    if clipped.len() < arguments.len() {
+        format!("{}({clipped}…)", name)
+    } else {
+        format!("{}({})", name, arguments)
+    }
+}
+
+pub(super) fn parse_write_file(arguments: &str) -> Option<(String, String)> {
+    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    Some((
+        value.get("path")?.as_str()?.to_string(),
+        value.get("content")?.as_str()?.to_string(),
+    ))
+}
+
+pub(super) fn parse_execute(arguments: &str) -> Option<(String, Vec<String>)> {
+    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let program = value.get("program")?.as_str()?.to_string();
+    let args = value
+        .get("args")?
+        .as_array()?
+        .iter()
+        .filter_map(|arg| arg.as_str().map(str::to_string))
+        .collect();
+    Some((program, args))
+}
+
+pub(super) fn parse_string_field(arguments: &str, key: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    value.get(key)?.as_str().map(str::to_string)
+}
+
+pub(super) fn parse_str_replace(arguments: &str) -> Option<(String, Vec<String>, Vec<String>)> {
+    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let field = |key: &str| value.get(key)?.as_str().map(str::to_string);
+    let lines = |text: String| text.lines().map(str::to_string).collect();
+    Some((
+        field("path")?,
+        lines(field("old_str")?),
+        lines(field("new_str")?),
+    ))
+}
+
+impl Entry {
+    pub fn new(role: Role, text: impl Into<String>) -> Self {
+        let text = text.into();
+        let blocks = match role {
+            Role::Assistant => markdown::parse(&text),
+            Role::Tool => markdown::preformatted(&text),
+            _ => markdown::plain(&text),
+        };
+        Self {
+            role,
+            text,
+            blocks,
+            streaming: false,
+            tool: None,
+            collapsed: false,
+            layout: None,
+            owner: None,
+        }
+    }
+
+    /// Attaches the tool behind this request or result row, so the transcript
+    /// can draw a tool-specific view instead of a clipped argument dump.
+    pub(super) fn with_tool(mut self, name: String, view: ToolView) -> Self {
+        self.tool = Some(Tool { name, view });
+        self
+    }
+
+    /// Appends streamed text and reparses the Markdown for the current width.
+    ///
+    /// Re-parsing the grown answer per delta is quadratic in its length, but the
+    /// constants are small: a 48 KiB answer streamed in 136 deltas costs ~16 ms
+    /// in total in a debug build (~0.1 ms per delta), so throttling the parse
+    /// would buy nothing and would show raw Markdown in the meantime.
+    pub(crate) fn append(&mut self, text: &str) {
+        self.text.push_str(text);
+        if self.role == Role::Assistant {
+            self.blocks = markdown::parse(&self.text);
+        } else if self.role == Role::Thinking {
+            self.blocks = markdown::plain(&self.text);
+        }
+    }
+
+    /// Wrapped lines for this entry at `width`.
+    ///
+    /// `None` means the caller must render it and then call [`Entry::store_layout`].
+    /// The cache is a plain `&self` read so it can serve the common path without
+    /// turning every caller into a `&mut` borrow.
+    pub(crate) fn layout(&self, width: usize, show_tool_output: bool) -> Option<&[RenderedLine]> {
+        self.layout
+            .as_ref()
+            .filter(|cached| cached.width == width && cached.show_tool_output == show_tool_output)
+            .map(|cached| cached.lines.as_slice())
+    }
+
+    /// Remembers the lines just rendered, so the next frame can reuse them.
+    ///
+    /// Collapse state is not part of the key: a collapsed thinking entry is
+    /// cached as its single marker line, and toggling collapse clears the cache.
+    pub(crate) fn store_layout(
+        &mut self,
+        width: usize,
+        show_tool_output: bool,
+        lines: Vec<RenderedLine>,
+    ) {
+        self.layout = Some(EntryLayout {
+            width,
+            show_tool_output,
+            lines,
+        });
+    }
+
+    /// Drops the cache so the next frame re-wraps (text, collapse, or width changed).
+    pub(crate) fn invalidate_layout(&mut self) {
+        self.layout = None;
+    }
+}
+
+/// How full the model's context window is, driving the status-line color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ContextLevel {
+    Normal,
+    Warning,
+    Critical,
+}
+
+/// Context-window usage shown in the status line. The text is preformatted by
+/// the binary so the UI crate does not need token-counting logic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextUsage {
+    pub text: String,
+    pub level: ContextLevel,
+}
+
+/// One row in the session or rewind picker. `detail` is preformatted by the
+/// binary so the UI crate does not need to know about the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionChoice {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+}
+
+/// One command offered by the input autocomplete. Names include the leading
+/// slash; descriptions come from the `commands` crate via the binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandEntry {
+    pub name: String,
+    /// Inline usage hint such as `[on|off]`; empty for zero-argument commands.
+    pub arguments: String,
+    pub description: String,
+}
+
+/// The filtered command list shown above the input while the user types `/...`.
+pub struct CommandMenu<'a> {
+    pub items: Vec<&'a CommandEntry>,
+    pub selected: usize,
+}
+
+/// One mention offered by the `@` autocomplete: an agent, a file, or a
+/// directory. Kept separate from [`CommandEntry`] because a mention is inserted
+/// after an `@` rather than run as a command.
+pub use mentions::MentionEntry as MentionSuggestion;
+
+/// The filtered mention list shown above the input while the user types `@...`.
+pub struct MentionMenu<'a> {
+    pub items: Vec<&'a MentionSuggestion>,
+    pub selected: usize,
+    /// Character index of the `@` being completed, so the token can be replaced.
+    pub start: usize,
+    /// Whether the token was opened with a quote, so completion can keep it.
+    pub quoted: bool,
+}
+
+/// Which list the picker is showing. Rewind reuses `SessionChoice` with the
+/// message `seq` in `id` so the UI crate stays store-agnostic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PickerKind {
+    #[default]
+    Sessions,
+    Rewind,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Picker {
+    pub kind: PickerKind,
+    pub items: Vec<SessionChoice>,
+    pub selected: usize,
+}
+
+/// Selection state for the background shells panel. The shells themselves
+/// live in [`App::shells`], which outlives chat turns.
+#[derive(Debug, Clone, Default)]
+pub struct ShellPicker {
+    pub selected: usize,
+}
+
+/// State for the interactive agent creation form (`/agents add` in the TUI).
+///
+/// Flow: name → description → preferred model → preferred provider →
+/// AI-generated system prompt → review → permissions → save. Each step is a
+/// separate screen with its own help line.
+#[derive(Debug, Clone, Default)]
+pub struct AgentForm {
+    pub step: AgentFormStep,
+    /// The agent name entered at step 1 (validated before proceeding).
+    pub name: String,
+    /// The agent description entered at step 2 (may be empty).
+    pub description: String,
+    /// Preferred model (None = keep session default).
+    pub model: Option<String>,
+    /// Preferred provider (None = keep session default).
+    pub provider: Option<String>,
+    /// The AI-generated system prompt at step 5 (user may edit before saving).
+    pub system_prompt: String,
+    /// Whether AI generation of the system prompt is in flight.
+    pub generating: bool,
+    /// Permission rules selected at step 6.
+    pub permissions: Vec<Rule>,
+    /// Index of the highlighted permission row in step 6.
+    pub permission_selected: usize,
+    /// Error message shown at the top of the current step.
+    pub error: Option<String>,
+    /// Whether "allow all" is selected at the permissions step.
+    pub allow_all: bool,
+}
+
+/// Which screen of the agent creation form is currently shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AgentFormStep {
+    /// Enter the agent's name.
+    #[default]
+    Name,
+    /// Enter a brief description.
+    Description,
+    /// Enter a preferred model (blank = none).
+    Model,
+    /// Enter a preferred provider (blank = none).
+    Provider,
+    /// AI generates a system prompt from name + description; user reviews/edits.
+    Generate,
+    /// Review all fields before choosing permissions.
+    Review,
+    /// Choose which permissions to grant.
+    Permissions,
+    /// Form complete; the caller saves the agent.
+    Done,
+}
+
+impl AgentForm {
+    /// Starts a new form at the name step.
+    pub fn start() -> Self {
+        Self {
+            step: AgentFormStep::Name,
+            permissions: default_permissions(),
+            ..Default::default()
+        }
+    }
+
+    /// Returns the help line shown at the bottom of the current step.
+    pub fn help(&self) -> String {
+        match self.step {
+            AgentFormStep::Name => {
+                "Agent name (letters, digits, '-', '_', max 64 chars). Enter next, Esc cancel."
+                    .to_string()
+            }
+            AgentFormStep::Description => {
+                "Brief description (blank ok). Enter next, Shift-Enter newline, Esc cancel."
+                    .to_string()
+            }
+            AgentFormStep::Model => {
+                "Preferred model (blank = keep session default). Enter next, Esc cancel."
+                    .to_string()
+            }
+            AgentFormStep::Provider => {
+                "Preferred provider (blank = keep session default). Enter next, Esc cancel."
+                    .to_string()
+            }
+            AgentFormStep::Generate => {
+                "Edit the AI-generated prompt. Enter next, Shift-Enter newline, Esc cancel."
+                    .to_string()
+            }
+            AgentFormStep::Review => {
+                "Review everything. Enter choose permissions, ←/h back, Esc cancel.".to_string()
+            }
+            AgentFormStep::Permissions => {
+                "↑/↓ move, Space toggle allow/deny, A toggle allow-all, Enter save, ←/h back, Esc cancel."
+                    .to_string()
+            }
+            AgentFormStep::Done => "Ready to save. Press a key to create the agent and return.".to_string(),
+        }
+    }
+}
+
+impl Picker {
+    pub fn selected(&self) -> Option<&SessionChoice> {
+        self.items.get(self.selected)
+    }
+
+    pub(super) fn move_by(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            return;
+        }
+        let last = self.items.len() - 1;
+        self.selected = (self.selected as isize + delta).clamp(0, last as isize) as usize;
+    }
+}
+
+/// An update from the chat/command layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Update {
+    User(String),
+    Assistant(String),
+    /// A streamed assistant fragment; appended to the current assistant entry.
+    AssistantDelta(String),
+    /// Marks the streamed assistant entry as complete.
+    AssistantEnd,
+    Thinking(String),
+    /// A streamed reasoning fragment; appended to the current thinking entry.
+    ThinkingDelta(String),
+    /// Marks the streamed reasoning entry as complete.
+    ThinkingEnd,
+    /// A tool request, shown before execution.
+    ToolCall {
+        name: String,
+        arguments: String,
+    },
+    Tool {
+        name: String,
+        text: String,
+        is_error: bool,
+    },
+    Error(String),
+    Warning(String),
+    Info(String),
+    /// A one-time attribution header for a streamed sub-agent block (e.g.
+    /// `[subagent:explorer]`), so the label cannot be mistaken for the parent's
+    /// own output or repeated before every streaming delta. Stamps subsequent
+    /// entries with this owner until [`Update::AttributionEnd`].
+    Attribution(String),
+    /// Closes the streamed block opened by [`Update::Attribution`]; entries
+    /// created after this belong to the parent session again.
+    AttributionEnd,
+    /// Replaces the context-window usage shown in the status line.
+    ContextUsage(ContextUsage),
+    /// Replaces the session picker contents.
+    Sessions(Vec<SessionChoice>),
+    /// Replaces the rewind picker contents (`id` is the message `seq`).
+    Rewind(Vec<SessionChoice>),
+    CloseSessions,
+    Busy(bool),
+    /// Replaces the TODO panel contents. The payload is the JSON snapshot the
+    /// `todo` crate produces, kept as a string so the UI needs no `todo` or
+    /// serde model dependency; malformed JSON leaves the panel unchanged.
+    Todos(Todos),
+    /// A steering message actually reached the model; rendered where it landed
+    /// in the transcript.
+    Steered { text: String },
+    /// A sub-agent run started; inserts or replaces a `Running` row.
+    SubagentStarted(SubagentRow),
+    /// A single structured event from a running child.
+    SubagentEvent { id: String, event: SubagentEventView },
+    /// A child run finished; sets the row's status and steps.
+    SubagentFinished { id: String, steps: usize, stopped: Option<String> },
+    /// A tool call is waiting for permission. The caller answers with
+    /// [`Action::Permission`].
+    Permission {
+        tool: String,
+        summary: String,
+        /// What "allow for this session" grants, which can differ from
+        /// `summary` (a shell ask is per program, not per line). Empty when
+        /// there is nothing extra to show.
+        grant: String,
+    },
+}
+
+/// An `ask` permission prompt waiting for a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionPrompt {
+    pub tool: String,
+    pub summary: String,
+    pub grant: String,
+}
+
+/// Whether the docked TODO pane is on screen.
+///
+/// `Auto` is the ambient default: the pane exists exactly while the model has a
+/// list. `Shown`/`Hidden` are the user's explicit overrides, so the toggle key
+/// can bring it back and `reset` can return to ambient for a new session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TodosPane {
+    #[default]
+    Auto,
+    Shown,
+    Hidden,
+}
+
+/// Whether the docked sub-agent pane section is on screen.
+///
+/// Mirrors [`TodosPane`]: `Auto` is ambient while there are delegations,
+/// `Shown`/`Hidden` are user overrides, and `reset` returns to `Auto`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SubagentPane {
+    #[default]
+    Auto,
+    Shown,
+    Hidden,
+}
+
+/// The TODO list as the pane draws it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Todos {
+    pub items: Vec<TodoRow>,
+    pub total: usize,
+    pub active: usize,
+    pub completed: usize,
+}
+
+/// One TODO row: the handle `todo_list` prints, its title, and its state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TodoRow {
+    pub id: String,
+    pub title: String,
+    pub completed: bool,
+}
+
+impl Todos {
+    /// Parse the JSON snapshot the `todo` crate emits.
+    ///
+    /// Returns `None` for anything unparseable so a version skew shows a stale
+    /// panel instead of a panic or an empty list that looks like real data.
+    pub fn from_json(raw: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let items = value
+            .get("items")?
+            .as_array()?
+            .iter()
+            .map(|item| {
+                Some(TodoRow {
+                    id: item.get("id")?.as_str()?.to_string(),
+                    title: item.get("title")?.as_str()?.to_string(),
+                    completed: item.get("completed")?.as_bool()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let count = |key: &str| value.get(key).and_then(|n| n.as_u64()).unwrap_or(0) as usize;
+        Some(Self {
+            total: count("total"),
+            active: count("active"),
+            completed: count("completed"),
+            items,
+        })
+    }
+
+    /// `2/5`-style progress, or `None` for an empty list.
+    pub fn done_of(&self) -> Option<(usize, usize)> {
+        if self.total == 0 {
+            None
+        } else {
+            Some((self.completed, self.total))
+        }
+    }
+}
+
+/// What the caller should do after a key event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// The user pressed Enter on non-empty input. The input has been cleared.
+    Submit(String),
+    /// The user pressed Enter while a turn was running. The input has been
+    /// cleared and the text should be handed to the running turn.
+    Steer(String),
+    Quit,
+    ToggleThinking,
+    /// Open the session picker; the caller supplies `Update::Sessions`.
+    OpenSessions,
+    /// Interrupt an in-progress model turn (ESC while busy).
+    Interrupt,
+    /// Toggle collapse of a thinking entry at the given index.
+    ToggleCollapse(usize),
+    /// The user chose a session in the picker.
+    PickSession(String),
+    /// The user chose a message to rewind to, identified by its `seq`.
+    PickRewind(i64),
+    /// The agent creation form reached Done and the user pressed a key to
+    /// confirm saving. The caller saves the agent and clears the form.
+    AgentFormDone,
+    /// Release (or re-acquire) mouse capture so the terminal's own drag-select
+    /// and copy shortcuts work instead of being consumed by the TUI.
+    ToggleMouseCapture,
+    /// Answer an open permission prompt.
+    Permission(Approval),
+}
+
+/// Keep memory bounded for very long sessions; the scrollback is best-effort.
+pub(super) const MAX_ENTRIES: usize = 2_000;
+
+/// Hard cap on the number of sub-agent rows shown; the oldest row drops first.
+pub(crate) const MAX_SUBAGENT_ROWS: usize = 16;
+
+/// The structured view of one sub-agent event (non-finished cases only),
+/// mirroring the chat-side `SubagentEvent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubagentEventView {
+    ToolCall { tool: String, detail: String },
+    Message { text: String },
+    Warning { text: String },
+}
+
+/// Lifecycle state of one sub-agent row.
+///
+/// `Interrupted` means the parent turn ended before the child reported a
+/// finish — for example the user pressed Esc while the delegation was running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubagentStatus {
+    Running,
+    Finished { stopped: Option<String> },
+    Interrupted,
+}
+
+/// A clickable region of the docked sub-agent pane, recorded by the renderer
+/// each frame so a click can focus that child's transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SubagentHit {
+    pub row: usize,
+    pub x: usize,
+    pub id: String,
+}
+
+/// One row in the sub-agent pane, newest last.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentRow {
+    pub id: String,
+    pub agent: String,
+    pub provider: String,
+    pub model: String,
+    pub task: String,
+    pub status: SubagentStatus,
+    pub steps: usize,
+    pub last: String,
+}
+

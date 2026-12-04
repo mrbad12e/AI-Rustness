@@ -1,0 +1,589 @@
+use super::*;
+
+impl App {
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// Mutable access so the renderer can memoize each entry's wrapped lines.
+    ///
+    /// Deliberately narrow: the caller is the draw path, which only ever writes
+    /// the layout cache. Anything that changes an entry's text or collapse state
+    /// must invalidate it (see `Entry::invalidate_layout`).
+    pub fn entries_mut(&mut self) -> &mut [Entry] {
+        &mut self.entries
+    }
+
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn scroll(&self) -> usize {
+        self.scroll
+    }
+
+    pub fn follow(&self) -> bool {
+        self.follow
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn last_revision(&self) -> u64 {
+        self.last_revision
+    }
+
+    pub fn last_max_scroll(&self) -> usize {
+        self.last_max_scroll
+    }
+
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
+
+    /// Whether the current busy turn has started writing its answer (as opposed
+    /// to still thinking or calling tools). Used to decide whether a steering
+    /// message should cut the answer short.
+    pub fn streaming_answer(&self) -> bool {
+        self.answer_started
+    }
+
+    pub fn thinking(&self) -> bool {
+        self.thinking
+    }
+
+    pub fn stream(&self) -> bool {
+        self.stream
+    }
+
+    /// Whether the terminal is currently reporting mouse events to the TUI.
+    pub fn mouse_capture(&self) -> bool {
+        self.mouse_capture
+    }
+
+    /// Records the terminal's mouse-capture state after the caller changes it.
+    pub fn set_mouse_capture(&mut self, enabled: bool) {
+        self.mouse_capture = enabled;
+    }
+
+    pub fn context_usage(&self) -> Option<&ContextUsage> {
+        self.context_usage.as_ref()
+    }
+
+    /// Whether `Ctrl-O` has expanded tool output.
+    pub fn shows_tool_output(&self) -> bool {
+        self.show_tool_output
+    }
+
+    pub fn shells(&self) -> &Shells {
+        &self.shells
+    }
+
+    /// How many background shells are still running.
+    pub fn running_shells(&self) -> usize {
+        self.shells.running()
+    }
+
+    /// The model's TODO list as last pushed by the binary.
+    pub fn todos(&self) -> &Todos {
+        &self.todos
+    }
+
+    /// The user's pane override: `Auto`, `Shown`, or `Hidden`.
+    pub fn todos_pane(&self) -> TodosPane {
+        self.todos_pane
+    }
+
+    /// The sub-agent rows, newest last.
+    pub fn subagents(&self) -> &[SubagentRow] {
+        &self.subagents
+    }
+
+    /// The child whose transcript the main panel is showing, if any.
+    pub fn focused_child(&self) -> Option<&str> {
+        self.focused_child.as_deref()
+    }
+
+    /// The row for the focused child, so the title can name its agent.
+    pub fn focused_subagent(&self) -> Option<&SubagentRow> {
+        let id = self.focused_child.as_deref()?;
+        self.subagents.iter().find(|row| row.id == id)
+    }
+
+    /// The entries the main panel currently draws: the focused child's
+    /// transcript, or the session's own.
+    pub fn transcript_entries_mut(&mut self) -> &mut Vec<Entry> {
+        match self.focused_child.clone() {
+            Some(id) if self.child_entries.contains_key(&id) => {
+                self.child_entries.get_mut(&id).expect("checked above")
+            }
+            _ => &mut self.entries,
+        }
+    }
+
+    /// The entries recorded for one child, if it produced any.
+    pub fn child_entries(&self, id: &str) -> Option<&[Entry]> {
+        self.child_entries.get(id).map(|entries| entries.as_slice())
+    }
+
+    /// Focuses a child's transcript, or returns to the session transcript when
+    /// the same child is focused again.
+    pub fn toggle_focus(&mut self, id: &str) {
+        if self.focused_child.as_deref() == Some(id) {
+            self.focused_child = None;
+        } else if self.subagents.iter().any(|row| row.id == id) {
+            self.focused_child = Some(id.to_string());
+        } else {
+            return;
+        }
+        // Each view keeps no scroll state of its own; opening one starts at the
+        // newest output, which is what a reader wanting to watch it expects.
+        self.scroll = 0;
+        self.follow = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Returns the main panel to the session transcript.
+    pub fn focus_main(&mut self) {
+        if self.focused_child.take().is_some() {
+            self.scroll = 0;
+            self.follow = true;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Replaces the clickable pane regions recorded by the renderer.
+    pub(crate) fn set_subagent_hits(&mut self, hits: Vec<SubagentHit>) {
+        self.subagent_hits = hits;
+    }
+
+    /// The child whose pane row contains `(row, column)`, if any.
+    pub(crate) fn subagent_hit_at(&self, row: usize, column: usize) -> Option<&str> {
+        self.subagent_hits
+            .iter()
+            .find(|hit| hit.row == row && column >= hit.x)
+            .map(|hit| hit.id.as_str())
+    }
+
+    /// Whether any sub-agent row is still running.
+    pub fn has_running_subagent(&self) -> bool {
+        self.subagents
+            .iter()
+            .any(|row| matches!(row.status, SubagentStatus::Running))
+    }
+
+    /// Whether the docked TODO pane should be drawn.
+    ///
+    /// This is the ambient state, not the layout: the renderer still hides it
+    /// on terminals too narrow for a side-by-side split.
+    pub fn todos_panel(&self) -> bool {
+        match self.todos_pane {
+            TodosPane::Shown => true,
+            TodosPane::Hidden => false,
+            TodosPane::Auto => self.todos.total > 0,
+        }
+    }
+
+    /// Replaces the TODO list. An empty list returns the pane to ambient, so it
+    /// cannot sit open on nothing after the model clears its plan; a later list
+    /// appears again without a keypress.
+    pub fn set_todos(&mut self, todos: Todos) {
+        if todos.total == 0 {
+            self.todos_pane = TodosPane::Auto;
+        }
+        self.todos = todos;
+    }
+
+    /// The user's sub-agent pane override: `Auto`, `Shown`, or `Hidden`.
+    pub fn subagents_pane(&self) -> SubagentPane {
+        self.subagents_pane
+    }
+
+    /// Whether the docked sub-agent section should be drawn.
+    ///
+    /// This is the ambient state, not the layout: the renderer still hides it
+    /// on terminals too narrow for a side-by-side split.
+    pub fn subagents_panel(&self) -> bool {
+        match self.subagents_pane {
+            SubagentPane::Shown => true,
+            SubagentPane::Hidden => false,
+            SubagentPane::Auto => !self.subagents.is_empty(),
+        }
+    }
+
+    /// The collapse key (`Ctrl-K`, also `F4` and ``Ctrl-` ``): hide a visible
+    /// pane, show a hidden one, and explain the empty case instead of doing
+    /// nothing. A silent no-op here was indistinguishable from a dead key.
+    pub(super) fn toggle_todos_pane(&mut self) {
+        if self.todos_panel() {
+            self.todos_pane = TodosPane::Hidden;
+            return;
+        }
+        if self.todos.total > 0 {
+            self.todos_pane = TodosPane::Shown;
+        } else {
+            self.push(
+                Role::Info,
+                "No TODOs yet; the model adds them with todo_add.",
+            );
+        }
+    }
+
+    /// Ctrl-N: toggle the sub-agent section. Like the TODO toggle, an empty
+    /// list explains itself instead of being a silent no-op, and `reset`
+    /// re-arms `Auto` for a new session.
+    pub(super) fn toggle_subagents_pane(&mut self) {
+        if self.subagents_panel() {
+            self.subagents_pane = SubagentPane::Hidden;
+            return;
+        }
+        if !self.subagents.is_empty() {
+            self.subagents_pane = SubagentPane::Shown;
+        } else {
+            self.push(
+                Role::Info,
+                "No sub-agents yet; the model delegates with the subagent tool.",
+            );
+        }
+    }
+
+    pub fn shell_picker(&self) -> Option<&ShellPicker> {
+        self.shells_panel.as_ref()
+    }
+
+    /// The active agent creation form, if any.
+    pub fn agent_form(&self) -> Option<&AgentForm> {
+        self.agent_form.as_ref()
+    }
+
+    /// The active agent creation form, if any (mutable).
+    pub fn agent_form_mut(&mut self) -> Option<&mut AgentForm> {
+        self.agent_form.as_mut()
+    }
+
+    /// Returns `true` when the form is at the Generate step and AI generation
+    /// is in flight (waiting for the caller to produce a system prompt).
+    pub fn agent_form_needs_generation(&self) -> bool {
+        matches!(
+            self.agent_form.as_ref(),
+            Some(form) if form.step == AgentFormStep::Generate && form.generating
+        )
+    }
+
+    /// Sets the AI-generated system prompt and advances the form to Review.
+    pub fn set_agent_generated_prompt(&mut self, prompt: impl Into<String>) {
+        let prompt = prompt.into();
+        if self.agent_form.is_none() {
+            return;
+        }
+        // Keep the editable buffer in sync so back-navigating to the Generate
+        // step shows the generated text instead of an empty field.
+        self.set_input(prompt.clone());
+        let Some(form) = self.agent_form.as_mut() else {
+            return;
+        };
+        form.system_prompt = prompt;
+        form.generating = false;
+        form.step = AgentFormStep::Review;
+    }
+
+    /// Takes the completed agent form and returns the `Agent` to save.
+    /// Returns `None` unless the form is at the Done step.
+    pub fn take_agent_form(&mut self) -> Option<agents::Agent> {
+        let form = self.agent_form.as_ref()?;
+        if form.step != AgentFormStep::Done {
+            return None;
+        }
+        let mut agent = match agents::Agent::new(&form.name, &form.system_prompt, &form.description) {
+            Ok(agent) => agent,
+            Err(_) => {
+                // The name is validated before the form can advance, so this is
+                // unreachable in practice. Drop the form anyway instead of
+                // leaving it stuck on Done with nothing left to save.
+                self.cancel_agent_form();
+                return None;
+            }
+        };
+        agent.model = form.model.clone();
+        agent.provider = form.provider.clone();
+        agent.permissions = form.permissions.clone();
+        self.cancel_agent_form();
+        Some(agent)
+    }
+
+    /// Returns `true` when an agent form, picker, shells panel, or permission
+    /// prompt is open. The docked TODO pane is not an overlay: transcript
+    /// clicks and the other overlay-gated behaviours must keep working while the
+    /// model has a plan.
+    pub fn has_overlay(&self) -> bool {
+        self.permission.is_some()
+            || self.agent_form.is_some()
+            || self.picker.is_some()
+            || self.shells_panel.is_some()
+    }
+
+    /// The open permission prompt, if a tool is waiting for an answer.
+    pub fn permission_prompt(&self) -> Option<&PermissionPrompt> {
+        self.permission.as_ref()
+    }
+
+    /// Opens a permission prompt. It takes over the screen from other overlays
+    /// so the answer cannot be typed into something else by accident.
+    pub fn show_permission(&mut self, tool: impl Into<String>, summary: impl Into<String>) {
+        self.show_permission_with_grant(tool, summary, "");
+    }
+
+    /// Opens a permission prompt and says what the session grant would cover.
+    pub fn show_permission_with_grant(
+        &mut self,
+        tool: impl Into<String>,
+        summary: impl Into<String>,
+        grant: impl Into<String>,
+    ) {
+        self.picker = None;
+        self.shells_panel = None;
+        self.agent_form = None;
+        self.command_dismissed = true;
+        self.mention_dismissed = true;
+        self.permission = Some(PermissionPrompt {
+            tool: tool.into(),
+            summary: summary.into(),
+            grant: grant.into(),
+        });
+    }
+
+    /// Starts the agent creation form on its own screen.
+    pub fn start_agent_form(&mut self) {
+        self.shells_panel = None;
+        self.picker = None;
+        self.clear_input();
+        self.agent_form = Some(AgentForm::start());
+    }
+
+    /// Cancels the agent creation form and drops any text typed into it.
+    pub fn cancel_agent_form(&mut self) {
+        self.agent_form = None;
+        self.clear_input();
+    }
+
+    pub fn picker(&self) -> Option<&Picker> {
+        self.picker.as_ref()
+    }
+
+    pub fn tick_count(&self) -> u64 {
+        self.tick
+    }
+
+    /// Supplies the slash commands shown by the input autocomplete.
+    pub fn set_commands(&mut self, commands: Vec<CommandEntry>) {
+        self.commands = commands;
+        self.command_selected = 0;
+        self.command_dismissed = false;
+    }
+
+    /// Supplies the installed skill names offered while typing `/skill:<name>`.
+    pub fn set_skills(&mut self, skills: Vec<CommandEntry>) {
+        self.skills = skills;
+    }
+
+    /// Supplies the agents, files, and directories offered after `@`.
+    pub fn set_mentions(&mut self, mentions: Vec<MentionSuggestion>) {
+        self.mentions = mentions;
+        self.mention_selected = 0;
+        self.mention_dismissed = false;
+    }
+
+    /// The current `/prefix` query, if the cursor is in the command name.
+    pub(super) fn command_query(&self) -> Option<&str> {
+        let rest = self.input.trim_start().strip_prefix('/')?;
+        if rest.chars().any(char::is_whitespace) {
+            return None;
+        }
+        Some(rest)
+    }
+
+    /// The partial skill name while the user types `/skill:<name>` or
+    /// `/skill <name>`, so installed skills can be picked from the palette
+    /// instead of typed from memory.
+    pub(super) fn skill_query(&self) -> Option<&str> {
+        let rest = self.input.trim_start().strip_prefix("/skill")?;
+        let rest = match rest.strip_prefix(':') {
+            Some(after) => after,
+            None if rest.is_empty() => return None,
+            None => rest.strip_prefix(' ')?,
+        };
+        if rest.chars().any(char::is_whitespace) {
+            return None;
+        }
+        Some(rest)
+    }
+
+    /// Filters the command list for the current input. `None` hides the menu
+    /// when the input is not a command, no command matches, or Esc dismissed it.
+    /// While a `/skill:` argument is being typed, the list switches to the
+    /// installed skill names so the user can pick instead of typing them.
+    pub fn command_menu(&self) -> Option<CommandMenu<'_>> {
+        if self.command_dismissed || self.picker.is_some() || self.shells_panel.is_some() || self.agent_form.is_some() {
+            return None;
+        }
+        if let Some(query) = self.skill_query() {
+            return self.skill_menu(query);
+        }
+        let query = self.command_query()?.to_ascii_lowercase();
+        // Rank exact/prefix matches above looser subsequence matches, keeping
+        // the catalog order as the tie-breaker so the list is stable.
+        let mut scored: Vec<(i32, usize, &CommandEntry)> = self
+            .commands
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let name = entry.name.strip_prefix('/').unwrap_or(&entry.name);
+                fuzzy_score(name, &query).map(|score| (score, index, entry))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let items: Vec<&CommandEntry> = scored
+            .into_iter()
+            .map(|(_, _, entry)| entry)
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        let selected = self.command_selected.min(items.len() - 1);
+        Some(CommandMenu { items, selected })
+    }
+
+    /// The `/skill:` picker rows: installed skill names with their descriptions.
+    /// A name starting with the typed text ranks first, then substring matches.
+    pub(super) fn skill_menu(&self, query: &str) -> Option<CommandMenu<'_>> {
+        let query = query.to_ascii_lowercase();
+        let mut scored: Vec<(i32, usize, &CommandEntry)> = self
+            .skills
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                fuzzy_score(&entry.name, &query).map(|score| (score, index, entry))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let items: Vec<&CommandEntry> = scored
+            .into_iter()
+            .map(|(_, _, entry)| entry)
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        let selected = self.command_selected.min(items.len() - 1);
+        Some(CommandMenu { items, selected })
+    }
+
+    /// The `@` palette rows for the token the cursor sits in. `None` hides the
+    /// menu when the cursor is not in a mention, nothing matches, an overlay is
+    /// open, or Esc dismissed it.
+    ///
+    /// Unlike the command palette this ignores the whole input and looks only at
+    /// the cursor's token, so `explain @src/ma` suggests paths while the prose
+    /// around it stays untouched.
+    pub fn mention_menu(&self) -> Option<MentionMenu<'_>> {
+        if self.mention_dismissed
+            || self.picker.is_some()
+            || self.shells_panel.is_some()
+            || self.agent_form.is_some()
+        {
+            return None;
+        }
+        // A slash command is never an `@` mention; keep the two palettes from
+        // fighting over the input.
+        if self.input.trim_start().starts_with('/') {
+            return None;
+        }
+        let query = mentions::mention_at(&self.input, self.cursor)?;
+        let items = mentions::suggest(&query, &self.mentions);
+        if items.is_empty() {
+            return None;
+        }
+        let selected = self.mention_selected.min(items.len() - 1);
+        Some(MentionMenu {
+            items,
+            selected,
+            start: query.start,
+            quoted: query.quoted,
+        })
+    }
+
+    /// Replaces the token under the cursor with the chosen mention, quoting the
+    /// target when it contains a space so the tokenizer finds it again.
+    ///
+    /// Takes the pieces it needs by value so the caller is free to hold a menu
+    /// borrow while calling it.
+    pub(super) fn complete_mention(&mut self, target: &str, start: usize, quoted: bool) {
+        // The token runs to the cursor; a quoted token also consumed the opening
+        // quote, which `start` points at.
+        let end = self.cursor;
+        let text = if quoted || target.contains(' ') {
+            format!("@\"{}\"", target)
+        } else {
+            format!("@{}", target)
+        };
+        self.replace_range(start, end, &text);
+        // Completing closes the palette (the next Enter sends the message), the
+        // same way a completed command name stops matching itself. Editing the
+        // input re-arms it, so a directory target can still be extended.
+        self.mention_dismissed = true;
+        self.mention_selected = 0;
+    }
+
+    /// Replaces characters `start..=end` (character indices) with `text` and
+    /// puts the cursor after it.
+    pub(super) fn replace_range(&mut self, start: usize, end: usize, text: &str) {
+        let start_byte = self.byte_index(start);
+        let end_byte = self.byte_index(end);
+        self.input.replace_range(start_byte..end_byte, text);
+        self.cursor = start + text.chars().count();
+        self.input_changed();
+    }
+
+    pub(super) fn complete_command(&mut self, name: &str, arguments: &str) {
+        // Commands that accept arguments get a trailing space so the user can
+        // type them without adding it manually. Argument-less commands are
+        // completed exactly and submitted with the next Enter.
+        let text = if arguments.trim().is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} ")
+        };
+        self.set_input(text);
+        // A completed command keeps its own list open (so `/skill ` immediately
+        // shows the installed skills), but a completed command name must not
+        // keep matching itself: the query is reset instead of dismissing.
+        self.command_selected = 0;
+        if !self.input.trim_start().starts_with("/skill") {
+            self.command_dismissed = true;
+        }
+    }
+
+    /// Replaces the partial skill name with the selected one, keeping the
+    /// `/skill:` form and closing the palette.
+    pub(super) fn complete_skill(&mut self, name: &str) {
+        self.set_input(format!("/skill:{}", name));
+        self.command_dismissed = true;
+    }
+
+    /// Editing the input re-arms the menus and selects the top match again.
+    pub(super) fn input_changed(&mut self) {
+        self.command_selected = 0;
+        self.command_dismissed = false;
+        self.mention_selected = 0;
+        self.mention_dismissed = false;
+    }
+
+}

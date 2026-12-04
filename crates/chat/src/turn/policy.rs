@@ -1,0 +1,141 @@
+use super::*;
+
+/// Maps a tool call to the target action it represents, if any.
+///
+/// Path-based tools are checked against the path they touch (defaulting to the
+/// working directory when the argument is omitted). Tools with no filesystem,
+/// command, or network target (the knowledge tools) return `None`: the tool
+/// axis decides them, and inventing a command target would deny them by
+/// accident.
+pub(crate) fn action_for_tool(tool_name: &str, args: &Value) -> Option<Action> {
+    let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
+    let path_or_cwd = |key: &str| match arg(key) {
+        "" => ".",
+        path => path,
+    };
+    match tool_name {
+        "read_file" | "read_lines" => Some(Action::read_file(arg("path"))),
+        "list_dir" | "grep" => Some(Action::read_file(path_or_cwd("path"))),
+        "find_files" => Some(Action::read_file(path_or_cwd("base"))),
+        "write_file" | "str_replace" => Some(Action::write_file(arg("path"))),
+        "bash" => Some(Action::run_command(arg("command"))),
+        "execute" => Some(Action::run_command(arg("program"))),
+        "web_fetch" => Some(Action::network(arg("url"))),
+        "web_search" => Some(Action::network(arg("query"))),
+        // A directory request is answered by the user, not by the path policy;
+        // `run_turn` supplies the display action from the grant instead.
+        "request_access" => None,
+        // TODO items live in session memory, not on disk, so they use a
+        // synthetic `todo:todos` target under the normal read/write kinds.
+        "todo_list" => Some(Action::read_file(TODO_TARGET)),
+        "todo_add" | "todo_toggle" | "todo_rename" | "todo_remove" => {
+            Some(Action::write_file(TODO_TARGET))
+        }
+        // The knowledge tools have no target axis; the tool axis governs them.
+        "recall" | "note_add" | "note_search" | "memory_add" | "memory_search" => None,
+        // A delegation names an agent, not a path or a command: the tool axis
+        // governs it, and the sub-agent's own calls carry the real targets.
+        "subagent" => None,
+        _ => None,
+    }
+}
+
+/// The full command line for the tools that run one, so the shell policy can
+/// inspect every program in it.
+pub(crate) fn command_for_tool(tool_name: &str, args: &Value) -> Option<String> {
+    let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
+    match tool_name {
+        "bash" => Some(arg("command").to_string()),
+        "execute" => {
+            let program = arg("program");
+            let args = args
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            Some(if args.is_empty() {
+                program.to_string()
+            } else {
+                format!("{program} {args}")
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The permission policy for one tool call: the session's own rules, preceded
+/// by allow rules derived from its directory grants.
+///
+/// A grant is the sandbox counterpart of a rule. Without this, a directory the
+/// user approved for `bash` would still be rejected for `write_file`, because
+/// the default profile denies every absolute write before the generic allow
+/// rules are reached.
+pub(crate) fn policy_for_session(session: &Session) -> Policy {
+    if session.permissions.is_empty() {
+        return Policy::allow_all();
+    }
+    let mut rules = Vec::new();
+    for grant in tools::sandbox::access_grants() {
+        let path = grant.path.trim_end_matches('/').to_string();
+        rules.push(Rule::allow_read(path.clone()));
+        rules.push(Rule::allow_read(format!("{path}/**")));
+        if grant.write {
+            rules.push(Rule::allow_write(path.clone()));
+            rules.push(Rule::allow_write(format!("{path}/**")));
+        }
+    }
+    Policy::new()
+        .with_rules(rules)
+        .with_rules(session.permissions.iter().cloned())
+}
+
+/// The grant a `request_access` call asks for, or `None` when its arguments are
+/// malformed or the path does not exist. The tool reports those cases itself,
+/// so they must not produce a permission prompt.
+pub(crate) fn access_grant_for_args(args: &Value) -> Option<AccessGrant> {
+    let path = args.get("path").and_then(Value::as_str)?;
+    let write = match args
+        .get("access")
+        .and_then(Value::as_str)
+        .unwrap_or("read")
+    {
+        "read" => false,
+        "write" => true,
+        _ => return None,
+    };
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let canonical = canonical.to_string_lossy().to_string();
+    // The tool rejects these too; returning `None` here means the user is not
+    // asked to approve a directory that cannot be granted.
+    if canonical == "/" || !std::path::Path::new(&canonical).is_dir() {
+        return None;
+    }
+    Some(if write {
+        AccessGrant::write(canonical)
+    } else {
+        AccessGrant::read(canonical)
+    })
+}
+
+/// True when an existing grant already covers `wanted`, so asking again would
+/// only cost the user another prompt.
+pub(crate) fn already_granted(wanted: &AccessGrant) -> bool {
+    tools::sandbox::access_grants()
+        .iter()
+        .any(|grant| grant.covers(wanted))
+}
+
+/// The result written for a tool call that a cancelled turn does not run.
+///
+/// Every tool call the model made gets a result row, because an unanswered
+/// tool call leaves the store in a half-written state. This is pure so it can
+/// be tested without an HTTP server.
+pub(crate) fn cancellation_result(tool_name: &str) -> String {
+    format!("[tool error: {tool_name}] cancelled before this tool ran")
+}

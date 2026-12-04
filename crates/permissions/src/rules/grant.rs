@@ -1,0 +1,118 @@
+use super::*;
+
+/// A directory the user made available to sandboxed commands for one session.
+///
+/// A [`Rule`] decides whether a built-in tool call may run; a grant is the
+/// sandbox counterpart, naming a directory `bash`/`execute` may see beyond the
+/// launch directory and `/tmp`. `write` implies read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessGrant {
+	pub path: String,
+	pub write: bool,
+}
+
+impl AccessGrant {
+	/// Read-only access to `path`.
+	pub fn read(path: impl Into<String>) -> Self {
+		Self {
+			path: path.into(),
+			write: false,
+		}
+	}
+
+	/// Read and write access to `path`.
+	pub fn write(path: impl Into<String>) -> Self {
+		Self {
+			path: path.into(),
+			write: true,
+		}
+	}
+
+	/// How the grant is shown to the user.
+	pub fn mode_label(&self) -> &'static str {
+		if self.write { "read+write" } else { "read" }
+	}
+
+	/// True when this grant already satisfies `other`: the same directory or a
+	/// parent of it, with at least as much access.
+	pub fn covers(&self, other: &AccessGrant) -> bool {
+		let own = self.path.trim_end_matches('/');
+		let wanted = other.path.trim_end_matches('/');
+		if own.is_empty() {
+			return false;
+		}
+		let inside = wanted == own
+			|| (wanted.len() > own.len()
+				&& wanted.starts_with(own)
+				&& wanted.as_bytes()[own.len()] == b'/');
+		inside && (self.write || !other.write)
+	}
+}
+
+/// How the user answered an `ask` rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approval {
+	/// Allow this call only.
+	Once,
+	/// Allow this action for the rest of the session.
+	Session,
+	/// Refuse the call.
+	Deny,
+}
+
+/// What the approver is shown when a call needs confirmation.
+pub struct ApprovalRequest<'a> {
+	/// The tool that requested the call.
+	pub tool: &'a str,
+	/// The concrete action(s) that asked.
+	pub actions: &'a [Action],
+	/// The target action, when there is one, for display.
+	pub target: Option<&'a Action>,
+}
+
+impl ApprovalRequest<'_> {
+	/// A one-line description for the prompt.
+	pub fn summary(&self) -> String {
+		match self.target {
+			Some(action) => format!("{} {}", action.kind_label(), action.target),
+			None => format!("tool {}", self.tool),
+		}
+	}
+
+	/// What "allow for this session" actually grants. The policy asks about a
+	/// whole command line but grants the individual programs it reports in
+	/// `actions`, so this is usually narrower or broader than `summary()`.
+	/// Showing it keeps the prompt from implying that only that line is allowed.
+	pub fn grant_summary(&self) -> String {
+		if self.actions.is_empty() {
+			return self.summary();
+		}
+		let mut parts: Vec<String> = Vec::new();
+		for action in self.actions {
+			let label = format!("{} {}", action.kind_label(), action.target);
+			if !parts.contains(&label) {
+				parts.push(label);
+			}
+		}
+		parts.join(", ")
+	}
+}
+
+/// Resolves `ask` verdicts.
+///
+/// `poll` is called repeatedly while the turn waits, so a UI can show a prompt
+/// and answer it without blocking its own event loop. Returning `None` means
+/// "not answered yet"; the caller yields and polls again.
+pub trait Approver: Send {
+	fn poll(&mut self, request: &ApprovalRequest<'_>) -> Option<Approval>;
+}
+
+/// An approver for non-interactive runs: every `ask` becomes a denial.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DenyApprover;
+
+impl Approver for DenyApprover {
+	fn poll(&mut self, _request: &ApprovalRequest<'_>) -> Option<Approval> {
+		Some(Approval::Deny)
+	}
+}

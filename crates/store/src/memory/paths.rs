@@ -1,0 +1,66 @@
+use super::*;
+
+/// The directory a scope's files live in.
+pub fn memory_dir(scope: &str, project: &str) -> Result<PathBuf> {
+    match scope {
+        "global" => {
+            let home = home_dir()?;
+            Ok(home.join(MEMORY_DIR))
+        }
+        "project" => {
+            if project.trim().is_empty() {
+                anyhow::bail!("a project-scoped memory needs a project directory");
+            }
+            Ok(Path::new(project).join(MEMORY_DIR))
+        }
+        other => anyhow::bail!("unknown memory scope '{other}'; use 'global' or 'project'"),
+    }
+}
+
+/// `$HOME`, used for the global directory. Read here rather than passed in so the
+/// tool layer (which has no `Store` and no session) can call it directly.
+pub(super) fn home_dir() -> Result<PathBuf> {
+    match std::env::var("HOME") {
+        Ok(home) if !home.trim().is_empty() => Ok(PathBuf::from(home)),
+        _ => anyhow::bail!("HOME is not set, so global memory has no directory"),
+    }
+}
+
+/// Extensions a memory file may use.
+///
+/// `.json` is what [`MemoryStore::add`] writes. `.md` is here because the whole
+/// point of the format is that the body is plain Markdown and the JSON header is
+/// optional: a user who writes `memory/build-step.md` by hand must get that fact
+/// injected, and a file named `.md` is the name they will reach for. Without this,
+/// the module's promise that such a file works held only for a Markdown file
+/// misleadingly named `.json`, and the real thing was silently ignored.
+pub(super) const MEMORY_EXTENSIONS: &[&str] = &["json", "md"];
+
+/// Files in a memory directory that this module can read.
+pub(super) fn memory_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // A missing directory is "no memory", not an error: the common case is a
+        // project that has never recorded one.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", dir.display()));
+        }
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| MEMORY_EXTENSIONS.contains(&ext))
+        {
+            paths.push(path);
+        }
+    }
+    // Stable order so the injected block and `/memory` list do not shuffle.
+    paths.sort();
+    Ok(paths)
+}
+

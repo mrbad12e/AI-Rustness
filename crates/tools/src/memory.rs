@@ -1,0 +1,88 @@
+use super::*;
+
+/// Roots for the memory tools: the project directory (`<root>/.agents/memory/`) and
+/// the directory that owns global memory (`<home>/.agents/memory/`).
+///
+/// Set once at startup by the binary, like `KNOWLEDGE_DB`, so `execute_tool` keeps
+/// its signature. Tests point it at a temp directory instead: memory is now real
+/// files on disk, and a tool test must never write into the developer's repo or
+/// `$HOME` (which may be read-only).
+pub(super) static MEMORY_ROOTS: OnceLock<(std::path::PathBuf, std::path::PathBuf)> = OnceLock::new();
+
+/// Point the memory tools at `project` and `home`. Only the first call has an
+/// effect, so one test cannot redirect another mid-run.
+pub fn set_memory_roots(
+	project: impl Into<std::path::PathBuf>,
+	home: impl Into<std::path::PathBuf>,
+) -> bool {
+	MEMORY_ROOTS.set((project.into(), home.into())).is_ok()
+}
+
+/// The project directory memory entries are written under, falling back to the
+/// process CWD when no roots were configured (the binary always configures them,
+/// and `current_dir` is the same directory every other tool resolves against).
+pub(super) fn memory_project() -> String {
+	match MEMORY_ROOTS.get() {
+		Some((project, _)) => project.to_string_lossy().to_string(),
+		None => std::env::current_dir()
+			.map(|dir| dir.to_string_lossy().to_string())
+			.unwrap_or_default(),
+	}
+}
+
+pub(super) fn memory_store() -> store::MemoryStore {
+	match MEMORY_ROOTS.get() {
+		Some((project, home)) => store::MemoryStore::with_home(
+			project.to_string_lossy().to_string(),
+			home,
+		),
+		None => store::MemoryStore::new(memory_project()),
+	}
+}
+
+pub(super) fn memory_add(scope: &str, kind: &str, body: &str, subject: &str) -> Result<String, String> {
+	// Memory is files, not rows, so this needs no database. A `project` entry lands
+	// next to the code it describes, in `<cwd>/.agents/memory/`, and a `global` one in
+	// `~/.agents/memory/`, so the user can read and edit either with any editor.
+	let memory = memory_store()
+		.add(scope, kind, body, subject, None)
+		.map_err(|e| format!("{:#}", e))?;
+	Ok(format!(
+		"Added {} memory {} at {}. It will be injected into the system prompt of later sessions{}.",
+		memory.scope,
+		store::short_id(&memory.id),
+		memory.path,
+		if memory.scope == "project" {
+			format!(" in {}", memory.project)
+		} else {
+			String::new()
+		}
+	))
+}
+
+pub(super) fn memory_search(query: &str, limit: usize) -> Result<String, String> {
+	let memories = memory_store();
+	let hits = memories.search(query, limit);
+	if hits.is_empty() {
+		let total = memories.count();
+		return Ok(format!(
+			"No memory matches '{query}' ({total} entries; the applicable ones are already in the system prompt)."
+		));
+	}
+	let mut out = format!("{} memory match(es) for '{query}':\n", hits.len());
+	for hit in &hits {
+		// The shared handle, not `short_session`: memory ids are shown by their tail
+		// (`store::short_id`), and a handle the user cannot paste into `/memory` is
+		// useless. The leading digits are a UUIDv7 timestamp shared by every entry in
+		// the same ~49-day window.
+		out.push_str(&format!(
+			"\n- {} [{}] {}: {}\n",
+			store::short_id(&hit.memory.id),
+			hit.memory.scope,
+			hit.memory.kind,
+			hit.memory.body
+		));
+	}
+	Ok(out)
+}
+
