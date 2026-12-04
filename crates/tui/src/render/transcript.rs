@@ -399,6 +399,44 @@ fn render_tool_call(
             render_command_header("execute", &Command::new(text), width, show_tool_output, out);
             true
         }
+        TypedView::Subagent { agent, task } => {
+            render_subagent(agent, task, width, show_tool_output, out);
+            true
+        }
+    }
+}
+
+/// `→ subagent <agent>` plus the first line of the task, so a delegation is
+/// distinguishable from a tool the parent ran itself. Ctrl-O reveals the rest of a
+/// multi-line task, like a `bash` body.
+fn render_subagent(
+    agent: &str,
+    task: &Command,
+    width: usize,
+    show_tool_output: bool,
+    out: &mut Vec<RenderedLine>,
+) {
+    let header = if task.first.is_empty() {
+        format!("→ subagent {}", agent)
+    } else {
+        format!("→ subagent {} · {}", agent, task.first)
+    };
+    push_tool_header(&header, width, out);
+    if task.line_count > 1 {
+        push_tool_note(
+            &format!(
+                "  … {} more lines, {} chars",
+                task.line_count - 1,
+                format_count(task.total_chars)
+            ),
+            width,
+            out,
+        );
+        if show_tool_output {
+            for line in task.body_lines() {
+                push_tool_note(&format!("  {line}"), width, out);
+            }
+        }
     }
 }
 

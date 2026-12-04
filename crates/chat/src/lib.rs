@@ -18,6 +18,7 @@ mod history;
 mod observer;
 mod responses;
 mod stream;
+pub mod subagent;
 mod turn;
 mod wire;
 
@@ -31,7 +32,12 @@ pub use history::{
 };
 pub use observer::PrintObserver;
 pub use responses::complete_responses;
-pub use turn::{Steering, run_turn};
+pub use subagent::{
+    MAX_SUBAGENT_DEPTH, MAX_SUBAGENT_STEPS, NoSubagentHost, StepAcceptance, SubagentHost,
+    SubagentReport, SubagentRequest, SubagentTarget, TurnReport, current_depth, run_subagent,
+    set_subagent_host,
+};
+pub use turn::{ApprovalFlow, Steering, run_turn, run_turn_with};
 
 #[cfg(test)]
 pub(crate) use stream::apply_stream_line;
@@ -62,9 +68,20 @@ pub fn system_prompt() -> String {
         Do not over-think. When the fix looks obvious, write the code first and refine \
         it afterwards instead of planning at length up front.\n\n\
         For multi-step tasks, keep a plan with the todo_add and todo_list tools, and mark \
-        items completed with todo_toggle as you finish them.",
+        items completed with todo_toggle as you finish them.\n\n\
+        The `subagent` tool hands one self-contained task to another assistant that runs in \
+        its own session and reports back. Use it when a request would otherwise mean reading \
+        many files (an exploration, a survey, a broad search) or when the user names an agent \
+        to delegate to (`@explorer` and similar): its exploration stays out of this context \
+        window and you get only the answer. Write the task as a complete prompt — the sub-agent \
+        sees none of this conversation — and say what the report should contain. Do the work \
+        yourself when it is one edit or one file; delegation is overhead there.",
     )
 }
+
+#[cfg(test)]
+#[path = "../test/subagent.rs"]
+mod subagent_tests;
 
 #[cfg(test)]
 #[path = "../test/chat.rs"]

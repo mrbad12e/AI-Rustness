@@ -6,6 +6,7 @@ mod models;
 mod prompt;
 mod repl;
 mod schedule;
+mod subagent;
 
 use std::env;
 use std::error::Error;
@@ -699,6 +700,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // explicitly so a test (or a future `--run-schedules` job with a different
     // cwd) can point them somewhere else without mutating the process environment.
     tools::set_memory_roots(chat::launch_dir(), home_dir()?);
+    // Delegation needs the provider table and the agent directory, neither of
+    // which the chat crate owns. Installed before any turn can ask for it.
+    subagent::install();
 
     if cli.list {
         print_sessions(&store)?;
@@ -894,6 +898,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         context_window: target.context_window.map_or(0, |window| window as i64),
         // Read-only across the project; writes, commands, and network stay denied.
         permissions: &permissions::default_session_rules(),
+        ..NewSession::default()
     })?;
     remember_active(&target.provider, &target.base_url, &target.model);
 
@@ -975,3 +980,7 @@ mod approver_tests;
 #[cfg(test)]
 #[path = "../test/schedule_cli.rs"]
 mod schedule_cli_tests;
+
+#[cfg(test)]
+#[path = "../test/subagent_host.rs"]
+mod subagent_host_tests;

@@ -1,0 +1,109 @@
+//! Tests for the binary's sub-agent host: how a delegation's rules are chosen.
+//!
+//! `bounded_rules` is the one decision that can turn a delegation into a privilege
+//! escalation, so it is tested on its own rather than only through an HTTP call
+//! that the offline suite cannot make.
+
+use permissions::{Action, Decision, Policy, Rule, Verdict};
+
+use crate::subagent::bounded_rules;
+
+fn allows(rules: &[Rule], action: &Action) -> Verdict {
+    Policy::new().with_rules(rules.to_vec()).allows(action).unwrap()
+}
+
+#[test]
+fn an_unrestricted_parent_takes_the_agent_rules_as_they_are() {
+    let agent = vec![Rule::allow_read("src/**"), Rule::deny_write("*")];
+    let bounded = bounded_rules(&[], &agent);
+    assert_eq!(bounded, agent);
+}
+
+#[test]
+fn a_restricted_parent_keeps_its_denies_even_when_the_agent_allows() {
+    use permissions::Decision;
+    // The agent is permissive; the parent denied the network. Naming the agent
+    // must not hand the child a capability the parent did not have.
+    let parent = vec![Rule::deny_network("**"), Rule::allow_read("src/**")];
+    let agent = vec![Rule::allow_network("**"), Rule::allow_read("**")];
+    let bounded = bounded_rules(&parent, &agent);
+
+    assert_eq!(
+        allows(&bounded, &Action::network("https://example.com")),
+        Verdict::Denied
+    );
+    // And the parent's deny is what decides, not the agent's allow: rules are
+    // first-match-wins, so the inherited deny has to be in front of it.
+    assert_eq!(bounded[0].decision, Decision::Deny);
+    assert_eq!(bounded[0].kind, Action::network("x").kind);
+}
+
+#[test]
+fn a_restricted_parent_does_not_lend_its_allows_to_the_agent() {
+    // The parent may write; the agent the model picked may not. Re-applying the
+    // parent's allows would give a read-only explorer a writer's permissions,
+    // which is the failure mode this rule exists to prevent in the other case.
+    let parent = vec![Rule::allow_write("src/**"), Rule::deny_network("**")];
+    let agent = vec![Rule::deny_write("*"), Rule::allow_read("**")];
+    let bounded = bounded_rules(&parent, &agent);
+
+    assert_eq!(
+        allows(&bounded, &Action::write_file("src/main.rs")),
+        Verdict::Denied
+    );
+    assert_eq!(
+        allows(&bounded, &Action::read_file("README.md")),
+        Verdict::Allowed
+    );
+}
+
+#[test]
+fn a_restricted_parent_and_a_rule_less_agent_do_not_open_the_child() {
+    // An empty rule list means *unrestricted* to `chat::run_turn`. Falling
+    // through to it here would silently give the child everything.
+    let parent = vec![Rule::allow_read("src/**"), Rule::deny_network("**")];
+    let bounded = bounded_rules(&parent, &[]);
+    assert_eq!(bounded, parent);
+    assert_eq!(
+        allows(&bounded, &Action::network("https://example.com")),
+        Verdict::Denied
+    );
+}
+
+#[test]
+fn the_parents_denies_come_first_so_they_win() {
+    // Rules are first-match-wins, so order is the whole mechanism.
+    let parent = vec![Rule::deny_read("secret/**")];
+    let agent = vec![Rule::allow_read("**")];
+    let bounded = bounded_rules(&parent, &agent);
+
+    assert_eq!(bounded[0].decision, Decision::Deny);
+    // `secret/key` is denied despite the agent's blanket allow that follows.
+    assert_eq!(
+        allows(&bounded, &Action::read_file("secret/key")),
+        Verdict::Denied
+    );
+    assert_eq!(
+        allows(&bounded, &Action::read_file("src/lib.rs")),
+        Verdict::Allowed
+    );
+}
+
+#[test]
+fn ask_rules_are_not_copied_from_the_parent() {
+    // A child cannot answer an `ask` (nobody is watching), so carrying an ask over
+    // would only produce a denial with a confusing reason; the agent's own list is
+    // what bounds it. Only denies are inherited.
+    let parent = vec![Rule::ask_write("**"), Rule::deny_network("**")];
+    let agent = vec![Rule::allow_write("src/**")];
+    let bounded = bounded_rules(&parent, &agent);
+
+    assert!(
+        bounded.iter().all(|rule| rule.decision != Decision::Ask),
+        "{bounded:?}"
+    );
+    assert_eq!(
+        allows(&bounded, &Action::write_file("src/main.rs")),
+        Verdict::Allowed
+    );
+}

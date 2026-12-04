@@ -97,6 +97,11 @@ pub(crate) enum TypedView {
         program: String,
         args: Vec<String>,
     },
+    /// A delegation: which agent, and the start of the task it was given.
+    Subagent {
+        agent: String,
+        task: Command,
+    },
 }
 
 /// A shell command shaped for display: the first line plus size counts, with
@@ -153,6 +158,15 @@ fn tool_view(name: &str, arguments: &str) -> ToolView {
         "execute" => parse_execute(arguments).map(|(program, args)| TypedView::Execute {
             program,
             args,
+        }),
+        // A delegation is drawn as one line: the agent it went to and the first line
+        // of the task. The task is usually a paragraph, and the report that follows
+        // is where the useful text is.
+        "subagent" => parse_string_field(arguments, "task").map(|task| TypedView::Subagent {
+            agent: parse_string_field(arguments, "agent")
+                .filter(|agent| !agent.trim().is_empty())
+                .unwrap_or_else(|| "general".to_string()),
+            task: Command::new(task),
         }),
         _ => None,
     };

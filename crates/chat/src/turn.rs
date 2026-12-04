@@ -1,4 +1,14 @@
-//! The assistant -> tool -> assistant request loop.
+//! The tool loop, the permission gate, and the delegation hook.
+//!
+//! The loop is split in three so a sub-agent can reuse it:
+//!
+//! - [`run_turn`] is what the REPL, the TUI, and schedules call. It derives the
+//!   full tool list and adapts `&mut dyn Approver` to [`ApprovalFlow`].
+//! - [`run_turn_with`] is the same loop with an explicit tool set, a
+//!   non-recursive approver type, and no steering. A sub-agent calls this one.
+//! - `run_turn_inner` is the shared body. It is not generic: the `subagent`
+//!   branch calls back into `run_turn_with`, so every frame that recurses has to
+//!   be a boxed future rather than a type parameter that would grow with it.
 
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +23,7 @@ use store::{NewMessage, Session, Store};
 use tools::{execute_tool, tools};
 
 use crate::stream::send_request;
+use crate::subagent::{MAX_SUBAGENT_STEPS, StepAcceptance, TurnReport};
 use crate::wire::{ApiTool, ChatRequest};
 
 /// Synthetic permission target for the model's `todo_*` tools.
@@ -20,6 +31,9 @@ pub(crate) const TODO_TARGET: &str = "todo:todos";
 
 /// The tool the model uses to ask for a directory the sandbox does not expose.
 pub(crate) const REQUEST_ACCESS_TOOL: &str = "request_access";
+
+/// The tool that delegates work to a sub-agent.
+pub(crate) const SUBAGENT_TOOL: &str = "subagent";
 
 /// How long a turn waits for a human `ask` answer. `poll` is answered by the
 /// UI's event loop. A person deciding needs minutes, so the cap is generous;
@@ -74,6 +88,14 @@ impl Steering {
     }
 }
 
+/// How a run of the tool loop answers an `ask` verdict.
+///
+/// A sub-agent run borrows the parent's approver, and the borrow has to outlive
+/// the (boxed) nested future. Naming the shape here keeps `run_turn_with`
+/// monomorphic instead of generic over the approver, which would make the
+/// recursion in [`run_turn_with`] infinitely sized.
+pub type ApprovalFlow<'a> = &'a mut (dyn Approver + 'a);
+
 /// Runs one user turn: sends the current history, executes any tool calls, and
 /// appends every assistant/tool message to both `history` and the store.
 ///
@@ -98,20 +120,108 @@ pub async fn run_turn(
     observer: &mut dyn ChatObserver,
     approver: &mut dyn Approver,
     steering: &Steering,
-) -> Result<()> {
+) -> Result<TurnReport> {
+    let available: Vec<&str> = tools().iter().map(|spec| spec.name).collect();
+    run_turn_inner(
+        client,
+        session,
+        api_key,
+        options,
+        history,
+        next_seq,
+        store,
+        observer,
+        &mut *approver,
+        steering,
+        &available,
+        // An interactive turn is bounded by the user's patience and Esc, not by a
+        // tool-call budget.
+        None,
+    )
+    .await
+}
+
+/// One run of the tool loop with an explicit tool set and a non-recursive
+/// approver type.
+///
+/// This is the entry point a sub-agent uses: it gets its own tool list, no
+/// steering (nobody types at a delegated run), and an approver that cannot pose
+/// a question to a UI that is not there. Boxed because the `subagent` branch
+/// calls back into it, and a plain recursive `async fn` has no size.
+///
+/// `acceptance` is the run's tool-call budget. `None` means unlimited, which is
+/// what an interactive turn gets. It is `Copy`, so the caller can read the count
+/// back after the loop returns.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_turn_with<'a>(
+    client: &'a Client,
+    session: &'a mut Session,
+    api_key: &'a str,
+    options: &'a SessionOptions,
+    history: &'a mut Vec<ChatMessage>,
+    next_seq: &'a mut i64,
+    store: &'a mut Store,
+    observer: &'a mut dyn ChatObserver,
+    approval: ApprovalFlow<'a>,
+    tool_names: &'a [&'a str],
+    acceptance: Option<StepAcceptance>,
+) -> Result<TurnReport> {
+    Box::pin(run_turn_inner(
+        client,
+        session,
+        api_key,
+        options,
+        history,
+        next_seq,
+        store,
+        observer,
+        approval,
+        &Steering::default(),
+        tool_names,
+        acceptance,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_turn_inner<'a>(
+    client: &'a Client,
+    session: &'a mut Session,
+    api_key: &'a str,
+    options: &'a SessionOptions,
+    history: &'a mut Vec<ChatMessage>,
+    next_seq: &'a mut i64,
+    store: &'a mut Store,
+    observer: &'a mut dyn ChatObserver,
+    approval: ApprovalFlow<'a>,
+    steering: &'a Steering,
+    tool_names: &'a [&'a str],
+    acceptance: Option<StepAcceptance>,
+) -> Result<TurnReport> {
+    let mut acceptance = acceptance;
     let clean_base = session.base_url.trim_end_matches('/');
     let chat_url = format!("{}/chat/completions", clean_base);
 
     // Directory grants belong to the session row, not to the process: reset the
     // sandbox registry at every turn so a one-turn `y` approval from an earlier
     // turn (or a different session) cannot linger.
+    //
+    // A nested run does this too, and `run_subagent` saves and restores the
+    // parent's set around it: without the restore, the child's empty grant list
+    // would take away directories the user approved for the parent's remaining
+    // steps, and only a `dyn`-free borrow stops that — the restore has to happen
+    // in the delegation frame, which is where the parent's value is still known.
     tools::sandbox::set_access_grants(session.sandbox_grants.clone());
 
-    let api_tools: Vec<ApiTool> = tools()
+    let offered: Vec<&tools::ToolSpec> = tools()
+        .iter()
+        .filter(|spec| tool_names.contains(&spec.name))
+        .collect();
+    let api_tools: Vec<ApiTool> = offered
         .iter()
         .map(|t| ApiTool {
             r#type: "function".to_string(),
-            function: t.clone(),
+            function: (*t).clone(),
         })
         .collect();
 
@@ -149,7 +259,9 @@ pub async fn run_turn(
         }
 
         let (msg, streamed) =
-            match send_request(chat_req, options.stream, options.thinking, observer).await {
+            match Box::pin(send_request(chat_req, options.stream, options.thinking, observer))
+                .await
+            {
                 Ok(result) => result,
                 Err(error) => {
                     observer.error(&error);
@@ -229,6 +341,7 @@ pub async fn run_turn(
             // evaluated on two axes: whether this tool may run, and what the
             // call touches (a path, a command line, or a URL).
             let access_request = tool_name == REQUEST_ACCESS_TOOL;
+            let delegated = tool_name == SUBAGENT_TOOL;
             let access_grant = if access_request {
                 access_grant_for_args(&args)
             } else {
@@ -238,7 +351,7 @@ pub async fn run_turn(
             // A directory request is decided by the user, not by the folder
             // policy: the targets it names are exactly what the policy has not
             // seen yet. The tool axis can still deny the tool outright.
-            let target_action = if access_request {
+            let target_action = if access_request || delegated {
                 None
             } else {
                 action_for_tool(&tool_name, &args)
@@ -335,16 +448,16 @@ pub async fn run_turn(
                     // `poll` lets the UI answer on its own event loop instead of
                     // blocking the turn thread; the sleep only paces the retry.
                     let deadline = tokio::time::Instant::now() + APPROVAL_TIMEOUT;
-                    let approval = loop {
-                        if let Some(approval) = approver.poll(&request) {
-                            break Some(approval);
+                    let answer = loop {
+                        if let Some(answer) = approval.poll(&request) {
+                            break Some(answer);
                         }
                         if tokio::time::Instant::now() >= deadline {
                             break None;
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     };
-                    match approval {
+                    match answer {
                         Some(Approval::Once) => None,
                         Some(Approval::Session) => {
                             if access_request {
@@ -405,13 +518,44 @@ pub async fn run_turn(
                 continue;
             }
 
-            // Run blocking tool work off the async worker so the UI can paint
-            // the request while a slow command runs.
-            let result =
-                match tokio::task::spawn_blocking(move || execute_tool(&tool_name, &args)).await {
-                    Ok(result) => result,
-                    Err(error) => Err(format!("tool task failed: {}", error)),
-                };
+            // A delegation is handled here rather than in `execute_tool`, which is
+            // synchronous and cannot await the nested run. It is boxed for the
+            // same reason `run_turn_with` is: the callee is this function.
+            //
+            // The step budget is charged before anything runs, so a child that has
+            // spent it cannot keep editing files: the refusal is an ordinary tool
+            // error it can read, which is what lets it write a report instead of
+            // being killed mid-run.
+            let budget = match acceptance.as_mut() {
+                Some(acceptance) => acceptance.accept(),
+                None => Ok(()),
+            };
+            let result = match budget {
+                Err(over) => Err(over),
+                Ok(()) if delegated => {
+                    Box::pin(delegate(
+                        client,
+                        session,
+                        api_key,
+                        store,
+                        observer,
+                        &args,
+                        tool_names,
+                        approval,
+                    ))
+                    .await
+                }
+                Ok(()) => {
+                    // Run blocking tool work off the async worker so the UI can
+                    // paint the request while a slow command runs.
+                    let name = tool_name.clone();
+                    let args = args.clone();
+                    match tokio::task::spawn_blocking(move || execute_tool(&name, &args)).await {
+                        Ok(result) => result,
+                        Err(error) => Err(format!("tool task failed: {}", error)),
+                    }
+                }
+            };
             let is_error = result.is_err();
             let result_str = match result {
                 Ok(text) => format!("[tool result: {}]\n{}", call.function.name, text),
@@ -461,7 +605,77 @@ pub async fn run_turn(
         // Loop again so the model sees the tool results.
     }
 
-    Ok(())
+    let (steps, exhausted) = acceptance
+        .as_ref()
+        .map(|acceptance| (acceptance.steps(), acceptance.is_exhausted()))
+        .unwrap_or((0, false));
+    Ok(TurnReport {
+        steps,
+        stopped: exhausted.then(|| {
+            format!(
+                "the run used its whole {MAX_SUBAGENT_STEPS}-tool-call budget, so later calls \
+                 were refused; the report may be incomplete"
+            )
+        }),
+    })
+}
+
+/// Runs one delegation and turns its report into the parent's tool result.
+///
+/// Every failure — no host installed, an unknown agent, a provider that is not
+/// saved, a nested request error — becomes an `Err` here, which `run_turn_inner`
+/// records as an ordinary `[tool error: subagent]` row. The parent model can then
+/// correct the request; the alternative (ending the parent's turn) would lose the
+/// work already done in it.
+async fn delegate(
+    client: &Client,
+    session: &mut Session,
+    api_key: &str,
+    store: &mut Store,
+    observer: &mut dyn ChatObserver,
+    args: &Value,
+    tool_names: &[&str],
+    approval: ApprovalFlow<'_>,
+) -> Result<String, String> {
+    let request =
+        crate::subagent::SubagentRequest::parse(args).map_err(|error| format!("{:#}", error))?;
+    observer.info(&format!(
+        "delegating to {}{} …",
+        if request.agent.is_empty() {
+            "a sub-agent".to_string()
+        } else {
+            format!("agent '{}'", request.agent)
+        },
+        if request.task.chars().count() > 120 {
+            format!(": {}…", request.task.chars().take(120).collect::<String>())
+        } else {
+            format!(": {}", request.task)
+        }
+    ));
+    let report = crate::subagent::run_subagent(
+        client,
+        store,
+        session,
+        api_key,
+        tool_names,
+        &request,
+        observer,
+        approval,
+    )
+    .await
+    .map_err(|error| format!("{:#}", error))?;
+    let text = report.to_tool_text();
+    observer.info(&format!(
+        "sub-agent {} finished ({} tool call(s), session {}).",
+        if report.agent.is_empty() {
+            "run".to_string()
+        } else {
+            format!("'{}'", report.agent)
+        },
+        report.steps,
+        report.session_id
+    ));
+    Ok(text)
 }
 
 /// Maps a tool call to the target action it represents, if any.
@@ -497,6 +711,9 @@ pub(crate) fn action_for_tool(tool_name: &str, args: &Value) -> Option<Action> {
         }
         // The knowledge tools have no target axis; the tool axis governs them.
         "recall" | "note_add" | "note_search" | "memory_add" | "memory_search" => None,
+        // A delegation names an agent, not a path or a command: the tool axis
+        // governs it, and the sub-agent's own calls carry the real targets.
+        "subagent" => None,
         _ => None,
     }
 }

@@ -32,6 +32,14 @@ pub struct Session {
 	/// The sandbox always keeps the launch directory and `/tmp` writable; a
 	/// grant adds another directory, read-only or read-write.
 	pub sandbox_grants: Vec<AccessGrant>,
+	/// The session that spawned this one, or empty for a user session. A
+	/// sub-agent run is an ordinary session; this pointer is what lets a human
+	/// find the conversation it was delegated from.
+	pub parent_id: String,
+	/// The agent persona a sub-agent ran as, or empty. Display only: the
+	/// persona's instructions are already in `system_prompt`, and its rules are
+	/// already in `permissions`, so nothing re-reads the agent file at run time.
+	pub agent: String,
 	pub created_at: String,
 	pub updated_at: String,
 }
@@ -43,6 +51,8 @@ pub struct SessionSummary {
 	pub updated_at: String,
 	pub model: String,
 	pub message_count: i64,
+	/// Non-empty when this row is a sub-agent's transcript, naming its parent.
+	pub parent_id: String,
 }
 
 pub struct NewSession<'a> {
@@ -57,6 +67,29 @@ pub struct NewSession<'a> {
 	/// Permission rules for tools run in this session (JSON array). Empty
 	/// leaves tool calls unrestricted; agent activation copies its rules here.
 	pub permissions: &'a [Rule],
+	/// The session that spawned this one, or empty for a user session. Both this
+	/// and `agent` have `Default`s so existing callers keep working, but a
+	/// sub-agent run **must** set them: they are how the delegated work is found
+	/// again afterwards.
+	pub parent_id: &'a str,
+	pub agent: &'a str,
+}
+
+impl Default for NewSession<'_> {
+	fn default() -> Self {
+		Self {
+			provider: "",
+			base_url: "",
+			model: "",
+			cwd: "",
+			system_prompt: "",
+			options_json: "{}",
+			context_window: 0,
+			permissions: &[],
+			parent_id: "",
+			agent: "",
+		}
+	}
 }
 
 #[derive(Debug)]
@@ -73,8 +106,9 @@ impl Store {
 		let permissions_json = serde_json::to_string(new.permissions)?;
 		tx.execute(
 			"INSERT INTO sessions
-			 (id, provider, base_url, model, cwd, system_prompt, options_json, context_window, permissions)
-			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+			 (id, provider, base_url, model, cwd, system_prompt, options_json, context_window, permissions,
+			  parent_id, agent)
+			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
 			params![
 				id,
 				new.provider,
@@ -85,6 +119,8 @@ impl Store {
 				new.options_json,
 				new.context_window,
 				permissions_json,
+				new.parent_id,
+				new.agent,
 			],
 		)
 		.context("inserting session")?;
@@ -113,7 +149,7 @@ impl Store {
 
 	pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>> {
 		let mut stmt = self.conn.prepare(
-			"SELECT s.id, s.title, s.updated_at, s.model,
+			"SELECT s.id, s.title, s.updated_at, s.model, s.parent_id,
 			        COALESCE(SUM(CASE WHEN m.role <> 'system' AND m.seq > s.compacted_until
 			                          THEN 1 ELSE 0 END), 0)
 			 FROM sessions s
@@ -128,7 +164,8 @@ impl Store {
 				title: row.get(1)?,
 				updated_at: row.get(2)?,
 				model: row.get(3)?,
-				message_count: row.get(4)?,
+				parent_id: row.get(4)?,
+				message_count: row.get(5)?,
 			})
 		})?;
 		rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
@@ -253,7 +290,7 @@ impl Store {
 				"SELECT id, title, provider, base_url, model, cwd, system_prompt,
 				        options_json, context_summary, compacted_until,
 				        context_window, created_at, updated_at, permissions,
-				        sandbox_grants
+				        sandbox_grants, parent_id, agent
 				 FROM sessions WHERE id = ?1",
 				params![id],
 				|row| {
@@ -279,6 +316,8 @@ impl Store {
 						context_window: row.get(10)?,
 						permissions,
 						sandbox_grants,
+						parent_id: row.get(15)?,
+						agent: row.get(16)?,
 						created_at: row.get(11)?,
 						updated_at: row.get(12)?,
 					})

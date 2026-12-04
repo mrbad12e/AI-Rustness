@@ -121,6 +121,7 @@ fn notes_are_free_of_a_session_to_survive_it() {
 			options_json: "{}",
 			context_window: 0,
 			permissions: &[],
+			..NewSession::default()
 		})
 		.unwrap()
 		.id;

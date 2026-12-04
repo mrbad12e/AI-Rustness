@@ -1,0 +1,566 @@
+# Permissions
+
+How the harness decides whether the model may read a file, write one, run a
+command, reach the network, or call a tool at all — and what you can do when
+the answer is "no" or "ask first".
+
+Companion document: [`tools.md`](tools.md) — what the tools *do*. This one is
+about what they are *allowed* to do.
+
+## TL;DR
+
+| You want… | Look at |
+| --- | --- |
+| To know why a call was refused | [Verdicts](#verdicts) and the denial message |
+| To approve a call once | answer `y` / `y` in the panel — [Approvals](#approvals) |
+| To stop being asked about something | answer `a` — that persists for the session |
+| To give `bash` access to another directory | the model's `request_access` tool — [Directory grants](#directory-grants) |
+| To change what a new session may do | [`default_session_rules()`](#the-default-profile) |
+| To restrict a persona | `/agents` permissions step — [Agents](#agents-and-their-rules) |
+
+The one-sentence version:
+
+> **Every tool call is checked twice — may this tool run, and may it touch this
+> target? — first matching rule wins, and a session with no stored rules has no
+> restrictions at all.**
+
+That last clause is the sharp edge. See [The empty-policy trap](#the-empty-policy-trap).
+
+## The layers
+
+Permissions are one of two independent boundaries. Do not confuse them:
+
+| Boundary | Lives in | Answers | Cannot be changed by |
+| --- | --- | --- | --- |
+| **Policy** | `crates/permissions` | *May this call run?* | the sandbox |
+| **Sandbox** | `crates/tools/src/sandbox.rs` | *What can it touch once running?* | the policy |
+
+A `Rule` is the policy unit. An [`AccessGrant`](#directory-grants) is the
+sandbox unit. A permissive policy does not widen the sandbox, and a narrow
+sandbox does not make a permissive policy safe: `allow_command("bash")` plus
+`allow_command("*")` still cannot write outside the launch directory and
+`/tmp`.
+
+```
+ tool call from the model
+        │
+        ▼
+ chat::run_turn ── Action::tool(name) ──┐
+        │      └─ target action ────────┤──► Policy (first match wins)
+        │                               │        │
+        │                               │   Allowed / Denied / Ask
+        │                               │        │
+        │                               │   Ask ─► Approver ─► y / a / n
+        │                               ▼
+        └────────────────────────► execute_tool
+                                         │
+                                    sandbox confines the process
+                                    (bwrap / sandbox-exec)
+```
+
+## The model
+
+Five action kinds, three decisions.
+
+### Action kinds
+
+An `Action` is a kind plus a string target:
+
+| `ActionKind` | Target is | JSON name |
+| --- | --- | --- |
+| `ReadFile` | a path, or the synthetic `todo:todos` | `"ReadFile"` |
+| `WriteFile` | a path, or `todo:todos` | `"WriteFile"` |
+| `RunCommand` | a full command line **or** a bare program name | `"RunCommand"` |
+| `Network` | a URL, or a search query | `"Network"` |
+| `Tool` | a built-in tool name | `"Tool"` |
+
+Constructor helpers exist for each: `Action::read_file`, `write_file`,
+`run_command`, `network`, `tool`.
+
+### Decisions and verdicts
+
+| `Decision` | `Verdict` | Serialized as |
+| --- | --- | --- |
+| `Allow` | `Allowed` | `"allow": true` |
+| `Deny` | `Denied` | `"allow": false` |
+| `Ask` | `Ask` | `"allow": "ask"` |
+
+The JSON shape is historical: `{"kind": …, "pattern": …, "allow": …}`. The
+third decision was added later reusing that key, which is why `allow` holds
+either a boolean or the string `"ask"`. Anything else is an error:
+`permission rule 'allow' must be true, false, or "ask", got "maybe"`.
+
+### Rules
+
+A `Rule` is `{kind, pattern, decision}`. The pattern is a glob matched against
+the target:
+
+| Pattern | Matches | Example |
+| --- | --- | --- |
+| `*` | any run of bytes **except** `/` | `docs/*.md` matches `docs/a.md`, not `docs/sub/a.md` |
+| `**` | any run of bytes including `/` | `**/*.rs` matches `crates/tools/src/lib.rs` |
+| `**/` | zero or more whole directory levels | `crates/**/lib.rs` matches `crates/lib.rs` too |
+
+Everything else is literal. The matcher is **iterative and table-based**, not
+recursive: a command or URL can be hundreds of kilobytes, and a recursive
+matcher would overflow the stack while an unmemoized one could backtrack
+exponentially. The test `matching_long_commands_is_iterative` pins this with a
+100,000-byte command.
+
+Rules are built with named constructors, one per kind and decision:
+`allow_read`, `deny_read`, `ask_read`, `allow_write`, `deny_write`,
+`ask_write`, `allow_command`, `deny_command`, `ask_command`, `allow_network`,
+`deny_network`, `ask_network`, `allow_tool`, `deny_tool`, `ask_tool`, plus
+`Rule::allow_action(&action)` which copies an action verbatim (used for
+"allow for this session").
+
+### Policy
+
+`Policy` holds an ordered rule list and a default verdict.
+
+- `Policy::new()` — denies by default.
+- `Policy::allow_all()` — allows by default.
+
+Evaluation is **first match wins**, then the default:
+
+```
+for rule in rules:
+    if rule.matches(action): return rule.decision.verdict()
+return policy.default
+```
+
+Order is therefore load-bearing in two ways:
+
+1. `with_rule`/`with_rules` **append**, preserving the order you built.
+2. A session grant must be inserted at the **front**, or an earlier `ask` keeps
+   control. The test `session_grant_precedes_the_ask_it_overrides` exists
+   precisely to catch a regression here.
+
+### The tool axis is a hole — deliberately
+
+A policy that never mentions a tool **allows** it:
+
+```rust
+// ActionKind::Tool is the exception, not a bug.
+if action.kind == ActionKind::Tool {
+    return Ok(Verdict::Allowed);
+}
+```
+
+Without this, adding the tool axis would have stripped every tool from every
+agent file written before the axis existed (their `permissions` array contains
+only path rules). The default profile closes the hole with an explicit
+`ask_tool("*")` catch-all, so a *future* tool has to be named to run
+unattended. If you write a custom policy and care about which tools may run,
+add your own `Tool` rules — an omission is a permission, not a denial.
+
+## Command evaluation
+
+`RunCommand` rules come in two shapes, distinguished by whether the pattern
+names a program or a whole command line:
+
+- **program rules** — a bare name with no whitespace and no shell syntax, e.g.
+  `sed`, `cargo`, `*`. Matched against *each program the command invokes*.
+- **command rules** — anything containing whitespace or shell metacharacters,
+  e.g. `cargo test`. Matched against *the whole line*.
+
+`Policy::allows_bash` evaluates both and combines the results: **deny beats ask,
+ask beats allow**.
+
+This is what makes the profile usable. A single rule `deny_command("sed")`
+catches all of these:
+
+```
+sed -i s/a/b/ x
+cd crates/tools && sed -i s/a/b/ x
+sh -c 'sed -i s/a/b/ x'
+xargs -n 1 sed -i
+```
+
+because `parse_programs` splits the line into programs and unwraps `sudo`,
+`env`, `command`, `exec`, `time`, `nohup`, `nice`, `stdbuf`, `timeout`,
+`builtin`, then recurses into `sh -c`/`bash -c` and looks past `xargs`
+options. Meanwhile `allow_command("cargo test")` still matches the whole line.
+
+`allows_bash` returns a `BashVerdict { verdict, asks }`, where `asks` lists the
+*individual programs* that asked. That matters for the prompt: the user is
+shown the command line but `a` grants the programs. `grant_summary()` renders
+exactly what `a` will store.
+
+### What `parse_programs` is and is not
+
+It is a **heuristic that backs a nudge, not a shell parser.** It handles the
+common forms and skips shell keywords (`for`, `if`, `then`, `do`, `done`, `fi`,
+`esac`, `{`, `}`, `!`) and bare-number redirect targets so one loop does not
+raise three prompts.
+
+Obfuscation — `eval`, base64, aliases, a script file — can still bypass it.
+**The sandbox is the real boundary.** Do not treat a shell rule as a security
+control.
+
+## The default profile
+
+`permissions::default_session_rules()` is the "builder" profile installed on
+every new interactive session: startup, `/new`, and the TUI's `/new`. It is not
+a seeded agent file — there is no default persona. When you read "the default
+agent", this function is what is meant.
+
+Read it as five groups, in evaluation order.
+
+### 1. Tools allowed
+
+`read_file`, `read_lines`, `list_dir`, `find_files`, `grep`, `bash`,
+`execute`, every `todo_*`, `recall`, `note_add`, `note_search`, `memory_add`,
+`memory_search`.
+
+### 2. Tools that ask
+
+`str_replace`, `write_file` — every edit and every whole-file write prompts —
+then `ask_tool("*")` as the catch-all for tools that do not exist yet.
+
+### 3. Tools denied
+
+`web_fetch`, `web_search` — the model has no network by default.
+
+### 4. Read and write targets
+
+```
+deny_read("/**")        ← absolute paths first
+deny_read("**/..")
+deny_read("**/../**")
+allow_read("**")
+allow_read("todo:todos")
+
+deny_write("/**")       ← same shape
+deny_write("**/..")
+deny_write("**/../**")
+allow_write("**")
+allow_write("todo:todos")
+```
+
+The leading deny rules run first, so `..` and absolute paths never reach the
+grant. **The patterns are matched against the raw argument the model supplied**,
+not a canonicalized path — a policy that means "this repository" must not also
+mean "read `/etc`".
+
+Note that write *targets* are broadly allowed. Writes are gated on the tool
+axis (`ask_tool`) instead, which is why `write_file` prompts but `read_file`
+does not.
+
+`todo:todos` is a synthetic target: TODO items live in session memory, not on
+disk, so they reuse the read/write kinds with a name that cannot collide with a
+real path.
+
+### 5. Shell programs
+
+Denied, because a built-in does it better and safer:
+
+`sed`, `awk`, `cat`, `head`, `tail`, `grep`, `find`, `ls`, `wc`, `sort`,
+`uniq`, `cut`, `tr`, `touch`, `more`, `less`, `nl`
+
+Allowed, because building needs them:
+
+`cargo`, `rustc`, `git`, `python3`, `python`, `cd`, `pwd`, `echo`, `printf`,
+`test`, `true`, `false`, `[`
+
+Command-level allows come next (before the wildcard program rule, so the whole
+line is matched first): `cargo test`, `cargo build`, `cargo check`,
+`cargo clippy`, `cargo fmt`.
+
+Finally `ask_command("*")`: anything else asks, and the user can approve it for
+the session.
+
+Network has no rule at all in this profile, so the default `Denied` applies.
+
+## The empty-policy trap
+
+This is the single most surprising behavior in the crate.
+
+```rust
+pub(crate) fn policy_for_session(session: &Session) -> Policy {
+    if session.permissions.is_empty() {
+        return Policy::allow_all();
+    }
+    …
+}
+```
+
+**A session with no stored rules is unrestricted.** Not deny-by-default —
+*anything*-by-default. This exists so sessions created before
+`004_permissions.sql` and sessions with no agent keep working, but it means:
+
+> Anything that intends to restrict a run must put rules **on the session row**,
+> not merely hold them in memory.
+
+`Store::update_permissions` is how activation writes them. An agent with an
+empty `permissions` array therefore restricts nothing at all — activating it is
+a no-op for permissions. The `/agents add` form warns about this: with no rules
+selected it draws `(no rules: every tool action is allowed)`.
+
+If you are debugging "why was the model allowed to do that?", check
+`sessions.permissions` first. An empty array explains a great deal.
+
+### What `policy_for_session` adds first
+
+Before the session's own rules, it prepends read/write rules derived from the
+session's **directory grants**:
+
+```
+allow_read(<path>),  allow_read(<path>/**)
+allow_write(<path>), allow_write(<path>/**)     ← only when the grant is write
+```
+
+Without this, a directory the user approved for `bash` would still be rejected
+by `write_file`, because the default profile denies every absolute write before
+reaching the generic allow rules. The policy and the sandbox have to agree
+about the same directory, and this is where they are made to.
+
+## Agents and their rules
+
+An `Agent` carries `permissions: Vec<Rule>` and is stored as
+`~/.agents/agents/<name>.json`. The field is `#[serde(default)]`, so agent files
+written before it existed load with an empty list — which, per the trap above,
+means "no restrictions".
+
+Activating an agent (`/agents activate`) copies its rules onto the session row
+via `update_permissions`. Two consequences:
+
+- The rules are a **snapshot**. Editing the agent file afterwards does not
+  change a session that is already running that agent.
+- An agent with an empty list does not restrict anything; it does not fall back
+  to the default profile either.
+
+Creating an agent through the TUI's `/agents add` form seeds a small allowlist,
+each rule toggleable between allow and deny:
+
+| Rule | Decision |
+| --- | --- |
+| read `src/**` | allow |
+| read `*.md` | allow |
+| read `*.toml` | allow |
+| write `src/**` | allow |
+| command `cargo test` | allow |
+| command `cargo build` | allow |
+| read `todo:todos` | allow |
+| write `todo:todos` | allow |
+
+Pressing `A` at that step stores no rules at all (allow-all). The REPL's
+`/agents add` uses the same duplicate-name rule: it refuses an existing name
+rather than overwriting it.
+
+## Approvals
+
+An `Ask` verdict has to be resolved by an `Approver`. The trait is poll-based so
+a UI can answer without blocking its own event loop:
+
+```rust
+pub trait Approver: Send {
+    fn poll(&mut self, request: &ApprovalRequest<'_>) -> Option<Approval>;
+}
+```
+
+`None` means "not answered yet" — the turn yields and polls again.
+
+### The three answers
+
+| `Approval` | Key | Effect |
+| --- | --- | --- |
+| `Once` | `y` | this call only, nothing stored |
+| `Session` | `a` | allow rule prepended to the session's rules **and persisted** |
+| `Deny` | `n` / Esc | the call fails with a denial message |
+
+### What "session" actually grants
+
+Because a shell ask is per program, `a` can grant more — or differently — than
+the line shown. `ApprovalRequest::grant_summary()` reports exactly what will be
+stored, and both front ends display it when it differs from the summary:
+
+```
+Permission required: command mkdir -p /tmp/x; sleep 1
+  allow for this session grants: command mkdir, command sleep
+  [y] allow once   [a] allow for this session   [n] deny:
+```
+
+The grant is inserted at index 0, which is why it overrides the `ask` that
+produced it. It lives on that session's row, so it does not leak into other
+sessions, and it is gone when you `/new`.
+
+### The built-in approvers
+
+| Where | Approver | Behavior |
+| --- | --- | --- |
+| REPL (interactive) | `StdinApprover` | prompts on stdin, `y`/`a`/anything-else |
+| TUI | permission panel | `y` / `a` / `n`/Esc, keeps the UI responsive |
+| `--prompt` (one-shot) | `DenyApprover` | every `ask` becomes a denial |
+| scheduled runs | `DenyApprover` | every `ask` becomes a denial |
+
+`DenyApprover` is the fail-closed default: a non-interactive run cannot answer a
+question, so it must not get the permissive outcome.
+
+### Timeout
+
+The turn waits `APPROVAL_TIMEOUT` (300 s) for an answer, then warns and fails
+closed:
+
+```
+permission request not answered within 300s; denying …
+permission denied: no answer within 300s
+```
+
+It does not poll forever, and it does not silently allow.
+
+## Directory grants
+
+A grant is the sandbox counterpart of a rule: a directory plus a `write` flag.
+`write` implies read.
+
+```rust
+pub struct AccessGrant {
+    pub path: String,
+    pub write: bool,
+}
+```
+
+### Requesting one
+
+The model calls `request_access` with `path` and `access` (`"read"` default, or
+`"write"`). Validation, in `sandbox::grant_directory`:
+
+| Condition | Result |
+| --- | --- |
+| empty path | refused |
+| path cannot be canonicalized | `'{path}' cannot be granted: … Name an existing directory.` |
+| canonical path is `/` | `refusing to grant the whole filesystem` |
+| not a directory | `'{path}' is not a directory; grant the directory that contains it` |
+
+Canonicalization is required because bubblewrap cannot bind a path that does not
+exist, and because silently granting an ancestor would hand out more than the
+user approved.
+
+`request_access` is the one tool that **forces an approval even on an
+unrestricted session** — the request *is* the consent question. A path already
+covered by an existing grant is not asked again; malformed arguments fall
+through to the tool's own error instead of prompting.
+
+### Where grants live
+
+On the session row (`sessions.sandbox_grants`), and — at runtime — in a
+process-wide registry in `crates/tools/src/sandbox.rs`. `chat::run_turn` resets
+that registry from the session at the start of **every turn**, so:
+
+- `a` (session approval) persists and survives a resume;
+- `y` (one-turn approval) does not survive the turn, let alone a resume;
+- one session's grant cannot leak into another.
+
+The registry is process-wide because tools run inside `spawn_blocking`, where
+the session value is not shared.
+
+### What a grant does
+
+Two things, and both are needed:
+
+1. **Sandbox** — `SandboxedCommand::new` binds write grants with `--bind p p`
+   and read grants with `--ro-bind p p`, applied after the read-only `/` and
+   after the project bind. Grants are ordered **widest-first** (fewest `/`),
+   so a narrow read-only hole inside a writable parent is bound last and wins.
+   Paths that no longer exist are skipped rather than failing the whole command.
+2. **Policy** — `policy_for_session` prepends matching read/write rules, so the
+   built-in file tools accept the same directory.
+
+### `covers()`
+
+`AccessGrant::covers(other)` decides whether an existing grant already
+satisfies a new request: the same directory **or a parent of it**, with at least
+as much access. It is what suppresses a redundant prompt.
+
+```
+write("/var/tmp/work")  covers  read("/var/tmp/work/sub/deep")   → true
+read("/var/tmp/work")   covers  write("/var/tmp/work/sub")       → false
+write("/var/tmp/work")  covers  write("/var/tmp/workshop")       → false  (sibling)
+write("/var/tmp/work")  covers  write("/var/tmp")                → false  (parent)
+```
+
+The sibling case is the subtle one: `/var/tmp/workshop` starts with
+`/var/tmp/work` as a string, so the check requires the next byte to be `/`.
+
+### Grants are not an allowlist
+
+A new session starts with **none**. They are not read from config, not global,
+and not inherited. `--prompt` and schedules use `DenyApprover`, so they can
+never acquire one. A planned follow-up would let a repository declare its
+needed directories in `.agents/`, instead of the model asking every session.
+
+## Worked examples
+
+### "Why was `sed` refused?"
+
+`default_session_rules()` contains `deny_command("sed")`, and command rules are
+evaluated per program, so `cd x && sed -i …` is denied too. The denial message
+names the target:
+
+```
+permission denied: command sed -i s/a/b/ x
+```
+
+The intended fix is not to approve it but to use `str_replace`, `read_lines`, or
+`grep`. The rules encode that preference; approving `sed` for the session works
+but goes against the grain of the profile.
+
+### "Why did it ask before writing, when reads are fine?"
+
+Reads and writes are gated on different axes. Write *targets* are broadly
+allowed (`allow_write("**")`), but `write_file` and `str_replace` are
+`ask_tool`. So the prompt comes from the tool axis, not the path.
+
+### "Why could it write anywhere in the repo?"
+
+Route the question through the trap: is `sessions.permissions` empty? If yes,
+the session is unrestricted and the default profile never applied. Check whether
+the session came from an agent with no rules.
+
+### "Why did my resumed session forget the approved directory?"
+
+`y` is one turn only. Answer `a` for anything that must survive a resume; that
+writes an `AccessGrant` to `sessions.sandbox_grants`.
+
+### "Why is a tool I just added allowed?"
+
+An unmentioned tool is allowed (the tool-axis exception). Add an explicit
+`ask_tool`/`deny_tool` rule, or extend the default profile's catch-all region.
+
+## Adding or changing rules — checklist
+
+1. **Put the rule in the right place.** `default_session_rules()` for
+   everything every session gets; an agent's `permissions` for a persona;
+   `sessions.permissions` for a specific run.
+2. **Mind the order.** First match wins. Denies usually go before allows; a
+   session grant goes at the front.
+3. **Match the raw argument.** Patterns see what the model wrote, not a
+   canonicalized path.
+4. **Use a program rule for "never run X"**, a command rule for "this exact
+   line is fine". The distinction is whitespace and shell syntax in the pattern.
+5. **Remember the tool axis.** A path rule does not restrict a tool, and an
+   unmentioned tool is allowed.
+6. **Do not treat it as security.** Enforce hostility in the sandbox; use rules
+   to nudge toward the built-in tools.
+7. **Add a test.** `crates/permissions/test/permissions.rs` is wired with
+   `#[cfg(test)] #[path = "../test/permissions.rs"] mod tests;`, which keeps
+   access to private items.
+
+## Where the code lives
+
+- `crates/permissions/src/lib.rs` — `Verdict`, the iterative glob matcher.
+- `crates/permissions/src/rules.rs` — `Action`, `ActionKind`, `Rule`,
+  `Decision`, `Policy`, `allows_bash`, `parse_programs`, `AccessGrant`,
+  `Approval`, `Approver`, `DenyApprover`, `default_session_rules()`.
+- `crates/permissions/test/permissions.rs` — the rule and matcher tests.
+- `crates/chat/src/turn.rs` — enforcement: `policy_for_session`,
+  `action_for_tool`, `command_for_tool`, `access_grant_for_args`,
+  `APPROVAL_TIMEOUT`.
+- `crates/tools/src/sandbox.rs` — the grant registry and the bwrap/seatbelt
+  confinement that makes grants real.
+- `crates/store/src/sessions.rs` — `update_permissions`.
+- `src/repl.rs` — `StdinApprover`. `crates/tui/src/render/permission.rs` — the
+  TUI panel. `src/schedule.rs` — `DenyApprover` for scheduled runs.
+- `crates/agents/src/lib.rs` — the agent's `permissions` field.
+- `crates/tui/src/app.rs` — `default_permissions()` for the `/agents add` form.

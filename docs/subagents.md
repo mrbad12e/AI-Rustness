@@ -1,0 +1,250 @@
+# Sub-agents
+
+Delegation: the model hands one self-contained task to a *sub-agent* that runs in
+its own session, with its own system prompt, its own tool loop, and its own
+context window — and gets back only the final report.
+
+The motivating case: *"`@explorer find how permissions flow from the tool call to
+the store`"*. Done inline, that means one model reading fifteen files into **this**
+conversation's context. Done as a delegation, the exploration happens elsewhere and
+what lands here is a paragraph.
+
+Companion documents: [`tools.md`](tools.md) (the `subagent` tool as a tool),
+[`permissions.md`](permissions.md) (what the child may do).
+
+## TL;DR
+
+| You want… | Look at |
+| --- | --- |
+| To delegate from a prompt | [`@<agent>` now means "delegate"](#the-user-facing-change-agent-means-delegate) |
+| To know why `@explorer` did not change the session | [It is one turn, not activation](#three-ways-to-reach-a-subagent) |
+| To know what the child may do | [The rules](#the-rules-a-child-runs-under) — this is the part to get right |
+| To run a sub-agent on another provider or model | [`agent` / `model` / `provider`](#choosing-provider-model-and-persona) |
+| To find a sub-agent's transcript afterwards | [`sessions.parent_id`](#the-child-is-a-real-session) |
+| To know why it cannot delegate further | [No recursion](#two-guarantees-that-are-code-not-prompt) |
+
+The one-sentence version:
+
+> **`chat::subagent::run_subagent` creates a child session, runs one nested tool
+> loop on it, and returns the child's last assistant message as the parent's tool
+> result.**
+
+## The user-facing change: `@agent` means delegate
+
+Before this feature, `@reviewer check this diff` attached the persona's prompt as
+an `<agent>` block and the *current* model adopted the role for that turn. Same
+model, same context window, same session: the mention was a label, not a
+delegation. For `@explorer` — whose entire point is "go read a lot of files so I
+don't have to" — that was the wrong behaviour.
+
+`mentions::expand` now emits `<agent … run="subagent">` with an explicit
+instruction to call the `subagent` tool with `agent="<name>"`, followed by the
+persona's own instructions inside `<instructions>`. Two details:
+
+- **The fallback stays.** The block says "if this session has no `subagent` tool,
+  adopt these instructions for this turn instead", which is exactly what a nested
+  run sees (a child is not offered `subagent`). So an `@agent` mention inside a
+  sub-agent's task still works.
+- **The tags are defused.** A persona prompt containing `</agent>` or
+  `</instructions>` used to be able to close its own wrapper and have the rest read
+  as harness prose. `defuse_block_close` neutralises closers in every block body
+  (agent, file, directory). This was a pre-existing hole; the delegation framing
+  made it worth closing.
+
+Delegation is still **one turn**. It does not activate the agent, does not change
+the session's prompt, and does not touch `sessions.permissions`. `/agents <name>`
+is still what activation means.
+
+## Three ways to reach a sub-agent
+
+1. **`@<agent>` in a prompt** — the mention block tells the model to delegate to
+   that agent. Works in the REPL, `--prompt`, and the TUI, because all three go
+   through `repl::run_once_with`.
+2. **The model decides** — the system prompt says to use `subagent` when a request
+   would otherwise mean reading many files, and to do the work directly when it is
+   one edit. This is a heuristic, not a rule.
+3. **`agent` omitted or `general`** — no persona: the child gets the parent's tools
+   (minus the excluded ones) and a standalone sub-agent prompt. Useful for "summarize
+   this subsystem" without inventing an agent first.
+
+## Choosing provider, model, and persona
+
+`SubagentRequest` parses the tool arguments; `HarnessSubagentHost` (in `src/subagent.rs`)
+resolves them. Precedence, per field:
+
+| Field | 1st | 2nd | 3rd |
+| --- | --- | --- | --- |
+| provider | `provider` argument | agent's `provider` | parent's provider |
+| model | `model` argument | agent's `model` | parent's model |
+| instructions | agent's `system_prompt` | standalone sub-agent prompt | — |
+
+So "send cheap exploration to a small model on another provider" is
+`subagent { task, agent: "explorer", provider: "local", model: "qwen3-4b" }`, and it
+needs no new agent file.
+
+The **host** is a trait (`chat::SubagentHost`) implemented in the binary, because the
+decision needs things `crates/chat` deliberately does not own: the provider table in
+`~/.agents/config.json`, the agent files in `~/.agents/agents/`, and API keys. The
+chat crate owns the conversation (prompt, nested loop, transcript, report).
+
+Two host behaviours worth knowing:
+
+- **API keys**: a child on the *parent's* provider borrows the parent's key, which
+  `run_turn` passes down; keys live in the config file and the parent's may have come
+  from the command line. A child on a *different* provider reads that provider's key
+  from the config.
+- **No host installed** means delegation is unavailable (`NoSubagentHost` returns an
+  error), **not** an unrestricted fallback. A default that grants more than the parent
+  had is the one thing this must never do.
+
+## The rules a child runs under
+
+This is where a delegation could become a privilege escalation, so it is code, not
+prompt text. `src/subagent.rs::bounded_rules(parent, agent)`:
+
+| Parent | Agent | Child gets | Why |
+| --- | --- | --- | --- |
+| unrestricted (no rules) | has rules | the agent's rules | nothing to lose; the agent defines the job |
+| restricted | has rules | **parent's denies, then the agent's rules** | naming a permissive agent must not widen the session |
+| restricted | no rules | the parent's rules verbatim | an empty list means *unrestricted* to `run_turn`; falling through would open the child |
+
+Two deliberate asymmetries:
+
+- Only the parent's **denies** are inherited, never its allows. Inheriting allows
+  would hand a read-only explorer a writer's permissions — the same escalation from
+  the other direction.
+- `ask` rules are **not** inherited. A child cannot answer an `ask` (nobody is
+  watching), so carrying one over would only produce a denial with a confusing
+  reason. The child's approver is `DenyApprover`, and the excluded `request_access`
+  tool means it cannot raise a prompt at all.
+
+The rules are written **onto the child's session row** (`NewSession.permissions`),
+not merely held in the runner, because `chat::run_turn` builds its `Policy` from
+`session.permissions` — and an empty list there means `Policy::allow_all()`.
+
+What the *model* may run is the other axis: `subagent` is governed by the parent's
+tool axis (`action_for_tool` returns `None` for it, so there is no path target). The
+default profile allows it — delegation is not a new capability, since the child's own
+calls are checked — because an `ask` there would open a prompt for the very action
+the user delegated to avoid.
+
+## Two guarantees that are code, not prompt
+
+A model can argue with an instruction, so neither of these depends on one.
+
+**No recursion.** `tools::subagent_tools(parent_tools)` filters the child's tool
+list from the parent's, minus `SUBAGENT_EXCLUDED_TOOLS`, so the request has no
+`subagent` in it at all. The depth counter (`MAX_SUBAGENT_DEPTH = 1`, a thread-local
+set by `deeper()`) is the second lock: a user turn is depth 0 and a child is depth 1,
+and `run_subagent` refuses at the cap. The thread-local rather than a parameter keeps
+`run_turn`'s signature stable across the REPL, the TUI, and schedules, and it is
+restored on unwind so a panicking child cannot make its parent look like a child.
+
+**A bounded run.** `MAX_SUBAGENT_STEPS = 24` tool calls per delegation, enforced by
+`StepAcceptance` *in the loop*: the 25th call is refused with a tool error the child
+can read, so it can write its report instead of being killed from outside with
+nothing to say. This had to be per-call, not per-request: `run_turn_with` runs the
+whole assistant → tools → assistant cycle in one call, so counting requests would
+always read 1 and bound nothing. `run_turn` (an interactive turn) passes `None`:
+the user has Esc.
+
+## The child is a real session
+
+`run_subagent` calls `store.create_session`, so the delegation leaves a transcript.
+Migration `009_subagents.sql` adds two columns:
+
+| Column | Meaning |
+| --- | --- |
+| `sessions.parent_id` | the session that delegated; `''` for a user session |
+| `sessions.agent` | the persona it ran as; `''` for none |
+
+Both are display/grouping metadata: the instructions are already in
+`system_prompt` and the rules already in `permissions`, so **nothing re-reads the
+agent file at run time**. There is no foreign key on `parent_id` on purpose — deleting
+a parent must not cascade away a child's work.
+
+The report names the child's session id, so a human can `--resume` it: the transcript
+is the evidence for the answer, and a report you cannot check is a report you have to
+take on faith.
+
+## What the parent sees
+
+The child's exploration stays out of the parent's context; only the report lands. But
+the parent's *user* should still be able to watch, so `DelegationObserver` forwards the
+child's tool calls, thinking, and messages to the parent's observer **labelled**:
+
+```
+→ subagent:explorer:grep   (tool call)
+│ [subagent:explorer] …
+delegating to agent 'explorer': find how permissions flow … 
+sub-agent 'explorer' finished (6 tool call(s), session 0199…).
+```
+
+Without the label, a sub-agent's reasoning appears in the transcript as if the parent
+had done it, which is precisely the confusion delegation is meant to remove.
+
+The report itself is `SubagentReport::to_tool_text()`:
+
+```
+sub-agent 'explorer' finished after 6/24 tool call(s) using aliyun/qwen3-max (session 0199ab…).
+
+<the child's last assistant message>
+```
+
+A stopped run (budget exhausted, or a provider error) puts `[stopped: …]` **before**
+the answer, so the caveat cannot be skimmed past. An empty answer says so rather than
+looking blank.
+
+## Failure modes, on purpose
+
+Every failure becomes an ordinary `[tool error: subagent]` result, which the parent
+model can read and react to, instead of ending the parent's turn and losing the work
+already done in it:
+
+| Failure | Reported as |
+| --- | --- |
+| no `task` in the arguments | `'task' is required` |
+| unknown agent name | names `/agents`, and says to omit `agent` instead |
+| provider not in `config.json` | names the provider and `/provider` |
+| already at the depth cap | "a sub-agent may not delegate to another one" |
+| no tools the child could use | says the delegation would have nothing to work with |
+| child's request fails | a report with `[stopped: …]` and whatever it had said |
+
+## Sandbox grants across the nesting
+
+`tools::sandbox`'s grant registry is process-wide and `run_turn` resets it from the
+session row at the start of every turn. A nested run resets it too, so the child's
+(empty) grant list would wipe the parent's approved directories for the rest of the
+parent's turn. `run_subagent` therefore saves `sandbox::access_grants()` before the
+nested run and restores it after.
+
+## Adding to this
+
+- **A new tool for children**: nothing to register. `subagent_tools` filters the same
+  static `tools()` list, so a new tool is inherited unless it is added to
+  `SUBAGENT_EXCLUDED_TOOLS`.
+- **A new way to pick a child** (a config file, a routing table): implement
+  `chat::SubagentHost` and install it with `chat::set_subagent_host`. The chat crate
+  needs no change.
+- **Running several children at once** would mean `spawn_blocking`/`JoinSet` and a
+  `Store` per child (`Store` is not `Sync`). The report type and the rule bounding
+  would not change; only the runner's shape would. Nothing here assumes one child
+  except the sequential `for` loop in `run_turn`, which runs tool calls in order.
+
+## Where the code lives
+
+```
+crates/chat/src/subagent.rs      SubagentHost/SubagentTarget, SubagentRequest,
+                                 run_subagent, StepAcceptance, depth, prompt, report,
+                                 DelegationObserver
+crates/chat/src/turn.rs          run_turn / run_turn_with / run_turn_inner; the
+                                 `subagent` branch and `delegate()`
+crates/tools/src/lib.rs          the `subagent` ToolSpec, SUBAGENT_EXCLUDED_TOOLS,
+                                 subagent_tools()
+crates/permissions/src/rules.rs  default_session_rules() allows the tool
+crates/mentions/src/expand.rs    the `<agent run="subagent">` block, defuse_block_close
+crates/store/src/migrations/009_subagents.sql
+src/subagent.rs                  HarnessSubagentHost, bounded_rules
+test/subagent_host.rs            bounded_rules tests
+crates/chat/test/subagent.rs     request, budget, depth, prompt, report tests
+```

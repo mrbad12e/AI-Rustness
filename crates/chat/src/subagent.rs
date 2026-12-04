@@ -1,0 +1,583 @@
+//! Delegation: running one self-contained task in its own session and reporting
+//! the answer back into the caller's turn.
+//!
+//! The shape of the feature is a *host* (this crate's [`SubagentHost`] plus a
+//! [`SubagentTarget`]) and a *runner* ([`run_subagent`]). The host lives in the
+//! binary because the decisions need state this crate deliberately does not own:
+//! the provider table in `~/.agents/config.json`, the agent definitions in
+//! `~/.agents/agents/`, and the API keys that go with them. This crate owns the
+//! conversation: the child session's system prompt, the nested tool loop, the
+//! transcript it leaves behind, and the report it returns.
+//!
+//! Two properties are structural rather than prompt-level, because a model can
+//! argue with a prompt:
+//!
+//! 1. **No recursion.** A sub-agent's request carries no `subagent` tool, so the
+//!    nested loop cannot delegate again. (The depth counter is the second lock on
+//!    the same door; it also covers a host that hands back a tool list of its own.)
+//! 2. **Deny stays denied.** The child's rules are the union of the parent's rules
+//!    and the sub-agent's own, and a deny in the parent wins over an allow in the
+//!    agent. Otherwise naming a permissive agent would be a privilege escalation
+//!    available to a model.
+
+use std::cell::Cell;
+use std::sync::OnceLock;
+
+use anyhow::{Context, Result};
+use chat_protocol::{ChatMessage, ChatObserver, SessionOptions};
+use permissions::Rule;
+use serde_json::Value;
+use store::{NewSession, Session, Store};
+
+use crate::turn::{ApprovalFlow, run_turn_with};
+
+/// How deep delegation may nest.
+///
+/// One: a user turn is depth 0 and its sub-agent is depth 1, which is as far as
+/// delegation goes. The `subagent` tool is not offered to a child at all (see
+/// `tools::SUBAGENT_EXCLUDED_TOOLS`), so this is the backstop that keeps a host
+/// which hands back a wider tool list from turning into unbounded recursion — a
+/// nested turn runs on the same thread, so depth is stack depth too.
+pub const MAX_SUBAGENT_DEPTH: u8 = 1;
+
+/// A per-run step budget: the most tool calls one delegation may execute.
+///
+/// A nested run has nobody to interrupt it and no UI to notice it spinning, so
+/// this is what keeps one bad delegation from holding the whole turn forever. It
+/// is enforced in the tool loop (`run_turn_with`), not by re-sending requests, so
+/// it applies to the calls a sub-agent actually makes: the 17th is refused with a
+/// tool error the child can read, instead of the run being killed from outside
+/// and losing its report.
+pub const MAX_SUBAGENT_STEPS: usize = 24;
+
+/// The built-in agent name that means "no persona": run the same tools the parent
+/// has, with no instructions beyond the delegation framing.
+pub const GENERAL_AGENT: &str = "general";
+
+thread_local! {
+    /// Delegation depth of the turn running on this thread.
+    ///
+    /// A thread-local rather than a parameter threaded through `run_turn` and
+    /// every UI call site: depth describes the call stack, which is exactly what
+    /// a thread-local is for, and a parameter would have to be defaulted at every
+    /// one of those call sites to preserve their behaviour.
+    static DEPTH: Cell<u8> = const { Cell::new(0) };
+}
+
+/// The delegation depth of the turn running on this thread: `0` for a user turn.
+pub fn current_depth() -> u8 {
+    DEPTH.with(Cell::get)
+}
+
+/// Runs `body` one delegation level deeper. The counter is restored on unwind too,
+/// so a panicking child cannot leave the parent looking like a sub-agent.
+pub(crate) fn deeper<R>(body: impl FnOnce(u8) -> R) -> R {
+    struct Reset(u8);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DEPTH.with(|depth| depth.set(self.0));
+        }
+    }
+    let previous = DEPTH.with(|depth| {
+        let next = depth.get().saturating_add(1);
+        depth.set(next);
+        next
+    });
+    let _reset = Reset(previous - 1);
+    body(previous)
+}
+
+/// Where a sub-agent's session should point, and what it should call itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentTarget {
+    pub provider: String,
+    pub base_url: String,
+    /// Empty when the host has no key for `provider` (an unauthenticated
+    /// local server, or a provider whose key the host could not read).
+    pub api_key: String,
+    pub model: String,
+    /// The persona to record on the session row, empty for none.
+    pub agent: String,
+    /// The instructions the sub-agent runs under.
+    pub system_prompt: String,
+    /// The rules that bound what it may do, already combined with the parent's.
+    pub permissions: Vec<Rule>,
+}
+
+/// What the binary answers when a model delegates.
+///
+/// The trait is small on purpose: the runner passes what the model asked for and
+/// what the parent session already had, and the host decides provider, model,
+/// persona, key, and the combined rule set.
+pub trait SubagentHost: Send + Sync {
+    /// Resolves one delegation request. `Err` is reported to the parent model as a
+    /// failed tool result instead of failing the turn: an unknown agent name is a
+    /// mistake the model can fix, not a reason to lose the conversation.
+    fn resolve(&self, request: &SubagentRequest, parent: &Session) -> Result<SubagentTarget>;
+}
+
+/// The host used when the binary installed none: delegation is unavailable.
+///
+/// Failing here rather than falling back to an unrestricted child is the point:
+/// a host that cannot be consulted must not be replaced by a default that grants
+/// more than the parent had.
+pub struct NoSubagentHost;
+
+impl SubagentHost for NoSubagentHost {
+    fn resolve(&self, _request: &SubagentRequest, _parent: &Session) -> Result<SubagentTarget> {
+        anyhow::bail!(
+            "delegation is not available in this build: the harness installs the sub-agent host \
+             at startup, and nothing did. Use the tools directly instead."
+        )
+    }
+}
+
+static HOST: OnceLock<Box<dyn SubagentHost>> = OnceLock::new();
+
+/// Installs the process-wide sub-agent host. Only the first call has an effect,
+/// mirroring `tools::set_knowledge_db`.
+pub fn set_subagent_host(host: impl SubagentHost + 'static) -> bool {
+    HOST.set(Box::new(host)).is_ok()
+}
+
+fn subagent_host() -> &'static dyn SubagentHost {
+    HOST.get().map_or(&NoSubagentHost, |host| &**host)
+}
+
+/// One parsed `subagent` tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentRequest {
+    /// The self-contained prompt the child receives.
+    pub task: String,
+    /// The agent to run as; empty for none.
+    pub agent: String,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+}
+
+impl SubagentRequest {
+    /// Parses the tool arguments.
+    ///
+    /// `task` is required: a delegation with no prompt would start a session that
+    /// only knows its own instructions, so it is reported as an error instead.
+    pub fn parse(args: &Value) -> Result<Self> {
+        let field = |key: &str| {
+            args.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        let task = field("task").ok_or_else(|| {
+            anyhow::anyhow!("subagent: 'task' is required and must describe the whole job")
+        })?;
+        let agent = field("agent").unwrap_or_default();
+        // `general` is spelled out in the description as "no persona"; treating it
+        // as a name would fail with "no agent called general" for a model that
+        // took that literally.
+        let agent = if agent.eq_ignore_ascii_case(GENERAL_AGENT) {
+            String::new()
+        } else {
+            agent
+        };
+        Ok(Self {
+            task,
+            agent,
+            model: field("model"),
+            provider: field("provider"),
+        })
+    }
+}
+
+/// The result of one delegation, for the parent's `[tool result: …]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentReport {
+    pub session_id: String,
+    pub agent: String,
+    pub model: String,
+    pub provider: String,
+    /// The sub-agent's final message, empty when it produced none.
+    pub answer: String,
+    /// How many tool calls the child executed, and how many it was allowed.
+    pub steps: usize,
+    pub step_limit: usize,
+    /// Set when the run stopped early (the step budget ran out, or a request
+    /// failed). The answer is still reported, with this caveat attached.
+    pub stopped: Option<String>,
+}
+
+impl SubagentReport {
+    /// Renders the text the parent model reads. The session id is included so a
+    /// human can `--resume` it: the child's transcript is the evidence for the
+    /// answer, and hiding it would make the report impossible to check.
+    pub fn to_tool_text(&self) -> String {
+        let who = if self.agent.is_empty() {
+            "a sub-agent".to_string()
+        } else {
+            format!("sub-agent '{}'", self.agent)
+        };
+        let mut out = format!(
+            "{who} finished after {}/{} tool call(s) using {}/{} (session {}).",
+            self.steps, self.step_limit, self.provider, self.model, self.session_id
+        );
+        if let Some(stopped) = &self.stopped {
+            out.push_str(&format!("\n\n[stopped: {stopped}]"));
+        }
+        out.push_str("\n\n");
+        if self.answer.is_empty() {
+            out.push_str(
+                "(the sub-agent produced no final message; read its session with --resume if \
+                 the work may have been done anyway)",
+            );
+        } else {
+            out.push_str(&self.answer);
+        }
+        out
+    }
+}
+
+/// Runs one delegation and returns its report.
+///
+/// `parent` is the session that asked; `parent_api_key` is the key the parent's
+/// turn authenticated with, which a child on the same provider reuses (the store
+/// holds no keys, so there is nowhere else to get it).
+///
+/// The child is a real session row, created here so it survives the turn: the
+/// parent model only sees the report, but the full transcript stays readable with
+/// `--resume`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_subagent(
+    client: &reqwest::Client,
+    store: &mut Store,
+    parent: &Session,
+    parent_api_key: &str,
+    parent_tools: &[&str],
+    request: &SubagentRequest,
+    observer: &mut dyn ChatObserver,
+    approval: ApprovalFlow<'_>,
+) -> Result<SubagentReport> {
+    let depth = current_depth();
+    if depth >= MAX_SUBAGENT_DEPTH {
+        anyhow::bail!(
+            "subagent: already {} level(s) deep; a sub-agent may not delegate to another one",
+            depth
+        );
+    }
+
+    let target = subagent_host()
+        .resolve(request, parent)
+        .context("resolving the sub-agent")?;
+
+    // The tool list is computed from what the parent actually had, minus the
+    // excluded tools, so the child cannot gain a capability by being delegated to.
+    let tool_names = tools::subagent_tools(parent_tools);
+    if tool_names.is_empty() {
+        anyhow::bail!(
+            "subagent: this session has no tools a sub-agent could use, so the delegation \
+             would have nothing to work with"
+        );
+    }
+
+    let prompt = compose_subagent_prompt(parent, &target, &tool_names, request);
+    let options = SessionOptions::default();
+    let cwd = if parent.cwd.trim().is_empty() {
+        crate::launch_dir()
+    } else {
+        parent.cwd.clone()
+    };
+    let mut session = store
+        .create_session(NewSession {
+            provider: &target.provider,
+            base_url: &target.base_url,
+            model: &target.model,
+            cwd: &cwd,
+            system_prompt: &prompt,
+            options_json: &options.to_json(),
+            // The child starts with nothing known about the window; the parent's
+            // number belongs to a possibly different model.
+            context_window: 0,
+            // Written on the row because an empty rule list means *unrestricted*
+            // to `chat::run_turn`; a delegation that means to restrict must put
+            // its rules on the session, not merely hold them here.
+            permissions: &target.permissions,
+            parent_id: &parent.id,
+            agent: &target.agent,
+        })
+        .context("creating the sub-agent's session")?;
+
+    let mut history = crate::initial_history(
+        &session,
+        &crate::PromptParts {
+            launch_dir: &cwd,
+            // The child of a different project would otherwise carry this one's
+            // curated memory into its prompt. Memory belongs to a directory.
+            memory: "",
+        },
+    );
+    // A same-provider child borrows the parent's key: the host has no access to
+    // it (keys live in the config file, and this one may have been supplied on the
+    // command line or belong to a provider that is no longer saved).
+    let api_key = if target.api_key.is_empty() {
+        parent_api_key
+    } else {
+        target.api_key.as_str()
+    };
+    let mut next_seq = 1;
+    let mut child_observer = DelegationObserver {
+        inner: observer,
+        agent: target.agent.clone(),
+    };
+
+    // The sandbox grant registry is process-wide and reset from the session row at
+    // the start of every turn, so the child's (empty) grants would wipe the
+    // parent's approved directories for the rest of the parent's turn. Save and
+    // restore around the nested run: the parent's remaining steps must still see
+    // the directories the user approved.
+    let parent_grants = tools::sandbox::access_grants();
+    let mut deny = permissions::DenyApprover;
+    let acceptance = StepAcceptance {
+        limit: MAX_SUBAGENT_STEPS,
+        steps: 0,
+        exhausted: false,
+    };
+    let outcome = deeper(|depth| {
+        // A nested run has no user to ask, so a run that somehow starts at the cap
+        // fails closed rather than inheriting the parent's approver.
+        let approval = if depth >= MAX_SUBAGENT_DEPTH {
+            &mut deny as ApprovalFlow<'_>
+        } else {
+            approval
+        };
+        Box::pin(run_turn_with(
+            client,
+            &mut session,
+            api_key,
+            &options,
+            &mut history,
+            &mut next_seq,
+            store,
+            &mut child_observer,
+            approval,
+            &tool_names,
+            Some(acceptance),
+        ))
+    })
+    .await;
+    tools::sandbox::set_access_grants(parent_grants);
+
+    // `run_turn_with` reports a provider failure through the observer instead of
+    // an `Err`, so the report is built from whatever the child managed to say. The
+    // step budget is carried out through the acceptance counter.
+    let (steps, stopped) = match &outcome {
+        Ok(report) => (report.steps, report.stopped.clone()),
+        Err(error) => (0, Some(format!("{:#}", error))),
+    };
+    let report = SubagentReport {
+        session_id: session.id.clone(),
+        agent: target.agent,
+        model: session.model.clone(),
+        provider: session.provider.clone(),
+        answer: final_answer(&history),
+        steps,
+        step_limit: MAX_SUBAGENT_STEPS,
+        stopped,
+    };
+    Ok(report)
+}
+
+/// What one run of the tool loop produced.
+pub struct TurnReport {
+    pub steps: usize,
+    pub stopped: Option<String>,
+}
+
+/// Counts tool calls for a run with a budget, refusing the ones over the limit.
+///
+/// This is what makes [`MAX_SUBAGENT_STEPS`] real: `run_turn_with` runs the whole
+/// assistant -> tools -> assistant cycle in one call, so counting *requests* would
+/// always read 1 and bound nothing. Counting the calls as they are executed bounds
+/// the work, and the refusal is a normal tool error, so the child can read it and
+/// finish its report instead of being killed with nothing to say.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StepAcceptance {
+    limit: usize,
+    steps: usize,
+    exhausted: bool,
+}
+
+impl StepAcceptance {
+    /// A budget of `limit` tool calls.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            steps: 0,
+            exhausted: false,
+        }
+    }
+
+    /// Records one tool call. `Err` is the message the refused call returns.
+    pub(crate) fn accept(&mut self) -> Result<(), String> {
+        if self.steps >= self.limit {
+            self.exhausted = true;
+            return Err(format!(
+                "this run has used its {}-tool-call budget; no more tools will run. Write your \
+                 report now with whatever you have found",
+                self.limit
+            ));
+        }
+        self.steps += 1;
+        Ok(())
+    }
+
+    /// Tool calls accepted so far.
+    pub fn steps(&self) -> usize {
+        self.steps
+    }
+
+    /// Whether any call was refused for being over budget.
+    pub fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+}
+
+/// The last assistant message that carried text, which is the child's answer.
+///
+/// Scanning backwards rather than taking the newest message matters: the newest
+/// row after a tool-heavy run is a `tool` result, and its text is not an answer.
+fn final_answer(history: &[ChatMessage]) -> String {
+    history
+        .iter()
+        .rev()
+        .filter(|message| message.role == "assistant")
+        .filter_map(|message| message.content.as_deref())
+        .map(str::trim)
+        .find(|content| !content.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Builds the child's system prompt: its persona (if any), then the delegation
+/// framing that tells it what it is and how to answer.
+pub(crate) fn compose_subagent_prompt(
+    parent: &Session,
+    target: &SubagentTarget,
+    tool_names: &[&str],
+    request: &SubagentRequest,
+) -> String {
+    let mut prompt = target.system_prompt.trim().to_string();
+    if prompt.is_empty() {
+        prompt.push_str(
+            "You are a sub-agent: a coding assistant that was given one self-contained task by \
+             another assistant.",
+        );
+    }
+    prompt.push_str(&format!(
+        "\n\n<!-- harness:subagent -->\n\
+         You are running as a sub-agent for the session {} ({}). Another assistant delegated \
+         one task to you and is waiting for your report; it sees nothing you do except your \
+         final message, and you see none of its conversation.\n\n\
+         Work in `{}` and use the tools you were given. Do not ask questions: nobody will \
+         answer them, so decide and continue. Do not try to delegate further.\n\n\
+         Your last message is your entire report. Say what you found or changed, name the \
+         files and line numbers that matter, and mention anything you could not do. Keep it \
+         to what the delegating assistant needs to continue; do not paste whole files.",
+        parent.id,
+        if parent.model.is_empty() {
+            "unknown model".to_string()
+        } else {
+            parent.model.clone()
+        },
+        if parent.cwd.trim().is_empty() {
+            crate::launch_dir()
+        } else {
+            parent.cwd.clone()
+        },
+    ));
+    if !request.task.is_empty() {
+        // Restated in the system prompt as well as the user message: a model that
+        // opts to "read the instructions" should find the task there too.
+        prompt.push_str(&format!("\n\nYour task:\n{}", request.task));
+    }
+    prompt.push_str(&format!(
+        "\n\nTools available to you: {}.",
+        tool_names.join(", ")
+    ));
+    prompt
+}
+
+/// Forwards the child's output to the parent's observer, labelled.
+///
+/// The label matters: without it a sub-agent's reasoning and tool calls appear in
+/// the parent's transcript as if the parent had done them, which is exactly the
+/// confusion delegation is supposed to remove.
+struct DelegationObserver<'a> {
+    inner: &'a mut dyn ChatObserver,
+    agent: String,
+}
+
+impl DelegationObserver<'_> {
+    fn prefix(&self) -> String {
+        if self.agent.is_empty() {
+            "subagent".to_string()
+        } else {
+            format!("subagent:{}", self.agent)
+        }
+    }
+}
+
+impl ChatObserver for DelegationObserver<'_> {
+    fn thinking(&mut self, text: &str) {
+        self.inner
+            .thinking(&format!("[{}] {}", self.prefix(), text));
+    }
+
+    fn thinking_delta(&mut self, text: &str) {
+        self.inner.thinking_delta(text);
+    }
+
+    fn thinking_end(&mut self) {
+        self.inner.thinking_end();
+    }
+
+    fn assistant(&mut self, text: &str) {
+        self.inner.assistant(text);
+    }
+
+    fn assistant_delta(&mut self, text: &str) {
+        self.inner.assistant_delta(text);
+    }
+
+    fn assistant_end(&mut self) {
+        self.inner.assistant_end();
+    }
+
+    fn tool_call(&mut self, name: &str, arguments: &str) {
+        self.inner
+            .tool_call(&format!("{}:{}", self.prefix(), name), arguments);
+    }
+
+    fn tool_result(&mut self, name: &str, text: &str, is_error: bool) {
+        self.inner
+            .tool_result(&format!("{}:{}", self.prefix(), name), text, is_error);
+    }
+
+    fn error(&mut self, text: &str) {
+        self.inner
+            .warning(&format!("[{}] {}", self.prefix(), text));
+    }
+
+    fn warning(&mut self, text: &str) {
+        self.inner
+            .warning(&format!("[{}] {}", self.prefix(), text));
+    }
+
+    fn info(&mut self, text: &str) {
+        self.inner.info(&format!("[{}] {}", self.prefix(), text));
+    }
+}
+
+/// The JSON schema the parent model fills in, re-exported so a test can assert
+/// that the tool the model is offered is the one this module parses.
+pub fn tool_spec() -> Option<&'static tools::ToolSpec> {
+    tools::tools().iter().find(|spec| spec.name == "subagent")
+}

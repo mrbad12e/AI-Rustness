@@ -689,6 +689,11 @@ pub fn default_session_rules() -> Vec<Rule> {
 		Rule::allow_tool("note_search"),
 		Rule::allow_tool("memory_add"),
 		Rule::allow_tool("memory_search"),
+		// Delegation is not a new capability: the sub-agent's own calls are
+		// checked against the rules below, so allowing the tool does not widen
+		// what this session may touch. Asking first made every delegation open a
+		// prompt, which is exactly what a user delegating work to avoid.
+		Rule::allow_tool("subagent"),
 		Rule::deny_tool("web_fetch"),
 		Rule::deny_tool("web_search"),
 		// A future tool has to be named; do not let it inherit "allow".

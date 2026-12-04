@@ -106,6 +106,9 @@ pub async fn run_once_with(
         client, session, api_key, options, history, next_seq, store, observer, approver, steering,
     )
     .await
+    // An interactive turn has no tool budget, so the report is only informative
+    // here; the callers that care (a delegation) read it themselves.
+    .map(|_| ())
 }
 
 /// Reads a `y`/`a`/`n` answer from stdin for an `ask` verdict.
@@ -471,6 +474,8 @@ pub async fn run_chat(
                         // A fresh session can read the whole project and use the
                         // TODO list; writes, commands, and network stay denied.
                         permissions: &permissions::default_session_rules(),
+                        // A user session has no parent and no agent persona.
+                        ..NewSession::default()
                     })?;
                     let options_json = new_session.options_json.clone();
                     let options = SessionOptions::from_json(&options_json);
@@ -599,6 +604,7 @@ pub(crate) fn activate_agent(
             context_window: 0,
             // The agent's rules define the new session's policy.
             permissions: &agent.permissions,
+            ..NewSession::default()
         })?;
         if let Some(key) = new_key {
             *api_key = key;
@@ -915,6 +921,7 @@ async fn handle_provider_command(
         context_window: context_window.map_or(0, |window| window as i64),
         // Keep the current tool policy across the switch.
         permissions: &session.permissions,
+        ..NewSession::default()
     })?;
     *api_key = new_key;
     *session = new_session;
@@ -1033,6 +1040,7 @@ async fn review_code(
         &Steering::default(),
     )
     .await
+    .map(|_| ())
 }
 
 /// Checks if an error is a transient network error (DNS, Connect, Temporary failure) that deserves a retry with backoff.

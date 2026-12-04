@@ -43,6 +43,7 @@ fn new_session(store: &mut Store, model: &str) -> Session {
 			options_json: r#"{"thinking":false}"#,
 			context_window: 0,
 			permissions: &[],
+			..NewSession::default()
 		})
 		.unwrap()
 }
@@ -58,7 +59,7 @@ fn migrations_apply_once_and_survive_reopen() {
 			.conn
 			.pragma_query_value(None, "user_version", |row| row.get(0))
 			.unwrap();
-		assert_eq!(version, 8);
+		assert_eq!(version, 9);
 	}
 	{
 		let store = Store::open(tmp.db()).unwrap();
@@ -66,7 +67,7 @@ fn migrations_apply_once_and_survive_reopen() {
 			.conn
 			.pragma_query_value(None, "user_version", |row| row.get(0))
 			.unwrap();
-		assert_eq!(version, 8);
+		assert_eq!(version, 9);
 	}
 }
 
@@ -88,6 +89,7 @@ fn permissions_round_trip_and_load_by_id() {
 			options_json: "{}",
 			context_window: 0,
 			permissions: &rules,
+			..NewSession::default()
 		})
 		.unwrap();
 	assert_eq!(session.permissions, rules);
@@ -234,6 +236,7 @@ fn context_window_round_trips() {
 			options_json: "{}",
 			context_window: 200_000,
 			permissions: &[],
+			..NewSession::default()
 		})
 		.unwrap();
 	assert_eq!(session.context_window, 200_000);

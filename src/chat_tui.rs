@@ -1328,6 +1328,7 @@ fn create_new_session(
         // A fresh session can read the whole project and use the TODO list;
         // writes, commands, and network stay denied.
         permissions: &permissions::default_session_rules(),
+        ..store::NewSession::default()
     })?;
     app.apply(Update::Info(format!(
         "Created new session {}.",
@@ -2098,6 +2099,7 @@ async fn advance_provider_flow(
                 context_window: context_window.map_or(0, |window| window as i64),
                 // Keep the current tool policy across the switch.
                 permissions: &session.permissions,
+                ..store::NewSession::default()
             })?;
             *api_key = key;
             *session = new_session;

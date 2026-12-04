@@ -295,6 +295,8 @@ fn resumed_history_replays_the_compaction_summary() {
         context_window: 0,
         permissions: vec![],
         sandbox_grants: vec![],
+        parent_id: String::new(),
+        agent: String::new(),
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -350,6 +352,8 @@ fn session_at(cwd: &str, system_prompt: &str) -> store::Session {
         context_window: 0,
         permissions: vec![],
         sandbox_grants: vec![],
+        parent_id: String::new(),
+        agent: String::new(),
         created_at: String::new(),
         updated_at: String::new(),
     }
