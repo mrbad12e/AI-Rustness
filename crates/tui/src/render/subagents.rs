@@ -14,7 +14,7 @@ use std::io::{self, Write};
 
 use crossterm::style::Color;
 
-use crate::app::{App, SubagentStatus};
+use crate::app::{App, SubagentHit, SubagentStatus};
 use crate::markdown::Style;
 
 use super::draw_text_at;
@@ -29,11 +29,12 @@ const GLYPH_STOPPED: char = '✗';
 const GLYPH_INTERRUPTED: char = '⊘';
 
 /// Draws the sub-agent section in columns `x..x+width` and rows
-/// `top_row..=bottom_row`, returning how many rows it actually used.
+/// `top_row..=bottom_row`, returning the clickable row regions it drew.
 ///
 /// It writes at an explicit column and never clears, so the transcript beside
 /// it is untouched. `x` is the pane's left edge including the two padding
-/// columns after the separator (the caller clamps the geometry).
+/// columns after the separator (the caller clamps the geometry). The caller
+/// hands the regions back through [`App::set_subagent_hits`].
 pub(super) fn draw_subagents_pane(
     out: &mut impl Write,
     app: &App,
@@ -41,15 +42,22 @@ pub(super) fn draw_subagents_pane(
     width: usize,
     top_row: usize,
     bottom_row: usize,
-) -> io::Result<usize> {
+) -> io::Result<Vec<SubagentHit>> {
     let rows = app.subagents();
+    let mut hits = Vec::new();
     // `width < 8` is not cosmetic: a narrower column cannot hold the title or a
     // readable `agent steps` line, and half-drawn text is worse than none.
     if !app.subagents_panel() || rows.is_empty() || width < 8 || bottom_row < top_row {
-        return Ok(0);
+        return Ok(hits);
     }
 
-    let title = "Sub-agents";
+    // The pane is also the only way to open a child's transcript, so say so
+    // instead of leaving the click as undiscoverable secret state.
+    let title = if app.focused_child().is_some() {
+        "Sub-agents · Esc back"
+    } else {
+        "Sub-agents · click"
+    };
     draw_text_at(
         out,
         x,
@@ -70,7 +78,14 @@ pub(super) fn draw_subagents_pane(
             break;
         }
         let is_newest = index == newest;
-        let style = if is_newest {
+        let is_focused = app.focused_child() == Some(row_data.id.as_str());
+        let style = if is_focused {
+            Style {
+                fg: Some(Color::Cyan),
+                bold: true,
+                ..Style::default()
+            }
+        } else if is_newest {
             Style {
                 bold: true,
                 ..Style::default()
@@ -95,6 +110,11 @@ pub(super) fn draw_subagents_pane(
         };
         let header = format!("{} {} {}", glyph, name, row_data.steps);
         draw_text_at(out, x, row, width, style, &header)?;
+        hits.push(SubagentHit {
+            row,
+            x,
+            id: row_data.id.clone(),
+        });
         row += 1;
 
         // Line 2: the last event, clipped, prefixed by kind. A running row
@@ -122,11 +142,16 @@ pub(super) fn draw_subagents_pane(
                 },
                 &detail,
             )?;
+            hits.push(SubagentHit {
+                row,
+                x,
+                id: row_data.id.clone(),
+            });
             row += 1;
         }
     }
 
-    Ok(row.saturating_sub(top_row))
+    Ok(hits)
 }
 
 /// The status-line gauge: `⌁ 1/2` when there are rows (running/total), or
@@ -323,8 +348,8 @@ mod subagent_pane_tests {
     fn empty_list_draws_nothing() {
         let app = App::new("t");
         let mut buffer = Vec::new();
-        let used = draw_subagents_pane(&mut buffer, &app, 0, 40, 0, 10).unwrap();
-        assert_eq!(used, 0);
+        let hits = draw_subagents_pane(&mut buffer, &app, 0, 40, 0, 10).unwrap();
+        assert!(hits.is_empty());
         assert!(buffer.is_empty(), "{:?}", String::from_utf8_lossy(&buffer));
     }
 
@@ -334,8 +359,8 @@ mod subagent_pane_tests {
         app.handle_key(ctrl_n());
         assert!(!app.subagents_panel());
         let mut buffer = Vec::new();
-        let used = draw_subagents_pane(&mut buffer, &app, 0, 40, 0, 10).unwrap();
-        assert_eq!(used, 0);
+        let hits = draw_subagents_pane(&mut buffer, &app, 0, 40, 0, 10).unwrap();
+        assert!(hits.is_empty());
     }
 
     #[test]

@@ -1291,7 +1291,9 @@ fn set_mention_entries(app: &mut App) {
 }
 
 fn open_session_picker(store: &Store, app: &mut App) {
-    match store.list_sessions(100) {
+    // Only sessions the user started: sub-agent runs are evidence to resume by
+    // id, not entries in the picker.
+    match store.list_root_sessions(100) {
         Ok(sessions) if sessions.is_empty() => {
             app.apply(Update::Info("No saved sessions yet.".to_string()));
         }

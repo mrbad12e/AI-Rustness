@@ -505,6 +505,38 @@ fn delete_cascades_and_list_counts_non_system_messages() {
 }
 
 #[test]
+fn root_session_list_excludes_subagent_children() {
+	let mut store = Store::open_in_memory().unwrap();
+	let parent = new_session(&mut store, "model-a");
+	let child = store
+		.create_session(NewSession {
+			provider: "test",
+			base_url: "http://localhost/v1",
+			model: "model-b",
+			cwd: "/tmp",
+			system_prompt: "you are a sub-agent",
+			options_json: "{}",
+			parent_id: &parent.id,
+			agent: "explorer",
+			..NewSession::default()
+		})
+		.unwrap();
+
+	// The complete list still has both rows; the picker list has only the
+	// session the user started.
+	assert_eq!(store.list_sessions(10).unwrap().len(), 2);
+	let roots = store.list_root_sessions(10).unwrap();
+	assert_eq!(roots.len(), 1);
+	assert_eq!(roots[0].id, parent.id);
+
+	// A child is still resumable by id: hiding it from the picker must not make
+	// the evidence unreachable.
+	let loaded = store.load_session(&child.id).unwrap();
+	assert_eq!(loaded.session.parent_id, parent.id);
+	assert_eq!(loaded.session.agent, "explorer");
+}
+
+#[test]
 fn title_is_truncated_on_char_boundaries() {
 	let long = "é".repeat(100);
 	let title = derive_title(&format!("{}\nignored", long));

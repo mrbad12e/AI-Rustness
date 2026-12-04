@@ -148,16 +148,38 @@ impl Store {
 	}
 
 	pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>> {
-		let mut stmt = self.conn.prepare(
+		self.list_sessions_where(limit, false)
+	}
+
+	/// Sessions a human started, newest first.
+	///
+	/// A sub-agent run is stored as an ordinary session so its evidence can be
+	/// resumed, but it is not something the user chose to open: listing children
+	/// in `/sessions` and `--list` buries real sessions and makes an entry that
+	/// cannot be re-entered from the UI (the picker would switch to a child whose
+	/// parent turn is over). They stay reachable by id through `--resume`.
+	pub fn list_root_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>> {
+		self.list_sessions_where(limit, true)
+	}
+
+	fn list_sessions_where(&self, limit: usize, roots_only: bool) -> Result<Vec<SessionSummary>> {
+		let filter = if roots_only {
+			"WHERE s.parent_id = ''"
+		} else {
+			""
+		};
+		let sql = format!(
 			"SELECT s.id, s.title, s.updated_at, s.model, s.parent_id,
 			        COALESCE(SUM(CASE WHEN m.role <> 'system' AND m.seq > s.compacted_until
 			                          THEN 1 ELSE 0 END), 0)
 			 FROM sessions s
 			 LEFT JOIN messages m ON m.session_id = s.id
+			 {filter}
 			 GROUP BY s.id
 			 ORDER BY s.updated_at DESC, s.id DESC
-			 LIMIT ?1",
-		)?;
+			 LIMIT ?1"
+		);
+		let mut stmt = self.conn.prepare(&sql)?;
 		let rows = stmt.query_map(params![limit as i64], |row| {
 			Ok(SessionSummary {
 				id: row.get(0)?,

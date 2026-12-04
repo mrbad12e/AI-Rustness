@@ -4,6 +4,8 @@
 //! events and [`Update`]s, then draw it. That keeps most behavior unit-testable
 //! without a terminal.
 
+use std::collections::HashMap;
+
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
@@ -740,6 +742,15 @@ pub enum SubagentStatus {
     Interrupted,
 }
 
+/// A clickable region of the docked sub-agent pane, recorded by the renderer
+/// each frame so a click can focus that child's transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SubagentHit {
+    pub row: usize,
+    pub x: usize,
+    pub id: String,
+}
+
 /// One row in the sub-agent pane, newest last.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentRow {
@@ -815,6 +826,18 @@ pub struct App {
     /// Rows for delegated sub-agents, newest last, capped by
     /// [`MAX_SUBAGENT_ROWS`] (oldest drops first).
     subagents: Vec<SubagentRow>,
+    /// Output produced by the child that is currently running, kept out of the
+    /// main transcript. The binary reports a child through `SubagentStarted`, so
+    /// everything written between that and `SubagentFinished` is the child's.
+    child_entries: HashMap<String, Vec<Entry>>,
+    /// The child whose output is currently being recorded, if any. `None` means
+    /// entries belong to the main session transcript.
+    route_child: Option<String>,
+    /// The child whose transcript the main panel is showing. `None` is the
+    /// session's own transcript; `Esc` or clicking the same row returns to it.
+    focused_child: Option<String>,
+    /// Clickable pane rows recorded by the renderer for the current frame.
+    subagent_hits: Vec<SubagentHit>,
     /// Whether the docked sub-agent pane section is ambient or overridden.
     subagents_pane: SubagentPane,
     /// Maps each visible transcript row (0 = the first row under the title) to
@@ -860,6 +883,10 @@ impl App {
             row_to_entry: Vec::new(),
             current_owner: None,
             subagents: Vec::new(),
+            child_entries: HashMap::new(),
+            route_child: None,
+            focused_child: None,
+            subagent_hits: Vec::new(),
             subagents_pane: SubagentPane::Auto,
         }
     }
@@ -969,6 +996,72 @@ impl App {
     /// The sub-agent rows, newest last.
     pub fn subagents(&self) -> &[SubagentRow] {
         &self.subagents
+    }
+
+    /// The child whose transcript the main panel is showing, if any.
+    pub fn focused_child(&self) -> Option<&str> {
+        self.focused_child.as_deref()
+    }
+
+    /// The row for the focused child, so the title can name its agent.
+    pub fn focused_subagent(&self) -> Option<&SubagentRow> {
+        let id = self.focused_child.as_deref()?;
+        self.subagents.iter().find(|row| row.id == id)
+    }
+
+    /// The entries the main panel currently draws: the focused child's
+    /// transcript, or the session's own.
+    pub fn transcript_entries_mut(&mut self) -> &mut Vec<Entry> {
+        match self.focused_child.clone() {
+            Some(id) if self.child_entries.contains_key(&id) => {
+                self.child_entries.get_mut(&id).expect("checked above")
+            }
+            _ => &mut self.entries,
+        }
+    }
+
+    /// The entries recorded for one child, if it produced any.
+    pub fn child_entries(&self, id: &str) -> Option<&[Entry]> {
+        self.child_entries.get(id).map(|entries| entries.as_slice())
+    }
+
+    /// Focuses a child's transcript, or returns to the session transcript when
+    /// the same child is focused again.
+    pub fn toggle_focus(&mut self, id: &str) {
+        if self.focused_child.as_deref() == Some(id) {
+            self.focused_child = None;
+        } else if self.subagents.iter().any(|row| row.id == id) {
+            self.focused_child = Some(id.to_string());
+        } else {
+            return;
+        }
+        // Each view keeps no scroll state of its own; opening one starts at the
+        // newest output, which is what a reader wanting to watch it expects.
+        self.scroll = 0;
+        self.follow = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Returns the main panel to the session transcript.
+    pub fn focus_main(&mut self) {
+        if self.focused_child.take().is_some() {
+            self.scroll = 0;
+            self.follow = true;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Replaces the clickable pane regions recorded by the renderer.
+    pub(crate) fn set_subagent_hits(&mut self, hits: Vec<SubagentHit>) {
+        self.subagent_hits = hits;
+    }
+
+    /// The child whose pane row contains `(row, column)`, if any.
+    pub(crate) fn subagent_hit_at(&self, row: usize, column: usize) -> Option<&str> {
+        self.subagent_hits
+            .iter()
+            .find(|hit| hit.row == row && column >= hit.x)
+            .map(|hit| hit.id.as_str())
     }
 
     /// Whether any sub-agent row is still running.
@@ -1385,12 +1478,18 @@ impl App {
 
     pub fn set_busy(&mut self, busy: bool) {
         self.busy = busy;
+        // A turn starts and ends outside any child, so a route left over from a
+        // child that never reported a finish must not swallow the next turn.
+        self.route_child = None;
         // A prompt belongs to the turn; a stale one must not outlive it.
         self.permission = None;
         if busy {
             self.answer_started = false;
             self.close_picker();
             self.scroll_to_bottom();
+            // A new turn is the user's own work; showing a finished child's
+            // transcript would hide the answer they just asked for.
+            self.focused_child = None;
         } else {
             // The turn ended: any sub-agent still running never reported a
             // finish, so mark it interrupted.
@@ -1410,15 +1509,23 @@ impl App {
         self.stream = stream;
     }
 
-    /// Toggle collapse state of a thinking entry at the given index.
+    /// Toggle collapse state of a thinking entry at the given index in the
+    /// transcript currently on screen (the focused child's, or the session's).
     pub fn toggle_collapse(&mut self, index: usize) {
-        if let Some(entry) = self.entries.get_mut(index) {
-            if entry.role == Role::Thinking {
-                entry.collapsed = !entry.collapsed;
-                // The cached lines describe the previous collapse state.
-                entry.invalidate_layout();
-                self.revision = self.revision.wrapping_add(1);
-            }
+        let entry = match self.focused_child.clone() {
+            Some(id) => self
+                .child_entries
+                .get_mut(&id)
+                .and_then(|entries| entries.get_mut(index)),
+            None => self.entries.get_mut(index),
+        };
+        if let Some(entry) = entry
+            && entry.role == Role::Thinking
+        {
+            entry.collapsed = !entry.collapsed;
+            // The cached lines describe the previous collapse state.
+            entry.invalidate_layout();
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -1443,23 +1550,35 @@ impl App {
         // A session switch must not leave a stale sub-agent owner stamping
         // entries from the new session.
         self.current_owner = None;
-        // The sub-agent pane is per-session, like the TODOs.
+        // The sub-agent pane is per-session, like the TODOs, and its routed
+        // transcripts must not leak into the next session's view.
         self.subagents.clear();
+        self.child_entries.clear();
+        self.route_child = None;
+        self.focused_child = None;
+        self.subagent_hits.clear();
         self.subagents_pane = SubagentPane::Auto;
     }
 
     /// A sub-agent run started. Replaces any row with the same id, otherwise
     /// appends a `Running` row, dropping the oldest when over the cap.
     fn subagents_started(&mut self, row: SubagentRow) {
+        // Everything the child writes from here on belongs to its own transcript
+        // until `subagents_finished` clears the route.
+        self.route_child = Some(row.id.clone());
         if let Some(existing) = self.subagents.iter_mut().find(|r| r.id == row.id) {
             *existing = row;
             existing.status = SubagentStatus::Running;
             return;
         }
-        self.subagents.push(row);
-        if self.subagents.len() > MAX_SUBAGENT_ROWS {
-            self.subagents.remove(0);
+        if self.subagents.len() >= MAX_SUBAGENT_ROWS {
+            let dropped = self.subagents.remove(0);
+            self.child_entries.remove(&dropped.id);
+            if self.focused_child.as_deref() == Some(dropped.id.as_str()) {
+                self.focused_child = None;
+            }
         }
+        self.subagents.push(row);
     }
 
     /// A structured event for one child. Ignored for an unknown id; updates
@@ -1485,6 +1604,10 @@ impl App {
     /// A child run finished. Sets the row's status and steps, and records the
     /// stop reason so it can be drawn as the row's last line.
     fn subagents_finished(&mut self, id: &str, steps: usize, stopped: Option<String>) {
+        // The parent's own output resumes from here.
+        if self.route_child.as_deref() == Some(id) {
+            self.route_child = None;
+        }
         if let Some(row) = self.subagents.iter_mut().find(|r| r.id == id) {
             let reason = stopped.clone();
             row.status = SubagentStatus::Finished { stopped };
@@ -1840,26 +1963,49 @@ impl App {
     }
 
     fn push_entry(&mut self, mut entry: Entry) {
-        entry.owner = self.current_owner.clone();
-        self.entries.push(entry);
-        self.revision = self.revision.wrapping_add(1);
-        if self.entries.len() > MAX_ENTRIES {
-            let overflow = self.entries.len() - MAX_ENTRIES;
-            self.entries.drain(..overflow);
+        // A running child's output belongs to its own transcript, never to the
+        // parent's; the parent already has the `subagent` tool call and result.
+        let routed = self.route_child.is_some();
+        entry.owner = if routed { None } else { self.current_owner.clone() };
+        {
+            let entries = self.target_entries();
+            entries.push(entry);
+            if entries.len() > MAX_ENTRIES {
+                let overflow = entries.len() - MAX_ENTRIES;
+                entries.drain(..overflow);
+            }
         }
+        self.revision = self.revision.wrapping_add(1);
         if self.follow {
             self.scroll = 0;
         }
     }
 
+    /// The buffer new entries go to: the running child's transcript, or the
+    /// session's own when no delegation is in flight.
+    fn target_entries(&mut self) -> &mut Vec<Entry> {
+        match self.route_child.clone() {
+            Some(id) => self.child_entries.entry(id).or_default(),
+            None => &mut self.entries,
+        }
+    }
+
     fn append_stream(&mut self, role: Role, text: &str) {
-        if let Some(last) = self.entries.last_mut()
-            && last.role == role
-            && last.streaming
-        {
-            last.append(text);
-            // The entry's text changed, so its wrapped lines are stale.
-            last.invalidate_layout();
+        let appended = {
+            let last = self.target_entries().last_mut();
+            if let Some(last) = last
+                && last.role == role
+                && last.streaming
+            {
+                last.append(text);
+                // The entry's text changed, so its wrapped lines are stale.
+                last.invalidate_layout();
+                true
+            } else {
+                false
+            }
+        };
+        if appended {
             self.revision = self.revision.wrapping_add(1);
             if self.follow {
                 self.scroll = 0;
@@ -1872,11 +2018,48 @@ impl App {
     }
 
     fn end_stream(&mut self, role: Role) {
-        if let Some(last) = self.entries.last_mut()
+        if let Some(last) = self.target_entries().last_mut()
             && last.role == role
         {
             last.streaming = false;
         }
+    }
+
+    /// The agent name of the child currently producing output, if any.
+    fn routed_agent(&self) -> Option<&str> {
+        let id = self.route_child.as_deref()?;
+        self.subagents
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| row.agent.as_str())
+    }
+
+    /// Removes the `subagent:<agent>:` prefix the delegation observer puts on a
+    /// child's tool names, so its transcript reads like an ordinary session.
+    fn routed_tool_name(&self, name: &str) -> String {
+        let Some(agent) = self.routed_agent() else {
+            return name.to_string();
+        };
+        let prefix = if agent.trim().is_empty() {
+            "subagent:".to_string()
+        } else {
+            format!("subagent:{agent}:")
+        };
+        name.strip_prefix(&prefix).unwrap_or(name).to_string()
+    }
+
+    /// Removes the `[subagent:<agent>] ` label from a non-streamed child
+    /// message. Streaming deltas never carry it; this is the fallback path.
+    fn routed_text(&self, text: &str) -> String {
+        let Some(agent) = self.routed_agent() else {
+            return text.to_string();
+        };
+        let prefix = if agent.trim().is_empty() {
+            "[subagent] ".to_string()
+        } else {
+            format!("[subagent:{agent}] ")
+        };
+        text.strip_prefix(&prefix).unwrap_or(text).to_string()
     }
 
     pub fn apply(&mut self, update: Update) {
@@ -1884,6 +2067,7 @@ impl App {
             Update::User(text) => self.push(Role::User, text),
             Update::Assistant(text) => {
                 self.answer_started = true;
+                let text = self.routed_text(&text);
                 self.push(Role::Assistant, text);
             }
             Update::AssistantDelta(text) => {
@@ -1891,13 +2075,17 @@ impl App {
                 self.append_stream(Role::Assistant, &text);
             }
             Update::AssistantEnd => self.end_stream(Role::Assistant),
-            Update::Thinking(text) => self.push(Role::Thinking, text),
+            Update::Thinking(text) => {
+                let text = self.routed_text(&text);
+                self.push(Role::Thinking, text);
+            }
             Update::ThinkingDelta(text) => self.append_stream(Role::Thinking, &text),
             Update::ThinkingEnd => self.end_stream(Role::Thinking),
             Update::ToolCall { name, arguments } => {
                 // The display view is built here, once, so no frame ever parses
                 // this tool's argument JSON again. The raw arguments are only
                 // kept (inside the view) when a preview needs them.
+                let name = self.routed_tool_name(&name);
                 let view = tool_view(&name, &arguments);
                 let text = match &view {
                     ToolView::Typed(_) if !arguments.trim().is_empty() => {
@@ -1914,6 +2102,7 @@ impl App {
                 text,
                 is_error,
             } => {
+                let name = self.routed_tool_name(&name);
                 let text = if text.is_empty() {
                     name.clone()
                 } else {
@@ -1924,9 +2113,18 @@ impl App {
                     Entry::new(role, text).with_tool(name.clone(), ToolView::Result { name });
                 self.push_entry(entry);
             }
-            Update::Error(text) => self.push(Role::Error, text),
-            Update::Warning(text) => self.push(Role::Warning, text),
-            Update::Info(text) => self.push(Role::Info, text),
+            Update::Error(text) => {
+                let text = self.routed_text(&text);
+                self.push(Role::Error, text);
+            }
+            Update::Warning(text) => {
+                let text = self.routed_text(&text);
+                self.push(Role::Warning, text);
+            }
+            Update::Info(text) => {
+                let text = self.routed_text(&text);
+                self.push(Role::Info, text);
+            }
             Update::Attribution(text) => {
                 self.current_owner = Some(text);
                 self.revision = self.revision.wrapping_add(1);
@@ -2196,9 +2394,18 @@ impl App {
             return None;
         }
 
+        // A click on the docked sub-agent pane focuses that child's transcript
+        // (or returns to the session's when the same row is clicked again).
+        let row = mouse.row as usize;
+        let column = mouse.column as usize;
+        if let Some(id) = self.subagent_hit_at(row, column) {
+            let id = id.to_string();
+            self.toggle_focus(&id);
+            return None;
+        }
+
         // Row 0 is the title; transcript rows start at 1. `row_to_entry` holds
         // only the rows currently visible, so this also works when scrolled.
-        let row = mouse.row as usize;
         if row > 0 && row - 1 < self.row_to_entry.len() {
             let entry_index = self.row_to_entry[row - 1];
             if self
@@ -2375,6 +2582,10 @@ impl App {
         }
 
         match key.code {
+            // With a child's transcript on screen, Esc goes back to the session
+            // first; a second Esc reaches the turn. The sub-agent panel is a
+            // navigator, so this is the equivalent of closing it.
+            KeyCode::Esc if self.focused_child.is_some() => self.focus_main(),
             // Esc must reach the turn: the docked pane is ambient, not a modal,
             // so it must never swallow the interrupt key.
             KeyCode::Esc if self.busy => return Some(Action::Interrupt),

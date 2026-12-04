@@ -2540,6 +2540,138 @@ fn reset_clears_subagent_rows() {
 }
 
 #[test]
+fn subagent_output_is_kept_out_of_the_main_transcript() {
+    let mut app = App::new("t");
+    app.apply(Update::User("delegate this".to_string()));
+    // The parent's request is on the main transcript; the child's output that
+    // follows must not be.
+    app.apply(Update::ToolCall {
+        name: "subagent".to_string(),
+        arguments: r#"{"agent":"explorer"}"#.to_string(),
+    });
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        0,
+        "",
+    )));
+    app.apply(Update::Attribution("[subagent:explorer]".to_string()));
+    app.apply(Update::ThinkingDelta("child plan".to_string()));
+    app.apply(Update::ThinkingEnd);
+    app.apply(Update::AssistantDelta("child answer".to_string()));
+    app.apply(Update::AssistantEnd);
+    app.apply(Update::ToolCall {
+        name: "subagent:explorer:read_file".to_string(),
+        arguments: r#"{"path":"src/lib.rs"}"#.to_string(),
+    });
+    app.apply(Update::Tool {
+        name: "subagent:explorer:read_file".to_string(),
+        text: "contents".to_string(),
+        is_error: false,
+    });
+    app.apply(Update::AttributionEnd);
+    app.apply(Update::SubagentFinished {
+        id: "child-1".to_string(),
+        steps: 1,
+        stopped: None,
+    });
+    app.apply(Update::Tool {
+        name: "subagent".to_string(),
+        text: "delegation report".to_string(),
+        is_error: false,
+    });
+
+    let main = app.entries();
+    assert!(
+        main.iter().all(|entry| !entry.text.contains("child plan")),
+        "child thinking leaked into the main transcript: {:?}",
+        main.iter().map(|e| e.text.as_str()).collect::<Vec<_>>()
+    );
+    assert!(main.iter().all(|entry| !entry.text.contains("child answer")));
+    assert_eq!(main.last().unwrap().role, Role::Tool);
+
+    let child_len = {
+        let child = app.child_entries("child-1").expect("child transcript");
+        assert!(child.iter().any(|e| e.text.contains("child plan")));
+        assert!(child.iter().any(|e| e.text.contains("child answer")));
+        // The delegation observer's name prefix is stripped in the child's view.
+        assert!(child.iter().any(|e| {
+            e.tool
+                .as_ref()
+                .is_some_and(|tool| tool.name == "read_file")
+        }));
+        child.len()
+    };
+
+    // Focusing the child swaps the transcript body without touching the main
+    // one; going back restores it.
+    app.toggle_focus("child-1");
+    assert_eq!(app.focused_child(), Some("child-1"));
+    assert_eq!(app.transcript_entries_mut().len(), child_len);
+    app.focus_main();
+    assert_eq!(app.focused_child(), None);
+    assert_eq!(app.transcript_entries_mut().len(), 3);
+}
+
+#[test]
+fn clicking_a_subagent_row_focuses_it_and_esc_goes_back() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        1,
+        "read_file: src/lib.rs",
+    )));
+    app.apply(Update::AssistantDelta("child work".to_string()));
+
+    // Rendering records the pane's clickable rows; find one and click it.
+    draw_screen(&mut app, 120, 24);
+    let hit = (1..24u16)
+        .find_map(|row| app.subagent_hit_at(row as usize, 100).map(|id| (row, id.to_string())))
+        .expect("the drawn pane must expose a clickable row");
+    assert_eq!(hit.1, "child-1");
+
+    app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 100,
+        row: hit.0,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.focused_child(), Some("child-1"));
+
+    // A click on the same row returns to the session, as does Esc.
+    draw_screen(&mut app, 120, 24);
+    app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 100,
+        row: hit.0,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.focused_child(), None);
+
+    app.toggle_focus("child-1");
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.focused_child(), None);
+}
+
+#[test]
+fn new_turn_returns_to_the_session_transcript() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        0,
+        "",
+    )));
+    app.toggle_focus("child-1");
+    app.set_busy(true);
+    assert_eq!(app.focused_child(), None, "a new turn must show its answer");
+}
+
+#[test]
 fn subagent_cap_drops_oldest() {
     let mut app = App::new("t");
     for index in 0..(MAX_SUBAGENT_ROWS + 3) {

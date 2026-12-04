@@ -468,7 +468,9 @@ pub(crate) fn prompt_parts_for(_store: &Store, launch_dir: &str) -> (String, Str
 }
 
 fn print_sessions(store: &Store) -> Result<(), Box<dyn Error>> {
-    let sessions = store.list_sessions(50)?;
+    // Sub-agent child sessions are deliberately not listed: they are evidence a
+    // human can resume by id, not sessions the user started.
+    let sessions = store.list_root_sessions(50)?;
     if sessions.is_empty() {
         println!("No saved sessions.");
         return Ok(());

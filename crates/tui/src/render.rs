@@ -160,6 +160,19 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     };
     let body_width = width.saturating_sub(pane_width + usize::from(pane_visible));
 
+    // A focused sub-agent takes over the transcript body, so its breadcrumb in
+    // the title is the only thing that says which view is on screen.
+    let title = match app.focused_subagent() {
+        Some(row) => {
+            let name = if row.agent.trim().is_empty() {
+                "general"
+            } else {
+                row.agent.as_str()
+            };
+            format!("{} \u{25b8} {name} (subagent)", app.title())
+        }
+        None => app.title().to_string(),
+    };
     draw_text(
         out,
         0,
@@ -169,7 +182,7 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
             bold: true,
             ..Style::default()
         },
-        app.title(),
+        &title,
     )?;
 
     // Fills each entry's layout cache as it goes, so a repaint only wraps the
@@ -177,7 +190,7 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     // once; it is stable from then on.
     let show_tool_output = app.shows_tool_output();
     let (lines, entry_indices) =
-        cached_wrapped_lines(app.entries_mut(), body_width, show_tool_output);
+        cached_wrapped_lines(app.transcript_entries_mut(), body_width, show_tool_output);
     let transcript_rows = status_y.saturating_sub(1);
     let max_scroll = lines.len().saturating_sub(transcript_rows);
 
@@ -210,6 +223,9 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     // Drawn after the transcript, and without clearing: `draw_spans` wipes to
     // end of line from column 0, which would erase a side-by-side pane. The
     // whole screen is cleared each frame, so stale cells are not a concern.
+    // Clicks on the pane focus a child's transcript; the renderer records each
+    // row it draws so a later click knows which child it landed on.
+    let mut subagent_hits = Vec::new();
     if pane_visible {
         let separator = Style::fg(Color::DarkGrey);
         for row in 1..status_y {
@@ -281,7 +297,7 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
         // Sub-agent section below (or filling the column when alone).
         if subagent_rows > 0 {
             let subagent_bottom = row.saturating_add(subagent_rows).saturating_sub(1);
-            draw_subagents_pane(
+            subagent_hits = draw_subagents_pane(
                 out,
                 app,
                 body_width + 2,
@@ -291,6 +307,7 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
             )?;
         }
     }
+    app.set_subagent_hits(subagent_hits);
 
     if height >= 2 {
         draw_spans(out, status_y, width, &status_line(app, width))?;
@@ -460,6 +477,24 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
     if app.busy() {
         let spinner = SPINNER[(app.tick_count() as usize) % SPINNER.len()];
         spans.push(Span::new(format!("{} working…  ", spinner), base));
+    }
+
+    // Taking over the transcript body hides the session's own output, so name
+    // the view and the way out at the front where it cannot be clipped away.
+    if let Some(row) = app.focused_subagent() {
+        let name = if row.agent.trim().is_empty() {
+            "general"
+        } else {
+            row.agent.as_str()
+        };
+        spans.push(Span::new(
+            format!("\u{25b8} {name} · Esc back  "),
+            Style {
+                fg: Some(Color::Cyan),
+                bold: true,
+                ..Style::default()
+            },
+        ));
     }
 
     if let Some((text, style)) = todos_status(app) {
