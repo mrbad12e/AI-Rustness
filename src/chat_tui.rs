@@ -265,7 +265,10 @@ fn poll_ui(
     loop {
         match events.try_recv() {
             Ok(event) => {
-                polled.changed = true;
+                // Only repaint for events that can change the screen; pointer
+                // motion and key releases would otherwise relayout the whole
+                // transcript for nothing.
+                polled.changed |= app.event_changes_screen(&event);
                 match app.handle_event(event) {
                     Some(Action::Submit(text)) => polled.submit = Some(text),
                     Some(Action::Steer(text)) => polled.steer = Some(text),
@@ -1286,8 +1289,9 @@ async fn run_ui_turn(
                     match events.try_recv() {
                         Ok(event) => {
                             // Any event can change scroll position or input
-                            // even when it returns no `Action`, so repaint.
-                            dirty = true;
+                            // even when it returns no `Action`, so repaint —
+                            // but not for one that provably cannot.
+                            dirty |= app.event_changes_screen(&event);
                             match app.handle_event(event) {
                                 Some(Action::Quit) => {
                                     app.apply(Update::Busy(false));

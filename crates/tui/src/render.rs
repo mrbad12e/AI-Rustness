@@ -34,7 +34,7 @@ use input::draw_input;
 use picker::draw_picker;
 use shells::draw_shells;
 use todos::{draw_todos, todos_status};
-pub use transcript::wrapped_lines;
+pub use transcript::{cached_wrapped_lines, wrapped_lines};
 use wrap::{clip_to_width, spans_width, text_width};
 
 const INPUT_PREFIX: &str = "❯ ";
@@ -141,7 +141,11 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
         app.title(),
     )?;
 
-    let (lines, entry_indices) = wrapped_lines(app.entries(), width, app.shows_tool_output());
+    // Fills each entry's layout cache as it goes, so a repaint only wraps the
+    // entries that actually changed.
+    let show_tool_output = app.shows_tool_output();
+    let (lines, entry_indices) =
+        cached_wrapped_lines(app.entries_mut(), width, show_tool_output);
     let transcript_rows = status_y.saturating_sub(1);
     let max_scroll = lines.len().saturating_sub(transcript_rows);
 

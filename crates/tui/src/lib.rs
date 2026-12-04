@@ -25,7 +25,7 @@ pub use app::{
 pub use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 pub use event::EventReader;
 pub use markdown::{Span, Style};
-pub use render::{Cursor, RenderedLine, draw, wrapped_lines};
+pub use render::{Cursor, RenderedLine, cached_wrapped_lines, draw, wrapped_lines};
 pub use terminal::Terminal;
 
 #[cfg(test)]

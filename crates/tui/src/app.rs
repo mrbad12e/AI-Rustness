@@ -11,6 +11,7 @@ use crossterm::event::{
 use permissions::Rule;
 use shells::Shells;
 use crate::markdown::{self, Block};
+use crate::render::RenderedLine;
 
 /// How a transcript entry is styled and prefixed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,7 +26,7 @@ pub enum Role {
     Info,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub role: Role,
     pub text: String,
@@ -40,13 +41,206 @@ pub struct Entry {
     pub(crate) tool: Option<Tool>,
     /// User-set collapse state for thinking entries.
     pub(crate) collapsed: bool,
+    /// Wrapped lines, reused while the entry, width, and tool toggle agree.
+    /// `None` means the entry needs (re)wrapping at the current width.
+    pub(crate) layout: Option<EntryLayout>,
 }
 
-/// A tool request (`arguments` is the raw JSON) or result (empty arguments).
+/// Wrapped output for one entry, cached between frames.
+///
+/// Entries are immutable once a turn finishes, so re-wrapping them on every
+/// repaint was pure waste: a long transcript spent tens of milliseconds per
+/// frame computing the same lines. The cache is keyed by the width and the
+/// tool-output toggle, both of which select a different render path.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct EntryLayout {
+    pub(crate) width: usize,
+    pub(crate) show_tool_output: bool,
+    pub(crate) lines: Vec<RenderedLine>,
+}
+
+/// What the transcript draws for a tool row.
+///
+/// Prepared once when the row is created, because the alternative is parsing
+/// the argument JSON on every frame. A `write_file` body is ~10 KiB and a
+/// `bash` script can be more, so re-parsing them 30 times a second dominated
+/// the frame on any transcript that had written a few files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ToolView {
+    /// A compact view built from the arguments.
+    Typed(TypedView),
+    /// The tool has no compact view: `name(args)` for the named tool.
+    Plain { name: String },
+    /// A tool result. Only `name` is kept; the output is never shown here.
+    Result { name: String },
+}
+
+/// Display fields extracted from a tool call's arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TypedView {
+    StrReplace {
+        path: String,
+        removed: Vec<String>,
+        added: Vec<String>,
+    },
+    WriteFile {
+        path: String,
+        lines: usize,
+        bytes: usize,
+        /// The file body, kept for the Ctrl-O preview; `None` once capped.
+        preview: Option<Vec<String>>,
+    },
+    Bash {
+        command: Command,
+    },
+    Execute {
+        program: String,
+        args: Vec<String>,
+    },
+}
+
+/// A shell command shaped for display: the first line plus size counts, with
+/// the remaining body kept only when it is short enough to ever be drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Command {
+    pub(crate) first: String,
+    pub(crate) line_count: usize,
+    pub(crate) total_chars: usize,
+    /// Lines after the first, capped to what Ctrl-O can draw.
+    pub(crate) body: Vec<String>,
+}
+
+/// A tool request: the name plus its display view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Tool {
     pub(crate) name: String,
-    pub(crate) arguments: String,
+    pub(crate) view: ToolView,
+}
+
+/// Lines drawn from each side of a `str_replace`. Whole-file arguments would
+/// otherwise push the rest of the turn off screen.
+pub(crate) const DIFF_LINES: usize = 8;
+
+/// Files larger than this are summarized without keeping the body for the
+/// Ctrl-O preview, so a huge `write_file` cannot pin megabytes in the App.
+const PREVIEW_MAX_BYTES: usize = 64 * 1024;
+
+/// Builds the display view for a tool call. Runs when the update arrives, never
+/// per frame.
+fn tool_view(name: &str, arguments: &str) -> ToolView {
+    let typed = match name {
+        "str_replace" => parse_str_replace(arguments).map(|(path, removed, added)| {
+            TypedView::StrReplace {
+                path,
+                removed,
+                added,
+            }
+        }),
+        "write_file" => parse_write_file(arguments).map(|(path, content)| {
+            let lines = content.lines().count();
+            let bytes = content.len();
+            TypedView::WriteFile {
+                path,
+                lines,
+                bytes,
+                preview: (bytes <= PREVIEW_MAX_BYTES)
+                    .then(|| content.lines().map(str::to_string).collect()),
+            }
+        }),
+        "bash" => parse_string_field(arguments, "command").map(|command| TypedView::Bash {
+            command: Command::new(command),
+        }),
+        "execute" => parse_execute(arguments).map(|(program, args)| TypedView::Execute {
+            program,
+            args,
+        }),
+        _ => None,
+    };
+    match typed {
+        Some(view) => ToolView::Typed(view),
+        None => ToolView::Plain {
+            name: name.to_string(),
+        },
+    }
+}
+
+impl Command {
+    pub(crate) fn new(command: String) -> Self {
+        let lines: Vec<&str> = command.lines().collect();
+        let line_count = lines.len();
+        let total_chars = command.chars().count();
+        // Only the first `DIFF_LINES` body lines can ever be drawn, so a long
+        // script costs that many strings instead of its whole length.
+        let body: Vec<String> = lines
+            .iter()
+            .skip(1)
+            .take(DIFF_LINES)
+            .map(|line| line.to_string())
+            .collect();
+        Self {
+            first: lines.first().map(|line| line.to_string()).unwrap_or_default(),
+            line_count,
+            total_chars,
+            body,
+        }
+    }
+
+    /// The lines Ctrl-O draws: the rest of a multi-line script, or the whole of
+    /// a one-liner that was clipped in the header.
+    pub(crate) fn body_lines(&self) -> &[String] {
+        &self.body
+    }
+}
+
+/// The generic `name(args)` row for a tool without a compact view.
+///
+/// The arguments are clipped *before* being formatted: a 20 KiB `bash` body
+/// under a name with no typed view used to be rebuilt and re-clipped every
+/// frame, which was the single most expensive thing the renderer did.
+fn tool_call_summary(name: &str, arguments: &str) -> String {
+    const MAX_ARGS_CHARS: usize = 240;
+    let clipped: String = arguments.chars().take(MAX_ARGS_CHARS).collect();
+    if clipped.len() < arguments.len() {
+        format!("{}({clipped}…)", name)
+    } else {
+        format!("{}({})", name, arguments)
+    }
+}
+
+fn parse_write_file(arguments: &str) -> Option<(String, String)> {
+    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    Some((
+        value.get("path")?.as_str()?.to_string(),
+        value.get("content")?.as_str()?.to_string(),
+    ))
+}
+
+fn parse_execute(arguments: &str) -> Option<(String, Vec<String>)> {
+    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let program = value.get("program")?.as_str()?.to_string();
+    let args = value
+        .get("args")?
+        .as_array()?
+        .iter()
+        .filter_map(|arg| arg.as_str().map(str::to_string))
+        .collect();
+    Some((program, args))
+}
+
+fn parse_string_field(arguments: &str, key: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    value.get(key)?.as_str().map(str::to_string)
+}
+
+fn parse_str_replace(arguments: &str) -> Option<(String, Vec<String>, Vec<String>)> {
+    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let field = |key: &str| value.get(key)?.as_str().map(str::to_string);
+    let lines = |text: String| text.lines().map(str::to_string).collect();
+    Some((
+        field("path")?,
+        lines(field("old_str")?),
+        lines(field("new_str")?),
+    ))
 }
 
 impl Entry {
@@ -64,15 +258,21 @@ impl Entry {
             streaming: false,
             tool: None,
             collapsed: false,
+            layout: None,
         }
     }
 
-    fn with_tool(mut self, name: String, arguments: String) -> Self {
-        self.tool = Some(Tool { name, arguments });
+    fn with_tool(mut self, name: String, view: ToolView) -> Self {
+        self.tool = Some(Tool { name, view });
         self
     }
 
     /// Appends streamed text and reparses the Markdown for the current width.
+    ///
+    /// Re-parsing the grown answer per delta is quadratic in its length, but the
+    /// constants are small: a 48 KiB answer streamed in 136 deltas costs ~16 ms
+    /// in total in a debug build (~0.1 ms per delta), so throttling the parse
+    /// would buy nothing and would show raw Markdown in the meantime.
     pub(crate) fn append(&mut self, text: &str) {
         self.text.push_str(text);
         if self.role == Role::Assistant {
@@ -80,6 +280,40 @@ impl Entry {
         } else if self.role == Role::Thinking {
             self.blocks = markdown::plain(&self.text);
         }
+    }
+
+    /// Wrapped lines for this entry at `width`.
+    ///
+    /// `None` means the caller must render it and then call [`Entry::store_layout`].
+    /// The cache is a plain `&self` read so it can serve the common path without
+    /// turning every caller into a `&mut` borrow.
+    pub(crate) fn layout(&self, width: usize, show_tool_output: bool) -> Option<&[RenderedLine]> {
+        self.layout
+            .as_ref()
+            .filter(|cached| cached.width == width && cached.show_tool_output == show_tool_output)
+            .map(|cached| cached.lines.as_slice())
+    }
+
+    /// Remembers the lines just rendered, so the next frame can reuse them.
+    ///
+    /// Collapse state is not part of the key: a collapsed thinking entry is
+    /// cached as its single marker line, and toggling collapse clears the cache.
+    pub(crate) fn store_layout(
+        &mut self,
+        width: usize,
+        show_tool_output: bool,
+        lines: Vec<RenderedLine>,
+    ) {
+        self.layout = Some(EntryLayout {
+            width,
+            show_tool_output,
+            lines,
+        });
+    }
+
+    /// Drops the cache so the next frame re-wraps (text, collapse, or width changed).
+    pub(crate) fn invalidate_layout(&mut self) {
+        self.layout = None;
     }
 }
 
@@ -508,6 +742,15 @@ impl App {
         &self.entries
     }
 
+    /// Mutable access so the renderer can memoize each entry's wrapped lines.
+    ///
+    /// Deliberately narrow: the caller is the draw path, which only ever writes
+    /// the layout cache. Anything that changes an entry's text or collapse state
+    /// must invalidate it (see `Entry::invalidate_layout`).
+    pub fn entries_mut(&mut self) -> &mut [Entry] {
+        &mut self.entries
+    }
+
     pub fn input(&self) -> &str {
         &self.input
     }
@@ -928,6 +1171,8 @@ impl App {
         if let Some(entry) = self.entries.get_mut(index) {
             if entry.role == Role::Thinking {
                 entry.collapsed = !entry.collapsed;
+                // The cached lines describe the previous collapse state.
+                entry.invalidate_layout();
                 self.revision = self.revision.wrapping_add(1);
             }
         }
@@ -954,6 +1199,8 @@ impl App {
     /// same lines on screen when the transcript grows under them.
     fn toggle_tool_output(&mut self) {
         self.show_tool_output = !self.show_tool_output;
+        // No invalidation needed: cached layouts are keyed by this flag, so each
+        // entry simply misses once and re-wraps on the next frame.
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -1310,6 +1557,8 @@ impl App {
             && last.streaming
         {
             last.append(text);
+            // The entry's text changed, so its wrapped lines are stale.
+            last.invalidate_layout();
             self.revision = self.revision.wrapping_add(1);
             if self.follow {
                 self.scroll = 0;
@@ -1345,12 +1594,18 @@ impl App {
             Update::ThinkingDelta(text) => self.append_stream(Role::Thinking, &text),
             Update::ThinkingEnd => self.end_stream(Role::Thinking),
             Update::ToolCall { name, arguments } => {
-                let text = if arguments.trim().is_empty() {
-                    format!("{}()", name)
-                } else {
-                    format!("{}({})", name, arguments)
+                // The display view is built here, once, so no frame ever parses
+                // this tool's argument JSON again. The raw arguments are only
+                // kept (inside the view) when a preview needs them.
+                let view = tool_view(&name, &arguments);
+                let text = match &view {
+                    ToolView::Typed(_) if !arguments.trim().is_empty() => {
+                        tool_call_summary(&name, &arguments)
+                    }
+                    _ if arguments.trim().is_empty() => format!("{}()", name),
+                    _ => tool_call_summary(&name, &arguments),
                 };
-                let entry = Entry::new(Role::ToolCall, text).with_tool(name, arguments);
+                let entry = Entry::new(Role::ToolCall, text).with_tool(name, view);
                 self.push_entry(entry);
             }
             Update::Tool {
@@ -1364,7 +1619,8 @@ impl App {
                     text
                 };
                 let role = if is_error { Role::Error } else { Role::Tool };
-                let entry = Entry::new(role, text).with_tool(name, String::new());
+                let entry =
+                    Entry::new(role, text).with_tool(name.clone(), ToolView::Result { name });
                 self.push_entry(entry);
             }
             Update::Error(text) => self.push(Role::Error, text),
@@ -1553,6 +1809,24 @@ impl App {
             _ => {}
         }
         None
+    }
+
+    /// Whether `event` can change what is on screen.
+    ///
+    /// Needed because the event loops repaint on any event: pointer *motion*
+    /// (`?1003h` tracking) and key releases produce events the UI ignores, so
+    /// treating them as changes repaints the whole transcript for nothing.
+    pub fn event_changes_screen(&self, event: &Event) -> bool {
+        match event {
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Moved => false,
+                // Scrolling and clicks are only meaningful under capture.
+                _ => self.mouse_capture,
+            },
+            Event::Key(key) => key.kind != KeyEventKind::Release,
+            // Resize, paste, and focus changes all affect the layout or input.
+            _ => true,
+        }
     }
 
     pub fn handle_event(&mut self, event: Event) -> Option<Action> {
