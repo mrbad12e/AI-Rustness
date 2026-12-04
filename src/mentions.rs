@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use agents::AgentStore;
 
 pub use mentions::{
-    AgentInfo, Expanded, MentionEntry, collect_entries, expand_mentions, expand_mentions_with,
+    AgentInfo, Expanded, MentionEntry, collect_entries, expand_mentions_with,
 };
 
 /// Expands mentions relative to `base`, resolving `@<name>` against the

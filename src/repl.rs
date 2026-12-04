@@ -12,7 +12,7 @@ use reqwest::Client;
 use store::{NewMessage, NewSession, Session, Store};
 
 use crate::config::{AgentsConfig, load_config, save_provider_config};
-use crate::mentions::{expand_mentions, expand_with_installed_agents};
+use crate::mentions::expand_with_installed_agents;
 use crate::models::fetch_models_timeout;
 use crate::prompt::prompt;
 use std::fs;
@@ -65,7 +65,12 @@ pub async fn run_once_with(
     observer: &mut dyn ChatObserver,
     steering: &Steering,
 ) -> Result<()> {
-    let expanded = expand_mentions(text);
+    // Resolve `@<name>` against the installed agents, not just the filesystem:
+    // this is the path every normal turn takes, so using the plain expander here
+    // made `@explorer` warn "no file, directory, or agent" even though the agent
+    // existed and the `@` palette offered it.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let expanded = expand_with_installed_agents(text, &cwd);
     for warning in &expanded.warnings {
         observer.warning(warning);
     }
@@ -827,7 +832,7 @@ async fn list_models_command(
 
 /// Sends a code-review request for `target` (defaults to the current directory)
 /// to the model, appending the review as a user turn. Files are read with
-/// `expand_mentions_in` so they are attached exactly like `@path` content.
+/// `expand_with_installed_agents` so they are attached exactly like `@path` content.
 async fn review_code(
     client: &Client,
     session: &Session,
