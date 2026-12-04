@@ -897,7 +897,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         options_json: &options_json,
         context_window: target.context_window.map_or(0, |window| window as i64),
         // Read-only across the project; writes, commands, and network stay denied.
-        permissions: &permissions::default_session_rules(),
+        permissions: &permissions::default_session_rules(&cwd),
         ..NewSession::default()
     })?;
     remember_active(&target.provider, &target.base_url, &target.model);

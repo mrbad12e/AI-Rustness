@@ -1327,7 +1327,7 @@ fn create_new_session(
         context_window: current.context_window,
         // A fresh session can read the whole project and use the TODO list;
         // writes, commands, and network stay denied.
-        permissions: &permissions::default_session_rules(),
+        permissions: &permissions::default_session_rules(&cwd),
         ..store::NewSession::default()
     })?;
     app.apply(Update::Info(format!(

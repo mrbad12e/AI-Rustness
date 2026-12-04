@@ -15,7 +15,7 @@ about what they are *allowed* to do.
 | To approve a call once | answer `y` / `y` in the panel — [Approvals](#approvals) |
 | To stop being asked about something | answer `a` — that persists for the session |
 | To give `bash` access to another directory | the model's `request_access` tool — [Directory grants](#directory-grants) |
-| To change what a new session may do | [`default_session_rules()`](#the-default-profile) |
+| To change what a new session may do | [`default_session_rules(cwd)`](#the-default-profile) |
 | To restrict a persona | `/agents` permissions step — [Agents](#agents-and-their-rules) |
 
 The one-sentence version:
@@ -187,6 +187,29 @@ options. Meanwhile `allow_command("cargo test")` still matches the whole line.
 shown the command line but `a` grants the programs. `grant_summary()` renders
 exactly what `a` will store.
 
+### Pipelines: a downstream filter does not veto the line
+
+Combining verdicts naively made `cargo build 2>&1 | tail -5` a denial, because
+`tail` was denied even though `cargo` was allowed and the model only wanted to
+trim the build output. A filter at the end of a pipe is not a file read, so its
+read-replacement rule is skipped when:
+
+- the program is downstream of a `|`, and
+- some program that is **not** itself a filter is allowed outright.
+
+The filter set is `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`, `nl`,
+`grep`. This keeps the deny meaningful where it matters: `cat x | grep y`,
+`ls | head`, and `grep -n x file` are still denied, because their producer is
+denied or there is no allowed producer at all.
+
+### Heredocs are data, not commands
+
+`parse_programs` strips `<<'EOF' … EOF` bodies before splitting. Without that,
+every line of a Python script was parsed as a program, so a script containing
+`tail = """` made `tail` look invoked and denied `python3 - <<'PY'` even though
+`python3` itself was allowed. The line that opens the heredoc is still checked,
+so `cat <<'EOF' > x` stays denied.
+
 ### What `parse_programs` is and is not
 
 It is a **heuristic that backs a nudge, not a shell parser.** It handles the
@@ -200,7 +223,7 @@ control.
 
 ## The default profile
 
-`permissions::default_session_rules()` is the "builder" profile installed on
+`permissions::default_session_rules(cwd)` is the "builder" profile installed on
 every new interactive session: startup, `/new`, and the TUI's `/new`. It is not
 a seeded agent file — there is no default persona. When you read "the default
 agent", this function is what is meant.
@@ -224,24 +247,31 @@ then `ask_tool("*")` as the catch-all for tools that do not exist yet.
 
 ### 4. Read and write targets
 
+`default_session_rules(cwd)` takes the launch directory. Its absolute form and
+`/tmp` are the two places the sandbox already lets a command write, so they are
+in the grant too:
+
 ```
-deny_read("/**")        ← absolute paths first
-deny_read("**/..")
+deny_read("**/..")              ← traversals first; first match wins
 deny_read("**/../**")
-allow_read("**")
+allow_read("<cwd>")
+allow_read("<cwd>/**")
+allow_read("/tmp")
+allow_read("/tmp/**")
+deny_read("/**")                ← every other absolute path
+allow_read("**")                ← relative paths (the project)
 allow_read("todo:todos")
 
-deny_write("/**")       ← same shape
-deny_write("**/..")
-deny_write("**/../**")
-allow_write("**")
-allow_write("todo:todos")
+deny_write(...)                 ← the same shape
 ```
 
-The leading deny rules run first, so `..` and absolute paths never reach the
-grant. **The patterns are matched against the raw argument the model supplied**,
-not a canonicalized path — a policy that means "this repository" must not also
-mean "read `/etc`".
+The traversal denies run first, so `<cwd>/../etc` and `/tmp/../etc` stay out.
+**The patterns are matched against the raw argument the model supplied**, not a
+canonicalized path — a policy that means "this repository" must not also mean
+"read `/etc`". Before the scoped allows existed, the leading `deny_read("/**")`
+matched *every* absolute path, so `write_file /tmp/x` was denied while `bash`
+could write the same file; `/tmp` and the project's own absolute path now agree
+with the sandbox.
 
 Note that write *targets* are broadly allowed. Writes are gated on the tool
 axis (`ask_tool`) instead, which is why `write_file` prompts but `read_file`
@@ -255,13 +285,17 @@ real path.
 
 Denied, because a built-in does it better and safer:
 
-`sed`, `awk`, `cat`, `head`, `tail`, `grep`, `find`, `ls`, `wc`, `sort`,
-`uniq`, `cut`, `tr`, `touch`, `more`, `less`, `nl`
+`sed`, `awk`, `cat`, `grep`, `find`, `ls`, `touch`, `more`, `less`, `nl`
 
 Allowed, because building needs them:
 
 `cargo`, `rustc`, `git`, `python3`, `python`, `cd`, `pwd`, `echo`, `printf`,
 `test`, `true`, `false`, `[`
+
+Also allowed are the bounded output filters `head`, `tail`, `wc`, `sort`,
+`uniq`, `cut`, `tr`. They used to be denied too, but they are how build output
+is trimmed; asking for `| tail -5` was a prompt per command, and `read_lines`
+still serves a file better.
 
 Command-level allows come next (before the wildcard program rule, so the whole
 line is matched first): `cargo test`, `cargo build`, `cargo check`,
@@ -494,7 +528,7 @@ needed directories in `.agents/`, instead of the model asking every session.
 
 ### "Why was `sed` refused?"
 
-`default_session_rules()` contains `deny_command("sed")`, and command rules are
+`default_session_rules(cwd)` contains `deny_command("sed")`, and command rules are
 evaluated per program, so `cd x && sed -i …` is denied too. The denial message
 names the target:
 
@@ -530,7 +564,7 @@ An unmentioned tool is allowed (the tool-axis exception). Add an explicit
 
 ## Adding or changing rules — checklist
 
-1. **Put the rule in the right place.** `default_session_rules()` for
+1. **Put the rule in the right place.** `default_session_rules(cwd)` for
    everything every session gets; an agent's `permissions` for a persona;
    `sessions.permissions` for a specific run.
 2. **Mind the order.** First match wins. Denies usually go before allows; a
@@ -552,7 +586,7 @@ An unmentioned tool is allowed (the tool-axis exception). Add an explicit
 - `crates/permissions/src/lib.rs` — `Verdict`, the iterative glob matcher.
 - `crates/permissions/src/rules.rs` — `Action`, `ActionKind`, `Rule`,
   `Decision`, `Policy`, `allows_bash`, `parse_programs`, `AccessGrant`,
-  `Approval`, `Approver`, `DenyApprover`, `default_session_rules()`.
+  `Approval`, `Approver`, `DenyApprover`, `default_session_rules(cwd)`.
 - `crates/permissions/test/permissions.rs` — the rule and matcher tests.
 - `crates/chat/src/turn.rs` — enforcement: `policy_for_session`,
   `action_for_tool`, `command_for_tool`, `access_grant_for_args`,

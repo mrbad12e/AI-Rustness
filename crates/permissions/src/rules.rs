@@ -391,14 +391,29 @@ impl Policy {
 			}
 		}
 
-		for program in parse_programs(command) {
-			let rule = self.rules.iter().find(|rule| {
-				rule.kind == ActionKind::RunCommand
-					&& is_program_pattern(&rule.pattern)
-					&& glob_matches(&rule.pattern, &program)
-			});
-			let Some(rule) = rule else { continue };
-			let decision = rule.decision.verdict();
+		let sites: Vec<(String, bool, Option<Verdict>)> = parse_program_sites(command)
+			.into_iter()
+			.map(|(program, piped)| {
+				let decision = self.program_verdict(&program);
+				(program, piped, decision)
+			})
+			.collect();
+
+		// A downstream filter (`... | head`, `... | grep`) is trimming the
+		// output of a program that is already allowed. Its read-replacement rule
+		// exists to stop a *file read* through the shell, so it must not veto the
+		// pipeline: `cargo build 2>&1 | tail -5` was denied because of `tail`.
+		// The producer has to be a non-filter program that is allowed outright,
+		// so `cat x | grep y` and `ls | head` keep their deny.
+		let producer_allowed = sites.iter().any(|(program, piped, decision)| {
+			!*piped && !is_output_filter(program) && *decision == Some(Verdict::Allowed)
+		});
+
+		for (program, piped, decision) in sites {
+			let Some(decision) = decision else { continue };
+			if piped && is_output_filter(&program) && producer_allowed {
+				continue;
+			}
 			if decision == Verdict::Ask {
 				asks.push(Action::run_command(&program));
 			}
@@ -412,6 +427,18 @@ impl Policy {
 			verdict: verdict.unwrap_or(self.default),
 			asks,
 		})
+	}
+
+	/// The verdict of the first program-level rule that matches `program`.
+	fn program_verdict(&self, program: &str) -> Option<Verdict> {
+		self.rules
+			.iter()
+			.find(|rule| {
+				rule.kind == ActionKind::RunCommand
+					&& is_program_pattern(&rule.pattern)
+					&& glob_matches(&rule.pattern, program)
+			})
+			.map(|rule| rule.decision.verdict())
 	}
 }
 
@@ -434,25 +461,53 @@ fn is_command_pattern(pattern: &str) -> bool {
 	!is_program_pattern(pattern)
 }
 
-/// Splits a shell command into the program names it invokes.
+/// Programs that read stdin and write stdout. Downstream of a pipe they trim
+/// another program's output; they are in the deny list because using them on a
+/// *file* duplicates `read_file`/`read_lines`/`grep`.
+fn is_output_filter(program: &str) -> bool {
+	matches!(
+		program,
+		"head" | "tail" | "wc" | "sort" | "uniq" | "cut" | "tr" | "nl" | "grep"
+	)
+}
+
+/// Splits a shell command into the programs it invokes, each tagged with
+/// whether it sits downstream of a pipe.
 ///
 /// This is a heuristic that backs a nudge, not a shell parser. It handles the
 /// common `a && b`, `a | b`, `a; b`, `sudo`, `env`, `xargs`, and `sh -c` forms.
 /// Obfuscation (`eval`, encoded strings, aliases) can still bypass it; the
 /// sandbox remains the real boundary.
-pub fn parse_programs(command: &str) -> Vec<String> {
-	let mut programs = Vec::new();
-	for segment in split_segments(command) {
+pub fn parse_program_sites(command: &str) -> Vec<(String, bool)> {
+	// A heredoc body is data for the program, not shell syntax. Splitting it as
+	// commands made `python3 - <<'PY'` look like it invoked every identifier at
+	// the start of a script line (`tail = """` was read as `tail`).
+	let command = strip_heredocs(command);
+	let mut sites = Vec::new();
+	for (segment, piped) in split_segments(&command) {
+		let mut programs = Vec::new();
 		collect_programs(&segment, &mut programs, 0);
+		sites.extend(programs.into_iter().map(|program| (program, piped)));
 	}
-	programs
+	sites
 }
 
-fn split_segments(command: &str) -> Vec<String> {
+/// Splits a shell command into the program names it invokes.
+pub fn parse_programs(command: &str) -> Vec<String> {
+	parse_program_sites(command)
+		.into_iter()
+		.map(|(program, _)| program)
+		.collect()
+}
+
+fn split_segments(command: &str) -> Vec<(String, bool)> {
 	let mut segments = Vec::new();
 	let mut current = String::new();
 	let mut quote: Option<char> = None;
 	let mut escaped = false;
+	// Whether the segment being collected follows a pipe. The flag is set by
+	// the separator that *ended* the previous segment, not by this one.
+	let mut piped = false;
 
 	for ch in command.chars() {
 		if escaped {
@@ -479,16 +534,101 @@ fn split_segments(command: &str) -> Vec<String> {
 		}
 		if matches!(ch, ';' | '|' | '&' | '\n' | '(' | ')') {
 			if !current.trim().is_empty() {
-				segments.push(std::mem::take(&mut current));
+				segments.push((std::mem::take(&mut current), piped));
 			}
+			piped = ch == '|';
 			continue;
 		}
 		current.push(ch);
 	}
 	if !current.trim().is_empty() {
-		segments.push(current);
+		segments.push((current, piped));
 	}
 	segments
+}
+
+/// Removes `<<'EOF' … EOF` bodies, keeping the line that opens them.
+fn strip_heredocs(command: &str) -> String {
+	let mut out = String::with_capacity(command.len());
+	let mut lines = command.split('\n');
+	while let Some(line) = lines.next() {
+		out.push_str(line);
+		out.push('\n');
+		let Some(delimiter) = heredoc_delimiter(line) else {
+			continue;
+		};
+		for body in lines.by_ref() {
+			if body.trim() == delimiter {
+				break;
+			}
+		}
+	}
+	out
+}
+
+/// The closing delimiter of a heredoc opened on `line`, if there is one.
+fn heredoc_delimiter(line: &str) -> Option<String> {
+	let chars: Vec<char> = line.chars().collect();
+	let mut index = 0;
+	let mut quote: Option<char> = None;
+
+	while index < chars.len() {
+		let ch = chars[index];
+		if let Some(active) = quote {
+			if ch == active {
+				quote = None;
+			}
+			index += 1;
+			continue;
+		}
+		if ch == '\'' || ch == '"' {
+			quote = Some(ch);
+			index += 1;
+			continue;
+		}
+		if ch != '<' || chars.get(index + 1) != Some(&'<') {
+			index += 1;
+			continue;
+		}
+
+		let mut next = index + 2;
+		// `<<<` is a here-string, not a heredoc.
+		if chars.get(next) == Some(&'<') {
+			index = next + 1;
+			continue;
+		}
+		// `<<-` allows a tab-indented terminator.
+		if chars.get(next) == Some(&'-') {
+			next += 1;
+		}
+		while chars.get(next).is_some_and(|ch| ch.is_whitespace()) {
+			next += 1;
+		}
+		let closing = match chars.get(next) {
+			Some(&ch) if ch == '\'' || ch == '"' => {
+				next += 1;
+				Some(ch)
+			}
+			_ => None,
+		};
+		let mut delimiter = String::new();
+		while let Some(&ch) = chars.get(next) {
+			if let Some(active) = closing {
+				if ch == active {
+					break;
+				}
+			} else if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | ')' | '>') {
+				break;
+			}
+			delimiter.push(ch);
+			next += 1;
+		}
+		if !delimiter.is_empty() {
+			return Some(delimiter);
+		}
+		index = next;
+	}
+	None
 }
 
 fn collect_programs(segment: &str, out: &mut Vec<String>, depth: usize) {
@@ -570,7 +710,10 @@ fn collect_programs(segment: &str, out: &mut Vec<String>, depth: usize) {
 		out.push(program);
 		if let Some(position) = words.iter().position(|word| word == "-c") {
 			if let Some(script) = words.get(position + 1) {
-				for inner in split_segments(script) {
+				// The inner pipelines keep their own split; the outer piped flag
+				// is applied by the caller, so dropping the inner one here only
+				// makes a filter inside `sh -c` stricter.
+				for (inner, _) in split_segments(script) {
 					collect_programs(&inner, out, depth + 1);
 				}
 			}
@@ -664,10 +807,25 @@ fn looks_like_assignment(word: &str) -> bool {
 /// `grep`, `find`, `ls`, ...) are denied while builds, tests, git, and python
 /// remain usable. Network access is denied.
 ///
+/// `cwd` is the launch directory. Its absolute form and `/tmp` are part of the
+/// read/write grant, because the sandbox already makes both writable: the old
+/// leading `deny_read("/**")` matched *every* absolute path, so `write_file` to
+/// `/tmp/x` was denied while `bash` could write it. `..` and paths outside the
+/// directory (such as `/etc`) stay denied.
+///
 /// The read/write patterns are matched against the raw argument the model
-/// supplied, so the leading deny rules keep `..` and absolute paths out of the
-/// grant: a policy that means "this repository" must not also mean "read `/etc`".
-pub fn default_session_rules() -> Vec<Rule> {
+/// supplied, so the traversal denies must precede the scoped allows: order is
+/// load-bearing because the first match wins.
+pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
+	let trimmed = cwd.trim_end_matches('/');
+	// Launching from `/` makes the whole filesystem the project, so the
+	// subtree pattern must not become the unreachable `//**`.
+	let (root, subtree) = if trimmed.is_empty() {
+		("/".to_string(), "/**".to_string())
+	} else {
+		(trimmed.to_string(), format!("{trimmed}/**"))
+	};
+
 	vec![
 		// ---- tool axis ----
 		Rule::allow_tool("read_file"),
@@ -699,36 +857,47 @@ pub fn default_session_rules() -> Vec<Rule> {
 		// A future tool has to be named; do not let it inherit "allow".
 		Rule::ask_tool("*"),
 		// ---- read targets ----
-		Rule::deny_read("/**"),
 		Rule::deny_read("**/.."),
 		Rule::deny_read("**/../**"),
+		Rule::allow_read(root.as_str()),
+		Rule::allow_read(subtree.as_str()),
+		Rule::allow_read("/tmp"),
+		Rule::allow_read("/tmp/**"),
+		Rule::deny_read("/**"),
 		Rule::allow_read("**"),
 		Rule::allow_read("todo:todos"),
 		// ---- write targets (the tool axis asks before these run) ----
-		Rule::deny_write("/**"),
 		Rule::deny_write("**/.."),
 		Rule::deny_write("**/../**"),
+		Rule::allow_write(root.as_str()),
+		Rule::allow_write(subtree.as_str()),
+		Rule::allow_write("/tmp"),
+		Rule::allow_write("/tmp/**"),
+		Rule::deny_write("/**"),
 		Rule::allow_write("**"),
 		Rule::allow_write("todo:todos"),
 		// ---- bash programs: use the built-in instead of these ----
 		Rule::deny_command("sed"),
 		Rule::deny_command("awk"),
 		Rule::deny_command("cat"),
-		Rule::deny_command("head"),
-		Rule::deny_command("tail"),
 		Rule::deny_command("grep"),
 		Rule::deny_command("find"),
 		Rule::deny_command("ls"),
-		Rule::deny_command("wc"),
-		Rule::deny_command("sort"),
-		Rule::deny_command("uniq"),
-		Rule::deny_command("cut"),
-		Rule::deny_command("tr"),
 		Rule::deny_command("touch"),
 		Rule::deny_command("more"),
 		Rule::deny_command("less"),
 		Rule::deny_command("nl"),
 		// ---- bash programs the builder needs ----
+		// Bounded output filters. `read_lines` still serves a file better, but
+		// `| tail -5` on build output is ordinary pipeline trimming, and asking
+		// for it was a prompt per command.
+		Rule::allow_command("head"),
+		Rule::allow_command("tail"),
+		Rule::allow_command("wc"),
+		Rule::allow_command("sort"),
+		Rule::allow_command("uniq"),
+		Rule::allow_command("cut"),
+		Rule::allow_command("tr"),
 		Rule::allow_command("cargo"),
 		Rule::allow_command("rustc"),
 		Rule::allow_command("git"),

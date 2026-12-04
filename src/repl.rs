@@ -473,7 +473,7 @@ pub async fn run_chat(
                         context_window: current_session.context_window,
                         // A fresh session can read the whole project and use the
                         // TODO list; writes, commands, and network stay denied.
-                        permissions: &permissions::default_session_rules(),
+                        permissions: &permissions::default_session_rules(&current_session.cwd),
                         // A user session has no parent and no agent persona.
                         ..NewSession::default()
                     })?;
