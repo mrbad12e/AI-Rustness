@@ -17,6 +17,10 @@ impl PrintObserver {
 }
 
 impl ChatObserver for PrintObserver {
+    fn attribution(&mut self, who: &str) {
+        println!("{}", who);
+    }
+
     fn thinking(&mut self, text: &str) {
         println!("\n[thinking]\n{}\n[/thinking]", text);
     }

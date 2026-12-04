@@ -312,10 +312,7 @@ pub async fn run_subagent(
         target.api_key.as_str()
     };
     let mut next_seq = 1;
-    let mut child_observer = DelegationObserver {
-        inner: observer,
-        agent: target.agent.clone(),
-    };
+    let mut child_observer = DelegationObserver::new(observer, target.agent.clone());
 
     // The sandbox grant registry is process-wide and reset from the session row at
     // the start of every turn, so the child's (empty) grants would wipe the
@@ -468,17 +465,65 @@ pub(crate) fn compose_subagent_prompt(
 /// The label matters: without it a sub-agent's reasoning and tool calls appear in
 /// the parent's transcript as if the parent had done them, which is exactly the
 /// confusion delegation is supposed to remove.
-struct DelegationObserver<'a> {
+///
+/// Streaming blocks (`thinking_delta`/`assistant_delta`) are labelled exactly
+/// once: the first delta of a block emits a one-time attribution header through
+/// `ChatObserver::attribution`, and later deltas pass through raw so the label
+/// is never repeated before every token. The flag resets at `*_end`.
+pub(crate) struct DelegationObserver<'a> {
     inner: &'a mut dyn ChatObserver,
     agent: String,
+    /// Whether the current assistant streamed block has already announced its
+    /// attribution header.
+    assistant_announced: bool,
+    /// Whether the current thinking streamed block has already announced its
+    /// attribution header.
+    thinking_announced: bool,
 }
 
-impl DelegationObserver<'_> {
+/// Which streamed block an attribution header belongs to.
+#[derive(Clone, Copy)]
+enum Block {
+    Assistant,
+    Thinking,
+}
+
+impl<'a> DelegationObserver<'a> {
+    pub(crate) fn new(inner: &'a mut dyn ChatObserver, agent: String) -> Self {
+        Self {
+            inner,
+            agent,
+            assistant_announced: false,
+            thinking_announced: false,
+        }
+    }
+
     fn prefix(&self) -> String {
         if self.agent.is_empty() {
             "subagent".to_string()
         } else {
             format!("subagent:{}", self.agent)
+        }
+    }
+
+    /// Emits the one-time attribution header for the given block kind, then
+    /// marks it announced so later deltas pass through raw.
+    fn announce(&mut self, block: Block) {
+        let already = match block {
+            Block::Assistant => self.assistant_announced,
+            Block::Thinking => self.thinking_announced,
+        };
+        if already {
+            return;
+        }
+        // Read the label before borrowing the flag back mutably: holding a
+        // `&mut` into one field across a call that borrows `*self` is what the
+        // borrow checker rejects.
+        let label = format!("[{}]", self.prefix());
+        self.inner.attribution(&label);
+        match block {
+            Block::Assistant => self.assistant_announced = true,
+            Block::Thinking => self.thinking_announced = true,
         }
     }
 }
@@ -490,23 +535,28 @@ impl ChatObserver for DelegationObserver<'_> {
     }
 
     fn thinking_delta(&mut self, text: &str) {
+        self.announce(Block::Thinking);
         self.inner.thinking_delta(text);
     }
 
     fn thinking_end(&mut self) {
         self.inner.thinking_end();
+        self.thinking_announced = false;
     }
 
     fn assistant(&mut self, text: &str) {
-        self.inner.assistant(text);
+        self.inner
+            .assistant(&format!("[{}] {}", self.prefix(), text));
     }
 
     fn assistant_delta(&mut self, text: &str) {
+        self.announce(Block::Assistant);
         self.inner.assistant_delta(text);
     }
 
     fn assistant_end(&mut self) {
         self.inner.assistant_end();
+        self.assistant_announced = false;
     }
 
     fn tool_call(&mut self, name: &str, arguments: &str) {

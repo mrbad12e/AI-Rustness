@@ -5,9 +5,10 @@
 //! the parent reads back), not the HTTP request itself.
 
 use super::*;
-use crate::subagent::{compose_subagent_prompt, deeper, tool_spec};
+use crate::subagent::{compose_subagent_prompt, deeper, tool_spec, DelegationObserver};
 use permissions::Rule;
 use serde_json::json;
+use std::sync::{Arc, Mutex};
 
 fn parent_session(permissions: Vec<Rule>) -> store::Session {
     store::Session {
@@ -249,4 +250,157 @@ fn the_tool_spec_is_the_one_the_parser_reads() {
     // self-contained task, and that the child cannot delegate.
     assert!(spec.description.contains("self-contained"));
     assert!(spec.description.contains("cannot delegate further"));
+}
+
+// ----------------------------------------------------------- the observer
+
+#[derive(Default)]
+struct Recorded {
+    attributions: Vec<String>,
+    assistant: String,
+    thinking: String,
+    tool_calls: Vec<String>,
+    tool_results: Vec<String>,
+}
+
+/// A cloneable handle onto a [`Recorded`].
+///
+/// `DelegationObserver` holds a `&mut dyn ChatObserver` for as long as it is
+/// alive, so a test that asserts *between* deltas cannot also hold the borrow.
+/// Going through `Arc<Mutex<_>>` lets the handle be cloned into the observer
+/// while the test keeps one to read, and lets one observer span several blocks
+/// (which is the case the once-per-block flag actually has to survive).
+#[derive(Default, Clone)]
+struct Labelled {
+    inner: Arc<Mutex<Recorded>>,
+}
+
+impl Labelled {
+    fn attributions(&self) -> Vec<String> {
+        self.inner.lock().unwrap().attributions.clone()
+    }
+
+    fn assistant(&self) -> String {
+        self.inner.lock().unwrap().assistant.clone()
+    }
+
+    fn thinking(&self) -> String {
+        self.inner.lock().unwrap().thinking.clone()
+    }
+
+    fn tool_calls(&self) -> Vec<String> {
+        self.inner.lock().unwrap().tool_calls.clone()
+    }
+
+    fn tool_results(&self) -> Vec<String> {
+        self.inner.lock().unwrap().tool_results.clone()
+    }
+}
+
+impl ChatObserver for Labelled {
+    fn attribution(&mut self, who: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .attributions
+            .push(who.to_string());
+    }
+
+    fn assistant_delta(&mut self, text: &str) {
+        self.inner.lock().unwrap().assistant.push_str(text);
+    }
+
+    fn thinking_delta(&mut self, text: &str) {
+        self.inner.lock().unwrap().thinking.push_str(text);
+    }
+
+    fn tool_call(&mut self, name: &str, _arguments: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .tool_calls
+            .push(name.to_string());
+    }
+
+    fn tool_result(&mut self, name: &str, _text: &str, _is_error: bool) {
+        self.inner
+            .lock()
+            .unwrap()
+            .tool_results
+            .push(name.to_string());
+    }
+}
+
+#[test]
+fn a_streamed_block_is_labelled_once_not_per_delta() {
+    // The label must appear exactly once across a multi-delta block, and the
+    // streamed text itself must pass through intact and unmodified.
+    let recorded = Labelled::default();
+    let mut sink = recorded.clone();
+    let mut observer = DelegationObserver::new(&mut sink, "explorer".to_string());
+
+    observer.assistant_delta("Hel");
+    observer.assistant_delta("lo");
+    observer.assistant_delta(" world");
+    observer.assistant_end();
+
+    observer.thinking_delta("plan");
+    observer.thinking_delta("ning");
+    observer.thinking_end();
+
+    assert_eq!(
+        recorded.attributions(),
+        vec!["[subagent:explorer]", "[subagent:explorer]"],
+        "one attribution per block, not one per delta"
+    );
+    assert_eq!(recorded.assistant(), "Hello world");
+    assert_eq!(recorded.thinking(), "planning");
+
+    // A second block re-announces (flags reset at *_end), which is the only
+    // reason this can be asserted at all: the borrow above spans both blocks.
+    observer.assistant_delta("again");
+    observer.assistant_end();
+    assert_eq!(
+        recorded.attributions(),
+        vec![
+            "[subagent:explorer]",
+            "[subagent:explorer]",
+            "[subagent:explorer]",
+        ],
+        "a new block re-announces"
+    );
+}
+
+#[test]
+fn tool_call_and_result_stay_labelled() {
+    let recorded = Labelled::default();
+    let mut sink = recorded.clone();
+    let mut observer = DelegationObserver::new(&mut sink, "explorer".to_string());
+
+    observer.tool_call("read_file", "{\"path\":\"x\"}");
+    observer.tool_result("read_file", "ok", false);
+    observer.tool_call("bash", "cargo test");
+    observer.tool_result("bash", "fail", true);
+
+    assert_eq!(
+        recorded.tool_calls(),
+        vec!["subagent:explorer:read_file", "subagent:explorer:bash"]
+    );
+    assert_eq!(
+        recorded.tool_results(),
+        vec!["subagent:explorer:read_file", "subagent:explorer:bash"]
+    );
+}
+
+#[test]
+fn a_persona_less_child_is_labelled_plain_subagent() {
+    let recorded = Labelled::default();
+    let mut sink = recorded.clone();
+    let mut observer = DelegationObserver::new(&mut sink, String::new());
+
+    observer.assistant_delta("hi");
+    observer.assistant_end();
+
+    assert_eq!(recorded.attributions(), vec!["[subagent]"]);
+    assert_eq!(recorded.assistant(), "hi");
 }

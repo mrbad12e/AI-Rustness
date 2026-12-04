@@ -548,6 +548,10 @@ pub enum Update {
     Error(String),
     Warning(String),
     Info(String),
+    /// A one-time attribution header for a streamed sub-agent block (e.g.
+    /// `[subagent:explorer]`), so the label cannot be mistaken for the parent's
+    /// own output or repeated before every streaming delta.
+    Attribution(String),
     /// Replaces the context-window usage shown in the status line.
     ContextUsage(ContextUsage),
     /// Replaces the session picker contents.
@@ -1738,6 +1742,7 @@ impl App {
             Update::Error(text) => self.push(Role::Error, text),
             Update::Warning(text) => self.push(Role::Warning, text),
             Update::Info(text) => self.push(Role::Info, text),
+            Update::Attribution(text) => self.push(Role::Info, text),
             Update::ContextUsage(usage) => self.context_usage = Some(usage),
             Update::Sessions(items) => self.open_sessions(items),
             Update::Rewind(items) => self.open_rewind(items),

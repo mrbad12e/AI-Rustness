@@ -52,6 +52,10 @@ impl TuiObserver {
 }
 
 impl ChatObserver for TuiObserver {
+    fn attribution(&mut self, who: &str) {
+        self.send(Update::Attribution(who.to_string()));
+    }
+
     fn thinking(&mut self, text: &str) {
         self.send(Update::Thinking(text.to_string()));
     }

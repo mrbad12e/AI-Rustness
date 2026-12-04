@@ -107,4 +107,13 @@ pub trait ChatObserver: Send {
     /// inserted into the running turn, so the UI can show it where the model
     /// actually read it instead of at the bottom of the transcript.
     fn steering(&mut self, _text: &str) {}
+
+    /// Announces that the assistant/thinking streamed output that follows comes
+    /// from the given attribution (for example `[subagent:explorer]`).
+    ///
+    /// Called once at the start of a streamed block, never once per delta, so
+    /// the label cannot be mistaken for the parent session's own output and is
+    /// not repeated before every token. Default does nothing, so existing
+    /// implementors keep compiling unchanged.
+    fn attribution(&mut self, _who: &str) {}
 }
