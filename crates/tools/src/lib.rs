@@ -390,6 +390,73 @@ fn positive_usize(value: &Value) -> Option<usize> {
 	value.as_u64().map(|n| n as usize).filter(|n| *n > 0)
 }
 
+/// Attempts to redirect a pure duplicate bash command to the corresponding built-in tool.
+/// Returns `None` if the command should be run as bash, or `Some(result)` if it was redirected.
+fn try_redirect_to_builtin(command: &str) -> Option<String> {
+    let cmd = command.trim();
+    let lower = cmd.to_lowercase();
+    
+    // Strip leading "cd X &&" or "cd X;" patterns (these are not pure duplicates)
+    let check_cmd = if let Some(rest) = cmd.strip_prefix("cd ") {
+        // If after "cd " there's "&&" or ";", it's a chained command, not a pure duplicate
+        let trimmed = rest.trim_start();
+        if trimmed.starts_with("&&") || trimmed.starts_with(';') {
+            return None; // It's a chained command
+        }
+        // It's just "cd X" - not a duplicate of a built-in
+        return None;
+    } else {
+        cmd
+    };
+    
+    // Check for pure grep command: "grep pattern file"
+    if lower.starts_with("grep ") {
+        let after = &lower[5..]; // skip "grep "
+        let parts: Vec<&str> = after.splitn(2, ' ').collect();
+        if parts.len() >= 2 && !parts[0].is_empty() {
+            // Has both pattern and path - redirect to built-in grep
+            let pattern = parts[0];
+            let path = parts[1];
+            return Some(format!("grep(pattern={}, path={})", pattern, path));
+        }
+    }
+    
+    // Check for pure cat command: "cat file"
+    if lower.starts_with("cat ") {
+        let after = &lower[4..]; // skip "cat "
+        let parts: Vec<&str> = after.splitn(2, ' ').collect();
+        if parts.len() >= 2 && !parts[0].is_empty() && !parts[0].starts_with('-') {
+            // Has file path - redirect to built-in read_file
+            let path = parts[0];
+            return Some(format!("read_file(path={})", path));
+        }
+    }
+    
+    // Check for pure ls command: "ls directory"
+    if lower.starts_with("ls ") || lower == "ls" {
+        let after = if lower == "ls" { "" } else { &lower[3..] };
+        let parts: Vec<&str> = after.splitn(2, ' ').collect();
+        if parts.len() >= 1 && !parts[0].is_empty() && !parts[0].starts_with('-') {
+            // Has directory path - redirect to built-in list_dir
+            let path = parts[0];
+            return Some(format!("list_dir(path={})", path));
+        }
+    }
+    
+    // Check for pure wc -l command: "wc -l file"
+    if lower.starts_with("wc -l ") {
+        let after = &lower[6..]; // skip "wc -l "
+        let parts: Vec<&str> = after.splitn(2, ' ').collect();
+        if parts.len() >= 2 && !parts[0].is_empty() {
+            // Has file path - redirect to built-in read_lines
+            let path = parts[1];
+            return Some(format!("read_lines(path={}, start=1)", path));
+        }
+    }
+    
+    None
+}
+
 fn read_file(path: &str) -> Result<String, String> {
 	fs::read_to_string(path).map_err(|e| format!("read_file({}): {}", path, e))
 }

@@ -11,6 +11,53 @@ pub(crate) struct StreamedOutput {
     pub(crate) reasoning: bool,
 }
 
+/// Render the full std::error::Error chain, including source errors.
+/// Shows the outer error message plus every cause, separated by newlines.
+fn describe_error(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        out.push_str(&format!("\n  caused by: {cause}"));
+        source = cause.source();
+    }
+    out
+}
+
+/// Format a Value for display in error messages (without trying to treat it as Error).
+fn format_value(error: &serde_json::Value) -> String {
+    match error {
+        serde_json::Value::Null => "null".to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => {
+            // Trim surrounding quotes for display
+            s.trim_matches('"').to_string()
+        }
+        serde_json::Value::Array(arr) => {
+            let items: Vec<String> = arr.iter().take(3).map(format_value).collect();
+            if arr.len() > 3 {
+                format!("[{}, ...]", items.join(", "))
+            } else {
+                format!("[{}]", items.join(", "))
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            let keys: Vec<String> = obj.keys().take(3).cloned().collect();
+            if obj.keys().len() > 3 {
+                format!("{{{}, ...}}", keys.join(", "))
+            } else {
+                format!(
+                    "{{{}}}",
+                    keys.iter()
+                        .map(|k| format!("{}: {}", k, format_value(&obj[k])))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        }
+    }
+}
+
 /// Sends one chat request and returns the assembled message plus which blocks
 /// were already delivered through streaming deltas.
 pub(crate) async fn send_request(
@@ -22,7 +69,7 @@ pub(crate) async fn send_request(
     let mut response = chat_req
         .send()
         .await
-        .map_err(|error| format!("Failed to send chat request: {}", error))?;
+        .map_err(|error| format!("Failed to send chat request: {}", describe_error(&error)))?;
 
     let status = response.status();
     if !status.is_success() {
@@ -45,11 +92,12 @@ pub(crate) async fn send_request(
     let body = response
         .text()
         .await
-        .map_err(|error| format!("Failed to read chat response: {}", error))?;
+        .map_err(|error| format!("Failed to read chat response: {}", describe_error(&error)))?;
     let parsed = serde_json::from_str::<ChatResponse>(&body).map_err(|error| {
         format!(
             "Failed to parse JSON response: {}\nRaw body: {}",
-            error, body
+            describe_error(&error),
+            body
         )
     })?;
     let message = parsed
@@ -78,7 +126,7 @@ async fn read_stream(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| format!("Failed while reading stream: {}", error))?
+        .map_err(|error| format!("Failed while reading stream: {}", describe_error(&error)))?
     {
         buffer.extend_from_slice(&chunk);
         while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
@@ -146,6 +194,7 @@ async fn read_stream(
     ))
 }
 
+/// Apply a single SSE line from the stream.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_stream_line(
     line: &str,
@@ -169,11 +218,16 @@ pub(crate) fn apply_stream_line(
     }
 
     let chunk: StreamChunk = serde_json::from_str(data).map_err(|error| {
+        let msg = format!("Failed to parse stream chunk: {}", describe_error(&error));
+        // Also include the raw data preview for debugging
         let preview: String = data.chars().take(200).collect();
-        format!("Failed to parse stream chunk: {}\n{}", error, preview)
+        format!("{}\n{}", msg, preview)
     })?;
     if let Some(error) = chunk.error {
-        return Err(format!("Stream returned an error: {}", error));
+        // chunk.error is a serde_json::Value, not a std::error::Error
+        // Convert it to a string description
+        let error_str = format_value(&error);
+        return Err(format!("Stream returned an error: {}", error_str));
     }
 
     for choice in chunk.choices {

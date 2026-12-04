@@ -22,6 +22,17 @@ fn short_session_id(id: &str) -> &str {
     id.get(..16).unwrap_or(id)
 }
 
+// Maximum number of retry attempts for transient errors
+const MAX_RETRY_ATTEMPTS: u32 = 3;
+
+// Base delay in milliseconds for exponential backoff
+const RETRY_BASE_MS: u64 = 250;
+
+// Maximum delay in milliseconds between retries
+const RETRY_MAX_MS: u64 = 1000;
+
+
+
 /// Appends one user message and runs the tool loop with plain stdout output.
 /// Shared by the REPL and the `--prompt` one-shot mode.
 #[allow(clippy::too_many_arguments)]
@@ -899,7 +910,91 @@ async fn review_code(
     .await
 }
 
-/// Initializes project instructions by writing an `AGENTS.md` file in the
+/// Checks if an error is a transient network error (DNS, Connect, Temporary failure) that deserves a retry with backoff.
+fn is_transient_error(error: &dyn std::error::Error) -> bool {
+    let msg = error.to_string().to_lowercase();
+    // DNS resolution failures
+    msg.contains("temporary failure in name resolution")
+        || msg.contains("no such host")
+        || msg.contains("timed out")
+        || msg.contains("connection timed out")
+        || msg.contains("dns error")
+        // Connection-related transient errors
+        || msg.contains("connection reset")
+        || msg.contains("connection refused")
+        || msg.contains("broken pipe")
+        // Temporary/Throttling errors
+        || msg.contains("temporary failure")
+        || msg.contains("try again")
+        || msg.contains("overloaded")
+        || msg.contains("service unavailable")
+        || msg.contains("503")
+        || msg.contains("504")
+}
+
+/// Runs one chat turn with 3 attempts of exponential backoff for transient errors.
+/// The first attempt has no delay, the second waits RETRY_BASE_MS, and the third
+/// waits RETRY_BASE_MS * 2 (max RETRY_MAX_MS).
+pub async fn run_turn_with_retry(
+    client: &Client,
+    session: &Session,
+    api_key: &str,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    observer: &mut dyn ChatObserver,
+    steering: &Steering,
+) -> Result<(), String> {
+    let mut attempt = 0;
+
+    loop {
+        attempt += 1;
+
+        // Run the turn
+        match run_once_with(
+            client,
+            session,
+            api_key,
+            options,
+            history,
+            next_seq,
+            store,
+            "",
+            observer,
+            steering,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let error_str = error.to_string();
+                if !is_transient_error(&*error) || attempt >= 3 {
+                    // Not a transient error, or we've exhausted retries
+                    return Err(error_str);
+                }
+            }
+        }
+
+        // Apply backoff delay before retry (skip delay on first attempt)
+        if attempt < 3 {
+            let backoff = match attempt {
+                1 => RETRY_BASE_MS,
+                2 => RETRY_BASE_MS * 2,
+                _ => RETRY_MAX_MS,
+            };
+            let delay_ms = backoff.min(RETRY_MAX_MS);
+            observer.info(&format!(
+                "Transient error on attempt {}; retrying in {}ms (attempt {}/3)",
+                attempt - 1, delay_ms, attempt
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+    }
+}
+
+/// Initializes project instructions by writing an  file in the
+/// current working directory with a template for coding agents. instructions by writing an `AGENTS.md` file in the
 /// current working directory with a template for coding agents.
 pub(crate) fn init_project() -> Result<PathBuf> {
     let cwd = std::env::current_dir()?;
