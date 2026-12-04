@@ -23,7 +23,7 @@ use store::{NewMessage, Session, Store};
 use tools::{execute_tool, tools};
 
 use crate::stream::send_request;
-use crate::subagent::{MAX_SUBAGENT_STEPS, StepAcceptance, TurnReport};
+use crate::subagent::{StepCounter, TurnReport};
 use crate::wire::{ApiTool, ChatRequest};
 
 /// Synthetic permission target for the model's `todo_*` tools.
@@ -149,9 +149,9 @@ pub async fn run_turn(
 /// a question to a UI that is not there. Boxed because the `subagent` branch
 /// calls back into it, and a plain recursive `async fn` has no size.
 ///
-/// `acceptance` is the run's tool-call budget. `None` means unlimited, which is
-/// what an interactive turn gets. It is `Copy`, so the caller can read the count
-/// back after the loop returns.
+/// `counter` counts the tool calls this run executes. `None` means the count is
+/// not wanted, which is what an interactive turn passes; the count comes back in
+/// [`TurnReport::steps`].
 #[allow(clippy::too_many_arguments)]
 pub async fn run_turn_with<'a>(
     client: &'a Client,
@@ -164,7 +164,7 @@ pub async fn run_turn_with<'a>(
     observer: &'a mut dyn ChatObserver,
     approval: ApprovalFlow<'a>,
     tool_names: &'a [&'a str],
-    acceptance: Option<StepAcceptance>,
+    counter: Option<StepCounter>,
 ) -> Result<TurnReport> {
     Box::pin(run_turn_inner(
         client,
@@ -178,7 +178,7 @@ pub async fn run_turn_with<'a>(
         approval,
         &Steering::default(),
         tool_names,
-        acceptance,
+        counter,
     ))
     .await
 }
@@ -196,9 +196,9 @@ async fn run_turn_inner<'a>(
     approval: ApprovalFlow<'a>,
     steering: &'a Steering,
     tool_names: &'a [&'a str],
-    acceptance: Option<StepAcceptance>,
+    counter: Option<StepCounter>,
 ) -> Result<TurnReport> {
-    let mut acceptance = acceptance;
+    let mut counter = counter;
     let clean_base = session.base_url.trim_end_matches('/');
     let chat_url = format!("{}/chat/completions", clean_base);
 
@@ -521,39 +521,29 @@ async fn run_turn_inner<'a>(
             // A delegation is handled here rather than in `execute_tool`, which is
             // synchronous and cannot await the nested run. It is boxed for the
             // same reason `run_turn_with` is: the callee is this function.
-            //
-            // The step budget is charged before anything runs, so a child that has
-            // spent it cannot keep editing files: the refusal is an ordinary tool
-            // error it can read, which is what lets it write a report instead of
-            // being killed mid-run.
-            let budget = match acceptance.as_mut() {
-                Some(acceptance) => acceptance.accept(),
-                None => Ok(()),
-            };
-            let result = match budget {
-                Err(over) => Err(over),
-                Ok(()) if delegated => {
-                    Box::pin(delegate(
-                        client,
-                        session,
-                        api_key,
-                        store,
-                        observer,
-                        &args,
-                        tool_names,
-                        approval,
-                    ))
-                    .await
-                }
-                Ok(()) => {
-                    // Run blocking tool work off the async worker so the UI can
-                    // paint the request while a slow command runs.
-                    let name = tool_name.clone();
-                    let args = args.clone();
-                    match tokio::task::spawn_blocking(move || execute_tool(&name, &args)).await {
-                        Ok(result) => result,
-                        Err(error) => Err(format!("tool task failed: {}", error)),
-                    }
+            if let Some(counter) = counter.as_mut() {
+                counter.record();
+            }
+            let result = if delegated {
+                Box::pin(delegate(
+                    client,
+                    session,
+                    api_key,
+                    store,
+                    observer,
+                    &args,
+                    tool_names,
+                    approval,
+                ))
+                .await
+            } else {
+                // Run blocking tool work off the async worker so the UI can
+                // paint the request while a slow command runs.
+                let name = tool_name.clone();
+                let args = args.clone();
+                match tokio::task::spawn_blocking(move || execute_tool(&name, &args)).await {
+                    Ok(result) => result,
+                    Err(error) => Err(format!("tool task failed: {}", error)),
                 }
             };
             let is_error = result.is_err();
@@ -605,19 +595,11 @@ async fn run_turn_inner<'a>(
         // Loop again so the model sees the tool results.
     }
 
-    let (steps, exhausted) = acceptance
+    let steps = counter
         .as_ref()
-        .map(|acceptance| (acceptance.steps(), acceptance.is_exhausted()))
-        .unwrap_or((0, false));
-    Ok(TurnReport {
-        steps,
-        stopped: exhausted.then(|| {
-            format!(
-                "the run used its whole {MAX_SUBAGENT_STEPS}-tool-call budget, so later calls \
-                 were refused; the report may be incomplete"
-            )
-        }),
-    })
+        .map(|counter| counter.steps())
+        .unwrap_or(0);
+    Ok(TurnReport { steps })
 }
 
 /// Runs one delegation and turns its report into the parent's tool result.

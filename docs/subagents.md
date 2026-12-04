@@ -150,13 +150,13 @@ and `run_subagent` refuses at the cap. The thread-local rather than a parameter 
 `run_turn`'s signature stable across the REPL, the TUI, and schedules, and it is
 restored on unwind so a panicking child cannot make its parent look like a child.
 
-**A bounded run.** `MAX_SUBAGENT_STEPS = 24` tool calls per delegation, enforced by
-`StepAcceptance` *in the loop*: the 25th call is refused with a tool error the child
-can read, so it can write its report instead of being killed from outside with
-nothing to say. This had to be per-call, not per-request: `run_turn_with` runs the
-whole assistant → tools → assistant cycle in one call, so counting requests would
-always read 1 and bound nothing. `run_turn` (an interactive turn) passes `None`:
-the user has Esc.
+**An unbounded run.** There is no per-delegation call cap. A child explores until it
+writes its report; it is bounded by its own context window, the per-command timeout
+(`COMMAND_TIMEOUT`), and the depth cap, not by a step budget. An earlier
+`MAX_SUBAGENT_STEPS = 24` refused the 25th call with a tool error, which cut off
+legitimate exploration mid-batch (a 24-call `@explorer` run on this repository hit it)
+and turned the rest of the run into budget errors. `StepCounter` now only records how
+many calls ran, for the report; `run_turn` passes `None` just as before.
 
 ## The child is a real session
 
@@ -196,14 +196,13 @@ had done it, which is precisely the confusion delegation is meant to remove.
 The report itself is `SubagentReport::to_tool_text()`:
 
 ```
-sub-agent 'explorer' finished after 6/24 tool call(s) using aliyun/qwen3-max (session 0199ab…).
+sub-agent 'explorer' finished after 6 tool call(s) using aliyun/qwen3-max (session 0199ab…).
 
 <the child's last assistant message>
 ```
 
-A stopped run (budget exhausted, or a provider error) puts `[stopped: …]` **before**
-the answer, so the caveat cannot be skimmed past. An empty answer says so rather than
-looking blank.
+A stopped run (a provider error) puts `[stopped: …]` **before** the answer, so the
+caveat cannot be skimmed past. An empty answer says so rather than looking blank.
 
 ## Failure modes, on purpose
 
@@ -245,7 +244,7 @@ nested run and restores it after.
 
 ```
 crates/chat/src/subagent.rs      SubagentHost/SubagentTarget, SubagentRequest,
-                                 run_subagent, StepAcceptance, depth, prompt, report,
+                                 run_subagent, StepCounter, depth, prompt, report,
                                  DelegationObserver
 crates/chat/src/turn.rs          run_turn / run_turn_with / run_turn_inner; the
                                  `subagent` branch and `delegate()`
@@ -256,5 +255,5 @@ crates/mentions/src/expand.rs    the `<agent run="subagent">` block, defuse_bloc
 crates/store/src/migrations/009_subagents.sql
 src/subagent.rs                  HarnessSubagentHost, bounded_rules
 test/subagent_host.rs            bounded_rules tests
-crates/chat/test/subagent.rs     request, budget, depth, prompt, report tests
+crates/chat/test/subagent.rs     request, step count, depth, prompt, report tests
 ```

@@ -71,29 +71,17 @@ fn general_is_spelled_no_persona() {
     assert_eq!(parsed.agent, "explorer");
 }
 
-// ------------------------------------------------------------ the tool budget
+// ------------------------------------------------------------ the step count
 
 #[test]
-fn the_step_budget_refuses_calls_past_the_limit() {
-    let mut budget = StepAcceptance::new(2);
-    assert!(!budget.is_exhausted());
-    assert!(budget.accept().is_ok());
-    assert!(budget.accept().is_ok());
-    let refused = budget.accept().unwrap_err();
-    assert!(refused.contains("2-tool-call budget"), "{refused}");
-    assert!(budget.is_exhausted());
-    assert_eq!(budget.steps(), 2);
-    // The refusal is sticky: the run is over budget, it does not recover.
-    assert!(budget.accept().is_err());
-    assert!(budget.is_exhausted());
-}
-
-#[test]
-fn a_zero_budget_refuses_the_first_call() {
-    let mut budget = StepAcceptance::new(0);
-    assert!(budget.accept().is_err());
-    assert!(budget.is_exhausted());
-    assert_eq!(budget.steps(), 0);
+fn the_step_counter_counts_without_a_cap() {
+    // Delegation is no longer capped: a long exploration must be able to run
+    // past any fixed number of calls. The counter is report metadata only.
+    let mut counter = StepCounter::default();
+    for _ in 0..200 {
+        counter.record();
+    }
+    assert_eq!(counter.steps(), 200);
 }
 
 // ---------------------------------------------------------------- the depth
@@ -145,12 +133,12 @@ fn a_report_names_the_session_and_carries_the_answer() {
         provider: "other".to_string(),
         answer: "Found three call sites.".to_string(),
         steps: 4,
-        step_limit: MAX_SUBAGENT_STEPS,
         stopped: None,
     };
     let text = report.to_tool_text();
     assert!(text.contains("sub-agent 'explorer'"));
-    assert!(text.contains("4/24 tool call(s)"));
+    assert!(text.contains("4 tool call(s)"));
+    assert!(!text.contains("24"));
     assert!(text.contains("other/model-b"));
     // The child's session is the evidence for the answer, so it is in the report.
     assert!(text.contains("0199-abc"));
@@ -166,7 +154,6 @@ fn an_empty_answer_says_so_instead_of_looking_blank() {
         provider: "p".to_string(),
         answer: String::new(),
         steps: 0,
-        step_limit: MAX_SUBAGENT_STEPS,
         stopped: None,
     };
     let text = report.to_tool_text();
@@ -182,12 +169,11 @@ fn a_stopped_run_reports_its_caveat_before_the_answer() {
         model: "m".to_string(),
         provider: "p".to_string(),
         answer: "partial".to_string(),
-        steps: MAX_SUBAGENT_STEPS,
-        step_limit: MAX_SUBAGENT_STEPS,
-        stopped: Some("ran out of budget".to_string()),
+        steps: 30,
+        stopped: Some("provider failed".to_string()),
     };
     let text = report.to_tool_text();
-    let caveat = text.find("[stopped: ran out of budget]").expect("caveat");
+    let caveat = text.find("[stopped: provider failed]").expect("caveat");
     let answer = text.find("partial").expect("answer");
     assert!(caveat < answer, "the caveat must come before the answer: {text}");
 }

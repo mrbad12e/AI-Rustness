@@ -40,16 +40,6 @@ use crate::turn::{ApprovalFlow, run_turn_with};
 /// nested turn runs on the same thread, so depth is stack depth too.
 pub const MAX_SUBAGENT_DEPTH: u8 = 1;
 
-/// A per-run step budget: the most tool calls one delegation may execute.
-///
-/// A nested run has nobody to interrupt it and no UI to notice it spinning, so
-/// this is what keeps one bad delegation from holding the whole turn forever. It
-/// is enforced in the tool loop (`run_turn_with`), not by re-sending requests, so
-/// it applies to the calls a sub-agent actually makes: the 17th is refused with a
-/// tool error the child can read, instead of the run being killed from outside
-/// and losing its report.
-pub const MAX_SUBAGENT_STEPS: usize = 24;
-
 /// The built-in agent name that means "no persona": run the same tools the parent
 /// has, with no instructions beyond the delegation framing.
 pub const GENERAL_AGENT: &str = "general";
@@ -198,11 +188,10 @@ pub struct SubagentReport {
     pub provider: String,
     /// The sub-agent's final message, empty when it produced none.
     pub answer: String,
-    /// How many tool calls the child executed, and how many it was allowed.
+    /// How many tool calls the child executed.
     pub steps: usize,
-    pub step_limit: usize,
-    /// Set when the run stopped early (the step budget ran out, or a request
-    /// failed). The answer is still reported, with this caveat attached.
+    /// Set when the run stopped early (a request failed). The answer is still
+    /// reported, with this caveat attached.
     pub stopped: Option<String>,
 }
 
@@ -217,8 +206,8 @@ impl SubagentReport {
             format!("sub-agent '{}'", self.agent)
         };
         let mut out = format!(
-            "{who} finished after {}/{} tool call(s) using {}/{} (session {}).",
-            self.steps, self.step_limit, self.provider, self.model, self.session_id
+            "{who} finished after {} tool call(s) using {}/{} (session {}).",
+            self.steps, self.provider, self.model, self.session_id
         );
         if let Some(stopped) = &self.stopped {
             out.push_str(&format!("\n\n[stopped: {stopped}]"));
@@ -335,11 +324,7 @@ pub async fn run_subagent(
     // the directories the user approved.
     let parent_grants = tools::sandbox::access_grants();
     let mut deny = permissions::DenyApprover;
-    let acceptance = StepAcceptance {
-        limit: MAX_SUBAGENT_STEPS,
-        steps: 0,
-        exhausted: false,
-    };
+    let counter = StepCounter::default();
     let outcome = deeper(|depth| {
         // A nested run has no user to ask, so a run that somehow starts at the cap
         // fails closed rather than inheriting the parent's approver.
@@ -359,17 +344,16 @@ pub async fn run_subagent(
             &mut child_observer,
             approval,
             &tool_names,
-            Some(acceptance),
+            Some(counter),
         ))
     })
     .await;
     tools::sandbox::set_access_grants(parent_grants);
 
     // `run_turn_with` reports a provider failure through the observer instead of
-    // an `Err`, so the report is built from whatever the child managed to say. The
-    // step budget is carried out through the acceptance counter.
+    // an `Err`, so the report is built from whatever the child managed to say.
     let (steps, stopped) = match &outcome {
-        Ok(report) => (report.steps, report.stopped.clone()),
+        Ok(report) => (report.steps, None),
         Err(error) => (0, Some(format!("{:#}", error))),
     };
     let report = SubagentReport {
@@ -379,7 +363,6 @@ pub async fn run_subagent(
         provider: session.provider.clone(),
         answer: final_answer(&history),
         steps,
-        step_limit: MAX_SUBAGENT_STEPS,
         stopped,
     };
     Ok(report)
@@ -388,55 +371,30 @@ pub async fn run_subagent(
 /// What one run of the tool loop produced.
 pub struct TurnReport {
     pub steps: usize,
-    pub stopped: Option<String>,
 }
 
-/// Counts tool calls for a run with a budget, refusing the ones over the limit.
+/// Counts the tool calls one delegated run makes.
 ///
-/// This is what makes [`MAX_SUBAGENT_STEPS`] real: `run_turn_with` runs the whole
-/// assistant -> tools -> assistant cycle in one call, so counting *requests* would
-/// always read 1 and bound nothing. Counting the calls as they are executed bounds
-/// the work, and the refusal is a normal tool error, so the child can read it and
-/// finish its report instead of being killed with nothing to say.
+/// Delegation used to be capped at a fixed number of calls. That cap cut off
+/// legitimate exploration mid-batch and turned the rest of the run into budget
+/// errors the child had to work around, so the count is now reported rather
+/// than enforced: an interactive turn is stopped by the user, and a child is
+/// bounded by its own context window and the per-command timeout. The depth
+/// cap still prevents recursion.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct StepAcceptance {
-    limit: usize,
+pub struct StepCounter {
     steps: usize,
-    exhausted: bool,
 }
 
-impl StepAcceptance {
-    /// A budget of `limit` tool calls.
-    pub fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            steps: 0,
-            exhausted: false,
-        }
-    }
-
-    /// Records one tool call. `Err` is the message the refused call returns.
-    pub(crate) fn accept(&mut self) -> Result<(), String> {
-        if self.steps >= self.limit {
-            self.exhausted = true;
-            return Err(format!(
-                "this run has used its {}-tool-call budget; no more tools will run. Write your \
-                 report now with whatever you have found",
-                self.limit
-            ));
-        }
+impl StepCounter {
+    /// Records one tool call that is about to run.
+    pub(crate) fn record(&mut self) {
         self.steps += 1;
-        Ok(())
     }
 
-    /// Tool calls accepted so far.
+    /// Tool calls recorded so far.
     pub fn steps(&self) -> usize {
         self.steps
-    }
-
-    /// Whether any call was refused for being over budget.
-    pub fn is_exhausted(&self) -> bool {
-        self.exhausted
     }
 }
 

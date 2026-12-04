@@ -33,7 +33,7 @@ pub use history::{
 pub use observer::PrintObserver;
 pub use responses::complete_responses;
 pub use subagent::{
-    MAX_SUBAGENT_DEPTH, MAX_SUBAGENT_STEPS, NoSubagentHost, StepAcceptance, SubagentHost,
+    MAX_SUBAGENT_DEPTH, NoSubagentHost, StepCounter, SubagentHost,
     SubagentReport, SubagentRequest, SubagentTarget, TurnReport, current_depth, run_subagent,
     set_subagent_host,
 };
