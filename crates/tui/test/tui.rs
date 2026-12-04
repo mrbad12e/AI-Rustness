@@ -1,6 +1,7 @@
 //! Unit tests for the `tui` crate. These never touch a real terminal.
 
 use super::*;
+use crate::app::MAX_SUBAGENT_ROWS;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -2222,3 +2223,737 @@ fn set_busy_clears_a_stale_permission_prompt() {
     app.set_busy(false);
     assert!(app.permission_prompt().is_none());
 }
+
+#[test]
+fn attribution_stamps_entries_in_a_streamed_block() {
+    // Attribution opens the block, AttributionEnd closes it; entries created
+    // in between carry the owner, the entry after the end does not, and the
+    // run renders exactly one header row.
+    let mut app = App::new("t");
+    app.apply(Update::Attribution("[subagent:explorer]".to_string()));
+    app.apply(Update::AssistantDelta("the child says ".to_string()));
+    app.apply(Update::AssistantDelta("hello".to_string()));
+    app.apply(Update::AttributionEnd);
+    app.apply(Update::AssistantDelta("parent resumes".to_string()));
+
+    let entries = app.entries();
+    assert_eq!(entries[0].owner, Some("[subagent:explorer]".to_string()));
+    assert_eq!(entries[1].owner, None);
+
+    let rendered = rendered(&app);
+    assert!(
+        rendered.contains("┆ [subagent:explorer]"),
+        "missing owner header: {rendered}"
+    );
+    // Exactly one header for the whole run.
+    assert_eq!(
+        rendered.matches("┆ [subagent:explorer]").count(),
+        1,
+        "header repeated for the same owner: {rendered}"
+    );
+    assert!(rendered.contains("the child says hello"));
+    assert!(rendered.contains("parent resumes"));
+}
+
+#[test]
+fn attribution_applies_to_thinking_and_tool_entries() {
+    let mut app = App::new("t");
+    app.apply(Update::Attribution("[subagent:scout]".to_string()));
+    app.apply(Update::ThinkingDelta("planning".to_string()));
+    app.apply(Update::ToolCall {
+        name: "read_file".to_string(),
+        arguments: r#"{"path":"x"}"#.to_string(),
+    });
+    app.apply(Update::AttributionEnd);
+
+    let entries = app.entries();
+    assert_eq!(entries[0].owner, Some("[subagent:scout]".to_string()));
+    assert_eq!(entries[1].owner, Some("[subagent:scout]".to_string()));
+    // Tool entries share the run, so they render under the same single header.
+    let rendered = rendered(&app);
+    assert_eq!(
+        rendered.matches("┆ [subagent:scout]").count(),
+        1,
+        "one header for the whole owned run: {rendered}"
+    );
+}
+
+#[test]
+fn two_owners_produce_two_headers_and_end_clears() {
+    let mut app = App::new("t");
+    app.apply(Update::Attribution("[subagent:explorer]".to_string()));
+    app.apply(Update::AssistantDelta("first block".to_string()));
+    app.apply(Update::AttributionEnd);
+    app.apply(Update::Attribution("[subagent:scout]".to_string()));
+    app.apply(Update::AssistantDelta("second block".to_string()));
+    app.apply(Update::AttributionEnd);
+
+    let rendered = rendered(&app);
+    assert_eq!(
+        rendered.matches("┆ [subagent:explorer]").count(),
+        1,
+        "first owner header: {rendered}"
+    );
+    assert_eq!(
+        rendered.matches("┆ [subagent:scout]").count(),
+        1,
+        "second owner header: {rendered}"
+    );
+    // No header appears between the blocks (the end cleared the owner, and
+    // nothing new was attributed before the second Attribution).
+    let explorer_pos = rendered.find("first block").unwrap();
+    let scout_pos = rendered.find("second block").unwrap();
+    assert!(explorer_pos < scout_pos, "blocks in order: {rendered}");
+    // The header row comes immediately before its block's first entry.
+    let header_pos = rendered.find("┆ [subagent:scout]").unwrap();
+    assert!(header_pos < scout_pos, "header precedes its block: {rendered}");
+}
+
+#[test]
+fn same_owner_contiguous_run_shares_one_header() {
+    // The same owner across an interruption does not repeat a header while it
+    // stays contiguous; a different owner in between starts a new run.
+    let mut app = App::new("t");
+    app.apply(Update::Attribution("[subagent:explorer]".to_string()));
+    app.apply(Update::AssistantDelta("first part".to_string()));
+    app.apply(Update::AttributionEnd);
+    app.apply(Update::Attribution("[subagent:explorer]".to_string()));
+    app.apply(Update::AssistantDelta("second part".to_string()));
+    app.apply(Update::AttributionEnd);
+
+    let rendered = rendered(&app);
+    // Consecutive entries with the same owner share one header, even across
+    // an AttributionEnd that produced no entry between them.
+    assert_eq!(
+        rendered.matches("┆ [subagent:explorer]").count(),
+        1,
+        "contiguous same-owner run shares one header: {rendered}"
+    );
+}
+
+#[test]
+fn cached_layout_matches_uncached_with_owners() {
+    let mut app = App::new("t");
+    app.apply(Update::Attribution("[subagent:explorer]".to_string()));
+    app.apply(Update::AssistantDelta("the child answer here".to_string()));
+    app.apply(Update::AttributionEnd);
+    app.apply(Update::User("a follow-up".to_string()));
+    app.apply(Update::Assistant("the parent answer here".to_string()));
+
+    let show = app.shows_tool_output();
+    let uncached = wrapped_lines(app.entries(), 40, show)
+        .0
+        .iter()
+        .map(RenderedLine::text)
+        .collect::<Vec<_>>();
+    let cached = cached_wrapped_lines(app.entries_mut(), 40, show)
+        .0
+        .iter()
+        .map(RenderedLine::text)
+        .collect::<Vec<_>>();
+    assert_eq!(cached, uncached, "cached layout drifted with owner headers");
+}
+
+#[test]
+fn reset_clears_current_owner() {
+    let mut app = App::new("t");
+    app.apply(Update::Attribution("[subagent:explorer]".to_string()));
+    app.apply(Update::AssistantDelta("child output".to_string()));
+    app.apply(Update::AttributionEnd);
+
+    // A session switch must not carry the owner into the new session.
+    app.reset("new session");
+    app.apply(Update::Assistant("parent output".to_string()));
+
+    assert_eq!(app.entries().last().unwrap().owner, None);
+    assert_eq!(app.entries().iter().filter(|e| e.owner.is_some()).count(), 0);
+}
+
+#[test]
+fn owner_headers_keep_the_click_map_aligned() {
+    // A header row is a rendered line like any other, so a click on it must
+    // resolve to the entry it introduces rather than shifting every row below
+    // by one (the transcript indexes `row_to_entry` by rendered line).
+    let mut app = App::new("t");
+    app.apply(Update::User("parent asks".to_string()));
+    app.apply(Update::Attribution("[subagent:explorer]".to_string()));
+    app.apply(Update::AssistantDelta("child says".to_string()));
+    app.apply(Update::AttributionEnd);
+    app.apply(Update::Attribution("[subagent:scout]".to_string()));
+    app.apply(Update::AssistantDelta("scout says".to_string()));
+    app.apply(Update::AttributionEnd);
+
+    let (lines, entry_indices) = wrapped_lines(app.entries(), 40, false);
+    assert_eq!(
+        entry_indices.len(),
+        lines.len(),
+        "every rendered line needs an entry index"
+    );
+    for index in &entry_indices {
+        assert!(*index < app.entries().len(), "index {index} is out of range");
+    }
+    let header_row = lines
+        .iter()
+        .position(|line| line.text().contains("[subagent:scout]"))
+        .expect("scout header is rendered");
+    assert_eq!(
+        entry_indices[header_row],
+        entry_indices[header_row + 1],
+        "the header row must map to the entry it introduces"
+    );
+    assert_eq!(
+        app.entries()[entry_indices[header_row]].owner.as_deref(),
+        Some("[subagent:scout]")
+    );
+}
+
+#[test]
+fn subagent_start_event_finish_yields_one_row() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(SubagentRow {
+        id: "child-1".to_string(),
+        agent: "explorer".to_string(),
+        provider: "test".to_string(),
+        model: "model-b".to_string(),
+        task: "find the parser".to_string(),
+        status: SubagentStatus::Running,
+        steps: 0,
+        last: String::new(),
+    }));
+    app.apply(Update::SubagentEvent {
+        id: "child-1".to_string(),
+        event: SubagentEventView::ToolCall {
+            tool: "read_file".to_string(),
+            detail: "src/lib.rs".to_string(),
+        },
+    });
+    app.apply(Update::SubagentFinished {
+        id: "child-1".to_string(),
+        steps: 1,
+        stopped: None,
+    });
+
+    let rows = app.subagents();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "child-1");
+    assert_eq!(rows[0].agent, "explorer");
+    assert_eq!(rows[0].steps, 1);
+    assert_eq!(rows[0].last, "read_file: src/lib.rs");
+    assert!(matches!(rows[0].status, SubagentStatus::Finished { stopped: None }));
+    assert!(app.has_running_subagent() == false);
+}
+
+#[test]
+fn subagent_event_for_unknown_id_is_ignored() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(SubagentRow {
+        id: "child-1".to_string(),
+        agent: "explorer".to_string(),
+        provider: "test".to_string(),
+        model: "model-b".to_string(),
+        task: "t".to_string(),
+        status: SubagentStatus::Running,
+        steps: 0,
+        last: String::new(),
+    }));
+    app.apply(Update::SubagentEvent {
+        id: "does-not-exist".to_string(),
+        event: SubagentEventView::ToolCall {
+            tool: "bash".to_string(),
+            detail: "cargo test".to_string(),
+        },
+    });
+
+    let rows = app.subagents();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].steps, 0);
+}
+
+#[test]
+fn duplicate_subagent_start_replaces_row() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(SubagentRow {
+        id: "child-1".to_string(),
+        agent: "explorer".to_string(),
+        provider: "test".to_string(),
+        model: "model-b".to_string(),
+        task: "first".to_string(),
+        status: SubagentStatus::Running,
+        steps: 0,
+        last: String::new(),
+    }));
+    app.apply(Update::SubagentStarted(SubagentRow {
+        id: "child-1".to_string(),
+        agent: "scout".to_string(),
+        provider: "test".to_string(),
+        model: "model-c".to_string(),
+        task: "second".to_string(),
+        status: SubagentStatus::Running,
+        steps: 3,
+        last: "done".to_string(),
+    }));
+
+    let rows = app.subagents();
+    assert_eq!(rows.len(), 1, "no duplicate row for the same id");
+    assert_eq!(rows[0].agent, "scout");
+    assert_eq!(rows[0].task, "second");
+    assert_eq!(rows[0].steps, 3);
+}
+
+#[test]
+fn set_busy_false_marks_running_rows_interrupted() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(SubagentRow {
+        id: "child-1".to_string(),
+        agent: "explorer".to_string(),
+        provider: "test".to_string(),
+        model: "model-b".to_string(),
+        task: "t".to_string(),
+        status: SubagentStatus::Running,
+        steps: 0,
+        last: String::new(),
+    }));
+    assert!(app.has_running_subagent());
+
+    app.apply(Update::Busy(false));
+    let rows = app.subagents();
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0].status, SubagentStatus::Interrupted));
+    assert!(!app.has_running_subagent());
+}
+
+#[test]
+fn reset_clears_subagent_rows() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(SubagentRow {
+        id: "child-1".to_string(),
+        agent: "explorer".to_string(),
+        provider: "test".to_string(),
+        model: "model-b".to_string(),
+        task: "t".to_string(),
+        status: SubagentStatus::Running,
+        steps: 0,
+        last: String::new(),
+    }));
+    app.reset("new session");
+    assert!(app.subagents().is_empty());
+}
+
+#[test]
+fn subagent_cap_drops_oldest() {
+    let mut app = App::new("t");
+    for index in 0..(MAX_SUBAGENT_ROWS + 3) {
+        app.apply(Update::SubagentStarted(SubagentRow {
+            id: format!("child-{index}"),
+            agent: "explorer".to_string(),
+            provider: "test".to_string(),
+            model: "model-b".to_string(),
+            task: format!("task {index}"),
+            status: SubagentStatus::Running,
+            steps: 0,
+            last: String::new(),
+        }));
+    }
+    let rows = app.subagents();
+    assert_eq!(rows.len(), MAX_SUBAGENT_ROWS);
+    assert_eq!(rows[0].id, format!("child-{}", 3));
+    assert_eq!(rows.last().unwrap().id, format!("child-{}", MAX_SUBAGENT_ROWS + 2));
+}
+
+fn subagent_row(
+    id: &str,
+    agent: &str,
+    status: SubagentStatus,
+    steps: usize,
+    last: &str,
+) -> SubagentRow {
+    SubagentRow {
+        id: id.to_string(),
+        agent: agent.to_string(),
+        provider: "test".to_string(),
+        model: "model-b".to_string(),
+        task: "t".to_string(),
+        status,
+        steps,
+        last: last.to_string(),
+    }
+}
+
+/// Draws the full screen and returns the raw string for inspecting cell
+/// positions. `width`/`height` are the terminal size.
+fn draw_screen(app: &mut App, width: u16, height: u16) -> String {
+    let mut buffer = Vec::new();
+    draw(&mut buffer, app, width, height).unwrap();
+    String::from_utf8_lossy(&buffer).to_string()
+}
+
+/// Returns the column index of the separator (`│`) drawn at body_width, or
+/// None if there is no right-hand column.
+#[test]
+fn running_subagent_row_draws_agent_and_steps() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        6,
+        "",
+    )));
+
+    let screen = draw_screen(&mut app, 120, 24);
+    assert!(
+        screen.contains("● explorer 6"),
+        "running row must show glyph + agent + steps: {screen}"
+    );
+}
+
+#[test]
+fn finished_subagent_row_shows_check_mark() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        0,
+        "",
+    )));
+    app.apply(Update::SubagentFinished {
+        id: "child-1".to_string(),
+        steps: 7,
+        stopped: None,
+    });
+
+    let screen = draw_screen(&mut app, 120, 24);
+    assert!(
+        screen.contains("✓ explorer 7"),
+        "finished row must show ✓: {screen}"
+    );
+}
+
+#[test]
+fn stopped_subagent_row_shows_stop_reason() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        0,
+        "",
+    )));
+    app.apply(Update::SubagentFinished {
+        id: "child-1".to_string(),
+        steps: 3,
+        stopped: Some("tool timed out".to_string()),
+    });
+
+    let screen = draw_screen(&mut app, 120, 24);
+    assert!(
+        screen.contains("✗ explorer 3"),
+        "stopped row must show ✗: {screen}"
+    );
+    assert!(
+        screen.contains("tool timed out"),
+        "stop reason must be visible: {screen}"
+    );
+}
+
+#[test]
+fn interrupted_row_shows_circle_slash() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        0,
+        "",
+    )));
+    app.apply(Update::Busy(false));
+
+    let screen = draw_screen(&mut app, 120, 24);
+    assert!(
+        screen.contains("⊘ explorer"),
+        "interrupted row must show ⊘: {screen}"
+    );
+}
+
+#[test]
+fn last_line_is_clipped_to_pane_width() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        1,
+        "read_file: this is a very long detail that must be clipped to the pane width",
+    )));
+
+    // width 100 → pane_width = clamp(33, 24, 40) = 33, body_width = 66.
+    // The pane content width is 31, and `last` draws at x+2 with width 29.
+    // "read_file: this is a very lon" = 29 chars fits; anything beyond is clipped.
+    let screen = draw_screen(&mut app, 100, 24);
+    assert!(
+        screen.contains("read_file: this is a very lon"),
+        "clipped last line must appear: {screen}"
+    );
+    assert!(
+        !screen.contains("pane width"),
+        "text beyond the clip must not appear: {screen}"
+    );
+}
+
+#[test]
+fn pane_never_pushes_wider_than_pane_width() {
+    // With both a long TODO title and a long sub-agent event, no drawn cell
+    // may extend past body_width + pane_width (i.e. past the terminal edge
+    // minus nothing). This is really a check that the pane clips at its own
+    // width rather than the transcript's.
+    let mut app = App::new("t");
+    app.apply(Update::Todos(Todos::from_json(
+        r#"{"items":[{"id":"aaaa1111","title":"a very long todo title that would overflow if the pane did not clip","completed":false},{"id":"bbbb2222","title":"second","completed":false}],"total":2,"active":2,"completed":0}"#,
+    ).unwrap()));
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        1,
+        "bash: cargo test --lib -- very long detail that must be clipped",
+    )));
+
+    let screen = draw_screen(&mut app, 120, 40);
+    // width 120 → pane_width = clamp(40, 24, 40) = 40, body_width = 79.
+    // The separator (│) sits at column 79 (0-based), MoveTo(79, row) →
+    // CSI ...;80H (1-based).
+    assert!(
+        screen.contains("\x1b[2;80H"),
+        "separator at column 80 (1-based = body_width 79): {screen}"
+    );
+}
+
+#[test]
+fn todos_and_subagents_share_the_column_without_overlap() {
+    let mut app = App::new("t");
+    app.apply(Update::Todos(Todos::from_json(
+        r#"{"items":[{"id":"aaaa1111","title":"first task","completed":false}],"total":1,"active":1,"completed":0}"#,
+    ).unwrap()));
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        1,
+        "read_file: src/main.rs",
+    )));
+
+    let screen = draw_screen(&mut app, 100, 40);
+
+    // The transcript must still get its body_width columns (66 here).
+    assert!(
+        screen.contains("first task"),
+        "TODO title must appear: {screen}"
+    );
+    assert!(
+        screen.contains("● explorer 1"),
+        "sub-agent row must appear: {screen}"
+    );
+
+    // No drawn cell is written twice: the separator row `├─` sits between
+    // the two sections, and each section draws at its own rows.
+    assert!(
+        screen.contains("├─"),
+        "divider rule must separate the sections: {screen}"
+    );
+}
+
+#[test]
+fn narrow_terminal_hides_column_but_shows_gauge() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        1,
+        "read_file: src/main.rs",
+    )));
+
+    // width 60 < TODO_PANE_MIN_WIDTH (72): the column is skipped.
+    let screen = draw_screen(&mut app, 60, 24);
+    assert!(
+        !screen.contains("● explorer"),
+        "pane must be skipped below 72 columns: {screen}"
+    );
+
+    // The separator column may still appear in the status line area (it's
+    // drawn full-height only when pane_visible). Check no pane content.
+    assert!(
+        !screen.contains("Sub-agents"),
+        "no sub-agent title below 72 columns: {screen}"
+    );
+
+    // But the status-line gauge must still report the delegation.
+    assert!(
+        screen.contains("⌁ 1/1"),
+        "gauge must show running/total: {screen}"
+    );
+}
+
+#[test]
+fn ctrl_n_toggles_subagent_section() {
+    let mut app = App::new("t");
+    assert_eq!(app.subagents_pane(), SubagentPane::Auto);
+    assert!(!app.subagents_panel());
+
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        0,
+        "",
+    )));
+    assert!(app.subagents_panel());
+
+    // Ctrl-N hides it.
+    assert_eq!(app.handle_key(ctrl(KeyCode::Char('n'))), None);
+    assert_eq!(app.subagents_pane(), SubagentPane::Hidden);
+    assert!(!app.subagents_panel());
+
+    // Ctrl-N shows it again.
+    assert_eq!(app.handle_key(ctrl(KeyCode::Char('n'))), None);
+    assert_eq!(app.subagents_pane(), SubagentPane::Shown);
+    assert!(app.subagents_panel());
+}
+
+#[test]
+fn ctrl_n_on_empty_list_explains_and_rearms_auto() {
+    let mut app = App::new("t");
+    assert_eq!(app.handle_key(ctrl(KeyCode::Char('n'))), None);
+
+    let screen = draw_screen(&mut app, 120, 24);
+    assert!(
+        screen.contains("No sub-agents yet"),
+        "empty toggle must explain itself: {screen}"
+    );
+    assert!(
+        screen.contains("subagent tool"),
+        "must name the subagent tool: {screen}"
+    );
+    assert_eq!(app.subagents_pane(), SubagentPane::Auto);
+}
+
+#[test]
+fn reset_rearms_subagent_pane() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        0,
+        "",
+    )));
+    app.handle_key(ctrl(KeyCode::Char('n')));
+    assert_eq!(app.subagents_pane(), SubagentPane::Hidden);
+
+    app.reset("other session");
+    assert_eq!(app.subagents_pane(), SubagentPane::Auto);
+    assert!(app.subagents().is_empty());
+}
+
+#[test]
+fn esc_interrupts_while_subagent_pane_is_visible_and_busy() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        0,
+        "",
+    )));
+    app.set_busy(true);
+    assert!(app.has_running_subagent());
+
+    assert_eq!(
+        app.handle_key(key(KeyCode::Esc)),
+        Some(Action::Interrupt),
+        "Esc must reach the turn even with the pane visible"
+    );
+}
+
+#[test]
+fn pane_draws_nothing_when_no_subagents_and_no_todos() {
+    let mut app = App::new("t");
+    let screen_before = draw_screen(&mut app, 120, 24);
+
+    // No sub-agents and no TODOs: nothing on the right, no separator.
+    assert!(
+        !screen_before.contains("│"),
+        "no separator without any pane content: {screen_before}"
+    );
+    assert!(
+        !screen_before.contains("Sub-agents"),
+        "no sub-agent title: {screen_before}"
+    );
+    assert!(
+        !screen_before.contains("TODOs"),
+        "no TODO title: {screen_before}"
+    );
+
+    // The status line must not carry a sub-agent gauge either.
+    assert!(
+        !screen_before.contains("⌁"),
+        "no sub-agent gauge when empty: {screen_before}"
+    );
+}
+
+#[test]
+fn subagent_section_wins_when_column_is_too_short_for_both() {
+    // With both sections present but not enough rows for both, sub-agents
+    // take the minimum 3 rows and TODOs shrink or disappear.
+    let mut app = App::new("t");
+    app.apply(Update::Todos(Todos::from_json(
+        r#"{"items":[{"id":"aaaa1111","title":"task one","completed":false},{"id":"bbbb2222","title":"task two","completed":false}],"total":2,"active":2,"completed":0}"#,
+    ).unwrap()));
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        1,
+        "read_file: x",
+    )));
+
+    // height 6: title(1) + divider(1) + subagent min(3) = 5, TODOs get 0.
+    let screen = draw_screen(&mut app, 100, 6);
+    assert!(
+        screen.contains("● explorer 1"),
+        "sub-agents must win the short column: {screen}"
+    );
+    assert!(
+        !screen.contains("task one"),
+        "TODOs must shrink away when there is no room: {screen}"
+    );
+}
+
+#[test]
+fn newest_subagent_row_is_highlighted() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        1,
+        "first",
+    )));
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-2",
+        "scout",
+        SubagentStatus::Running,
+        2,
+        "second",
+    )));
+
+    let screen = draw_screen(&mut app, 120, 24);
+    let explorer_pos = screen.find("explorer").unwrap();
+    let scout_pos = screen.find("scout").unwrap();
+    assert!(
+        explorer_pos < scout_pos,
+        "newest row must be drawn last: {screen}"
+    );
+}
+

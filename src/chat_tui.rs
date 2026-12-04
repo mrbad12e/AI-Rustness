@@ -10,8 +10,8 @@ use std::time::Duration;
 use anyhow::Result;
 use agents::AgentStore;
 use chat::{
-    ChatMessage, ChatObserver, SessionOptions, Steering, complete, history_from_session,
-    initial_history, system_prompt,
+    CancelToken, ChatMessage, ChatObserver, SessionOptions, Steering, SubagentEvent, SubagentInfo,
+    complete, history_from_session, initial_history, system_prompt,
 };
 use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit};
 use reqwest::Client;
@@ -41,8 +41,16 @@ fn publish_todos(updates_tx: Sender<Update>) {
     })));
 }
 
+/// How long a cancelled turn gets to reach its next tool boundary and write
+/// its cancellation rows before the future is dropped.
+const GRACE_PERIOD: std::time::Duration = std::time::Duration::from_secs(5);
+
 struct TuiObserver {
     tx: Sender<Update>,
+    /// The id of the sub-agent run whose events are currently being forwarded,
+    /// if any. `DelegationObserver` is child-scoped, so every event between
+    /// `subagent_started` and `subagent_finished` belongs to this child.
+    current_child: Option<String>,
 }
 
 impl TuiObserver {
@@ -54,6 +62,68 @@ impl TuiObserver {
 impl ChatObserver for TuiObserver {
     fn attribution(&mut self, who: &str) {
         self.send(Update::Attribution(who.to_string()));
+    }
+
+    fn attribution_end(&mut self) {
+        self.send(Update::AttributionEnd);
+    }
+
+    fn subagent_started(&mut self, child: &SubagentInfo) {
+        self.current_child = Some(child.id.clone());
+        self.send(Update::SubagentStarted(tui::SubagentRow {
+            id: child.id.clone(),
+            agent: child.agent.clone(),
+            provider: child.provider.clone(),
+            model: child.model.clone(),
+            task: child.task.clone(),
+            status: tui::SubagentStatus::Running,
+            steps: 0,
+            last: String::new(),
+        }));
+    }
+
+    fn subagent_event(&mut self, event: &SubagentEvent) {
+        let Some(id) = self.current_child.clone() else {
+            return;
+        };
+        match event {
+            SubagentEvent::ToolCall { tool, detail } => {
+                self.send(Update::SubagentEvent {
+                    id: id.clone(),
+                    event: tui::SubagentEventView::ToolCall {
+                        tool: tool.clone(),
+                        detail: detail.clone(),
+                    },
+                });
+            }
+            SubagentEvent::Message { text } => {
+                self.send(Update::SubagentEvent {
+                    id: id.clone(),
+                    event: tui::SubagentEventView::Message {
+                        text: text.clone(),
+                    },
+                });
+            }
+            SubagentEvent::Warning { text } => {
+                self.send(Update::SubagentEvent {
+                    id: id.clone(),
+                    event: tui::SubagentEventView::Warning {
+                        text: text.clone(),
+                    },
+                });
+            }
+        }
+    }
+
+    fn subagent_finished(&mut self, _child: &SubagentInfo, steps: usize, stopped: Option<&str>) {
+        let Some(id) = self.current_child.take() else {
+            return;
+        };
+        self.send(Update::SubagentFinished {
+            id,
+            steps,
+            stopped: stopped.map(str::to_string),
+        });
     }
 
     fn thinking(&mut self, text: &str) {
@@ -513,6 +583,9 @@ pub async fn run_chat(
     // created before the loop because `poll_ui` drains whatever a turn left
     // behind (for example when it was cancelled or interrupted).
     let steering = Steering::default();
+    // One cancellation token for the whole app loop. It is reset before every
+    // turn and cancelled on Esc.
+    let cancel = CancelToken::default();
     loop {
         let polled = poll_ui(&events, &updates, &mut app, Some(&steering));
         if polled.quit {
@@ -888,6 +961,7 @@ pub async fn run_chat(
                         // transcript instead of stdout.
                         let mut observer = TuiObserver {
                             tx: updates_tx.clone(),
+                            current_child: None,
                         };
                         match crate::dream::run_dream(
                             client,
@@ -962,6 +1036,7 @@ pub async fn run_chat(
                             store,
                             &mut TuiObserver {
                                 tx: updates_tx.clone(),
+                                current_child: None,
                             },
                         ) {
                             Ok(true) => {
@@ -1028,6 +1103,9 @@ pub async fn run_chat(
                 let mut parts = vec![text];
                 parts.append(&mut steer_queue);
                 let prompt = parts.join("\n\n");
+                // A fresh turn starts with a clear token: Esc only cancels the
+                // turn it is pressed during.
+                cancel.reset();
                 let quit = run_ui_turn(
                     client,
                     &mut session,
@@ -1038,6 +1116,7 @@ pub async fn run_chat(
                     store,
                     &prompt,
                     &steering,
+                    &cancel,
                     &updates_tx,
                     &events,
                     &updates,
@@ -1349,7 +1428,15 @@ enum TurnOutcome {
     Quit,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Runs one turn while the UI keeps repainting and handling keys.
+///
+/// A single [`CancelToken`] lives for the whole app loop: it is reset before
+/// every turn and cancelled on Esc. When the user presses Esc mid-turn the
+/// token is set and the turn is given a bounded grace period (`GRACE_PERIOD`)
+/// to reach its next tool boundary, write `[tool error: …] cancelled before
+/// this tool ran` for the calls it did not run, and finish cleanly. If it does
+/// not stop in time, the future is dropped as before and the user is told a
+/// tool did not stop.
 async fn run_ui_turn(
     client: &Client,
     session: &mut Session,
@@ -1360,6 +1447,7 @@ async fn run_ui_turn(
     store: &mut Store,
     text: &str,
     steering: &Steering,
+    cancel: &CancelToken,
     updates_tx: &Sender<Update>,
     events: &Receiver<Event>,
     updates: &Receiver<Update>,
@@ -1373,6 +1461,7 @@ async fn run_ui_turn(
 
     let mut observer = TuiObserver {
         tx: updates_tx.clone(),
+        current_child: None,
     };
     let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
     let turn = run_once_with(
@@ -1387,10 +1476,13 @@ async fn run_ui_turn(
         &mut observer,
         &mut approver,
         steering,
+        cancel,
     );
     tokio::pin!(turn);
 
     let mut dirty = false;
+    let mut cancelling = false;
+    let mut grace_deadline: Option<std::time::Instant> = None;
     let outcome = loop {
         tokio::select! {
             result = &mut turn => break result,
@@ -1411,12 +1503,24 @@ async fn run_ui_turn(
                                     return Ok(TurnOutcome::Quit);
                                 }
                                 Some(Action::Interrupt) => {
-                                    // User pressed ESC while a turn is in flight:
-                                    // stop polling the turn future so it is
-                                    // cancelled, then fall through to cleanup.
-                                    app.apply(Update::Busy(false));
-                                    app.apply(Update::Info("Interrupted.".to_string()));
-                                    return Ok(TurnOutcome::Ended);
+                                    // User pressed Esc while a turn is in flight.
+                                    // Request cancellation instead of dropping
+                                    // the future immediately: the turn stops at
+                                    // its next tool boundary and writes a
+                                    // normal `[tool error: …] cancelled before
+                                    // this tool ran` result for every tool
+                                    // call it did not run, so the transcript
+                                    // stays replayable.
+                                    if !cancelling {
+                                        cancelling = true;
+                                        cancel.cancel();
+                                        app.apply(Update::Info(
+                                            "Esc: cancelling at the next tool boundary…".to_string(),
+                                        ));
+                                        grace_deadline = Some(
+                                            std::time::Instant::now() + GRACE_PERIOD,
+                                        );
+                                    }
                                 }
                                 Some(Action::Steer(text)) => {
                                     // Enter while busy: hand the text to the
@@ -1450,6 +1554,19 @@ async fn run_ui_turn(
                     app.tick();
                     terminal.draw(app)?;
                     dirty = false;
+                }
+                // While cancelling, give the turn the grace period, then drop
+                // it if it still has not stopped.
+                if cancelling {
+                    if let Some(deadline) = grace_deadline
+                        && std::time::Instant::now() >= deadline
+                    {
+                        app.apply(Update::Busy(false));
+                        app.apply(Update::Info(
+                            "A tool did not stop in time; the turn was dropped.".to_string(),
+                        ));
+                        return Ok(TurnOutcome::Ended);
+                    }
                 }
             }
         }
@@ -1489,6 +1606,7 @@ async fn run_ui_compact(
 
     let mut observer = TuiObserver {
         tx: updates_tx.clone(),
+        current_child: None,
     };
     let task = compact_history(
         client,
@@ -1609,10 +1727,12 @@ async fn run_ui_review(
 
     let mut observer = TuiObserver {
         tx: updates_tx.clone(),
+        current_child: None,
     };
     let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
     // `/review` owns its input prompt, so nothing steers it mid-review.
     let steering = Steering::default();
+    let cancel = CancelToken::default();
     let turn = crate::repl::run_once_with(
         client,
         session,
@@ -1625,6 +1745,7 @@ async fn run_ui_review(
         &mut observer,
         &mut approver,
         &steering,
+        &cancel,
     );
     tokio::pin!(turn);
 

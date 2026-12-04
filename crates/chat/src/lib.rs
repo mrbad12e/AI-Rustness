@@ -13,6 +13,7 @@
 //! - `turn`: the tool-calling loop.
 //! - `wire`: request/response JSON shapes.
 
+mod cancel;
 mod complete;
 mod history;
 mod observer;
@@ -23,8 +24,10 @@ mod turn;
 mod wire;
 
 pub use chat_protocol::{
-    ChatMessage, ChatObserver, FunctionCall, SessionOptions, ThinkingKwargs, ToolCall,
+    ChatMessage, ChatObserver, FunctionCall, SessionOptions, SubagentEvent, SubagentInfo,
+    ThinkingKwargs, ToolCall,
 };
+pub use cancel::CancelToken;
 pub use complete::complete;
 pub use history::{
     PromptParts, compose_system_prompt, history_from_session, history_from_stored, initial_history,
@@ -89,6 +92,10 @@ pub fn system_prompt() -> String {
 #[cfg(test)]
 #[path = "../test/subagent.rs"]
 mod subagent_tests;
+
+#[cfg(test)]
+#[path = "../test/cancel.rs"]
+mod cancel_tests;
 
 #[cfg(test)]
 #[path = "../test/chat.rs"]

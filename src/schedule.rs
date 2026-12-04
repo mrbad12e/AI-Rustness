@@ -167,6 +167,7 @@ async fn apply(
         &mut observer,
         &mut approver,
         &chat::Steering::default(),
+        &chat::CancelToken::default(),
     )
     .await
     .context("running the scheduled turn")?;

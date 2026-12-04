@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::subagent::{compose_subagent_prompt, deeper, tool_spec, DelegationObserver};
+use crate::{SubagentEvent, SubagentInfo};
 use permissions::Rule;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -134,6 +135,7 @@ fn a_report_names_the_session_and_carries_the_answer() {
         provider: "other".to_string(),
         answer: "Found three call sites.".to_string(),
         steps: 4,
+        cancelled: false,
         stopped: None,
     };
     let text = report.to_tool_text();
@@ -155,11 +157,31 @@ fn an_empty_answer_says_so_instead_of_looking_blank() {
         provider: "p".to_string(),
         answer: String::new(),
         steps: 0,
+        cancelled: false,
         stopped: None,
     };
     let text = report.to_tool_text();
     assert!(text.contains("a sub-agent"));
     assert!(text.contains("no final message"));
+}
+
+#[test]
+fn a_cancelled_run_reports_cancelled_before_the_answer() {
+    let report = SubagentReport {
+        session_id: "s".to_string(),
+        agent: "explorer".to_string(),
+        model: "m".to_string(),
+        provider: "p".to_string(),
+        answer: "partial".to_string(),
+        steps: 3,
+        cancelled: true,
+        stopped: None,
+    };
+    let text = report.to_tool_text();
+    assert!(text.contains("cancelled by the user"));
+    let caveat = text.find("[stopped:").expect("caveat");
+    let answer = text.find("partial").expect("answer");
+    assert!(caveat < answer, "the caveat must come before the answer: {text}");
 }
 
 #[test]
@@ -171,6 +193,7 @@ fn a_stopped_run_reports_its_caveat_before_the_answer() {
         provider: "p".to_string(),
         answer: "partial".to_string(),
         steps: 30,
+        cancelled: false,
         stopped: Some("provider failed".to_string()),
     };
     let text = report.to_tool_text();
@@ -257,6 +280,15 @@ fn the_tool_spec_is_the_one_the_parser_reads() {
 #[derive(Default)]
 struct Recorded {
     attributions: Vec<String>,
+    /// How many attributed blocks were closed (the trait method takes no text).
+    attribution_ends: usize,
+    /// Child-scoped starts.
+    started: Vec<SubagentInfo>,
+    /// Child-scoped structured events.
+    events: Vec<SubagentEvent>,
+    /// Child-scoped finishes, with the step count and stop reason the trait
+    /// reports alongside the child's identity.
+    finished: Vec<(SubagentInfo, usize, Option<String>)>,
     assistant: String,
     thinking: String,
     tool_calls: Vec<String>,
@@ -280,6 +312,10 @@ impl Labelled {
         self.inner.lock().unwrap().attributions.clone()
     }
 
+    fn attribution_ends(&self) -> usize {
+        self.inner.lock().unwrap().attribution_ends
+    }
+
     fn assistant(&self) -> String {
         self.inner.lock().unwrap().assistant.clone()
     }
@@ -295,6 +331,18 @@ impl Labelled {
     fn tool_results(&self) -> Vec<String> {
         self.inner.lock().unwrap().tool_results.clone()
     }
+
+    fn started(&self) -> Vec<SubagentInfo> {
+        self.inner.lock().unwrap().started.clone()
+    }
+
+    fn events(&self) -> Vec<SubagentEvent> {
+        self.inner.lock().unwrap().events.clone()
+    }
+
+    fn finished(&self) -> Vec<(SubagentInfo, usize, Option<String>)> {
+        self.inner.lock().unwrap().finished.clone()
+    }
 }
 
 impl ChatObserver for Labelled {
@@ -304,6 +352,26 @@ impl ChatObserver for Labelled {
             .unwrap()
             .attributions
             .push(who.to_string());
+    }
+
+    fn attribution_end(&mut self) {
+        self.inner.lock().unwrap().attribution_ends += 1;
+    }
+
+    fn subagent_started(&mut self, child: &SubagentInfo) {
+        self.inner.lock().unwrap().started.push(child.clone());
+    }
+
+    fn subagent_event(&mut self, event: &SubagentEvent) {
+        self.inner.lock().unwrap().events.push(event.clone());
+    }
+
+    fn subagent_finished(&mut self, child: &SubagentInfo, steps: usize, stopped: Option<&str>) {
+        self.inner.lock().unwrap().finished.push((
+            child.clone(),
+            steps,
+            stopped.map(str::to_string),
+        ));
     }
 
     fn assistant_delta(&mut self, text: &str) {
@@ -337,7 +405,16 @@ fn a_streamed_block_is_labelled_once_not_per_delta() {
     // streamed text itself must pass through intact and unmodified.
     let recorded = Labelled::default();
     let mut sink = recorded.clone();
-    let mut observer = DelegationObserver::new(&mut sink, "explorer".to_string());
+    let mut observer = DelegationObserver::new(
+        &mut sink,
+        SubagentInfo {
+            id: "child-1".to_string(),
+            agent: "explorer".to_string(),
+            provider: "test".to_string(),
+            model: "model-b".to_string(),
+            task: "find the parser".to_string(),
+        },
+    );
 
     observer.assistant_delta("Hel");
     observer.assistant_delta("lo");
@@ -355,6 +432,11 @@ fn a_streamed_block_is_labelled_once_not_per_delta() {
     );
     assert_eq!(recorded.assistant(), "Hello world");
     assert_eq!(recorded.thinking(), "planning");
+    // The labelled text path still happens; assistant_end emits one Message
+    // because text was accumulated.
+    assert_eq!(recorded.events().len(), 1);
+    assert_eq!(recorded.started().len(), 0);
+    assert_eq!(recorded.finished().len(), 0);
 
     // A second block re-announces (flags reset at *_end), which is the only
     // reason this can be asserted at all: the borrow above spans both blocks.
@@ -375,7 +457,16 @@ fn a_streamed_block_is_labelled_once_not_per_delta() {
 fn tool_call_and_result_stay_labelled() {
     let recorded = Labelled::default();
     let mut sink = recorded.clone();
-    let mut observer = DelegationObserver::new(&mut sink, "explorer".to_string());
+    let mut observer = DelegationObserver::new(
+        &mut sink,
+        SubagentInfo {
+            id: "child-1".to_string(),
+            agent: "explorer".to_string(),
+            provider: "test".to_string(),
+            model: "model-b".to_string(),
+            task: "run tools".to_string(),
+        },
+    );
 
     observer.tool_call("read_file", "{\"path\":\"x\"}");
     observer.tool_result("read_file", "ok", false);
@@ -390,17 +481,233 @@ fn tool_call_and_result_stay_labelled() {
         recorded.tool_results(),
         vec!["subagent:explorer:read_file", "subagent:explorer:bash"]
     );
+    // One ToolCall event per tool call, in addition to the labelled text.
+    let events = recorded.events();
+    let tool_calls: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, SubagentEvent::ToolCall { .. }))
+        .collect();
+    assert_eq!(tool_calls.len(), 2);
+    // A multi-line argument produces a detail with no newline.
+    observer.tool_call(
+        "bash",
+        "cargo build\n&& cargo test\n",
+    );
+    let events = recorded.events();
+    let last = events.last().unwrap();
+    assert!(
+        matches!(last, SubagentEvent::ToolCall { detail, .. } if !detail.contains('\n')),
+        "detail must not contain a newline: {last:?}"
+    );
+    assert!(
+        matches!(last, SubagentEvent::ToolCall { tool, .. } if tool == "bash"),
+        "expected bash tool call: {last:?}"
+    );
+}
+
+#[test]
+fn a_tool_call_detail_is_one_bounded_line() {
+    // A `write_file` body or a long `bash` script must not reach the UI intact:
+    // the pane draws a single row, and an unbounded detail would either be
+    // clipped arbitrarily at draw time or pinned in the App.
+    let recorded = Labelled::default();
+    let mut sink = recorded.clone();
+    let mut observer = DelegationObserver::new(
+        &mut sink,
+        SubagentInfo {
+            id: "child-1".to_string(),
+            agent: "explorer".to_string(),
+            provider: "test".to_string(),
+            model: "model-b".to_string(),
+            task: "run tools".to_string(),
+        },
+    );
+
+    let arguments = format!(r#"{{"path":"src/main.rs","old_str":"{}"}}"#, "x".repeat(4_000));
+    observer.tool_call("str_replace", &arguments);
+
+    let events = recorded.events();
+    let detail = match events.last() {
+        Some(SubagentEvent::ToolCall { detail, .. }) => detail,
+        other => panic!("expected a tool call event, got {other:?}"),
+    };
+    // Path tools report the path, not the whole argument blob.
+    assert_eq!(detail, "src/main.rs");
+
+    // And a tool with no recognised field is clipped, not passed through.
+    let long = format!(r#"{{"pattern":"{}"}}"#, "y".repeat(4_000));
+    observer.tool_call("grep", &long);
+    let events = recorded.events();
+    let detail = match events.last() {
+        Some(SubagentEvent::ToolCall { detail, .. }) => detail,
+        other => panic!("expected a tool call event, got {other:?}"),
+    };
+    assert!(
+        detail.chars().count() <= 121,
+        "detail must be bounded, got {} chars",
+        detail.chars().count()
+    );
+    assert!(!detail.contains('\n'), "detail must be one line: {detail:?}");
+}
+
+#[test]
+fn error_and_warning_produce_warning_events() {
+    let recorded = Labelled::default();
+    let mut sink = recorded.clone();
+    let mut observer = DelegationObserver::new(
+        &mut sink,
+        SubagentInfo {
+            id: "child-1".to_string(),
+            agent: "explorer".to_string(),
+            provider: "test".to_string(),
+            model: "model-b".to_string(),
+            task: "t".to_string(),
+        },
+    );
+
+    observer.error("boom");
+    observer.warning("careful");
+
+    let events = recorded.events();
+    let warnings: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, SubagentEvent::Warning { .. }))
+        .collect();
+    assert_eq!(warnings.len(), 2);
+}
+
+#[test]
+fn at_most_one_message_per_assistant_end() {
+    let recorded = Labelled::default();
+    let mut sink = recorded.clone();
+    let mut observer = DelegationObserver::new(
+        &mut sink,
+        SubagentInfo {
+            id: "child-1".to_string(),
+            agent: "explorer".to_string(),
+            provider: "test".to_string(),
+            model: "model-b".to_string(),
+            task: "t".to_string(),
+        },
+    );
+
+    observer.assistant_delta("part one");
+    observer.assistant_delta("part two");
+    observer.assistant_end();
+
+    let events = recorded.events();
+    let messages: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, SubagentEvent::Message { .. }))
+        .collect();
+    assert_eq!(messages.len(), 1);
+    assert!(
+        matches!(messages[0], SubagentEvent::Message { text } if text == "part onepart two"),
+        "expected concatenated message: {messages:?}"
+    );
+
+    observer.assistant_delta("again");
+    observer.assistant_end();
+    let events = recorded.events();
+    let messages: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, SubagentEvent::Message { .. }))
+        .collect();
+    assert_eq!(messages.len(), 2);
 }
 
 #[test]
 fn a_persona_less_child_is_labelled_plain_subagent() {
     let recorded = Labelled::default();
     let mut sink = recorded.clone();
-    let mut observer = DelegationObserver::new(&mut sink, String::new());
+    let mut observer = DelegationObserver::new(
+        &mut sink,
+        SubagentInfo {
+            id: "child-1".to_string(),
+            agent: String::new(),
+            provider: "test".to_string(),
+            model: "model-b".to_string(),
+            task: "t".to_string(),
+        },
+    );
 
     observer.assistant_delta("hi");
     observer.assistant_end();
 
     assert_eq!(recorded.attributions(), vec!["[subagent]"]);
+    assert_eq!(recorded.attribution_ends(), 1);
     assert_eq!(recorded.assistant(), "hi");
+}
+
+#[test]
+fn attribution_end_fires_once_per_announced_block() {
+    let recorded = Labelled::default();
+    let mut sink = recorded.clone();
+    let mut observer = DelegationObserver::new(
+        &mut sink,
+        SubagentInfo {
+            id: "child-1".to_string(),
+            agent: "explorer".to_string(),
+            provider: "test".to_string(),
+            model: "model-b".to_string(),
+            task: "t".to_string(),
+        },
+    );
+
+    observer.assistant_delta("Hel");
+    observer.assistant_delta("lo");
+    observer.assistant_end();
+
+    observer.thinking_delta("plan");
+    observer.thinking_delta("ning");
+    observer.thinking_end();
+
+    observer.assistant_delta("again");
+    observer.assistant_end();
+
+    assert_eq!(recorded.attribution_ends(), 3, "one end per announced block");
+}
+
+#[test]
+fn attribution_end_not_emitted_for_non_streamed_block() {
+    let recorded = Labelled::default();
+    let mut sink = recorded.clone();
+    let mut observer = DelegationObserver::new(
+        &mut sink,
+        SubagentInfo {
+            id: "child-1".to_string(),
+            agent: "explorer".to_string(),
+            provider: "test".to_string(),
+            model: "model-b".to_string(),
+            task: "t".to_string(),
+        },
+    );
+
+    // A non-streamed assistant() call never announced, so no end.
+    observer.assistant("plain answer");
+    observer.assistant_end();
+
+    assert!(recorded.attributions().is_empty());
+    assert_eq!(recorded.attribution_ends(), 0);
+}
+
+#[test]
+fn attribution_end_not_emitted_for_end_without_delta() {
+    let recorded = Labelled::default();
+    let mut sink = recorded.clone();
+    let mut observer = DelegationObserver::new(
+        &mut sink,
+        SubagentInfo {
+            id: "child-1".to_string(),
+            agent: "explorer".to_string(),
+            provider: "test".to_string(),
+            model: "model-b".to_string(),
+            task: "t".to_string(),
+        },
+    );
+
+    observer.assistant_end();
+
+    assert!(recorded.attributions().is_empty());
+    assert_eq!(recorded.attribution_ends(), 0);
 }

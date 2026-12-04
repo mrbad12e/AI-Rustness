@@ -24,11 +24,12 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
-use chat_protocol::{ChatMessage, ChatObserver, SessionOptions};
+use chat_protocol::{ChatMessage, ChatObserver, SessionOptions, SubagentEvent, SubagentInfo};
 use permissions::Rule;
 use serde_json::Value;
 use store::{NewSession, Session, Store};
 
+use crate::cancel::CancelToken;
 use crate::turn::{ApprovalFlow, run_turn_with};
 
 /// How deep delegation may nest.
@@ -190,8 +191,12 @@ pub struct SubagentReport {
     pub answer: String,
     /// How many tool calls the child executed.
     pub steps: usize,
-    /// Set when the run stopped early (a request failed). The answer is still
-    /// reported, with this caveat attached.
+    /// `true` when the turn was cancelled before the child finished. The child
+    /// wrote a `[tool error: …] cancelled before this tool ran` result for
+    /// every tool call it did not run.
+    pub cancelled: bool,
+    /// Set when the run stopped early (a request failed, or the user cancelled
+    /// it). The answer is still reported, with this caveat attached.
     pub stopped: Option<String>,
 }
 
@@ -209,7 +214,12 @@ impl SubagentReport {
             "{who} finished after {} tool call(s) using {}/{} (session {}).",
             self.steps, self.provider, self.model, self.session_id
         );
-        if let Some(stopped) = &self.stopped {
+        if self.cancelled {
+            out.push_str(
+                "\n\n[stopped: cancelled by the user at the next tool boundary; every tool call \
+                 it did not run has a result row]",
+            );
+        } else if let Some(stopped) = &self.stopped {
             out.push_str(&format!("\n\n[stopped: {stopped}]"));
         }
         out.push_str("\n\n");
@@ -244,6 +254,7 @@ pub async fn run_subagent(
     request: &SubagentRequest,
     observer: &mut dyn ChatObserver,
     approval: ApprovalFlow<'_>,
+    cancel: &CancelToken,
 ) -> Result<SubagentReport> {
     let depth = current_depth();
     if depth >= MAX_SUBAGENT_DEPTH {
@@ -312,7 +323,24 @@ pub async fn run_subagent(
         target.api_key.as_str()
     };
     let mut next_seq = 1;
-    let mut child_observer = DelegationObserver::new(observer, target.agent.clone());
+
+    // Child-scoped identity: the observer owns exactly one `SubagentInfo` for
+    // this run. Emit the start even if the nested run then fails.
+    let task: String = request
+        .task
+        .split(char::is_whitespace)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let info = SubagentInfo {
+        id: session.id.clone(),
+        agent: target.agent.clone(),
+        provider: target.provider.clone(),
+        model: target.model.clone(),
+        task,
+    };
+    observer.subagent_started(&info);
+    let mut child_observer = DelegationObserver::new(observer, info.clone());
 
     // The sandbox grant registry is process-wide and reset from the session row at
     // the start of every turn, so the child's (empty) grants would wipe the
@@ -341,6 +369,7 @@ pub async fn run_subagent(
             &mut child_observer,
             approval,
             &tool_names,
+            cancel,
             Some(counter),
         ))
     })
@@ -349,10 +378,16 @@ pub async fn run_subagent(
 
     // `run_turn_with` reports a provider failure through the observer instead of
     // an `Err`, so the report is built from whatever the child managed to say.
-    let (steps, stopped) = match &outcome {
-        Ok(report) => (report.steps, None),
-        Err(error) => (0, Some(format!("{:#}", error))),
+    let (steps, cancelled, stopped) = match &outcome {
+        Ok(report) => (report.steps, report.cancelled, None),
+        Err(error) => (0, false, Some(format!("{:#}", error))),
     };
+
+    // One close signal, here, where the counts are known: `Finished` is the
+    // trait's only "this child is done" call, so a UI cannot be closed twice or
+    // be left running. A bail before `subagent_started` never reaches this, and
+    // that is correct — no child existed to finish.
+    observer.subagent_finished(&info, steps, stopped.as_deref());
     let report = SubagentReport {
         session_id: session.id.clone(),
         agent: target.agent,
@@ -360,6 +395,7 @@ pub async fn run_subagent(
         provider: session.provider.clone(),
         answer: final_answer(&history),
         steps,
+        cancelled,
         stopped,
     };
     Ok(report)
@@ -368,6 +404,10 @@ pub async fn run_subagent(
 /// What one run of the tool loop produced.
 pub struct TurnReport {
     pub steps: usize,
+    /// `true` when the run stopped because the user cancelled it. The turn
+    /// wrote a `[tool error: …] cancelled before this tool ran` result for
+    /// every tool call it did not run, so the transcript stays replayable.
+    pub cancelled: bool,
 }
 
 /// Counts the tool calls one delegated run makes.
@@ -466,19 +506,25 @@ pub(crate) fn compose_subagent_prompt(
 /// the parent's transcript as if the parent had done them, which is exactly the
 /// confusion delegation is supposed to remove.
 ///
-/// Streaming blocks (`thinking_delta`/`assistant_delta`) are labelled exactly
-/// once: the first delta of a block emits a one-time attribution header through
-/// `ChatObserver::attribution`, and later deltas pass through raw so the label
-/// is never repeated before every token. The flag resets at `*_end`.
+/// Streaming blocks (`thinking_delta`/`assistant_delta`) are bracketed
+/// start-to-end: the first delta of a block opens it with a one-time
+/// attribution header through `ChatObserver::attribution`, and `*_end` closes
+/// it with `ChatObserver::attribution_end`. Later deltas pass through raw so
+/// the label is never repeated before every token. A block that was never
+/// announced (non-streamed `assistant()`, or an `*_end` with no preceding
+/// delta) never gets an end.
 pub(crate) struct DelegationObserver<'a> {
     inner: &'a mut dyn ChatObserver,
-    agent: String,
+    info: SubagentInfo,
     /// Whether the current assistant streamed block has already announced its
-    /// attribution header.
+    /// attribution header (and is waiting for its `attribution_end`).
     assistant_announced: bool,
     /// Whether the current thinking streamed block has already announced its
-    /// attribution header.
+    /// attribution header (and is waiting for its `attribution_end`).
     thinking_announced: bool,
+    /// The assistant text accumulated during the current streamed block, so a
+    /// single `Message` can be emitted at `assistant_end` (never per delta).
+    assistant_text: String,
 }
 
 /// Which streamed block an attribution header belongs to.
@@ -489,20 +535,21 @@ enum Block {
 }
 
 impl<'a> DelegationObserver<'a> {
-    pub(crate) fn new(inner: &'a mut dyn ChatObserver, agent: String) -> Self {
+    pub(crate) fn new(inner: &'a mut dyn ChatObserver, info: SubagentInfo) -> Self {
         Self {
             inner,
-            agent,
+            info,
             assistant_announced: false,
             thinking_announced: false,
+            assistant_text: String::new(),
         }
     }
 
     fn prefix(&self) -> String {
-        if self.agent.is_empty() {
+        if self.info.agent.is_empty() {
             "subagent".to_string()
         } else {
-            format!("subagent:{}", self.agent)
+            format!("subagent:{}", self.info.agent)
         }
     }
 
@@ -540,28 +587,45 @@ impl ChatObserver for DelegationObserver<'_> {
     }
 
     fn thinking_end(&mut self) {
+        if self.thinking_announced {
+            self.inner.attribution_end();
+            self.thinking_announced = false;
+        }
         self.inner.thinking_end();
-        self.thinking_announced = false;
     }
 
     fn assistant(&mut self, text: &str) {
         self.inner
             .assistant(&format!("[{}] {}", self.prefix(), text));
+        self.assistant_text.push_str(text);
     }
 
     fn assistant_delta(&mut self, text: &str) {
         self.announce(Block::Assistant);
         self.inner.assistant_delta(text);
+        self.assistant_text.push_str(text);
     }
 
     fn assistant_end(&mut self) {
+        if self.assistant_announced {
+            self.inner.attribution_end();
+            self.assistant_announced = false;
+        }
         self.inner.assistant_end();
-        self.assistant_announced = false;
+        let text = std::mem::take(&mut self.assistant_text);
+        let text = text.trim().to_string();
+        if !text.is_empty() {
+            self.inner.subagent_event(&SubagentEvent::Message { text });
+        }
     }
 
     fn tool_call(&mut self, name: &str, arguments: &str) {
         self.inner
             .tool_call(&format!("{}:{}", self.prefix(), name), arguments);
+        self.inner.subagent_event(&SubagentEvent::ToolCall {
+            tool: name.to_string(),
+            detail: tool_call_detail(name, arguments),
+        });
     }
 
     fn tool_result(&mut self, name: &str, text: &str, is_error: bool) {
@@ -572,16 +636,49 @@ impl ChatObserver for DelegationObserver<'_> {
     fn error(&mut self, text: &str) {
         self.inner
             .warning(&format!("[{}] {}", self.prefix(), text));
+        self.inner.subagent_event(&SubagentEvent::Warning {
+            text: format!("[{}] {}", self.prefix(), text),
+        });
     }
 
     fn warning(&mut self, text: &str) {
         self.inner
             .warning(&format!("[{}] {}", self.prefix(), text));
+        self.inner.subagent_event(&SubagentEvent::Warning {
+            text: format!("[{}] {}", self.prefix(), text),
+        });
     }
 
     fn info(&mut self, text: &str) {
         self.inner.info(&format!("[{}] {}", self.prefix(), text));
     }
+}
+
+/// A single line bounded at 120 characters with all newlines collapsed, used
+/// for a `ToolCall` event's `detail`. The `chat` crate does not depend on
+/// `tui`, so this is a local helper instead of reusing the tool-view table.
+fn tool_call_detail(name: &str, arguments: &str) -> String {
+    let value: Option<serde_json::Value> = serde_json::from_str(arguments).ok();
+    let detail = match (name, value.as_ref()) {
+        ("bash" | "execute", Some(value)) => value
+            .get("command")
+            .or_else(|| value.get("program"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        (_, Some(value)) => value
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        _ => arguments.to_string(),
+    };
+    let collapsed: String = detail.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+    let mut out: String = collapsed.chars().take(120).collect();
+    if out.len() < collapsed.len() {
+        out.push_str("…");
+    }
+    out
 }
 
 /// The JSON schema the parent model fills in, re-exported so a test can assert

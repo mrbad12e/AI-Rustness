@@ -44,6 +44,10 @@ pub struct Entry {
     /// Wrapped lines, reused while the entry, width, and tool toggle agree.
     /// `None` means the entry needs (re)wrapping at the current width.
     pub(crate) layout: Option<EntryLayout>,
+    /// The sub-agent whose streamed block produced this entry (`None` = the
+    /// session's own output). Stamped at creation from `App::current_owner`;
+    /// never changed afterwards, so a later attribution cannot restamp history.
+    pub(crate) owner: Option<String>,
 }
 
 /// Wrapped output for one entry, cached between frames.
@@ -273,9 +277,12 @@ impl Entry {
             tool: None,
             collapsed: false,
             layout: None,
+            owner: None,
         }
     }
 
+    /// Attaches the tool behind this request or result row, so the transcript
+    /// can draw a tool-specific view instead of a clipped argument dump.
     fn with_tool(mut self, name: String, view: ToolView) -> Self {
         self.tool = Some(Tool { name, view });
         self
@@ -550,8 +557,12 @@ pub enum Update {
     Info(String),
     /// A one-time attribution header for a streamed sub-agent block (e.g.
     /// `[subagent:explorer]`), so the label cannot be mistaken for the parent's
-    /// own output or repeated before every streaming delta.
+    /// own output or repeated before every streaming delta. Stamps subsequent
+    /// entries with this owner until [`Update::AttributionEnd`].
     Attribution(String),
+    /// Closes the streamed block opened by [`Update::Attribution`]; entries
+    /// created after this belong to the parent session again.
+    AttributionEnd,
     /// Replaces the context-window usage shown in the status line.
     ContextUsage(ContextUsage),
     /// Replaces the session picker contents.
@@ -567,6 +578,12 @@ pub enum Update {
     /// A steering message actually reached the model; rendered where it landed
     /// in the transcript.
     Steered { text: String },
+    /// A sub-agent run started; inserts or replaces a `Running` row.
+    SubagentStarted(SubagentRow),
+    /// A single structured event from a running child.
+    SubagentEvent { id: String, event: SubagentEventView },
+    /// A child run finished; sets the row's status and steps.
+    SubagentFinished { id: String, steps: usize, stopped: Option<String> },
     /// A tool call is waiting for permission. The caller answers with
     /// [`Action::Permission`].
     Permission {
@@ -594,6 +611,18 @@ pub struct PermissionPrompt {
 /// can bring it back and `reset` can return to ambient for a new session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TodosPane {
+    #[default]
+    Auto,
+    Shown,
+    Hidden,
+}
+
+/// Whether the docked sub-agent pane section is on screen.
+///
+/// Mirrors [`TodosPane`]: `Auto` is ambient while there are delegations,
+/// `Shown`/`Hidden` are user overrides, and `reset` returns to `Auto`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SubagentPane {
     #[default]
     Auto,
     Shown,
@@ -688,6 +717,42 @@ pub enum Action {
 /// Keep memory bounded for very long sessions; the scrollback is best-effort.
 const MAX_ENTRIES: usize = 2_000;
 
+/// Hard cap on the number of sub-agent rows shown; the oldest row drops first.
+pub(crate) const MAX_SUBAGENT_ROWS: usize = 16;
+
+/// The structured view of one sub-agent event (non-finished cases only),
+/// mirroring the chat-side `SubagentEvent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubagentEventView {
+    ToolCall { tool: String, detail: String },
+    Message { text: String },
+    Warning { text: String },
+}
+
+/// Lifecycle state of one sub-agent row.
+///
+/// `Interrupted` means the parent turn ended before the child reported a
+/// finish — for example the user pressed Esc while the delegation was running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubagentStatus {
+    Running,
+    Finished { stopped: Option<String> },
+    Interrupted,
+}
+
+/// One row in the sub-agent pane, newest last.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentRow {
+    pub id: String,
+    pub agent: String,
+    pub provider: String,
+    pub model: String,
+    pub task: String,
+    pub status: SubagentStatus,
+    pub steps: usize,
+    pub last: String,
+}
+
 pub struct App {
     title: String,
     entries: Vec<Entry>,
@@ -744,6 +809,14 @@ pub struct App {
     revision: u64,
     last_revision: u64,
     last_max_scroll: usize,
+    /// The sub-agent whose streamed block is currently being written, if any.
+    /// Entries created while this is `Some` are stamped with it as their owner.
+    current_owner: Option<String>,
+    /// Rows for delegated sub-agents, newest last, capped by
+    /// [`MAX_SUBAGENT_ROWS`] (oldest drops first).
+    subagents: Vec<SubagentRow>,
+    /// Whether the docked sub-agent pane section is ambient or overridden.
+    subagents_pane: SubagentPane,
     /// Maps each visible transcript row (0 = the first row under the title) to
     /// the entry it came from, so mouse clicks can toggle collapse on thinking
     /// entries. Populated by the renderer after the scroll offset is applied.
@@ -785,6 +858,9 @@ impl App {
             last_revision: 0,
             last_max_scroll: 0,
             row_to_entry: Vec::new(),
+            current_owner: None,
+            subagents: Vec::new(),
+            subagents_pane: SubagentPane::Auto,
         }
     }
 
@@ -890,6 +966,18 @@ impl App {
         self.todos_pane
     }
 
+    /// The sub-agent rows, newest last.
+    pub fn subagents(&self) -> &[SubagentRow] {
+        &self.subagents
+    }
+
+    /// Whether any sub-agent row is still running.
+    pub fn has_running_subagent(&self) -> bool {
+        self.subagents
+            .iter()
+            .any(|row| matches!(row.status, SubagentStatus::Running))
+    }
+
     /// Whether the docked TODO pane should be drawn.
     ///
     /// This is the ambient state, not the layout: the renderer still hides it
@@ -912,6 +1000,23 @@ impl App {
         self.todos = todos;
     }
 
+    /// The user's sub-agent pane override: `Auto`, `Shown`, or `Hidden`.
+    pub fn subagents_pane(&self) -> SubagentPane {
+        self.subagents_pane
+    }
+
+    /// Whether the docked sub-agent section should be drawn.
+    ///
+    /// This is the ambient state, not the layout: the renderer still hides it
+    /// on terminals too narrow for a side-by-side split.
+    pub fn subagents_panel(&self) -> bool {
+        match self.subagents_pane {
+            SubagentPane::Shown => true,
+            SubagentPane::Hidden => false,
+            SubagentPane::Auto => !self.subagents.is_empty(),
+        }
+    }
+
     /// The collapse key (`Ctrl-K`, also `F4` and ``Ctrl-` ``): hide a visible
     /// pane, show a hidden one, and explain the empty case instead of doing
     /// nothing. A silent no-op here was indistinguishable from a dead key.
@@ -926,6 +1031,24 @@ impl App {
             self.push(
                 Role::Info,
                 "No TODOs yet; the model adds them with todo_add.",
+            );
+        }
+    }
+
+    /// Ctrl-N: toggle the sub-agent section. Like the TODO toggle, an empty
+    /// list explains itself instead of being a silent no-op, and `reset`
+    /// re-arms `Auto` for a new session.
+    fn toggle_subagents_pane(&mut self) {
+        if self.subagents_panel() {
+            self.subagents_pane = SubagentPane::Hidden;
+            return;
+        }
+        if !self.subagents.is_empty() {
+            self.subagents_pane = SubagentPane::Shown;
+        } else {
+            self.push(
+                Role::Info,
+                "No sub-agents yet; the model delegates with the subagent tool.",
             );
         }
     }
@@ -1268,6 +1391,14 @@ impl App {
             self.answer_started = false;
             self.close_picker();
             self.scroll_to_bottom();
+        } else {
+            // The turn ended: any sub-agent still running never reported a
+            // finish, so mark it interrupted.
+            for row in &mut self.subagents {
+                if matches!(row.status, SubagentStatus::Running) {
+                    row.status = SubagentStatus::Interrupted;
+                }
+            }
         }
     }
 
@@ -1309,6 +1440,59 @@ impl App {
         self.command_dismissed = false;
         self.mention_selected = 0;
         self.mention_dismissed = false;
+        // A session switch must not leave a stale sub-agent owner stamping
+        // entries from the new session.
+        self.current_owner = None;
+        // The sub-agent pane is per-session, like the TODOs.
+        self.subagents.clear();
+        self.subagents_pane = SubagentPane::Auto;
+    }
+
+    /// A sub-agent run started. Replaces any row with the same id, otherwise
+    /// appends a `Running` row, dropping the oldest when over the cap.
+    fn subagents_started(&mut self, row: SubagentRow) {
+        if let Some(existing) = self.subagents.iter_mut().find(|r| r.id == row.id) {
+            *existing = row;
+            existing.status = SubagentStatus::Running;
+            return;
+        }
+        self.subagents.push(row);
+        if self.subagents.len() > MAX_SUBAGENT_ROWS {
+            self.subagents.remove(0);
+        }
+    }
+
+    /// A structured event for one child. Ignored for an unknown id; updates
+    /// `steps`/`last` on the matching row.
+    fn subagents_event(&mut self, id: &str, event: SubagentEventView) {
+        let Some(row) = self.subagents.iter_mut().find(|r| r.id == id) else {
+            return;
+        };
+        match event {
+            SubagentEventView::ToolCall { tool, detail } => {
+                row.steps = row.steps.saturating_add(1);
+                row.last = format!("{tool}: {detail}");
+            }
+            SubagentEventView::Message { text } => {
+                row.last = text;
+            }
+            SubagentEventView::Warning { text } => {
+                row.last = text;
+            }
+        }
+    }
+
+    /// A child run finished. Sets the row's status and steps, and records the
+    /// stop reason so it can be drawn as the row's last line.
+    fn subagents_finished(&mut self, id: &str, steps: usize, stopped: Option<String>) {
+        if let Some(row) = self.subagents.iter_mut().find(|r| r.id == id) {
+            let reason = stopped.clone();
+            row.status = SubagentStatus::Finished { stopped };
+            row.steps = steps;
+            if let Some(reason) = reason {
+                row.last = reason;
+            }
+        }
     }
     /// Toggles tool output. Bumps `revision` so a scrolled reader keeps the
     /// same lines on screen when the transcript grows under them.
@@ -1655,7 +1839,8 @@ impl App {
         self.push_entry(Entry::new(role, text));
     }
 
-    fn push_entry(&mut self, entry: Entry) {
+    fn push_entry(&mut self, mut entry: Entry) {
+        entry.owner = self.current_owner.clone();
         self.entries.push(entry);
         self.revision = self.revision.wrapping_add(1);
         if self.entries.len() > MAX_ENTRIES {
@@ -1742,7 +1927,18 @@ impl App {
             Update::Error(text) => self.push(Role::Error, text),
             Update::Warning(text) => self.push(Role::Warning, text),
             Update::Info(text) => self.push(Role::Info, text),
-            Update::Attribution(text) => self.push(Role::Info, text),
+            Update::Attribution(text) => {
+                self.current_owner = Some(text);
+                self.revision = self.revision.wrapping_add(1);
+            }
+            Update::AttributionEnd => {
+                self.current_owner = None;
+                // End any open stream so the next delta starts a fresh entry
+                // (unstamped, or stamped by a later attribution) instead of
+                // extending the block that just closed.
+                self.end_stream(Role::Assistant);
+                self.end_stream(Role::Thinking);
+            }
             Update::ContextUsage(usage) => self.context_usage = Some(usage),
             Update::Sessions(items) => self.open_sessions(items),
             Update::Rewind(items) => self.open_rewind(items),
@@ -1756,6 +1952,15 @@ impl App {
             } => self.show_permission_with_grant(tool, summary, grant),
             Update::Steered { text } => {
                 self.push(Role::User, format!("(steering)\n{}", text));
+            }
+            Update::SubagentStarted(row) => {
+                self.subagents_started(row);
+            }
+            Update::SubagentEvent { id, event } => {
+                self.subagents_event(&id, event);
+            }
+            Update::SubagentFinished { id, steps, stopped } => {
+                self.subagents_finished(&id, steps, stopped);
             }
         }
     }
@@ -2187,6 +2392,7 @@ impl App {
             KeyCode::Char('k') if control => self.toggle_todos_pane(),
             KeyCode::F(4) => self.toggle_todos_pane(),
             KeyCode::Char('`') if control => self.toggle_todos_pane(),
+            KeyCode::Char('n') if control => self.toggle_subagents_pane(),
             KeyCode::Char('a') if control => self.move_home(),
             KeyCode::Char('e') if control => self.move_end(),
             KeyCode::Char('u') if control => self.clear_input(),
