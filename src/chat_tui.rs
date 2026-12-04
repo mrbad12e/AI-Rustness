@@ -109,22 +109,26 @@ impl ChatObserver for TuiObserver {
 /// Asks the TUI for permission to run a tool.
 ///
 /// The turn future polls this every 20 ms, so the UI event loop stays live and
-/// `y`/`a`/`n` can answer the prompt. `requested` makes the panel appear once per
-/// question instead of on every poll.
-struct TuiApprover {
+/// `y`/`a`/`n` can answer the prompt. `asked` remembers the question currently
+/// on screen so the panel appears once per *question* instead of on every poll —
+/// a plain "already asked" flag raised the panel for the first `ask` of a turn
+/// and then swallowed every later one, leaving the next tool to wait out the
+/// 300 s approval timeout with nothing on screen.
+pub(crate) struct TuiApprover {
     tx: Sender<Update>,
     answers: std::sync::mpsc::Receiver<permissions::Approval>,
-    requested: bool,
+    /// `(tool, summary)` of the prompt currently displayed, if any.
+    asked: Option<(String, String)>,
 }
 
 impl TuiApprover {
-    fn new(tx: Sender<Update>) -> (Self, std::sync::mpsc::Sender<permissions::Approval>) {
+    pub(crate) fn new(tx: Sender<Update>) -> (Self, std::sync::mpsc::Sender<permissions::Approval>) {
         let (answer_tx, answer_rx) = std::sync::mpsc::channel();
         (
             Self {
                 tx,
                 answers: answer_rx,
-                requested: false,
+                asked: None,
             },
             answer_tx,
         )
@@ -136,15 +140,24 @@ impl permissions::Approver for TuiApprover {
         &mut self,
         request: &permissions::ApprovalRequest<'_>,
     ) -> Option<permissions::Approval> {
-        if !self.requested {
-            self.requested = true;
+        if let Some(answer) = self.answers.try_recv().ok() {
+            // The panel that produced this answer is gone; the next question
+            // (this one again, after a denial, or a different tool in the same
+            // turn) has to raise a fresh one.
+            self.asked = None;
+            return Some(answer);
+        }
+
+        let question = (request.tool.to_string(), request.summary());
+        if self.asked.as_ref() != Some(&question) {
+            self.asked = Some(question.clone());
             let _ = self.tx.send(Update::Permission {
-                tool: request.tool.to_string(),
-                summary: request.summary(),
+                tool: question.0,
+                summary: question.1,
                 grant: request.grant_summary(),
             });
         }
-        self.answers.try_recv().ok()
+        None
     }
 }
 

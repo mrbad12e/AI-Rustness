@@ -22,8 +22,10 @@ pub(crate) const TODO_TARGET: &str = "todo:todos";
 pub(crate) const REQUEST_ACCESS_TOOL: &str = "request_access";
 
 /// How long a turn waits for a human `ask` answer. `poll` is answered by the
-/// UI's event loop; if nobody ever does (user walked away, terminal detached),
-/// the turn fails closed instead of waiting forever.
+/// UI's event loop. A person deciding needs minutes, so the cap is generous;
+/// but it is a *backstop* for an unanswered prompt (user walked away, terminal
+/// detached, or no panel was ever raised), so the wait is announced first and
+/// never runs forever.
 const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Steering messages typed while a turn is already running.
@@ -323,6 +325,13 @@ pub async fn run_turn(
                         actions: &asked,
                         target: approval_target,
                     };
+                    // Say which call is waiting before polling. A UI that fails
+                    // to raise a panel otherwise leaves the turn silent for
+                    // APPROVAL_TIMEOUT, with nothing on screen to explain it.
+                    observer.warning(&format!(
+                        "waiting for permission: {}",
+                        request.summary()
+                    ));
                     // `poll` lets the UI answer on its own event loop instead of
                     // blocking the turn thread; the sleep only paces the retry.
                     let deadline = tokio::time::Instant::now() + APPROVAL_TIMEOUT;

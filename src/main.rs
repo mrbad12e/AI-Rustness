@@ -969,5 +969,9 @@ mod mention_adapter_tests;
 mod memory_tests;
 
 #[cfg(test)]
+#[path = "../test/approver.rs"]
+mod approver_tests;
+
+#[cfg(test)]
 #[path = "../test/schedule_cli.rs"]
 mod schedule_cli_tests;
