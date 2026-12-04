@@ -185,6 +185,55 @@ fn tool_calls_map_to_permission_actions() {
 }
 
 #[test]
+fn default_session_policy_permits_exploration_but_not_commands() {
+    use crate::turn::action_for_tool;
+    use permissions::{Policy, Verdict};
+    use serde_json::json;
+
+    let policy = Policy::new().with_rules(permissions::default_session_rules());
+
+    // Regression: the previous default allowed only `src/**`, so the model could
+    // not even list the repository it was asked about (denied `read .`).
+    for (name, args) in [
+        ("list_dir", json!({})),
+        ("grep", json!({"pattern": "permission"})),
+        ("find_files", json!({"pattern": "**/*.rs"})),
+        ("read_file", json!({"path": "crates/permissions/src/lib.rs"})),
+        ("read_file", json!({"path": "src/main.rs"})),
+    ] {
+        let action = action_for_tool(name, &args);
+        assert_eq!(
+            policy.allows(&action).unwrap(),
+            Verdict::Allowed,
+            "{name} should be allowed on a fresh session"
+        );
+    }
+
+    // The default is still read-only.
+    for (name, args) in [
+        ("bash", json!({"command": "ls"})),
+        ("execute", json!({"program": "ls", "args": []})),
+        ("write_file", json!({"path": "src/main.rs", "content": "x"})),
+        ("web_fetch", json!({"url": "https://example.com"})),
+    ] {
+        let action = action_for_tool(name, &args);
+        assert_eq!(
+            policy.allows(&action).unwrap(),
+            Verdict::Denied,
+            "{name} should be denied on a fresh session"
+        );
+    }
+
+    // TODO mutations are allowed; their target is not a real file.
+    assert_eq!(
+        policy
+            .allows(&action_for_tool("todo_add", &json!({"title": "x"})))
+            .unwrap(),
+        Verdict::Allowed
+    );
+}
+
+#[test]
 fn resumed_history_replays_the_compaction_summary() {
     let session = store::Session {
         id: "s".to_string(),

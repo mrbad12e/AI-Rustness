@@ -877,12 +877,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         system_prompt: &system_prompt,
         options_json: &options_json,
         context_window: target.context_window.map_or(0, |window| window as i64),
-        permissions: &[
-                        permissions::Rule::allow_read("src/**"),
-                        permissions::Rule::allow_read("*.md"),
-                        permissions::Rule::allow_read("*.toml"),
-                        permissions::Rule::deny_write("src/**"),
-                    ],
+        // Read-only across the project; writes, commands, and network stay denied.
+        permissions: &permissions::default_session_rules(),
     })?;
     remember_active(&target.provider, &target.base_url, &target.model);
 

@@ -43,6 +43,68 @@ fn allow_all_permits_everything() {
 }
 
 #[test]
+fn default_session_rules_allow_project_reads_only() {
+	let policy = Policy::new().with_rules(default_session_rules());
+
+	// Every path the file tools resolve, including the "." that list_dir,
+	// find_files, and grep default to, is readable.
+	for target in [
+		".",
+		"src/main.rs",
+		"src/schedule.rs",
+		"crates/permissions/src/lib.rs",
+		"crates/permissions/Cargo.toml",
+		"test/schedule_cli.rs",
+		"AGENTS.md",
+		"Cargo.toml",
+	] {
+		assert_eq!(
+			policy.allows(&Action::read_file(target)).unwrap(),
+			Verdict::Allowed,
+			"expected read of {target} to be allowed"
+		);
+	}
+
+	// Reads cannot escape the launch directory.
+	for target in ["..", "../secret", "crates/../../secret", "/etc/passwd"] {
+		assert_eq!(
+			policy.allows(&Action::read_file(target)).unwrap(),
+			Verdict::Denied,
+			"expected read of {target} to be denied"
+		);
+	}
+
+	// The in-memory TODO list is the one writable target.
+	assert_eq!(
+		policy.allows(&Action::read_file("todo:todos")).unwrap(),
+		Verdict::Allowed
+	);
+	assert_eq!(
+		policy.allows(&Action::write_file("todo:todos")).unwrap(),
+		Verdict::Allowed
+	);
+
+	// Writes, commands, and network stay denied (there is no rule for them).
+	assert_eq!(
+		policy.allows(&Action::write_file("src/main.rs")).unwrap(),
+		Verdict::Denied
+	);
+	assert_eq!(
+		policy.allows(&Action::write_file("crates/permissions/src/lib.rs"))
+			.unwrap(),
+		Verdict::Denied
+	);
+	assert_eq!(
+		policy.allows(&Action::run_command("cargo test")).unwrap(),
+		Verdict::Denied
+	);
+	assert_eq!(
+		policy.allows(&Action::network("https://example.com")).unwrap(),
+		Verdict::Denied
+	);
+}
+
+#[test]
 fn explicit_allow_rule_matches() {
 	let policy = Policy::new().with_rule(Rule::allow_read("src/*.rs"));
 	assert_eq!(

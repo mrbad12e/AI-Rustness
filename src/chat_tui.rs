@@ -1220,13 +1220,9 @@ fn create_new_session(
         system_prompt: &system_prompt,
         options_json: &options_json,
         context_window: current.context_window,
-        // A fresh session has basic restrictions (read src/, *.md, *.toml; no writes, no commands, no network).
-        permissions: &[
-            permissions::Rule::allow_read("src/**"),
-            permissions::Rule::allow_read("*.md"),
-            permissions::Rule::allow_read("*.toml"),
-            permissions::Rule::deny_write("src/**"),
-        ],
+        // A fresh session can read the whole project and use the TODO list;
+        // writes, commands, and network stay denied.
+        permissions: &permissions::default_session_rules(),
     })?;
     app.apply(Update::Info(format!(
         "Created new session {}.",

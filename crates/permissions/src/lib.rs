@@ -23,7 +23,7 @@
 
 mod rules;
 
-pub use rules::{Action, ActionKind, Policy, Rule};
+pub use rules::{default_session_rules, Action, ActionKind, Policy, Rule};
 
 /// Result of a permission check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

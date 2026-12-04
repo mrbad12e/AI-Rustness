@@ -155,6 +155,34 @@ impl Rule {
 	}
 }
 
+/// The rule set installed on a new interactive session.
+///
+/// It grants read-only access to the whole launch directory (so the file tools
+/// can read, list, and search it) and write access to the in-memory TODO list,
+/// and nothing else. There is deliberately no write, command, or network rule,
+/// so the deny-by-default policy still blocks all three.
+///
+/// The path rules are matched against the raw argument the model supplied, so
+/// the leading deny rules keep `..` and absolute paths out of the read grant: a
+/// policy that means "read this repository" must not also mean "read `/etc`"
+/// just because the model can type that path.
+pub fn default_session_rules() -> Vec<Rule> {
+	vec![
+		// Keep reads inside the launch directory. Rules are first-match-wins, so
+		// every deny must come before the broad allow below.
+		Rule::deny_read("/**"),
+		Rule::deny_read("**/.."),
+		Rule::deny_read("**/../**"),
+		// Read anything in the project: sources, crates, tests, docs, and the
+		// directory roots that list_dir/find_files/grep default to (".").
+		Rule::allow_read("**"),
+		// TODO items live in session memory, not on disk. The read is already
+		// covered by "**"; keeping it explicit documents the intent.
+		Rule::allow_read("todo:todos"),
+		Rule::allow_write("todo:todos"),
+	]
+}
+
 /// A collection of rules. When no rule matches, `default` decides the verdict;
 /// `Policy::new()` defaults to deny, `Policy::allow_all()` defaults to allow.
 #[derive(Debug, Clone)]
