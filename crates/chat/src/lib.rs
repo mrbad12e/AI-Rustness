@@ -13,17 +13,21 @@
 //! - `turn`: the tool-calling loop.
 //! - `wire`: request/response JSON shapes.
 
+mod cancel;
 mod complete;
 mod history;
 mod observer;
 mod responses;
 mod stream;
+pub mod subagent;
 mod turn;
 mod wire;
 
 pub use chat_protocol::{
-    ChatMessage, ChatObserver, FunctionCall, SessionOptions, ThinkingKwargs, ToolCall,
+    ChatMessage, ChatObserver, FunctionCall, SessionOptions, SubagentEvent, SubagentInfo,
+    ThinkingKwargs, ToolCall,
 };
+pub use cancel::CancelToken;
 pub use complete::complete;
 pub use history::{
     PromptParts, compose_system_prompt, history_from_session, history_from_stored, initial_history,
@@ -31,7 +35,12 @@ pub use history::{
 };
 pub use observer::PrintObserver;
 pub use responses::complete_responses;
-pub use turn::{Steering, run_turn};
+pub use subagent::{
+    MAX_SUBAGENT_DEPTH, NoSubagentHost, StepCounter, SubagentHost,
+    SubagentReport, SubagentRequest, SubagentTarget, TurnReport, current_depth, run_subagent,
+    set_subagent_host,
+};
+pub use turn::{ApprovalFlow, Steering, run_turn, run_turn_with};
 
 #[cfg(test)]
 pub(crate) use stream::apply_stream_line;
@@ -62,9 +71,31 @@ pub fn system_prompt() -> String {
         Do not over-think. When the fix looks obvious, write the code first and refine \
         it afterwards instead of planning at length up front.\n\n\
         For multi-step tasks, keep a plan with the todo_add and todo_list tools, and mark \
-        items completed with todo_toggle as you finish them.",
+        items completed with todo_toggle as you finish them.\n\n\
+        The `subagent` tool hands one self-contained task to another assistant that runs in \
+        its own session and reports back. Use it when a request would otherwise mean reading \
+        many files (an exploration, a survey, a broad search) or when the user names an agent \
+        to delegate to (`@explorer` and similar): its exploration stays out of this context \
+        window and you get only the answer. Write the task as a complete prompt — the sub-agent \
+        sees none of this conversation — and say what the report should contain. Do the work \
+        yourself when it is one edit or one file; delegation is overhead there.\n\n\
+        You are the leader of this session. When you delegate, you remain responsible for the \
+        final answer: give the worker a complete, self-contained task, then verify its report \
+        against the repository before you act on it. A sub-agent cannot delegate further, so \
+        anything that needs another specialist has to come back through you.\n\n\
+        The `web_fetch` and `web_search` tools reach the internet directly. Use them for \
+        upstream documentation, release notes, issue threads, and external research; the shell \
+        is network-isolated, so `curl` in `bash` will not work.",
     )
 }
+
+#[cfg(test)]
+#[path = "../test/subagent.rs"]
+mod subagent_tests;
+
+#[cfg(test)]
+#[path = "../test/cancel.rs"]
+mod cancel_tests;
 
 #[cfg(test)]
 #[path = "../test/chat.rs"]

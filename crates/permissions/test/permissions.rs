@@ -44,7 +44,7 @@ fn allow_all_permits_everything() {
 
 #[test]
 fn default_session_rules_allow_project_reads() {
-	let policy = Policy::new().with_rules(default_session_rules());
+	let policy = Policy::new().with_rules(default_session_rules("/repo"));
 
 	for target in [
 		".",
@@ -98,13 +98,13 @@ fn default_session_rules_allow_project_reads() {
 
 	assert_eq!(
 		policy.allows(&Action::network("https://example.com")).unwrap(),
-		Verdict::Denied
+		Verdict::Allowed
 	);
 }
 
 #[test]
 fn default_tool_axis_uses_builtins_and_asks_before_writes() {
-	let policy = Policy::new().with_rules(default_session_rules());
+	let policy = Policy::new().with_rules(default_session_rules("/repo"));
 	for tool in [
 		"read_file",
 		"read_lines",
@@ -131,7 +131,15 @@ fn default_tool_axis_uses_builtins_and_asks_before_writes() {
 	}
 	assert_eq!(
 		policy.allows(&Action::tool("web_fetch")).unwrap(),
-		Verdict::Denied
+		Verdict::Allowed
+	);
+	assert_eq!(
+		policy.allows(&Action::tool("web_search")).unwrap(),
+		Verdict::Allowed
+	);
+	assert_eq!(
+		policy.allows(&Action::network("https://example.com")).unwrap(),
+		Verdict::Allowed
 	);
 }
 
@@ -153,7 +161,7 @@ fn tool_axis_does_not_strip_tools_from_a_policy_that_never_mentions_them() {
 
 #[test]
 fn default_shell_policy_denies_builtin_replacements() {
-	let policy = Policy::new().with_rules(default_session_rules());
+	let policy = Policy::new().with_rules(default_session_rules("/repo"));
 
 	let sed = policy.allows_bash("sed -n '1,20p' src/main.rs").unwrap();
 	assert_eq!(sed.verdict, Verdict::Denied);
@@ -176,6 +184,107 @@ fn default_shell_policy_denies_builtin_replacements() {
 	// `sh -c` is parsed so the inner program is still checked.
 	let inner = policy.allows_bash("sh -c 'sed -i s/a/b/ x'").unwrap();
 	assert_eq!(inner.verdict, Verdict::Denied);
+}
+
+#[test]
+fn default_session_rules_allow_absolute_paths_inside_the_project_and_tmp() {
+	let policy = Policy::new().with_rules(default_session_rules("/work/repo"));
+
+	for target in [
+		"/work/repo",
+		"/work/repo/src/main.rs",
+		"/tmp/scratch.txt",
+		"/tmp/build/out",
+	] {
+		assert_eq!(
+			policy.allows(&Action::read_file(target)).unwrap(),
+			Verdict::Allowed,
+			"expected read of {target} to be allowed"
+		);
+	}
+	assert_eq!(
+		policy
+			.allows(&Action::write_file("/work/repo/src/main.rs"))
+			.unwrap(),
+		Verdict::Allowed
+	);
+	assert_eq!(
+		policy.allows(&Action::write_file("/tmp/scratch.txt")).unwrap(),
+		Verdict::Allowed
+	);
+
+	// A scoped allow must not become a traversal or reach outside both roots.
+	for target in [
+		"/etc/passwd",
+		"/work/repo/../secret",
+		"/work/repo/../../etc/passwd",
+		"/tmp/../etc/passwd",
+	] {
+		assert_eq!(
+			policy.allows(&Action::read_file(target)).unwrap(),
+			Verdict::Denied,
+			"expected read of {target} to be denied"
+		);
+	}
+}
+
+#[test]
+fn an_allowed_pipeline_is_not_vetoed_by_its_downstream_filter() {
+	let policy = Policy::new().with_rules(default_session_rules("/repo"));
+
+	// The producer is allowed; the filter only trims its output. Before this,
+	// one denied `tail`/`head`/`grep` turned the whole line into a denial.
+	for command in [
+		"cargo build 2>&1 | tail -5",
+		"git diff src/main.rs | head -50",
+		"cargo test 2>&1 | grep -c warning",
+		"cargo metadata -q | head -c 100",
+		"cd crates/tools && cargo test | tail -20",
+	] {
+		assert_eq!(
+			policy.allows_bash(command).unwrap().verdict,
+			Verdict::Allowed,
+			"{command}"
+		);
+	}
+
+	// A filter used as the reader is still a shell replacement, and a denied
+	// producer is not rescued by piping it into an allowed filter.
+	for command in [
+		"grep -n permission src/main.rs",
+		"cat Cargo.toml | grep name",
+		"ls | head",
+	] {
+		assert_eq!(
+			policy.allows_bash(command).unwrap().verdict,
+			Verdict::Denied,
+			"{command}"
+		);
+	}
+
+	// The bounded filters are ordinary pipeline tools now, not prompts.
+	for command in ["head -5 src/main.rs", "wc -l src/main.rs", "sort Cargo.toml"] {
+		assert_eq!(
+			policy.allows_bash(command).unwrap().verdict,
+			Verdict::Allowed,
+			"{command}"
+		);
+	}
+}
+
+#[test]
+fn a_heredoc_body_is_not_parsed_as_programs() {
+	let policy = Policy::new().with_rules(default_session_rules("/repo"));
+
+	// The script starts lines with `tail` and `head`, which used to be read as
+	// programs and veto the whole `python3 - <<'PY'` command.
+	let script = "python3 - <<'PY'\ntail = \"\"\"\nhead = 1\nPY\n";
+	assert_eq!(policy.allows_bash(script).unwrap().verdict, Verdict::Allowed);
+	assert_eq!(parse_programs(script), vec!["python3"]);
+
+	// The line that opens the heredoc is still checked.
+	let denied = "cat <<'EOF' > x\nhello\nEOF\n";
+	assert_eq!(policy.allows_bash(denied).unwrap().verdict, Verdict::Denied);
 }
 
 #[test]
@@ -452,7 +561,7 @@ fn session_grant_precedes_the_ask_it_overrides() {
     // The grant is inserted at the front because rules are first-match-wins;
     // appending it would leave the earlier ask in control.
     let tool = Action::tool("write_file");
-    let mut rules = default_session_rules();
+    let mut rules = default_session_rules("/repo");
     assert_eq!(
         Policy::new().with_rules(rules.clone()).allows(&tool).unwrap(),
         Verdict::Ask
@@ -463,7 +572,7 @@ fn session_grant_precedes_the_ask_it_overrides() {
         Verdict::Allowed
     );
 
-    let mut rules = default_session_rules();
+    let mut rules = default_session_rules("/repo");
     assert_eq!(
         Policy::new()
             .with_rules(rules.clone())

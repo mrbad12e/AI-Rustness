@@ -167,6 +167,7 @@ async fn apply(
         &mut observer,
         &mut approver,
         &chat::Steering::default(),
+        &chat::CancelToken::default(),
     )
     .await
     .context("running the scheduled turn")?;
@@ -222,6 +223,7 @@ fn ensure_session(store: &mut Store, schedule: &Schedule) -> Result<store::Sessi
             options_json: &options.to_json(),
             context_window: 0,
             permissions: &permissions,
+            ..store::NewSession::default()
         })
         .context("creating the scheduled run's session")
 }

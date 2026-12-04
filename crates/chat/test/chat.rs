@@ -186,7 +186,7 @@ fn default_session_policy_permits_builtins_and_gates_shell() {
     use permissions::{Action, Policy, Verdict};
     use serde_json::json;
 
-    let policy = Policy::new().with_rules(permissions::default_session_rules());
+    let policy = Policy::new().with_rules(permissions::default_session_rules("/repo"));
 
     // Regression: the previous default allowed only `src/**`, so the model could
     // not even list the repository it was asked about (denied `read .`).
@@ -272,10 +272,16 @@ fn default_session_policy_permits_builtins_and_gates_shell() {
         Verdict::Allowed
     );
 
-    // A denied tool cannot be rescued by its target.
+    // Web research is allowed for the leader; the shell is still isolated.
     assert_eq!(
         policy.allows(&Action::tool("web_fetch")).unwrap(),
-        Verdict::Denied
+        Verdict::Allowed
+    );
+    assert_eq!(
+        policy
+            .allows(&Action::network("https://example.com"))
+            .unwrap(),
+        Verdict::Allowed
     );
 }
 
@@ -295,6 +301,8 @@ fn resumed_history_replays_the_compaction_summary() {
         context_window: 0,
         permissions: vec![],
         sandbox_grants: vec![],
+        parent_id: String::new(),
+        agent: String::new(),
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -350,6 +358,8 @@ fn session_at(cwd: &str, system_prompt: &str) -> store::Session {
         context_window: 0,
         permissions: vec![],
         sandbox_grants: vec![],
+        parent_id: String::new(),
+        agent: String::new(),
         created_at: String::new(),
         updated_at: String::new(),
     }
@@ -596,11 +606,11 @@ fn a_directory_grant_lets_the_builtin_tools_use_it() {
     use permissions::{AccessGrant, Action, Verdict};
 
     let mut session = session_at("/var/tmp/project", "You are a test.");
-    session.permissions = permissions::default_session_rules();
+    session.permissions = permissions::default_session_rules(&session.cwd);
     tools::sandbox::set_access_grants(Vec::new());
 
-    // The builder profile denies every absolute path, so this is the same wall
-    // the model hits before it asks for access.
+    // The builder profile denies absolute paths outside the project and /tmp,
+    // so this is the same wall the model hits before it asks for access.
     let denied = crate::turn::policy_for_session(&session);
     assert_eq!(
         denied.allows(&Action::write_file("/var/tmp/out/x")).unwrap(),

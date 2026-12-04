@@ -6,6 +6,7 @@ mod models;
 mod prompt;
 mod repl;
 mod schedule;
+mod subagent;
 
 use std::env;
 use std::error::Error;
@@ -467,7 +468,9 @@ pub(crate) fn prompt_parts_for(_store: &Store, launch_dir: &str) -> (String, Str
 }
 
 fn print_sessions(store: &Store) -> Result<(), Box<dyn Error>> {
-    let sessions = store.list_sessions(50)?;
+    // Sub-agent child sessions are deliberately not listed: they are evidence a
+    // human can resume by id, not sessions the user started.
+    let sessions = store.list_root_sessions(50)?;
     if sessions.is_empty() {
         println!("No saved sessions.");
         return Ok(());
@@ -699,6 +702,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // explicitly so a test (or a future `--run-schedules` job with a different
     // cwd) can point them somewhere else without mutating the process environment.
     tools::set_memory_roots(chat::launch_dir(), home_dir()?);
+    // Delegation needs the provider table and the agent directory, neither of
+    // which the chat crate owns. Installed before any turn can ask for it.
+    subagent::install();
 
     if cli.list {
         print_sessions(&store)?;
@@ -892,8 +898,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         system_prompt: &system_prompt,
         options_json: &options_json,
         context_window: target.context_window.map_or(0, |window| window as i64),
-        // Read-only across the project; writes, commands, and network stay denied.
-        permissions: &permissions::default_session_rules(),
+        // The builder profile: project reads, asks before writes, shell replacements
+        // denied, web tools allowed for the leader.
+        permissions: &permissions::default_session_rules(&cwd),
+        ..NewSession::default()
     })?;
     remember_active(&target.provider, &target.base_url, &target.model);
 
@@ -975,3 +983,7 @@ mod approver_tests;
 #[cfg(test)]
 #[path = "../test/schedule_cli.rs"]
 mod schedule_cli_tests;
+
+#[cfg(test)]
+#[path = "../test/subagent_host.rs"]
+mod subagent_host_tests;

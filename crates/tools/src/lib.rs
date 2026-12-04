@@ -144,8 +144,35 @@ pub fn tools() -> &'static [ToolSpec] {
 				description: "Search curated memory files. Applicable memory is already injected into your system prompt, so use this only to check for entries the prompt budget left out.",
 				parameters: json!({"type":"object","properties":{"query":{"type":"string","description":"Words to look for; matched literally."},"limit":{"type":"integer","description":"Maximum entries to return. Defaults to 10."}},"required":["query"],"additionalProperties":false}),
 			},
+			ToolSpec {
+				name: "subagent",
+				description: "Delegate one self-contained task to a sub-agent and get its report back. The sub-agent runs its own session with its own tool loop (so it can read, edit, and run commands itself) and returns only its final answer, keeping its exploration out of this conversation's context. Use it when the task means reading many files or producing a focused summary; do the work yourself when it is a single edit. Every sub-agent edit or command is checked against the rules of the agent it runs as, and a rule this session denies stays denied. `agent` names a persona from `/agents` (a read-only explorer is a good fit); omit it, or use `general`, to give the sub-agent your own tools. Sub-agents cannot delegate further, and this call waits for the report.",
+				parameters: json!({"type":"object","properties":{"task":{"type":"string","description":"The whole task as a self-contained prompt: what to find, change, or report, and what the answer should look like. The sub-agent sees none of this conversation."},"agent":{"type":"string","description":"Installed agent to run as, e.g. 'explorer'. Its system prompt is the sub-agent's instructions and its permission rules bound what it may do. Omit for the current tool set."},"model":{"type":"string","description":"Optional model override, so cheap exploration can go to a smaller model. Defaults to the agent's preferred model, then this session's model."},"provider":{"type":"string","description":"Optional saved provider to run the sub-agent on. Defaults to the agent's preferred provider, then this session's provider."}},"required":["task"],"additionalProperties":false}),
+			},
 		]
 	})
+}
+
+/// The tools a sub-agent run never gets.
+///
+/// `subagent` itself is removed so delegation cannot recurse: a delegated run
+/// already costs one stack frame, and a model that could delegate from a
+/// delegated run could nest without bound. `request_access` is removed because
+/// its approval prompt belongs to a human watching the interactive session, and
+/// nobody is watching this one.
+pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &["subagent", "request_access"];
+
+/// The tool set a sub-agent run may use, derived from the tools the parent had.
+///
+/// Filtered from the same static spec list so a tool added later is inherited
+/// without a second registration, minus [`SUBAGENT_EXCLUDED_TOOLS`].
+pub fn subagent_tools(available: &[&str]) -> Vec<&'static str> {
+	tools()
+		.iter()
+		.map(|spec| spec.name)
+		.filter(|name| !SUBAGENT_EXCLUDED_TOOLS.contains(name))
+		.filter(|name| available.contains(name))
+		.collect()
 }
 
 /// Execute a registered tool by name with JSON arguments, returning a string result.

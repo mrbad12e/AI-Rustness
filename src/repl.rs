@@ -4,8 +4,8 @@
 use agents::{Agent, AgentStore};
 use anyhow::Result;
 use chat::{
-    ChatMessage, ChatObserver, PrintObserver, SessionOptions, Steering, initial_history,
-    run_turn,
+    CancelToken, ChatMessage, ChatObserver, PrintObserver, SessionOptions, Steering,
+    initial_history, run_turn,
 };
 use commands::{Handled, handle, is_command, is_exit, print_history};
 use permissions::{Approval, ApprovalRequest, Approver, DenyApprover};
@@ -50,6 +50,7 @@ pub async fn run_once(
 ) -> Result<()> {
     // `--prompt` never reads stdin, so an `ask` verdict fails closed here.
     let mut approver = DenyApprover;
+    let cancel = CancelToken::default();
     run_once_with(
         client,
         session,
@@ -62,6 +63,7 @@ pub async fn run_once(
         &mut PrintObserver::default(),
         &mut approver,
         &Steering::default(),
+        &cancel,
     )
     .await
 }
@@ -81,6 +83,7 @@ pub async fn run_once_with(
     observer: &mut dyn ChatObserver,
     approver: &mut dyn Approver,
     steering: &Steering,
+    cancel: &CancelToken,
 ) -> Result<()> {
     // Resolve `@<name>` against the installed agents, not just the filesystem:
     // this is the path every normal turn takes, so using the plain expander here
@@ -104,8 +107,12 @@ pub async fn run_once_with(
 
     run_turn(
         client, session, api_key, options, history, next_seq, store, observer, approver, steering,
+        cancel,
     )
     .await
+    // An interactive turn has no tool budget, so the report is only informative
+    // here; the callers that care (a delegation) read it themselves.
+    .map(|_| ())
 }
 
 /// Reads a `y`/`a`/`n` answer from stdin for an `ask` verdict.
@@ -444,6 +451,7 @@ pub async fn run_chat(
                 }
                 Handled::Review(path) => {
                     let mut approver = StdinApprover;
+                    let cancel = CancelToken::default();
                     review_code(
                         client,
                         &mut current_session,
@@ -455,6 +463,7 @@ pub async fn run_chat(
                         path.as_deref(),
                         &mut PrintObserver::default(),
                         &mut approver,
+                        &cancel,
                     )
                     .await?;
                 }
@@ -468,9 +477,11 @@ pub async fn run_chat(
                         system_prompt: &system_prompt,
                         options_json: &options.to_json(),
                         context_window: current_session.context_window,
-                        // A fresh session can read the whole project and use the
-                        // TODO list; writes, commands, and network stay denied.
-                        permissions: &permissions::default_session_rules(),
+                        // A fresh session gets the builder profile: project reads, asks before
+                        // writes, shell replacements denied, web tools allowed.
+                        permissions: &permissions::default_session_rules(&current_session.cwd),
+                        // A user session has no parent and no agent persona.
+                        ..NewSession::default()
                     })?;
                     let options_json = new_session.options_json.clone();
                     let options = SessionOptions::from_json(&options_json);
@@ -513,6 +524,7 @@ pub async fn run_chat(
         }
 
         let mut approver = StdinApprover;
+        let cancel = CancelToken::default();
         run_once_with(
             client,
             &mut current_session,
@@ -525,6 +537,7 @@ pub async fn run_chat(
             &mut PrintObserver::default(),
             &mut approver,
             &Steering::default(),
+            &cancel,
         )
         .await?;
     }
@@ -599,6 +612,7 @@ pub(crate) fn activate_agent(
             context_window: 0,
             // The agent's rules define the new session's policy.
             permissions: &agent.permissions,
+            ..NewSession::default()
         })?;
         if let Some(key) = new_key {
             *api_key = key;
@@ -915,6 +929,7 @@ async fn handle_provider_command(
         context_window: context_window.map_or(0, |window| window as i64),
         // Keep the current tool policy across the switch.
         permissions: &session.permissions,
+        ..NewSession::default()
     })?;
     *api_key = new_key;
     *session = new_session;
@@ -978,6 +993,7 @@ async fn review_code(
     target: Option<&str>,
     observer: &mut dyn ChatObserver,
     approver: &mut dyn Approver,
+    cancel: &CancelToken,
 ) -> Result<()> {
     let target = target.unwrap_or(".");
     let cwd = std::env::current_dir()
@@ -1031,8 +1047,10 @@ async fn review_code(
         observer,
         approver,
         &Steering::default(),
+        cancel,
     )
     .await
+    .map(|_| ())
 }
 
 /// Checks if an error is a transient network error (DNS, Connect, Temporary failure) that deserves a retry with backoff.
@@ -1071,6 +1089,7 @@ pub async fn run_turn_with_retry(
     observer: &mut dyn ChatObserver,
     approver: &mut dyn Approver,
     steering: &Steering,
+    cancel: &CancelToken,
 ) -> Result<(), String> {
     let mut attempt = 0;
 
@@ -1090,6 +1109,7 @@ pub async fn run_turn_with_retry(
             observer,
             approver,
             steering,
+            cancel,
         )
         .await
         {

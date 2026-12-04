@@ -31,6 +31,7 @@ pub fn wrapped_lines(
     let mut lines = Vec::new();
     let mut entry_indices = Vec::new();
     let mut previous: Option<Role> = None;
+    let mut previous_owner: Option<String> = None;
 
     for (entry_index, entry) in entries.iter().enumerate() {
         let role = entry.role;
@@ -38,6 +39,14 @@ pub fn wrapped_lines(
             continue;
         }
         push_gap(role, &mut lines, &mut entry_indices, entry_index, &previous);
+        push_owner_header(
+            entry.owner.as_deref(),
+            &mut previous_owner,
+            &mut lines,
+            &mut entry_indices,
+            entry_index,
+            width,
+        );
         if !hidden_thinking(entry, &mut lines, &mut entry_indices, entry_index) {
             if role != Role::ToolCall
                 || !render_tool_call(entry, width, show_tool_output, &mut lines)
@@ -68,6 +77,7 @@ pub fn cached_wrapped_lines(
     let mut lines = Vec::new();
     let mut entry_indices = Vec::new();
     let mut previous: Option<Role> = None;
+    let mut previous_owner: Option<String> = None;
 
     for (entry_index, entry) in entries.iter_mut().enumerate() {
         let role = entry.role;
@@ -75,6 +85,14 @@ pub fn cached_wrapped_lines(
             continue;
         }
         push_gap(role, &mut lines, &mut entry_indices, entry_index, &previous);
+        push_owner_header(
+            entry.owner.as_deref(),
+            &mut previous_owner,
+            &mut lines,
+            &mut entry_indices,
+            entry_index,
+            width,
+        );
         if !hidden_thinking(entry, &mut lines, &mut entry_indices, entry_index) {
             if let Some(hit) = entry.layout(width, show_tool_output) {
                 lines.extend_from_slice(hit);
@@ -96,6 +114,42 @@ pub fn cached_wrapped_lines(
 
     trim_trailing_blanks(&mut lines, &mut entry_indices);
     (lines, entry_indices)
+}
+
+/// Emits one header row at the start of a run of consecutive entries that share
+/// a non-`None` owner, so the reader sees where a sub-agent's output begins and
+/// where the parent's resumes.
+///
+/// `previous_owner` is the run state the caller carries across entries. The
+/// header deliberately sits outside [`crate::app::EntryLayout`]: it depends on
+/// the neighbouring entry, not on this one's text, so folding it into an
+/// entry's cached lines would invalidate the wrap cache whenever the run
+/// changed. Like [`push_gap`], it maps to the entry it introduces so a click on
+/// the header still resolves to a real entry.
+fn push_owner_header(
+    owner: Option<&str>,
+    previous_owner: &mut Option<String>,
+    lines: &mut Vec<RenderedLine>,
+    entry_indices: &mut Vec<usize>,
+    entry_index: usize,
+    width: usize,
+) {
+    let Some(owner) = owner else {
+        return;
+    };
+    if previous_owner.as_deref() == Some(owner) {
+        return;
+    }
+    let style = Style::fg(Color::DarkGrey).merge(Style {
+        italic: true,
+        ..Style::default()
+    });
+    let header = format!("\u{2506} {owner}");
+    lines.push(RenderedLine {
+        spans: vec![Span::new(clip_to_width(&header, width), style)],
+    });
+    entry_indices.push(entry_index);
+    *previous_owner = Some(owner.to_string());
 }
 
 /// Separates two entries that should not run together.
@@ -398,6 +452,44 @@ fn render_tool_call(
             };
             render_command_header("execute", &Command::new(text), width, show_tool_output, out);
             true
+        }
+        TypedView::Subagent { agent, task } => {
+            render_subagent(agent, task, width, show_tool_output, out);
+            true
+        }
+    }
+}
+
+/// `→ subagent <agent>` plus the first line of the task, so a delegation is
+/// distinguishable from a tool the parent ran itself. Ctrl-O reveals the rest of a
+/// multi-line task, like a `bash` body.
+fn render_subagent(
+    agent: &str,
+    task: &Command,
+    width: usize,
+    show_tool_output: bool,
+    out: &mut Vec<RenderedLine>,
+) {
+    let header = if task.first.is_empty() {
+        format!("→ subagent {}", agent)
+    } else {
+        format!("→ subagent {} · {}", agent, task.first)
+    };
+    push_tool_header(&header, width, out);
+    if task.line_count > 1 {
+        push_tool_note(
+            &format!(
+                "  … {} more lines, {} chars",
+                task.line_count - 1,
+                format_count(task.total_chars)
+            ),
+            width,
+            out,
+        );
+        if show_tool_output {
+            for line in task.body_lines() {
+                push_tool_note(&format!("  {line}"), width, out);
+            }
         }
     }
 }

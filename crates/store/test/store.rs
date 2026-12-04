@@ -43,6 +43,7 @@ fn new_session(store: &mut Store, model: &str) -> Session {
 			options_json: r#"{"thinking":false}"#,
 			context_window: 0,
 			permissions: &[],
+			..NewSession::default()
 		})
 		.unwrap()
 }
@@ -58,7 +59,7 @@ fn migrations_apply_once_and_survive_reopen() {
 			.conn
 			.pragma_query_value(None, "user_version", |row| row.get(0))
 			.unwrap();
-		assert_eq!(version, 8);
+		assert_eq!(version, 9);
 	}
 	{
 		let store = Store::open(tmp.db()).unwrap();
@@ -66,7 +67,7 @@ fn migrations_apply_once_and_survive_reopen() {
 			.conn
 			.pragma_query_value(None, "user_version", |row| row.get(0))
 			.unwrap();
-		assert_eq!(version, 8);
+		assert_eq!(version, 9);
 	}
 }
 
@@ -88,6 +89,7 @@ fn permissions_round_trip_and_load_by_id() {
 			options_json: "{}",
 			context_window: 0,
 			permissions: &rules,
+			..NewSession::default()
 		})
 		.unwrap();
 	assert_eq!(session.permissions, rules);
@@ -234,6 +236,7 @@ fn context_window_round_trips() {
 			options_json: "{}",
 			context_window: 200_000,
 			permissions: &[],
+			..NewSession::default()
 		})
 		.unwrap();
 	assert_eq!(session.context_window, 200_000);
@@ -499,6 +502,38 @@ fn delete_cascades_and_list_counts_non_system_messages() {
 		.query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
 		.unwrap();
 	assert_eq!(remaining, 0);
+}
+
+#[test]
+fn root_session_list_excludes_subagent_children() {
+	let mut store = Store::open_in_memory().unwrap();
+	let parent = new_session(&mut store, "model-a");
+	let child = store
+		.create_session(NewSession {
+			provider: "test",
+			base_url: "http://localhost/v1",
+			model: "model-b",
+			cwd: "/tmp",
+			system_prompt: "you are a sub-agent",
+			options_json: "{}",
+			parent_id: &parent.id,
+			agent: "explorer",
+			..NewSession::default()
+		})
+		.unwrap();
+
+	// The complete list still has both rows; the picker list has only the
+	// session the user started.
+	assert_eq!(store.list_sessions(10).unwrap().len(), 2);
+	let roots = store.list_root_sessions(10).unwrap();
+	assert_eq!(roots.len(), 1);
+	assert_eq!(roots[0].id, parent.id);
+
+	// A child is still resumable by id: hiding it from the picker must not make
+	// the evidence unreachable.
+	let loaded = store.load_session(&child.id).unwrap();
+	assert_eq!(loaded.session.parent_id, parent.id);
+	assert_eq!(loaded.session.agent, "explorer");
 }
 
 #[test]

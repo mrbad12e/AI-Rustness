@@ -13,6 +13,7 @@ fn new_session(store: &mut Store) -> String {
 			options_json: "{}",
 			context_window: 0,
 			permissions: &[],
+			..NewSession::default()
 		})
 		.unwrap()
 		.id

@@ -248,6 +248,7 @@ fn handle_returns_provider_and_models_for_the_binary() {
             options_json: "{}",
             context_window: 0,
             permissions: &[],
+            ..store::NewSession::default()
         })
         .unwrap();
     let mut options = SessionOptions::default();
@@ -287,6 +288,7 @@ fn temp_store_and_session() -> (Store, store::Session, std::path::PathBuf) {
             options_json: "{}",
             context_window: 0,
             permissions: &[],
+            ..store::NewSession::default()
         })
         .unwrap();
     (store, session, path)

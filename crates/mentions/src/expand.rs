@@ -196,16 +196,37 @@ fn attach_agent(
     let limit = MAX_FILE_BYTES.min(*remaining);
     let truncated = prompt.len() > limit;
     let mut block = format!(
-        "<agent name=\"{}\" description=\"{}\">\n",
+        "<agent name=\"{}\" description=\"{}\" run=\"subagent\">\n",
         agent.name,
         escape_attribute(&agent.description)
     );
-    block.push_str(&prompt[..prompt.len().min(limit)]);
+    // The persona is included, but as the *sub-agent's* instructions: the point of
+    // naming an agent in a prompt is to delegate the turn to it, not to have the
+    // current model pretend to be it. Doing the work in the mentioned persona was
+    // the earlier behaviour and it made `@explorer` a no-op label on the same
+    // model and the same context window.
+    block.push_str(&format!(
+        "Delegate this request to a sub-agent instead of doing it yourself: call the \
+         subagent tool with agent=\"{name}\" and a self-contained task written for it. The \
+         sub-agent runs the instructions below as its own system prompt, does the work in its \
+         own session, and reports back.\n\
+         If this session has no subagent tool (a sub-agent cannot delegate again), adopt the \
+         instructions below for this turn instead.\n\n\
+         <instructions>\n",
+        name = agent.name
+    ));
+    // The persona's copy is neutralised before the wrapper is closed around it, so
+    // the wrapper's own tags stay live and a `</agent>` in the prompt cannot end the
+    // block early.
+    block.push_str(&defuse_block_close(
+        &prompt[..prompt.len().min(limit)],
+        BLOCK_CLOSERS,
+    ));
     block.push('\n');
     if truncated {
         block.push_str(&format!("[truncated after {} bytes]\n", limit));
     }
-    block.push_str("</agent>");
+    block.push_str("</instructions>\n</agent>");
     *remaining -= prompt.len().min(limit);
     Some(block)
 }
@@ -241,7 +262,12 @@ fn attach_file(
     *remaining -= slice.len();
 
     let mut block = format!("<file path=\"{}\">\n", escape_attribute(display));
-    block.push_str(&String::from_utf8_lossy(slice));
+    // A file whose text contains `</file>` would otherwise end its own block, and
+    // the rest of the file would read as prose from the harness.
+    block.push_str(&defuse_block_close(
+        &String::from_utf8_lossy(slice),
+        BLOCK_CLOSERS,
+    ));
     if !block.ends_with('\n') {
         block.push('\n');
     }
@@ -281,7 +307,8 @@ fn attach_directory(
 
     let mut block = format!("<directory path=\"{}\">\n", escape_attribute(display));
     if !names.is_empty() {
-        block.push_str(&names.join("\n"));
+        // A file name may itself contain `</directory>`; a listing is untrusted text.
+        block.push_str(&defuse_block_close(&names.join("\n"), BLOCK_CLOSERS));
         block.push('\n');
     }
     block.push_str("</directory>");
@@ -292,6 +319,26 @@ fn attach_directory(
 fn escape_attribute(value: &str) -> String {
     value.replace('&', "&amp;").replace('"', "&quot;")
 }
+
+/// Keeps attached content from closing the block that carries it.
+///
+/// The blocks are text a model reads, not XML it parses, but a closing tag *inside*
+/// the body defeats the only structure the block has: an agent prompt containing
+/// `</agent>` would end the delegation wrapper early, and everything after it would
+/// read as a fresh instruction from the harness instead of as that agent's own
+/// text. Escaping the `<` keeps the body visible while leaving the wrapper the last
+/// thing that closes the block.
+fn defuse_block_close(text: &str, closing_tags: &[&str]) -> String {
+    let mut out = text.to_string();
+    for tag in closing_tags {
+        out = out.replace(&format!("</{tag}>"), &format!("&lt;/{tag}>"));
+    }
+    out
+}
+
+/// Every `</…>` that could end a block early, closed in one place so a new block
+/// kind cannot forget one.
+const BLOCK_CLOSERS: &[&str] = &["agent", "instructions", "file", "directory"];
 
 /// Whether `text` may start a mention at `index`. Exposed so callers highlight
 /// exactly what the tokenizer would expand.

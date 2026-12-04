@@ -24,6 +24,7 @@ mod panel;
 mod permission;
 mod picker;
 mod shells;
+mod subagents;
 mod table;
 mod todos;
 mod transcript;
@@ -35,6 +36,7 @@ use input::draw_input;
 use permission::draw_permission;
 use picker::draw_picker;
 use shells::draw_shells;
+use subagents::{draw_subagents_pane, subagents_status};
 use todos::{draw_todos_pane, todos_status};
 pub use transcript::{cached_wrapped_lines, wrapped_lines};
 use wrap::{clip_to_width, spans_width, text_width};
@@ -139,12 +141,16 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     let menu_start_y = status_y + 1;
     let input_start_y = height.saturating_sub(input_rows);
 
-    // The TODO pane is docked beside the transcript, not floated over it, so it
-    // is not an overlay: clicks and the other overlay-gated behaviours keep
-    // working while the model has a plan. The split is a step function of the
-    // terminal width (never animated): `EntryLayout` is keyed by width, so an
-    // eased pane width would invalidate every entry's wrap cache each frame.
-    let pane_visible = app.todos_panel() && width >= TODO_PANE_MIN_WIDTH;
+    // The right column is docked beside the transcript, not floated over it, so
+    // it is not an overlay: clicks and the other overlay-gated behaviours keep
+    // working while the model has a plan. The column holds two stacked sections
+    // — TODOs on top, sub-agents below — and is shown when either wants to be.
+    // The split is a step function of the terminal width (never animated):
+    // `EntryLayout` is keyed by width, so an eased pane width would invalidate
+    // every entry's wrap cache each frame.
+    let todo_wants = app.todos_panel() && width >= TODO_PANE_MIN_WIDTH;
+    let subagent_wants = app.subagents_panel() && width >= TODO_PANE_MIN_WIDTH;
+    let pane_visible = todo_wants || subagent_wants;
     let pane_width = if pane_visible {
         (width / 3)
             .clamp(TODO_PANE_MIN_COLS, TODO_PANE_MAX_COLS)
@@ -154,6 +160,19 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     };
     let body_width = width.saturating_sub(pane_width + usize::from(pane_visible));
 
+    // A focused sub-agent takes over the transcript body, so its breadcrumb in
+    // the title is the only thing that says which view is on screen.
+    let title = match app.focused_subagent() {
+        Some(row) => {
+            let name = if row.agent.trim().is_empty() {
+                "general"
+            } else {
+                row.agent.as_str()
+            };
+            format!("{} \u{25b8} {name} (subagent)", app.title())
+        }
+        None => app.title().to_string(),
+    };
     draw_text(
         out,
         0,
@@ -163,7 +182,7 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
             bold: true,
             ..Style::default()
         },
-        app.title(),
+        &title,
     )?;
 
     // Fills each entry's layout cache as it goes, so a repaint only wraps the
@@ -171,7 +190,7 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     // once; it is stable from then on.
     let show_tool_output = app.shows_tool_output();
     let (lines, entry_indices) =
-        cached_wrapped_lines(app.entries_mut(), body_width, show_tool_output);
+        cached_wrapped_lines(app.transcript_entries_mut(), body_width, show_tool_output);
     let transcript_rows = status_y.saturating_sub(1);
     let max_scroll = lines.len().saturating_sub(transcript_rows);
 
@@ -196,23 +215,99 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
         draw_spans(out, 1 + row, body_width, &line.spans)?;
     }
 
+    // Layout constants for the shared right column.
+    const SECTION_TITLE: usize = 1;
+    const DIVIDER_ROW: usize = 1;
+    const SUBAGENT_MIN_ROWS: usize = 3;
+
     // Drawn after the transcript, and without clearing: `draw_spans` wipes to
     // end of line from column 0, which would erase a side-by-side pane. The
     // whole screen is cleared each frame, so stale cells are not a concern.
+    // Clicks on the pane focus a child's transcript; the renderer records each
+    // row it draws so a later click knows which child it landed on.
+    let mut subagent_hits = Vec::new();
     if pane_visible {
         let separator = Style::fg(Color::DarkGrey);
         for row in 1..status_y {
             draw_text_at(out, body_width, row, 1, separator, "│")?;
         }
-        draw_todos_pane(
-            out,
-            app,
-            body_width + 2,
-            pane_width.saturating_sub(2),
-            1,
-            status_y.saturating_sub(1),
-        )?;
+
+        let pane_top = 1;
+        let pane_bottom = status_y.saturating_sub(1);
+        let pane_rows = pane_bottom.saturating_sub(pane_top).saturating_add(1);
+
+        // Natural heights: title + progress bar + every item row for TODOs.
+        let todo_item_count = app.todos().items.len();
+        let todo_natural = SECTION_TITLE + 1 + todo_item_count;
+
+        // Split the column between the two sections. A section that cannot get
+        // at least its minimum is treated as not wanting the column at all, so
+        // the other one is not squeezed by a sliver it cannot draw.
+        let todo_wants = todo_wants && pane_rows >= 2;
+        let subagent_wants = subagent_wants && pane_rows >= SUBAGENT_MIN_ROWS;
+        let (todo_rows, subagent_rows) = match (todo_wants, subagent_wants) {
+            (true, true) => {
+                let needed = todo_natural + DIVIDER_ROW + SUBAGENT_MIN_ROWS;
+                if needed <= pane_rows {
+                    (todo_natural, pane_rows - todo_natural - DIVIDER_ROW)
+                } else {
+                    // Sub-agents win: a live delegation is live state, a TODO
+                    // list is a plan. Shrink or drop TODOs.
+                    let subagent_rows = SUBAGENT_MIN_ROWS.min(pane_rows);
+                    let todo_rows = pane_rows
+                        .saturating_sub(subagent_rows)
+                        .saturating_sub(DIVIDER_ROW);
+                    (todo_rows, subagent_rows)
+                }
+            }
+            (true, false) => (pane_rows, 0),
+            (false, true) => (0, pane_rows),
+            (false, false) => (0, 0),
+        };
+
+        let mut row = pane_top;
+
+        // TODO section on top.
+        if todo_rows > 0 {
+            let todo_bottom = row.saturating_add(todo_rows).saturating_sub(1);
+            draw_todos_pane(
+                out,
+                app,
+                body_width + 2,
+                pane_width.saturating_sub(2),
+                row,
+                todo_bottom,
+            )?;
+            row = todo_bottom.saturating_add(1);
+        }
+
+        // Divider rule between sections when both are visible.
+        if todo_rows > 0 && subagent_rows > 0 {
+            draw_text_at(
+                out,
+                body_width + 2,
+                row,
+                pane_width.saturating_sub(2),
+                separator,
+                "├─",
+            )?;
+            row = row.saturating_add(1);
+        }
+
+        // Sub-agent section below (or filling the column when alone).
+        if subagent_rows > 0 {
+            let subagent_bottom = row.saturating_add(subagent_rows).saturating_sub(1);
+            subagent_hits = draw_subagents_pane(
+                out,
+                app,
+                body_width + 2,
+                pane_width.saturating_sub(2),
+                row,
+                subagent_bottom,
+            )?;
+        }
     }
+    app.set_subagent_hits(subagent_hits);
 
     if height >= 2 {
         draw_spans(out, status_y, width, &status_line(app, width))?;
@@ -384,7 +479,30 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
         spans.push(Span::new(format!("{} working…  ", spinner), base));
     }
 
+    // Taking over the transcript body hides the session's own output, so name
+    // the view and the way out at the front where it cannot be clipped away.
+    if let Some(row) = app.focused_subagent() {
+        let name = if row.agent.trim().is_empty() {
+            "general"
+        } else {
+            row.agent.as_str()
+        };
+        spans.push(Span::new(
+            format!("\u{25b8} {name} · Esc back  "),
+            Style {
+                fg: Some(Color::Cyan),
+                bold: true,
+                ..Style::default()
+            },
+        ));
+    }
+
     if let Some((text, style)) = todos_status(app) {
+        spans.push(Span::new(text, style));
+        spans.push(Span::new("  ", base));
+    }
+
+    if let Some((text, style)) = subagents_status(app) {
         spans.push(Span::new(text, style));
         spans.push(Span::new("  ", base));
     }
@@ -422,7 +540,7 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
         // editor's Ctrl-G.
         spans.push(Span::new(
             if app.mouse_capture() {
-                "  /mouse select  Ctrl-S sessions  Ctrl-T thinking  Ctrl-K/F4 todos  Ctrl-B shells"
+                "  /mouse select  Ctrl-S sessions  Ctrl-T thinking  Ctrl-K/F4 todos  Ctrl-N sub-agents  Ctrl-B shells"
             } else {
                 // With capture released the mouse belongs to the terminal, so
                 // name the bypass instead of only the key that re-arms it.
