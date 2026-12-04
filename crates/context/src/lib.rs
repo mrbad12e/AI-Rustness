@@ -35,10 +35,7 @@ const SUMMARY_INPUT_CHARS: usize = 48_000;
 /// Per-message clip inside a summarization transcript.
 const MESSAGE_CHARS: usize = 8_000;
 
-pub const SUMMARY_SYSTEM_PROMPT: &str = "You compress conversation history. Summarize the transcript \
-    so a coding assistant can continue the work from the summary alone. Keep concrete details: \
-    file paths, commands, decisions, errors, and unfinished tasks. Drop pleasantries and repeated \
-    output. Reply with the summary only.";
+pub const SUMMARY_SYSTEM_PROMPT: &str = "You compress conversation history into a condensed file-list summary so a coding assistant can continue from the summary alone.\n\nReply WITHOUT any prose or explanations. Format:\n- FILE: <path> (one per line for each key file)\n- CMD: <command> (only if a notable command was run)\n- DECISION: <brief description> (only if a decision was made)\n- ERROR: <brief description> (only if an error occurred)\n\nExample:\n- FILE: crates/todo/src/lib.rs\n- CMD: cargo test\n- DECISION: added todo_add tool\n\nKeep it strictly to the format above. No introductions, no apologies, no apologies.";
 
 /// Output cap for one summarization request, sent as `max_output_tokens`.
 /// Summaries are prose, so a small budget keeps the request cheap and bounded.

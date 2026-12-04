@@ -382,8 +382,13 @@ pub async fn run_chat(
                         system_prompt: &system_prompt,
                         options_json: &options.to_json(),
                         context_window: current_session.context_window,
-                        // A fresh session has no active agent, so it starts unrestricted.
-                        permissions: &[],
+                        // A fresh session has basic restrictions (read src/, *.md, *.toml; no writes, no commands, no network).
+                        permissions: &[
+                            permissions::Rule::allow_read("src/**"),
+                            permissions::Rule::allow_read("*.md"),
+                            permissions::Rule::allow_read("*.toml"),
+                            permissions::Rule::deny_write("src/**"),
+                        ],
                     })?;
                     let options_json = new_session.options_json.clone();
                     let options = SessionOptions::from_json(&options_json);

@@ -1220,8 +1220,13 @@ fn create_new_session(
         system_prompt: &system_prompt,
         options_json: &options_json,
         context_window: current.context_window,
-        // A fresh session has no active agent, so it starts unrestricted.
-        permissions: &[],
+        // A fresh session has basic restrictions (read src/, *.md, *.toml; no writes, no commands, no network).
+        permissions: &[
+            permissions::Rule::allow_read("src/**"),
+            permissions::Rule::allow_read("*.md"),
+            permissions::Rule::allow_read("*.toml"),
+            permissions::Rule::deny_write("src/**"),
+        ],
     })?;
     app.apply(Update::Info(format!(
         "Created new session {}.",
