@@ -14,7 +14,9 @@ use crossterm::style::{
 };
 use crossterm::terminal::{Clear, ClearType};
 
-use crate::app::{App, ContextLevel, PickerKind};
+use crate::app::{
+    App, ContextLevel, PanelLayout, PanelSection, PanelSectionLayout, PickerKind,
+};
 use crate::markdown::{Span, Style};
 
 mod commands;
@@ -226,6 +228,13 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     // Clicks on the pane focus a child's transcript; the renderer records each
     // row it draws so a later click knows which child it landed on.
     let mut subagent_hits = Vec::new();
+    // The docked column's row geometry, so mouse input can tell a panel click
+    // or wheel from a transcript one. Reset every frame: a hidden pane must not
+    // keep last frame's clickable regions.
+    let mut panel_layout = PanelLayout {
+        x: body_width + 2,
+        sections: Vec::new(),
+    };
     if pane_visible {
         let separator = Style::fg(Color::DarkGrey);
         for row in 1..status_y {
@@ -236,24 +245,42 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
         let pane_bottom = status_y.saturating_sub(1);
         let pane_rows = pane_bottom.saturating_sub(pane_top).saturating_add(1);
 
-        // Natural heights: title + progress bar + every item row for TODOs.
+        // Natural heights: title + progress bar + every item row for TODOs. A
+        // collapsed section is just its title.
+        let todo_collapsed = app.todos_pane_collapsed();
+        let subagent_collapsed = app.subagents_pane_collapsed();
         let todo_item_count = app.todos().items.len();
-        let todo_natural = SECTION_TITLE + 1 + todo_item_count;
+        let todo_natural = if todo_collapsed {
+            SECTION_TITLE
+        } else {
+            SECTION_TITLE + 1 + todo_item_count
+        };
+        let todo_min = if todo_collapsed { SECTION_TITLE } else { 2 };
+        let subagent_min = if subagent_collapsed {
+            SECTION_TITLE
+        } else {
+            SUBAGENT_MIN_ROWS
+        };
 
         // Split the column between the two sections. A section that cannot get
         // at least its minimum is treated as not wanting the column at all, so
         // the other one is not squeezed by a sliver it cannot draw.
-        let todo_wants = todo_wants && pane_rows >= 2;
-        let subagent_wants = subagent_wants && pane_rows >= SUBAGENT_MIN_ROWS;
+        let todo_wants = todo_wants && pane_rows >= todo_min;
+        let subagent_wants = subagent_wants && pane_rows >= subagent_min;
         let (todo_rows, subagent_rows) = match (todo_wants, subagent_wants) {
             (true, true) => {
-                let needed = todo_natural + DIVIDER_ROW + SUBAGENT_MIN_ROWS;
+                let needed = todo_natural + DIVIDER_ROW + subagent_min;
                 if needed <= pane_rows {
                     (todo_natural, pane_rows - todo_natural - DIVIDER_ROW)
+                } else if todo_min + DIVIDER_ROW + subagent_min <= pane_rows {
+                    // Both fit at their minimum: TODOs keep their natural
+                    // height up to the space the sub-agents need.
+                    let todo_rows = todo_natural.min(pane_rows - DIVIDER_ROW - subagent_min);
+                    (todo_rows, pane_rows - DIVIDER_ROW - todo_rows)
                 } else {
                     // Sub-agents win: a live delegation is live state, a TODO
                     // list is a plan. Shrink or drop TODOs.
-                    let subagent_rows = SUBAGENT_MIN_ROWS.min(pane_rows);
+                    let subagent_rows = subagent_min.min(pane_rows);
                     let todo_rows = pane_rows
                         .saturating_sub(subagent_rows)
                         .saturating_sub(DIVIDER_ROW);
@@ -278,6 +305,11 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
                 row,
                 todo_bottom,
             )?;
+            panel_layout.sections.push(PanelSectionLayout {
+                section: PanelSection::Todos,
+                top: row,
+                bottom: todo_bottom,
+            });
             row = todo_bottom.saturating_add(1);
         }
 
@@ -305,9 +337,15 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
                 row,
                 subagent_bottom,
             )?;
+            panel_layout.sections.push(PanelSectionLayout {
+                section: PanelSection::Subagents,
+                top: row,
+                bottom: subagent_bottom,
+            });
         }
     }
     app.set_subagent_hits(subagent_hits);
+    app.set_panel_layout(panel_layout);
 
     if height >= 2 {
         draw_spans(out, status_y, width, &status_line(app, width))?;

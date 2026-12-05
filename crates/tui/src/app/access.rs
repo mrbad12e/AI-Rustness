@@ -174,6 +174,118 @@ impl App {
             .map(|hit| hit.id.as_str())
     }
 
+    /// One entry of the transcript currently on screen (the focused child's,
+    /// or the session's own), matching what the renderer numbered in
+    /// `row_to_entry`.
+    pub(crate) fn transcript_entry(&self, index: usize) -> Option<&Entry> {
+        match self.focused_child.as_deref() {
+            Some(id) if self.child_entries.contains_key(id) => {
+                self.child_entries.get(id)?.get(index)
+            }
+            _ => self.entries.get(index),
+        }
+    }
+
+    /// The docked-column geometry recorded by the last frame. Only the
+    /// render-module tests inspect it directly; input goes through
+    /// `panel_section_at`.
+    #[cfg(test)]
+    pub(crate) fn panel_layout(&self) -> &PanelLayout {
+        &self.panel_layout
+    }
+
+    /// Replaces the docked-column geometry after a frame is drawn.
+    pub(crate) fn set_panel_layout(&mut self, layout: PanelLayout) {
+        self.panel_layout = layout;
+    }
+
+    /// Which docked section contains `(row, column)`, if the pane is visible
+    /// there. Columns left of the pane (the transcript and separator) return
+    /// `None`, so transcript clicks and scrolling keep working beside it.
+    pub(crate) fn panel_section_at(&self, row: usize, column: usize) -> Option<PanelSection> {
+        if column < self.panel_layout.x {
+            return None;
+        }
+        self.panel_layout
+            .sections
+            .iter()
+            .find(|section| row >= section.top && row <= section.bottom)
+            .map(|section| section.section)
+    }
+
+    /// Whether `row` is the section's title row, which toggles collapse.
+    pub(crate) fn panel_section_header_at(&self, row: usize, column: usize) -> bool {
+        if column < self.panel_layout.x {
+            return false;
+        }
+        self.panel_layout
+            .sections
+            .iter()
+            .any(|section| section.top == row)
+    }
+
+    /// Whether the docked TODO list is collapsed to its title.
+    pub fn todos_pane_collapsed(&self) -> bool {
+        self.todos_section.collapsed
+    }
+
+    /// Whether the docked sub-agent list is collapsed to its title.
+    pub fn subagents_pane_collapsed(&self) -> bool {
+        self.subagents_section.collapsed
+    }
+
+    /// How far a section's rows are scrolled from the top.
+    pub(crate) fn panel_scroll(&self, section: PanelSection) -> usize {
+        match section {
+            PanelSection::Todos => self.todos_section.scroll,
+            PanelSection::Subagents => self.subagents_section.scroll,
+        }
+    }
+
+    fn panel_section_state(&mut self, section: PanelSection) -> &mut PanelSectionState {
+        match section {
+            PanelSection::Todos => &mut self.todos_section,
+            PanelSection::Subagents => &mut self.subagents_section,
+        }
+    }
+
+    /// Collapses or expands a docked section from a click on its title. A
+    /// collapsed section cannot be scrolled, so its offset is dropped; an
+    /// expanded one starts at the top.
+    pub(crate) fn toggle_panel_section(&mut self, section: PanelSection) {
+        let state = self.panel_section_state(section);
+        state.collapsed = !state.collapsed;
+        state.scroll = 0;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Scrolls one docked section by `delta` rows, clamped to its content.
+    /// Collapsed sections ignore the wheel instead of hiding more content.
+    pub(crate) fn scroll_panel_section(&mut self, section: PanelSection, delta: isize) {
+        let max = match section {
+            PanelSection::Todos => {
+                // Group headers are scrollable rows too, so a grouped list is
+                // longer than its item count.
+                let owners = self
+                    .todos
+                    .items
+                    .iter()
+                    .map(|item| item.owner.as_str())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len();
+                let headers = if owners > 1 { owners } else { 0 };
+                self.todos.items.len() + headers
+            }
+            PanelSection::Subagents => self.subagents.len().saturating_mul(2),
+        };
+        let state = self.panel_section_state(section);
+        if state.collapsed {
+            return;
+        }
+        state.scroll = (state.scroll as isize + delta).clamp(0, max.saturating_sub(1) as isize)
+            as usize;
+    }
+
     /// Whether any sub-agent row is still running.
     pub fn has_running_subagent(&self) -> bool {
         self.subagents
@@ -199,6 +311,9 @@ impl App {
     pub fn set_todos(&mut self, todos: Todos) {
         if todos.total == 0 {
             self.todos_pane = TodosPane::Auto;
+            // An empty list drops the previous collapse/scroll state, so the
+            // model's next plan starts visible at its first item.
+            self.todos_section = PanelSectionState::default();
         }
         self.todos = todos;
     }

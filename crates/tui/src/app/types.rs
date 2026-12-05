@@ -778,6 +778,41 @@ pub(crate) struct SubagentHit {
     pub id: String,
 }
 
+/// Which section of the docked right column a row belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelSection {
+    Todos,
+    Subagents,
+}
+
+/// The rows one section of the docked column occupied in the last frame.
+/// `top` is the section's title row, which also toggles collapse on a click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PanelSectionLayout {
+    pub(crate) section: PanelSection,
+    pub(crate) top: usize,
+    pub(crate) bottom: usize,
+}
+
+/// Geometry of the docked right column for the current frame, recorded by the
+/// renderer so mouse input knows when it is over the pane, which section it is
+/// over, and whether it landed on a section's collapse header.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PanelLayout {
+    /// Left edge of the pane's content, so a click on the separator stays a
+    /// transcript click.
+    pub(crate) x: usize,
+    pub(crate) sections: Vec<PanelSectionLayout>,
+}
+
+/// User state for one docked section: collapsed to just its title, and how far
+/// its rows are scrolled from the top.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PanelSectionState {
+    pub(crate) collapsed: bool,
+    pub(crate) scroll: usize,
+}
+
 /// One row in the sub-agent pane, newest last.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentRow {

@@ -14,7 +14,7 @@ use std::io::{self, Write};
 
 use crossterm::style::Color;
 
-use crate::app::{App, TodoRow};
+use crate::app::{App, PanelSection, TodoRow};
 use crate::markdown::Style;
 
 use super::draw_text_at;
@@ -105,10 +105,13 @@ pub(super) fn draw_todos_pane(
 
     // The title and bar describe the session being presented. A child running
     // alongside it has its own group and must not move the leader's count.
+    // The marker is also the click target: `▾` expanded, `▸` collapsed.
+    let collapsed = app.todos_pane_collapsed();
+    let marker = if collapsed { '▸' } else { '▾' };
     let progress = todos.main_done_of();
     let title = match progress {
-        Some((completed, total)) => format!("TODOs {completed}/{total}"),
-        None => "TODOs".to_string(),
+        Some((completed, total)) => format!("{marker} TODOs {completed}/{total}"),
+        None => format!("{marker} TODOs"),
     };
     draw_text_at(
         out,
@@ -122,6 +125,12 @@ pub(super) fn draw_todos_pane(
         },
         &title,
     )?;
+
+    // Collapsed to the title: the count stays visible, and clicking the title
+    // expands it again.
+    if collapsed {
+        return Ok(());
+    }
 
     let mut row = top_row + 1;
     if let Some((completed, total)) = progress
@@ -147,66 +156,39 @@ pub(super) fn draw_todos_pane(
     }
 
     let item_rows = bottom_row.saturating_sub(row).saturating_add(1);
+    if item_rows == 0 {
+        return Ok(());
+    }
+
     let grouped = groups(todos);
     let multi = grouped.len() > 1;
-    let needed = todos.items.len() + if multi { grouped.len() } else { 0 };
-    let overflow = needed > item_rows;
-    let budget = if overflow {
-        item_rows.saturating_sub(1)
-    } else {
-        item_rows
-    };
 
-    let mut used = 0;
-    let mut drawn_items = 0;
+    // A flat list lets the wheel scroll the same rows that are drawn, so a
+    // grouped list scrolls over its owner headers too instead of skipping them.
+    enum Line<'a> {
+        Header(&'a Group<'a>),
+        Item(&'a TodoRow),
+    }
+    let mut lines: Vec<Line<'_>> = Vec::new();
     for group in &grouped {
-        if used >= budget {
-            break;
-        }
         if multi {
-            let header = format!(
-                "▸ {} {}/{}",
-                group_label(group),
-                group.completed,
-                group.total
-            );
-            draw_text_at(
-                out,
-                x,
-                row,
-                width,
-                Style {
-                    fg: Some(Color::DarkGrey),
-                    bold: true,
-                    ..Style::default()
-                },
-                &header,
-            )?;
-            row += 1;
-            used += 1;
-            if used >= budget {
-                break;
-            }
+            lines.push(Line::Header(group));
         }
         for item in &group.items {
-            if used >= budget {
-                break;
-            }
-            let box_char = if item.completed { '☑' } else { '☐' };
-            draw_text_at(
-                out,
-                x,
-                row,
-                width,
-                Style::default(),
-                &format!("{} {}  {}", box_char, item.id, item.title),
-            )?;
-            row += 1;
-            used += 1;
-            drawn_items += 1;
+            lines.push(Line::Item(item));
         }
     }
-    if overflow && drawn_items < todos.items.len() && row <= bottom_row {
+    if lines.is_empty() {
+        return Ok(());
+    }
+
+    let stored = app.panel_scroll(PanelSection::Todos);
+    let max_start = lines.len().saturating_sub(item_rows);
+    let start = stored.min(max_start);
+    let has_above = start > 0;
+
+    let mut budget = item_rows;
+    if has_above {
         draw_text_at(
             out,
             x,
@@ -217,7 +199,67 @@ pub(super) fn draw_todos_pane(
                 italic: true,
                 ..Style::default()
             },
-            &format!("… {} more", todos.items.len() - drawn_items),
+            &format!("↑ {start} more"),
+        )?;
+        row += 1;
+        budget = budget.saturating_sub(1);
+    }
+
+    let below = lines.len().saturating_sub(start) > budget;
+    let content_rows = if below {
+        budget.saturating_sub(1)
+    } else {
+        budget
+    };
+    let end = (start + content_rows).min(lines.len());
+    for line in &lines[start..end] {
+        match line {
+            Line::Header(group) => {
+                let header = format!(
+                    "▸ {} {}/{}",
+                    group_label(group),
+                    group.completed,
+                    group.total
+                );
+                draw_text_at(
+                    out,
+                    x,
+                    row,
+                    width,
+                    Style {
+                        fg: Some(Color::DarkGrey),
+                        bold: true,
+                        ..Style::default()
+                    },
+                    &header,
+                )?;
+            }
+            Line::Item(item) => {
+                let box_char = if item.completed { '☑' } else { '☐' };
+                draw_text_at(
+                    out,
+                    x,
+                    row,
+                    width,
+                    Style::default(),
+                    &format!("{} {}  {}", box_char, item.id, item.title),
+                )?;
+            }
+        }
+        row += 1;
+    }
+    if below && content_rows < budget {
+        draw_text_at(
+            out,
+            x,
+            row,
+            width,
+            Style {
+                fg: Some(Color::DarkGrey),
+                italic: true,
+                ..Style::default()
+            },
+            &format!("… {} more", lines.len() - end),
         )?;
     }
     Ok(())

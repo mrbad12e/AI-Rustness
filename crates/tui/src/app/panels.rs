@@ -38,11 +38,11 @@ impl App {
     /// transcript currently on screen (the focused child's, or the session's).
     pub fn toggle_collapse(&mut self, index: usize) {
         let entry = match self.focused_child.clone() {
-            Some(id) => self
+            Some(id) if self.child_entries.contains_key(&id) => self
                 .child_entries
                 .get_mut(&id)
                 .and_then(|entries| entries.get_mut(index)),
-            None => self.entries.get_mut(index),
+            _ => self.entries.get_mut(index),
         };
         if let Some(entry) = entry
             && entry.role == Role::Thinking
@@ -83,6 +83,11 @@ impl App {
         self.focused_child = None;
         self.subagent_hits.clear();
         self.subagents_pane = SubagentPane::Auto;
+        // A new session's panel starts expanded at the top; a collapsed or
+        // scrolled list belongs to the session the user was already reading.
+        self.todos_section = PanelSectionState::default();
+        self.subagents_section = PanelSectionState::default();
+        self.panel_layout = PanelLayout::default();
     }
 
     /// A sub-agent run started. Replaces any row with the same id, otherwise

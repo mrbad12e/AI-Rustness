@@ -14,7 +14,7 @@ use std::io::{self, Write};
 
 use crossterm::style::Color;
 
-use crate::app::{App, SubagentHit, SubagentStatus};
+use crate::app::{App, PanelSection, SubagentHit, SubagentStatus};
 use crate::markdown::Style;
 
 use super::draw_text_at;
@@ -51,12 +51,16 @@ pub(super) fn draw_subagents_pane(
         return Ok(hits);
     }
 
-    // The pane is also the only way to open a child's transcript, so say so
-    // instead of leaving the click as undiscoverable secret state.
-    let title = if app.focused_child().is_some() {
-        "Sub-agents · Esc back"
+    // The marker is the click target: `▾` expanded, `▸` collapsed. The pane is
+    // also the only way to open a child's transcript, so say so instead of
+    // leaving the click as undiscoverable secret state.
+    let collapsed = app.subagents_pane_collapsed();
+    let title = if collapsed {
+        format!("▸ Sub-agents {}", rows.len())
+    } else if app.focused_child().is_some() {
+        "▾ Sub-agents · Esc back".to_string()
     } else {
-        "Sub-agents · click"
+        "▾ Sub-agents · click".to_string()
     };
     draw_text_at(
         out,
@@ -68,15 +72,23 @@ pub(super) fn draw_subagents_pane(
             bold: true,
             ..Style::default()
         },
-        title,
+        &title,
     )?;
+    if collapsed {
+        return Ok(hits);
+    }
 
-    let mut row = top_row + 1;
+    // Build the rows once so the wheel can scroll over the same two-line
+    // entries that are drawn (header + last-event detail).
+    struct Line {
+        text: String,
+        style: Style,
+        indent: usize,
+        id: String,
+    }
     let newest = rows.len().saturating_sub(1);
+    let mut lines: Vec<Line> = Vec::new();
     for (index, row_data) in rows.iter().enumerate() {
-        if row > bottom_row {
-            break;
-        }
         let is_newest = index == newest;
         let is_focused = app.focused_child() == Some(row_data.id.as_str());
         let style = if is_focused {
@@ -108,20 +120,15 @@ pub(super) fn draw_subagents_pane(
         } else {
             row_data.agent.as_str()
         };
-        let header = format!("{} {} {}", glyph, name, row_data.steps);
-        draw_text_at(out, x, row, width, style, &header)?;
-        hits.push(SubagentHit {
-            row,
-            x,
+        lines.push(Line {
+            text: format!("{} {} {}", glyph, name, row_data.steps),
+            style,
+            indent: 0,
             id: row_data.id.clone(),
         });
-        row += 1;
 
         // Line 2: the last event, clipped, prefixed by kind. A running row
         // with no event yet draws `starting…` so it is never blank.
-        if row > bottom_row {
-            break;
-        }
         let detail = if row_data.last.is_empty() {
             match row_data.status {
                 SubagentStatus::Running => GLYPH_STARTING.to_string(),
@@ -131,24 +138,83 @@ pub(super) fn draw_subagents_pane(
             row_data.last.clone()
         };
         if !detail.is_empty() {
-            draw_text_at(
-                out,
-                x + 2,
-                row,
-                width.saturating_sub(2),
-                Style {
+            lines.push(Line {
+                text: detail,
+                style: Style {
                     fg: Some(Color::DarkGrey),
                     ..Style::default()
                 },
-                &detail,
-            )?;
-            hits.push(SubagentHit {
-                row,
-                x,
+                indent: 2,
                 id: row_data.id.clone(),
             });
-            row += 1;
         }
+    }
+
+    let item_rows = bottom_row.saturating_sub(top_row).saturating_add(1);
+    if item_rows <= 1 || lines.is_empty() {
+        return Ok(hits);
+    }
+    // The title above consumed `top_row`; start on the next row.
+    let mut row = top_row + 1;
+    let item_rows = item_rows - 1;
+    let stored = app.panel_scroll(PanelSection::Subagents);
+    let max_start = lines.len().saturating_sub(item_rows);
+    let start = stored.min(max_start);
+    let has_above = start > 0;
+
+    let mut budget = item_rows;
+    if has_above {
+        draw_text_at(
+            out,
+            x,
+            row,
+            width,
+            Style {
+                fg: Some(Color::DarkGrey),
+                italic: true,
+                ..Style::default()
+            },
+            &format!("↑ {start} more"),
+        )?;
+        row += 1;
+        budget = budget.saturating_sub(1);
+    }
+    let below = lines.len().saturating_sub(start) > budget;
+    let content_rows = if below {
+        budget.saturating_sub(1)
+    } else {
+        budget
+    };
+    let end = (start + content_rows).min(lines.len());
+    for line in &lines[start..end] {
+        draw_text_at(
+            out,
+            x + line.indent,
+            row,
+            width.saturating_sub(line.indent),
+            line.style,
+            &line.text,
+        )?;
+        hits.push(SubagentHit {
+            row,
+            x,
+            id: line.id.clone(),
+        });
+        row += 1;
+    }
+    if below && content_rows < budget {
+        draw_text_at(
+            out,
+            x,
+            row,
+            width,
+            Style {
+                fg: Some(Color::DarkGrey),
+                italic: true,
+                ..Style::default()
+            },
+            &format!("… {} more", lines.len() - end),
+        )?;
     }
 
     Ok(hits)

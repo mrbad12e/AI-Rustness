@@ -90,13 +90,28 @@ impl App {
         if !self.mouse_capture {
             return None;
         }
+        let row = mouse.row as usize;
+        let column = mouse.column as usize;
+        let panel_section = self.panel_section_at(row, column);
+
+        // The wheel belongs to the docked column when the pointer is over it,
+        // so a long TODO list or delegation log can be read without losing the
+        // transcript's position.
         match mouse.kind {
             MouseEventKind::ScrollUp => {
-                self.scroll_up(3);
+                if let Some(section) = panel_section {
+                    self.scroll_panel_section(section, -3);
+                } else {
+                    self.scroll_up(3);
+                }
                 return None;
             }
             MouseEventKind::ScrollDown => {
-                self.scroll_down(3);
+                if let Some(section) = panel_section {
+                    self.scroll_panel_section(section, 3);
+                } else {
+                    self.scroll_down(3);
+                }
                 return None;
             }
             MouseEventKind::Down(MouseButton::Left) => {}
@@ -109,23 +124,30 @@ impl App {
             return None;
         }
 
-        // A click on the docked sub-agent pane focuses that child's transcript
-        // (or returns to the session's when the same row is clicked again).
-        let row = mouse.row as usize;
-        let column = mouse.column as usize;
-        if let Some(id) = self.subagent_hit_at(row, column) {
-            let id = id.to_string();
-            self.toggle_focus(&id);
+        // A click inside the docked column never reaches the transcript behind
+        // it: the section title collapses/expands that list, and a sub-agent
+        // row focuses that child's transcript (or returns to the session's when
+        // the same row is clicked again).
+        if let Some(section) = panel_section {
+            if self.panel_section_header_at(row, column) {
+                self.toggle_panel_section(section);
+                return None;
+            }
+            if let Some(id) = self.subagent_hit_at(row, column) {
+                let id = id.to_string();
+                self.toggle_focus(&id);
+            }
             return None;
         }
 
         // Row 0 is the title; transcript rows start at 1. `row_to_entry` holds
-        // only the rows currently visible, so this also works when scrolled.
+        // only the rows currently visible, so this also works when scrolled and
+        // indexes whichever transcript is on screen (a focused child's or the
+        // session's own).
         if row > 0 && row - 1 < self.row_to_entry.len() {
             let entry_index = self.row_to_entry[row - 1];
             if self
-                .entries
-                .get(entry_index)
+                .transcript_entry(entry_index)
                 .is_some_and(|entry| entry.role == Role::Thinking)
             {
                 return Some(Action::ToggleCollapse(entry_index));
