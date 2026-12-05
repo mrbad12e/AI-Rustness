@@ -208,7 +208,6 @@ fn default_tool_axis_uses_builtins_and_asks_before_writes() {
 		"find_files",
 		"grep",
 		"bash",
-		"execute",
 		"todo_add",
 		"recall",
 	] {

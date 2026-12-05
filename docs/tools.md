@@ -12,7 +12,7 @@ Companion document: [`permissions.md`](permissions.md) — what the tools are
 | --- | --- |
 | To know which tools exist | [The catalog](#the-catalog) |
 | To add a tool | [Adding a tool](#adding-a-tool) |
-| To understand `bash` / `execute` safety | [The sandbox](#the-sandbox) |
+| To understand `bash` safety | [The sandbox](#the-sandbox) |
 | To give a command access to another directory | [`request_access`](#request_access-and-directory-grants) |
 | To know why an output was cut off | [Output clipping](#output-clipping) |
 | To know why a tool said "no database configured" | [The three knobs](#the-three-process-wide-knobs) |
@@ -191,10 +191,9 @@ itself.
 | Tool | Arguments | Notes |
 | --- | --- | --- |
 | `bash` | `command` | `bash -c <command>`, fresh shell per call |
-| `execute` | `program`, `args` | direct exec, no shell |
 
-Both go through `sandbox::run_command` and therefore through the sandbox
-described below. Both share:
+It goes through `sandbox::run_command` and therefore through the sandbox
+described below:
 
 - **300 s** cap (`COMMAND_TIMEOUT`), enforced on the process group;
 - **stdin closed**, so a tool can never consume the harness's terminal input;
@@ -202,12 +201,16 @@ described below. Both share:
 
 The `bash` description is written for the model and carries most of the
 operational advice: `cd` does not persist between calls, redirect both streams
-for background processes, use the file tools for files. `execute` is for when
-you have a program and an argument vector and no shell semantics are wanted.
+for background processes, use the file tools for files.
 
-`execute`'s `args` must be an **array**; a missing array is
-`"execute: missing 'args' array argument"`, and non-string elements are silently
-dropped by `filter_map(Value::as_str)`.
+> **There used to be an `execute` tool** taking `program` + `args` and running it
+> without a shell. It was removed because it bought nothing: the sandbox and the
+> permission check were identical, so the only difference was that it could not
+> expand `$VAR`, glob, or chain `&&` — every call it could make was expressible
+> through `bash`, and arguments that legitimately contain `$` or `*` are the one
+> case it handled better, at the cost of a second code path through
+> `action_for_tool`, `command_for_tool`, the TUI's typed view, and the sub-agent
+> tool lanes. One shell tool is one set of rules to reason about.
 
 ### `request_access` and directory grants
 
@@ -228,8 +231,8 @@ On success the grant is installed in the process-wide registry
 (`add_access_grant`, which widens an existing entry for the same path instead of
 duplicating) and the tool returns:
 
-> `read+write access to <path> is granted; bash and execute can use it now. A
-> one-turn approval ends with this turn, while a session approval is kept on
+> `read+write access to <path> is granted; bash can use it now. A one-turn
+> approval ends with this turn, while a session approval is kept on
 > resume.`
 
 The full lifecycle — where grants are stored, how they are bound, `covers()` —
@@ -459,7 +462,7 @@ through `OnceLock`s set once at startup:
 | --- | --- | --- | --- |
 | `set_knowledge_db(path)` | `KNOWLEDGE_DB` | `src/main.rs:696` | `recall`, `note_*` |
 | `set_memory_roots(project, home)` | `MEMORY_ROOTS` | `src/main.rs:701` | `memory_*` |
-| `sandbox::set_access_grants` / `add_access_grant` | `ACCESS_GRANTS` | `chat::run_turn` | `bash`, `execute`, `request_access` |
+| `sandbox::set_access_grants` / `add_access_grant` | `ACCESS_GRANTS` | `chat::run_turn` | `bash`, `request_access` |
 
 Each setter returns `bool`, and **only the first call takes effect**. That is a
 feature for tests — one test cannot redirect another mid-run — and a constraint

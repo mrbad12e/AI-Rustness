@@ -455,22 +455,6 @@ fn render_tool_call(
             render_command_header("bash", command, width, show_tool_output, entry.expanded, out);
             true
         }
-        TypedView::Execute { program, args } => {
-            let text = if args.is_empty() {
-                program.clone()
-            } else {
-                format!("{} {}", program, args.join(" "))
-            };
-            render_command_header(
-                "execute",
-                &Command::new(text),
-                width,
-                show_tool_output,
-                entry.expanded,
-                out,
-            );
-            true
-        }
         TypedView::Subagent { agent, task } => {
             render_subagent(agent, task, width, show_tool_output, out);
             true

@@ -1377,8 +1377,8 @@ fn bash_result_previews_four_lines_then_click_expands() {
 fn bash_output_with_no_body_says_so() {
     let mut app = App::new("t");
     app.apply(Update::Tool {
-        name: "execute".to_string(),
-        text: "[tool result: execute]\n".to_string(),
+        name: "bash".to_string(),
+        text: "[tool result: bash]\n".to_string(),
         is_error: false,
     });
 
@@ -1435,23 +1435,6 @@ fn short_bash_tool_call_stays_on_one_line() {
     let text = rendered(&app);
     assert!(text.contains("→ bash cargo test"), "{}", text);
     assert!(!text.contains('…'), "{}", text);
-}
-
-#[test]
-fn execute_tool_call_shows_program_and_args() {
-    let mut app = App::new("t");
-    app.apply(Update::ToolCall {
-        name: "execute".to_string(),
-        arguments: serde_json::json!({
-            "program": "cargo",
-            "args": ["test", "-p", "tui"],
-        })
-        .to_string(),
-    });
-
-    let text = rendered(&app);
-    assert!(text.contains("→ execute cargo test -p tui"), "{}", text);
-    assert!(!text.contains("\"args\""), "{}", text);
 }
 
 #[test]

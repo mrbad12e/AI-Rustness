@@ -43,7 +43,6 @@ pub(crate) fn action_for_tool(tool_name: &str, args: &Value, resolve: bool) -> O
         "find_files" => Some(Action::read_file(path("base", "."))),
         "write_file" | "str_replace" => Some(Action::write_file(path("path", ""))),
         "bash" => Some(Action::run_command(arg("command"))),
-        "execute" => Some(Action::run_command(arg("program"))),
         "web_fetch" => Some(Action::network(arg("url"))),
         "web_search" => Some(Action::network(arg("query"))),
         // A directory request is answered by the user, not by the path policy;
@@ -94,25 +93,6 @@ pub(crate) fn command_for_tool(tool_name: &str, args: &Value) -> Option<String> 
     let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
     match tool_name {
         "bash" => Some(arg("command").to_string()),
-        "execute" => {
-            let program = arg("program");
-            let args = args
-                .get("args")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .unwrap_or_default();
-            Some(if args.is_empty() {
-                program.to_string()
-            } else {
-                format!("{program} {args}")
-            })
-        }
         _ => None,
     }
 }

@@ -204,10 +204,6 @@ fn tool_calls_map_to_permission_actions() {
         Action::run_command("cargo test")
     );
     assert_eq!(
-        action("execute", &json!({"program": "rg", "args": ["x"]})),
-        Action::run_command("rg")
-    );
-    assert_eq!(
         action("web_fetch", &json!({"url": "https://example.com"})),
         Action::network("https://example.com")
     );
@@ -240,11 +236,6 @@ fn tool_calls_map_to_permission_actions() {
     assert_eq!(
         command_for_tool("bash", &json!({"command": "cargo test"})).as_deref(),
         Some("cargo test")
-    );
-    assert_eq!(
-        command_for_tool("execute", &json!({"program": "rg", "args": ["x", "y"]}))
-            .as_deref(),
-        Some("rg x y")
     );
     assert_eq!(command_for_tool("read_file", &path), None);
 }

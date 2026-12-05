@@ -92,13 +92,8 @@ pub fn tools() -> &'static [ToolSpec] {
 				json!({"type":"object","properties":{"command":{"type":"string","description":"Command line passed to bash -c."}},"required":["command"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
-				"execute",
-				"Run a program with arguments in the configured working directory. Write access is limited to the launch directory and /tmp; call request_access first for any other directory. The program is killed after 5 minutes and stdin is closed.",
-				json!({"type":"object","properties":{"program":{"type":"string","description":"Program to run."},"args":{"type":"array","items":{"type":"string"},"description":"Arguments passed to the program."}},"required":["program","args"],"additionalProperties":false}),
-			),
-			ToolSpec::new(
 				"request_access",
-				"Ask the user to make an existing directory outside the launch directory and /tmp available to bash and execute. A write grant also allows reading. The user chooses whether the grant lasts one turn or the rest of the session, so ask once when a copy, move, or build output targets another directory instead of reporting the task impossible.",
+				"Ask the user to make an existing directory outside the launch directory and /tmp available to bash. A write grant also allows reading. The user chooses whether the grant lasts one turn or the rest of the session, so ask once when a copy, move, or build output targets another directory instead of reporting the task impossible.",
 				json!({"type":"object","properties":{"path":{"type":"string","description":"Existing directory to grant."},"access":{"type":"string","enum":["read","write"],"description":"'read' (default) or 'write' (read and write)."}},"required":["path"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
@@ -210,7 +205,6 @@ pub const LOCAL_TOOLS: &[&str] = &[
 	"find_files",
 	"grep",
 	"bash",
-	"execute",
 ];
 
 /// Coordination tools every sub-agent keeps regardless of scope: transcript

@@ -166,8 +166,8 @@ A delegation carries a `scope` that narrows the child's tool list to one lane:
 
 | `scope` | Keeps | Drops |
 | --- | --- | --- |
-| `repo` | file tools, `bash`/`execute` | `web_fetch`, `web_search` |
-| `web` | `web_fetch`, `web_search` | file tools, `bash`/`execute` |
+| `repo` | file tools, `bash` | `web_fetch`, `web_search` |
+| `web` | `web_fetch`, `web_search` | file tools, `bash` |
 | `all` (default) | everything | — |
 
 `tools::subagent_tools_scoped` applies the filter after `subagent_tools`, so the

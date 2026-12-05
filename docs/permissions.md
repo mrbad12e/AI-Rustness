@@ -237,7 +237,7 @@ Read it as five groups, in evaluation order.
 ### 1. Tools allowed
 
 `read_file`, `read_lines`, `list_dir`, `find_files`, `grep`, `bash`,
-`execute`, every `todo_*`, `recall`, `note_add`, `note_search`, `memory_add`,
+every `todo_*`, `recall`, `note_add`, `note_search`, `memory_add`,
 `memory_search`, `web_fetch`, `web_search`.
 
 The web tools are allowed so the session can be the leader of a research
@@ -307,8 +307,8 @@ Resolution does two things:
   guess like `/home/user` burned calls on a machine where home is
   `/mnt/drive/user`. It was also a hole: `~/.agents/credential/config.json` does
   not begin with `/`, so `deny_read("/**")` never matched the literal string and a
-  permissive policy allowed it. The command tools (`bash`, `execute`) get the
-  expanded form too, because they hand their argument straight to the kernel.
+  permissive policy allowed it. `bash` gets the expanded form too, because it
+  hands its argument straight to the kernel.
 - **The path is canonicalized**, so a symlink is judged as the file it points
   at. Rules are text; `fs` follows links. `read_file("/tmp/link")` matched the
   `/tmp/**` allow while the kernel opened a file outside every root, which is

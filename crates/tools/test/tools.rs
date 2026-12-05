@@ -1178,7 +1178,6 @@ fn a_scope_narrows_a_subagents_tools_and_keeps_the_shared_ones() {
 	assert!(!web.contains(&"read_file"));
 	assert!(!web.contains(&"list_dir"));
 	assert!(!web.contains(&"bash"));
-	assert!(!web.contains(&"execute"));
 	assert!(web.contains(&"note_add"));
 	assert!(web.contains(&"memory_search"));
 	assert!(web.contains(&"todo_list"));

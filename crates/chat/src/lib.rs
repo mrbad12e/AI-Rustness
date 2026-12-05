@@ -58,7 +58,7 @@ pub fn system_prompt() -> String {
         it exists, and follow its instructions.\n\n\
         PRIORITY: use the built-in tools instead of bash for file work. Use read_file, \
         read_lines, list_dir, find_files, and grep to inspect code, and str_replace or \
-        write_file to change it. Use bash or execute only for commands that a dedicated \
+        write_file to change it. Use bash only for commands that a dedicated \
         tool cannot express (building, testing, git, package managers, pipelines). Never \
         use cat, sed, awk, or python just to read or edit a file when a built-in tool can \
         do it. Put scratch files in /tmp, not in the repository.\n\n\

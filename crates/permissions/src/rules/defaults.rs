@@ -54,7 +54,6 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		Rule::ask_tool("str_replace"),
 		Rule::ask_tool("write_file"),
 		Rule::allow_tool("bash"),
-		Rule::allow_tool("execute"),
 		Rule::allow_tool("todo_add"),
 		Rule::allow_tool("todo_list"),
 		Rule::allow_tool("todo_toggle"),

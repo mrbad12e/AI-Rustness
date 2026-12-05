@@ -922,9 +922,8 @@ impl ChatObserver for DelegationObserver<'_> {
 fn tool_call_detail(name: &str, arguments: &str) -> String {
     let value: Option<serde_json::Value> = serde_json::from_str(arguments).ok();
     let detail = match (name, value.as_ref()) {
-        ("bash" | "execute", Some(value)) => value
+        ("bash", Some(value)) => value
             .get("command")
-            .or_else(|| value.get("program"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
