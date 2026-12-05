@@ -170,6 +170,25 @@ fn alert_fires_once_per_upward_crossing_and_rearms() {
 }
 
 #[test]
+fn a_still_full_alert_does_not_refire_after_compaction() {
+    let mut alert = ContextAlert::default();
+    // The crossing fires once.
+    assert_eq!(
+        alert.observe(ContextLevel::Critical),
+        Some(ContextLevel::Critical)
+    );
+    // A compaction that did not help must NOT re-fire at the same level.
+    assert_eq!(alert.observe(ContextLevel::Critical), None);
+    // Dropping back down re-arms, but does not itself fire.
+    assert_eq!(alert.observe(ContextLevel::Normal), None);
+    // A later upward crossing still fires.
+    assert_eq!(
+        alert.observe(ContextLevel::Warning),
+        Some(ContextLevel::Warning)
+    );
+}
+
+#[test]
 fn estimate_tokens_is_monotonic() {
     let small = estimate_tokens(&conversation());
     let mut longer = conversation();
