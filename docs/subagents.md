@@ -207,6 +207,46 @@ never hidden from a run search.
 The child prompt spells this out and tells the child to record durable findings
 before it finishes; the leader is told to curate stable facts into memory itself.
 
+Two things are pushed rather than pulled, because a pull costs a request:
+
+- The prompt carries an **"Already established this run"** block built from
+  `Store::notes_in_run` — up to 8 notes, subject ≤40 chars and first body line
+  ≤90 chars, `…`-truncated. Worst case is a few hundred tokens, less than one
+  `note_search` call answers with.
+- The report carries a **`run_notes` digest** of the notes written during that
+  child's run, so the leader learns what the child found without searching for
+  it. The block is appended after the answer, never before it.
+
+## A refusal is final
+
+`permission denied` used to read like a transient error, so a model re-asked —
+and each re-ask is a full request. Observed: a delegation issued four `bash ls`
+calls in three seconds, the burst tripped the provider's rate limit, and the run
+died with every tool call it had made unexported.
+
+Two changes:
+
+- The refusal text (built by `denied_result` / `refused_result` in
+  `crates/chat/src/turn/policy.rs`) says the decision is not transient and cannot
+  succeed this turn; a denied `bash` additionally names the file tools that work
+  instead. The child prompt states the same rule up front.
+- `run_turn` keeps a per-turn set of `(tool, target, reason)` refusals. A repeat
+  is still written to the store, because every tool call needs a result row, and
+  still pushed to history, because the assistant message holding that `tool_call_id`
+  is already there and a provider rejects an unanswered call — but it is answered
+  with `refused_result` ("already refused this turn") instead of a fresh
+  explanation, and the observer says what happened.
+
+Only a refusal the **policy** made is remembered. A refusal the **user** made
+(`Approval::Deny`) is not, and neither is an approval timeout: the first answers
+one prompt, and the second may just be a UI that is slow or absent, so neither
+proves that asking again would fail. Those repeats are re-asked and re-explained
+in full, which is what keeps a timeout recoverable.
+
+The tool list itself is **not** pruned: `api_tools` is built once per turn and
+never rebuilt, because mutating it invalidates the provider's prompt cache. The
+model keeps being offered the tool and is told in words that asking is wasted.
+
 ## The child is a real session
 
 `run_subagent` calls `store.create_session`, so the delegation leaves a transcript.
@@ -250,8 +290,30 @@ sub-agent 'explorer' finished after 6 tool call(s) using aliyun/qwen3-max (sessi
 <the child's last assistant message>
 ```
 
-A stopped run (a provider error) puts `[stopped: …]` **before** the answer, so the
-caveat cannot be skimmed past. An empty answer says so rather than looking blank.
+A stopped run puts `[stopped: …]` **before** the answer, so the caveat cannot be
+skimmed past. An empty answer says so rather than looking blank — and if the run
+stopped early it says that instead of suggesting the work "may have been done",
+because there is a reason in the caveat and no report to read.
+
+"The child's request fails" is the case worth understanding. A failed model request
+is **not** an `Err` from the turn loop: the transcript is still valid and an
+interactive user can resume, so the loop breaks out, keeps the transcript, and
+returns `Ok(TurnReport)` with `failure: Some(reason)`. The reason has to be carried
+there because `observer.error` only writes to the screen — it persists no message
+row — so without that field a delegation saw `Ok` with an empty answer and told the
+parent model only that the child "produced no final message". A rate limit, a
+crashed server, and a prompt the child ignored were indistinguishable. The
+`[stopped: HTTP error 429 Too Many Requests: …]` caveat the parent reads comes from
+`TurnReport::failure`.
+
+Note what is **not** retried: nothing about a *stream*. A `429`, a `5xx`, and a
+connection failure are retried (three attempts, `Retry-After` honoured up to 10s,
+otherwise 250ms → 500ms → 1s), because those can be re-issued safely — but once a
+response has started streaming, a failure is reported instead of retried, since its
+deltas were already forwarded to the observer and a second attempt would duplicate
+them. A child issues one request per tool-loop step, so a quota-constrained provider
+used to fail it mid-run while the parent kept working; the `[stopped: …]` caveat is
+now the *last* resort rather than the first.
 
 ## Failure modes, on purpose
 

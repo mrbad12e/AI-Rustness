@@ -152,3 +152,37 @@ fn notes_are_free_of_a_session_to_survive_it() {
 	let surviving = store.get_note(&note.id).unwrap().expect("note survives");
 	assert_eq!(surviving.session_id.as_deref(), Some(session.as_str()));
 }
+
+#[test]
+fn notes_in_run_returns_newest_first_filtered_by_run_and_hides_superseded() {
+	// The digest a sub-agent inherits is built from this query, so two
+	// properties matter: it must not leak another run's notes, and it must not
+	// resurrect a note that was already corrected.
+	let store = store();
+	let mine = store
+		.add_note(Some("run-a"), "fact", "shared with the run", "src/a.rs")
+		.unwrap();
+	store
+		.add_note(None, "fact", "written outside a turn", "src/b.rs")
+		.unwrap();
+	store
+		.add_note(Some("run-b"), "fact", "another delegation", "src/c.rs")
+		.unwrap();
+	let superseded = store
+		.add_note(Some("run-a"), "fact", "wrong earlier claim", "src/d.rs")
+		.unwrap();
+	store.supersede_note(&superseded.id, &mine.id).unwrap();
+
+	let hits = store.notes_in_run("run-a", 8).unwrap();
+	let subjects: Vec<&str> = hits.iter().map(|h| h.note.subject.as_str()).collect();
+
+	// Untagged notes are included on purpose: `run` scope is a superset of the
+	// old unscoped behaviour, so an untagged note is never hidden from a run.
+	assert!(subjects.contains(&"src/a.rs"), "{subjects:?}");
+	assert!(subjects.contains(&"src/b.rs"), "{subjects:?}");
+	// Another run's notes never appear.
+	assert!(!subjects.contains(&"src/c.rs"), "{subjects:?}");
+	// A superseded note is hidden from the digest but kept for audit.
+	assert!(!subjects.contains(&"src/d.rs"), "{subjects:?}");
+	assert!(store.get_note(&superseded.id).unwrap().is_some());
+}

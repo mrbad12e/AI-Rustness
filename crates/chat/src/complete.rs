@@ -37,14 +37,20 @@ pub async fn complete(
         tool_choice: None,
     };
 
-    let mut request = client.post(&chat_url).json(&payload);
-    if !api_key.is_empty() {
-        request = request.bearer_auth(api_key);
-    }
-
-    let (message, _) = send_request(request, false, false, &mut Silent)
-        .await
-        .map_err(|error| anyhow!(error))?;
+    let (message, _) = send_request(
+        || {
+            let mut request = client.post(&chat_url).json(&payload);
+            if !api_key.is_empty() {
+                request = request.bearer_auth(api_key);
+            }
+            request
+        },
+        false,
+        false,
+        &mut Silent,
+    )
+    .await
+    .map_err(|error| anyhow!(error))?;
     message
         .content
         .map(|content| content.trim().to_string())

@@ -144,6 +144,28 @@ impl Store {
 		Ok(hits)
 	}
 
+	/// The newest live notes for one run: its own notes plus untagged ones,
+	/// ordered `created_at DESC`, superseded notes excluded. `limit` is clamped
+	/// to 1..=50. No FTS — `created_at DESC` only.
+	pub fn notes_in_run(&self, run: &str, limit: usize) -> Result<Vec<NoteHit>> {
+		let limit = limit.clamp(1, 50) as i64;
+		let mut stmt = self.conn.prepare(
+			"SELECT id, session_id, kind, body, subject, created_at, hits, superseded_by
+			 FROM notes
+			 WHERE superseded_by IS NULL
+			   AND (session_id IS NULL OR session_id = ?1)
+			 ORDER BY created_at DESC
+			 LIMIT ?2",
+		)?;
+		let rows = stmt.query_map(params![run, limit], row_to_note)?;
+		let mut hits = Vec::new();
+		for row in rows {
+			let note = row?;
+			hits.push(NoteHit { note, score: 0.0 });
+		}
+		Ok(hits)
+	}
+
 	/// The newest live notes, for a human to review or for a promotion pass.
 	pub fn list_notes(&self, limit: usize) -> Result<Vec<Note>> {
 		let limit = limit.clamp(1, 500) as i64;

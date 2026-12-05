@@ -5,7 +5,9 @@
 //! the parent reads back), not the HTTP request itself.
 
 use super::*;
-use crate::subagent::{compose_subagent_prompt, deeper, tool_spec, DelegationObserver};
+use crate::subagent::{
+    compose_subagent_prompt, deeper, render_run_notes, tool_spec, DelegationObserver, NoteDigest,
+};
 use crate::{SubagentEvent, SubagentInfo};
 use permissions::Rule;
 use serde_json::json;
@@ -174,6 +176,7 @@ fn a_report_names_the_session_and_carries_the_answer() {
         steps: 4,
         cancelled: false,
         stopped: None,
+        run_notes: vec![],
     };
     let text = report.to_tool_text();
     assert!(text.contains("sub-agent 'explorer'"));
@@ -196,6 +199,7 @@ fn an_empty_answer_says_so_instead_of_looking_blank() {
         steps: 0,
         cancelled: false,
         stopped: None,
+        run_notes: vec![],
     };
     let text = report.to_tool_text();
     assert!(text.contains("a sub-agent"));
@@ -213,6 +217,7 @@ fn a_cancelled_run_reports_cancelled_before_the_answer() {
         steps: 3,
         cancelled: true,
         stopped: None,
+        run_notes: vec![],
     };
     let text = report.to_tool_text();
     assert!(text.contains("cancelled by the user"));
@@ -232,11 +237,116 @@ fn a_stopped_run_reports_its_caveat_before_the_answer() {
         steps: 30,
         cancelled: false,
         stopped: Some("provider failed".to_string()),
+        run_notes: vec![],
     };
     let text = report.to_tool_text();
     let caveat = text.find("[stopped: provider failed]").expect("caveat");
     let answer = text.find("partial").expect("answer");
     assert!(caveat < answer, "the caveat must come before the answer: {text}");
+}
+
+// ------------------------------------------------- the established-notes digest
+
+/// A digest entry, built the way `run_subagent` builds it.
+fn digest(subject: &str, first_line: &str) -> NoteDigest {
+    NoteDigest {
+        subject: subject.to_string(),
+        first_line: first_line.to_string(),
+    }
+}
+
+#[test]
+fn run_notes_digest_empty_when_no_notes() {
+    // The block must render to nothing, so callers can append it unconditionally
+    // without leaving a blank section in a prompt or a report.
+    assert_eq!(render_run_notes(&[]), "");
+}
+
+#[test]
+fn run_notes_digest_truncates_long_subject_and_body() {
+    let long_subject = "s".repeat(120);
+    let long_line = "b".repeat(300);
+    let text = render_run_notes(&[digest(&long_subject, &long_line)]);
+
+    // Caps are 40 and 90 chars *including* the ellipsis that replaces the cut.
+    let line = text.lines().nth(1).expect("one bullet");
+    let (subject, first_line) = line
+        .trim()
+        .trim_start_matches('•')
+        .split_once(" — ")
+        .expect("subject and line are separated");
+    assert_eq!(subject.trim().chars().count(), 40, "subject cap: {line:?}");
+    assert_eq!(first_line.chars().count(), 90, "line cap: {line:?}");
+    assert!(subject.trim().ends_with('…'), "a cut must be visible: {line:?}");
+    assert!(first_line.ends_with('…'), "a cut must be visible: {line:?}");
+}
+
+#[test]
+fn run_notes_digest_caps_at_eight() {
+    // The whole point is to cost less than the `note_search` it replaces, so the
+    // count is capped even when the store returns more.
+    let notes: Vec<NoteDigest> = (0..20)
+        .map(|i| digest(&format!("subject {i}"), &format!("line {i}")))
+        .collect();
+    let text = render_run_notes(&notes);
+    assert_eq!(
+        text.lines().count(),
+        1 + 8,
+        "the header plus at most 8 bullets: {text}"
+    );
+}
+
+#[test]
+fn to_tool_text_appends_run_notes_digest() {
+    let report = SubagentReport {
+        session_id: "s".to_string(),
+        agent: "explorer".to_string(),
+        model: "m".to_string(),
+        provider: "p".to_string(),
+        answer: "Found the parser.".to_string(),
+        steps: 2,
+        cancelled: false,
+        stopped: None,
+        run_notes: vec![digest("src/parse.rs", "the tokenizer is hand-written")],
+    };
+    let text = report.to_tool_text();
+    // The answer is what the leader reads first; the digest follows it so the
+    // findings cannot be mistaken for the report.
+    assert!(
+        text.trim_end().ends_with("the tokenizer is hand-written"),
+        "{text}"
+    );
+    let answer = text.find("Found the parser.").expect("answer");
+    let digest_at = text.find("Already established this run:").expect("digest");
+    assert!(answer < digest_at, "the digest follows the answer: {text}");
+}
+
+#[test]
+fn compose_subagent_prompt_includes_established_notes_block() {
+    let parent = parent_session(vec![]);
+    let target = SubagentTarget {
+        provider: "test".to_string(),
+        base_url: "http://localhost/v1".to_string(),
+        api_key: String::new(),
+        model: "model-a".to_string(),
+        agent: "explorer".to_string(),
+        system_prompt: "You explore code.".to_string(),
+        permissions: vec![],
+    };
+    let request = SubagentRequest::parse(&json!({"task": "find the parser"})).unwrap();
+    let notes = vec![digest("src/parse.rs", "the tokenizer is hand-written")];
+
+    let with_notes = compose_subagent_prompt(&parent, &target, &["grep"], &request, &notes);
+    assert!(
+        with_notes.contains("Already established this run:"),
+        "a child must be told what the run already knows: {with_notes}"
+    );
+    assert!(with_notes.contains("src/parse.rs"));
+
+    // Nothing recorded: the section is absent rather than empty, so a first
+    // child's prompt is not padded with a header for an empty list.
+    let without = compose_subagent_prompt(&parent, &target, &["grep"], &request, &[]);
+    assert!(!without.contains("Already established this run:"));
 }
 
 // ------------------------------------------------------------------ the prompt
@@ -254,7 +364,7 @@ fn the_child_prompt_frames_the_run_and_names_its_tools() {
         permissions: vec![],
     };
     let request = SubagentRequest::parse(&json!({"task": "find the parser"})).unwrap();
-    let prompt = compose_subagent_prompt(&parent, &target, &["read_file", "grep"], &request);
+    let prompt = compose_subagent_prompt(&parent, &target, &["read_file", "grep"], &request, &[]);
 
     // The persona comes first, as the child's own instructions.
     assert!(prompt.starts_with("You explore code."));
@@ -277,6 +387,12 @@ fn the_child_prompt_frames_the_run_and_names_its_tools() {
     // explorer's checklist into the leader's plan.
     assert!(prompt.contains("belongs to this sub-session"), "{prompt}");
     assert!(!prompt.contains("list is shared with the leader"), "{prompt}");
+    // A denial must be presented as final. A child that reads "permission
+    // denied" as a transient error re-asks, and each re-ask is a paid request:
+    // one delegation spent four requests in three seconds that way and the
+    // burst tripped the provider's rate limit, killing the run.
+    assert!(prompt.contains("Tool refusals are final"), "{prompt}");
+    assert!(prompt.contains("do not call it again"), "{prompt}");
 }
 
 #[test]
@@ -292,7 +408,7 @@ fn a_persona_less_child_gets_a_standalone_prompt() {
         permissions: vec![],
     };
     let request = SubagentRequest::parse(&json!({"task": "t"})).unwrap();
-    let prompt = compose_subagent_prompt(&parent, &target, &["read_file"], &request);
+    let prompt = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[]);
     // Without an agent there is still an identity, not an empty system prompt.
     assert!(prompt.starts_with("You are a sub-agent"));
 }

@@ -56,6 +56,52 @@ fn a_cancelled_tool_call_has_one_fixed_shape() {
     );
 }
 
+#[test]
+fn a_denial_says_it_cannot_be_retried() {
+    // The old text was "permission denied: bash ls", which reads like a
+    // transient error. A model retried it four times in three seconds and the
+    // burst tripped the provider's rate limit. The wording must now make it
+    // unambiguous that the decision is final, because one retry is one paid
+    // request.
+    let text = crate::turn::denied_result("read_file", "permission denied: read /etc/shadow");
+    assert!(text.starts_with("[tool error: read_file] permission denied"), "{text}");
+    assert!(
+        text.contains("not a transient failure"),
+        "must not look transient: {text}"
+    );
+    assert!(text.contains("cannot succeed"), "{text}");
+    // The reason survives, so the user and the model both still know what was
+    // refused.
+    assert!(text.contains("/etc/shadow"), "{text}");
+}
+
+#[test]
+fn a_denied_bash_call_names_the_file_tools_instead() {
+    // `bash` is the commonest denial in this harness (`ls`, `cat`, `grep` are
+    // all refused), and the model has to be told what does work, or it will try
+    // the next shell spelling of the same idea.
+    let text = crate::turn::denied_result("bash", "permission denied: bash ls");
+    for tool in ["read_file", "read_lines", "grep", "list_dir", "find_files"] {
+        assert!(text.contains(tool), "missing {tool}: {text}");
+    }
+    // Only `bash` gets this note; a denied `write_file` must not be told to use
+    // `read_file`.
+    let other = crate::turn::denied_result("write_file", "permission denied: write /x");
+    assert!(!other.contains("Shell commands"), "{other}");
+}
+
+#[test]
+fn a_repeated_denial_is_worded_differently_from_the_first() {
+    // The first refusal explains the policy; a repeat only needs to say "I
+    // already told you". Both are final, but the repeat is the one that used to
+    // cost a request per loop.
+    let first = crate::turn::denied_result("bash", "permission denied: bash ls");
+    let repeat = crate::turn::refused_result("bash", "already refused this turn");
+    assert!(repeat.contains("already refused this turn"), "{repeat}");
+    assert!(repeat.contains("not a transient failure"), "{repeat}");
+    assert_ne!(first, repeat);
+}
+
 /// Serves one chat-completions response, then whatever else comes.
 ///
 /// Returns the base URL to hand to `run_turn`.
@@ -254,4 +300,673 @@ async fn a_cancelled_batch_leaves_no_unanswered_tool_call() {
         }),
         "the round must be complete, not repaired"
     );
+}
+
+/// Serves one `429 Too Many Requests` reply to every request, forever.
+///
+/// The body is deliberately the provider's own wording so the test can assert
+/// that the *provider's* message survives the trip into the report, not just a
+/// generic "request failed". The accept loop's deadline must comfortably
+/// outlast the retry budget (5 attempts over ~15s), or the server dies mid-retry
+/// and the test observes a connection error instead of the 429 it is about.
+fn serve_rate_limit() -> String {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = r#"{"error":{"message":"Too Many Requests","type":"rate_limit_error"}}"#;
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buffer = [0u8; 8192];
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    let _ = String::from_utf8_lossy(&buffer[..read]);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    format!("http://{address}")
+}
+
+/// A failed model request must come back as `Ok` *carrying the reason*.
+///
+/// This is the regression: the loop breaks out of `'tool_round` on a provider
+/// error and used to return `Ok(TurnReport { steps, cancelled })` with the cause
+/// dropped on the floor — it survived only as an observer warning, which is not
+/// persisted. A delegation then reported "the sub-agent produced no final
+/// message" for a rate limit, a crash and an ignored prompt alike, which is
+/// impossible to diagnose. `TurnReport::failure` is where the reason lives now.
+#[tokio::test]
+async fn a_failed_request_is_an_ok_turn_that_says_why() {
+    let base_url = serve_rate_limit();
+
+    let db = std::env::temp_dir().join(format!(
+        "chat-rate-limit-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut store = store::Store::open(&db).unwrap();
+    let _cleanup = ScratchDb(db);
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let mut session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &[],
+            ..store::NewSession::default()
+        })
+        .unwrap();
+
+    let mut history = vec![ChatMessage {
+        role: "user".to_string(),
+        content: Some("go".to_string()),
+        tool_call_id: None,
+        tool_calls: None,
+    }];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    let mut observer = RecordingObserver::default();
+    let mut approver = permissions::DenyApprover;
+    let report = run_turn(
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await
+    .expect("a failed model request is not a turn-level error");
+
+    assert!(!report.cancelled, "this was a failure, not a cancellation");
+    assert_eq!(report.steps, 0, "no tool call could have run");
+    let failure = report
+        .failure
+        .as_deref()
+        .expect("the reason must survive the turn");
+    assert!(
+        failure.contains("429"),
+        "the status must be reported: {failure:?}"
+    );
+    assert!(
+        failure.contains("Too Many Requests"),
+        "the provider's own message must survive: {failure:?}"
+    );
+}
+
+/// Collects the error strings the turn reports, so the test can also pin that
+/// the user still sees the failure on screen.
+#[derive(Default)]
+struct RecordingObserver {
+    errors: Vec<String>,
+}
+
+impl chat_protocol::ChatObserver for RecordingObserver {
+    fn error(&mut self, text: &str) {
+        self.errors.push(text.to_string());
+    }
+}
+
+/// Serves `429` for the first `fails` requests, then one good response.
+///
+/// Returns the base URL and a counter of requests actually received, so a test
+/// can assert the retry happened rather than inferring it from the timing.
+fn serve_then_succeed(fails: usize, retry_after: Option<&str>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let retry_after = retry_after.map(str::to_string);
+    let ok = r#"{"choices":[{"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}]}"#;
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buffer = [0u8; 8192];
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    let _ = String::from_utf8_lossy(&buffer[..read]);
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    let response = if n < fails {
+                        let extra = retry_after
+                            .as_deref()
+                            .map(|v| format!("Retry-After: {v}\r\n"))
+                            .unwrap_or_default();
+                        let body = r#"{"status":429,"title":"Too Many Requests"}"#;
+                        format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
+                            ok.len()
+                        )
+                    };
+                    let _ = stream.write_all(response.as_bytes());
+                    if n >= fails {
+                        return;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    (format!("http://{address}"), hits)
+}
+
+/// A throttled request is retried, so one `429` no longer discards a whole run.
+///
+/// This is the companion to [`a_failed_request_is_an_ok_turn_that_says_why`]: the
+/// failure field reports a *final* failure, and this pins that a transient one
+/// never becomes final. Before the retry existed, a single `429` in the middle of
+/// a 20-step delegation threw away every tool call the child had made, because
+/// only its last message crosses back to the parent.
+#[tokio::test]
+async fn a_throttled_request_is_retried_and_the_turn_recovers() {
+    use std::sync::atomic::Ordering;
+
+    let (base_url, hits) = serve_then_succeed(1, Some("1"));
+
+    let db = std::env::temp_dir().join(format!(
+        "chat-retry-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut store = store::Store::open(&db).unwrap();
+    let _cleanup = ScratchDb(db);
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let mut session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &[],
+            ..store::NewSession::default()
+        })
+        .unwrap();
+
+    let mut history = vec![ChatMessage {
+        role: "user".to_string(),
+        content: Some("go".to_string()),
+        tool_call_id: None,
+        tool_calls: None,
+    }];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    let mut observer = RecordingObserver::default();
+    let mut approver = permissions::DenyApprover;
+    let started = std::time::Instant::now();
+    let report = run_turn(
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await
+    .expect("a retried turn is not an error");
+
+    assert!(
+        report.failure.is_none(),
+        "the retry must leave no failure: {:?}",
+        report.failure
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "the request must have been sent twice: once throttled, once retried"
+    );
+    // The provider asked for 1s; the retry must have honoured it rather than
+    // falling back to the 250ms schedule, or a real rate limit would be ignored.
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(900),
+        "Retry-After must be honoured, waited only {:?}",
+        started.elapsed()
+    );
+
+    // The retried attempt's answer is the one in the transcript.
+    let loaded = store.load_session(&session.id).unwrap();
+    let assistant: Vec<&str> = loaded
+        .messages
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .filter_map(|m| m.content.as_deref())
+        .collect();
+    assert_eq!(assistant, vec!["recovered"]);
+}
+
+/// A non-retryable status is reported at once instead of being retried.
+///
+/// Retrying a bad key or an unknown model would only delay the message the user
+/// needs, so the status decides — not the attempt count.
+#[tokio::test]
+async fn a_client_error_is_not_retried() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buffer = [0u8; 8192];
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    let _ = String::from_utf8_lossy(&buffer[..read]);
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"error":{"message":"invalid api key"}}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    let base_url = format!("http://{address}");
+
+    let db = std::env::temp_dir().join(format!(
+        "chat-no-retry-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut store = store::Store::open(&db).unwrap();
+    let _cleanup = ScratchDb(db);
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let mut session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &[],
+            ..store::NewSession::default()
+        })
+        .unwrap();
+
+    let mut history = vec![ChatMessage {
+        role: "user".to_string(),
+        content: Some("go".to_string()),
+        tool_call_id: None,
+        tool_calls: None,
+    }];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    let mut observer = RecordingObserver::default();
+    let mut approver = permissions::DenyApprover;
+    let report = run_turn(
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await
+    .expect("a failed request is not a turn-level error");
+
+    let failure = report.failure.as_deref().expect("the reason must survive");
+    assert!(failure.contains("401"), "status must be reported: {failure:?}");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "a 401 must not be retried"
+    );
+}
+
+/// Serves a denied tool call, then the same denied call again, then an answer.
+///
+/// Round 0 asks for `bash ls`; round 1 asks for `bash ls` again, which is what a
+/// model does when a refusal reads like a transient error; round 2 answers. The
+/// hit counter is what pins that the repeat did not cost a request beyond the
+/// one the model itself spent.
+fn serve_denied_then_denied_again() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    serve_denied_twice_then_ok("bash", r#"{"command":"ls"}"#)
+}
+
+fn serve_denied_twice_then_ok(
+    tool: &str,
+    arguments: &str,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    // Built with `serde_json` rather than a format string: the arguments are
+    // themselves JSON, so interpolating them into a JSON string literal needs
+    // escaping that is easy to get wrong (it was, and the turn failed to parse
+    // its own stub).
+    let tool = tool.to_string();
+    let arguments = arguments.to_string();
+    let denied = move |id: &str| {
+        serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    // The same call id twice would make the provider's pairing
+                    // ambiguous, so each round uses a fresh id, as a model would.
+                    "tool_calls": [{
+                        "id": id,
+                        "type": "function",
+                        "function": { "name": tool, "arguments": arguments }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        })
+        .to_string()
+    };
+    let ok = r#"{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}"#;
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buffer = [0u8; 8192];
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    let _ = String::from_utf8_lossy(&buffer[..read]);
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    let body = match n {
+                        0 => denied("b1"),
+                        1 => denied("b2"),
+                        _ => ok.to_string(),
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    if n >= 2 {
+                        return;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    (format!("http://{address}"), hits)
+}
+
+/// A scratch store plus a session with `rules`, for the denial tests.
+fn denial_fixture(
+    base_url: &str,
+    rules: &[permissions::Rule],
+    tag: &str,
+) -> (store::Store, store::Session, ScratchDb) {
+    let db = std::env::temp_dir().join(format!(
+        "chat-{tag}-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut store = store::Store::open(&db).unwrap();
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url,
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: rules,
+            ..store::NewSession::default()
+        })
+        .unwrap();
+    (store, session, ScratchDb(db))
+}
+
+/// A denied tool that the model asks for twice costs one refusal, not two.
+#[tokio::test]
+async fn a_denied_call_that_repeats_still_leaves_the_transcript_valid() {
+    // The bug this pins: a refusal used to be worded like a transient error, so
+    // the model re-asked. Each re-ask is a full request, and a real delegation
+    // burned four in three seconds before the burst tripped the provider's rate
+    // limit. The turn must still finish, and — the part that is easy to get
+    // wrong — the second refusal must still be pushed to history, because the
+    // assistant message carrying `b2` is already there and a provider rejects a
+    // tool call with no matching result.
+    let (base_url, hits) = serve_denied_then_denied_again();
+
+    // A rule list that denies `bash` outright. Not an empty list: empty means
+    // unrestricted, which is the opposite of what this test needs.
+    let rules = permissions::Rule::deny_tool("bash");
+    let (mut store, mut session, _cleanup) =
+        denial_fixture(&base_url, std::slice::from_ref(&rules), "denied");
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let mut history = vec![ChatMessage {
+        role: "user".to_string(),
+        content: Some("go".to_string()),
+        tool_call_id: None,
+        tool_calls: None,
+    }];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    let mut observer = RecordingObserver::default();
+    let mut approver = permissions::DenyApprover;
+    let report = run_turn(
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await
+    .expect("a denied tool is not a turn-level error");
+
+    assert!(report.failure.is_none(), "{:?}", report.failure);
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "three rounds: two tool rounds and the answer"
+    );
+
+    // Both calls are answered in the store, and both refusals say the decision
+    // is final. The second is worded as a repeat.
+    let loaded = store.load_session(&session.id).unwrap();
+    let tool_rows: Vec<_> = loaded
+        .messages
+        .iter()
+        .filter(|message| message.role == "tool")
+        .collect();
+    let answered: Vec<&str> = tool_rows
+        .iter()
+        .filter_map(|message| message.tool_call_id.as_deref())
+        .collect();
+    assert_eq!(answered, vec!["b1", "b2"], "both calls need a result row");
+    let first = tool_rows[0].content.as_deref().unwrap();
+    let second = tool_rows[1].content.as_deref().unwrap();
+    assert!(first.contains("not a transient failure"), "{first}");
+    assert!(second.contains("already refused this turn"), "{second}");
+
+    // History must be balanced: every assistant tool call has a tool reply.
+    for (index, message) in history.iter().enumerate() {
+        if let Some(calls) = &message.tool_calls {
+            for call in calls {
+                let answered = history
+                    .iter()
+                    .any(|reply| reply.tool_call_id.as_deref() == Some(call.id.as_str()));
+                assert!(
+                    answered,
+                    "tool call {} at history[{index}] has no reply",
+                    call.id
+                );
+            }
+        }
+    }
+}
+
+/// A denial the *user* made is not the same as one the policy made.
+///
+/// `Approval::Deny` answers this one prompt, and an approval timeout may just be
+/// a UI that is slow or absent — neither proves that asking again would fail. So
+/// they are deliberately not remembered: a repeat is explained again in full,
+/// which is what keeps a timeout recoverable at all.
+#[tokio::test]
+async fn a_user_denial_is_not_remembered_as_a_policy_refusal() {
+    let (base_url, hits) = serve_denied_twice_then_ok("bash", r#"{"command":"ls"}"#);
+    // An `ask` rule pair: the policy refuses neither axis, so the approver is
+    // asked. Both are needed — `bash` is gated by the tool axis *and* by
+    // `allows_bash`, and a rule for only one leaves the other to the default
+    // (which is to deny without ever prompting). The command string is matched
+    // exactly, which is why `bash` is used here rather than a path tool whose
+    // target defaults to the cwd.
+    let rules = [
+        permissions::Rule::ask_tool("bash"),
+        permissions::Rule::ask_command("ls"),
+    ];
+    let (mut store, mut session, _cleanup) =
+        denial_fixture(&base_url, &rules, "userdeny");
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let mut history = vec![ChatMessage {
+        role: "user".to_string(),
+        content: Some("go".to_string()),
+        tool_call_id: None,
+        tool_calls: None,
+    }];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    let mut observer = RecordingObserver::default();
+    let mut approver = permissions::DenyApprover;
+    run_turn(
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await
+    .expect("a user denial is not a turn-level error");
+
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "the repeated call must still reach the approver"
+    );
+    let loaded = store.load_session(&session.id).unwrap();
+    let tool_rows: Vec<_> = loaded
+        .messages
+        .iter()
+        .filter(|message| message.role == "tool")
+        .collect();
+    // Both refusals are the *user* denial wording, not the "already refused"
+    // shortcut, because remembered refusals belong to the policy alone.
+    for row in &tool_rows {
+        let text = row.content.as_deref().unwrap_or_default();
+        assert!(
+            text.contains("denied by the user"),
+            "expected a user denial, got: {text}"
+        );
+        assert!(
+            !text.contains("already refused this turn"),
+            "a user denial must not be remembered: {text}"
+        );
+    }
 }
