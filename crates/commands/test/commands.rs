@@ -44,8 +44,41 @@ fn parses_known_commands_and_toggle_values() {
     );
     assert_eq!(
         Command::parse("/skill:find-skills bogus"),
-        Some(Command::Skill(SkillSubcommand::Unknown(
-            "find-skills".to_string()
+        Some(Command::Skill(SkillSubcommand::Unknown {
+            name: "find-skills".to_string(),
+            verb: "bogus".to_string(),
+        }))
+    );
+    // `show`, `use` and `load` are aliases of Show.
+    assert_eq!(
+        Command::parse("/skill:design show"),
+        Some(Command::Skill(SkillSubcommand::Show("design".to_string())))
+    );
+    assert_eq!(
+        Command::parse("/skill:design use"),
+        Some(Command::Skill(SkillSubcommand::Show("design".to_string())))
+    );
+    assert_eq!(
+        Command::parse("/skill:design load"),
+        Some(Command::Skill(SkillSubcommand::Show("design".to_string())))
+    );
+    // The unknown variant carries both the skill name and the offending verb.
+    assert_eq!(
+        Command::parse("/skill:design bogus"),
+        Some(Command::Skill(SkillSubcommand::Unknown {
+            name: "design".to_string(),
+            verb: "bogus".to_string(),
+        }))
+    );
+    // Verbs are case-insensitive, so a shouted verb is not an error.
+    assert_eq!(
+        Command::parse("/skill:design SHOW"),
+        Some(Command::Skill(SkillSubcommand::Show("design".to_string())))
+    );
+    assert_eq!(
+        Command::parse("/skill:Find-Skills REMOVE"),
+        Some(Command::Skill(SkillSubcommand::Remove(
+            "Find-Skills".to_string()
         )))
     );
     // `/skill:list` also lists rather than looking for a skill named "list".
@@ -139,10 +172,17 @@ fn skill_description_reads_front_matter() {
 }
 
 #[test]
-fn ambiguous_skill_names_are_reported_with_candidates() {
-    let report = skill_report(&SkillSubcommand::Unknown("thing".to_string()));
+fn unknown_skill_option_names_the_offending_verb() {
+    let report = skill_report(&SkillSubcommand::Unknown {
+        name: "thing".to_string(),
+        verb: "bogus".to_string(),
+    });
     match report {
-        SkillReport::Error(text) => assert!(text.contains("edit|remove"), "{text}"),
+        SkillReport::Error(text) => {
+            assert!(text.contains("bogus"), "{text}");
+            assert!(text.contains("thing"), "{text}");
+            assert!(text.contains("[show|edit|remove]"), "{text}");
+        }
         other => panic!("expected an error, got {other:?}"),
     }
 }

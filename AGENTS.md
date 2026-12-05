@@ -145,9 +145,14 @@ Installed skills live in `~/.agents/skills/<name>/SKILL.md`. `/skill` loads one 
 /skill                     # list installed skills (same as /skill list)
 /skill list                # name + description from each SKILL.md front matter
 /skill:<name>              # read the skill's SKILL.md into the transcript
+/skill:<name> show         # alias of /skill:<name> (read the skill's SKILL.md)
+/skill:<name> use          # alias of /skill:<name>
+/skill:<name> load         # alias of /skill:<name>
 /skill:<name> edit         # open SKILL.md in $VISUAL / $EDITOR / vi
 /skill:<name> remove       # delete the skill directory (asks for confirmation)
 ```
+
+The trailing verb is matched case-insensitively, so `/skill:<name> SHOW` is the same as `/skill:<name> show`. Any other trailing word is reported by name (`Unknown /skill option '<word>' for skill '<name>'`) rather than being silently ignored.
 
 - **A skill is not a tool, and `/skill` does not reach the model.** There is no skill entry in `tools()` — `grep -i skill crates/tools` finds nothing — and `skill_report`'s text is rendered to the *user*: the REPL prints it (`commands::handle`), the TUI applies it as `Update::Info` → `push(Role::Info, …)`, which appends to the visible transcript and never to `history`. "Into the transcript" above means the transcript the human reads. Two consequences follow, and both are real: a model cannot invoke a skill, and it cannot see one a user loaded — the only way content reaches a model is the user pasting it into the prompt, or the agent (a leader, or a sub-agent with `read_file`) reading the file.
 - **Reading `SKILL.md` is a permission question, not a command one.** The file lives outside the launch directory, so `default_session_rules` grants `<home>/.agents/skills` and its subtree read-only (see [`docs/permissions.md`](docs/permissions.md#the-default-profile)); `bounded_rules` re-applies that grant to a sub-agent only where the parent permits it. It stops at `skills/` because `config.json` in the same directory holds the provider API keys.

@@ -82,7 +82,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/skill",
         arguments: "<skill-name>|list",
-        description: "load a skill; /skill list, /skill:<name> edit|remove",
+        description: "load a skill; /skill list, /skill:<name> [show|use|load|edit|remove]",
     },
     CommandSpec {
         name: "/agents",
@@ -220,19 +220,21 @@ pub enum Command {
 }
 
 /// A subcommand of `/skill`. The canonical form is `/skill:<name>`, with an
-/// optional trailing `edit`/`remove`.
+/// optional trailing `show`/`edit`/`remove`. `show`, `use` and `load` are all
+/// aliases of showing the skill's `SKILL.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkillSubcommand {
     /// `/skill list` — every installed skill.
     List,
-    /// `/skill:<name>` — read a skill's `SKILL.md`.
+    /// `/skill:<name>` (or `show`/`use`/`load`) — read a skill's `SKILL.md`.
     Show(String),
     /// `/skill:<name> edit` — open it in `$EDITOR`.
     Edit(String),
     /// `/skill:<name> remove` — delete it after confirmation.
     Remove(String),
-    /// `/skill:<name> <other>` — an unknown trailing word.
-    Unknown(String),
+    /// `/skill:<name> <other>` — carries the requested skill name and the
+    /// unrecognised trailing word so the error can name the offending verb.
+    Unknown { name: String, verb: String },
 }
 
 /// Commands are parsed and partly executed here, but `/compact` needs a model
@@ -315,7 +317,9 @@ impl Command {
 }
 
 /// Parses the `/skill` family. The name may be attached (`/skill:name`) or
-/// passed as a separate word (`/skill name`), and `edit`/`remove` may follow it.
+/// passed as a separate word (`/skill name`), and `show`/`use`/`load`/`edit`/
+/// `remove` may follow it. `show`, `use` and `load` are aliases for showing
+/// the skill.
 fn parse_skill(head: &str, mut parts: std::str::SplitWhitespace<'_>) -> SkillSubcommand {
     let first = parts.next();
     // `/skill:name` puts the name in the command word itself, so the first
@@ -329,11 +333,23 @@ fn parse_skill(head: &str, mut parts: std::str::SplitWhitespace<'_>) -> SkillSub
         // Bare `/skill` and `/skill list` both list installed skills.
         None => SkillSubcommand::List,
         Some(name) if name.eq_ignore_ascii_case("list") && verb.is_none() => SkillSubcommand::List,
+        // Verbs are matched case-insensitively, like the `list` name above, so a
+        // shouted `/skill:demo SHOW` is not an error the user has to decode.
         Some(name) => match verb {
             None => SkillSubcommand::Show(name),
-            Some("edit") => SkillSubcommand::Edit(name),
-            Some("remove") => SkillSubcommand::Remove(name),
-            Some(_) => SkillSubcommand::Unknown(name),
+            Some(verb)
+                if verb.eq_ignore_ascii_case("show")
+                    || verb.eq_ignore_ascii_case("use")
+                    || verb.eq_ignore_ascii_case("load") =>
+            {
+                SkillSubcommand::Show(name)
+            }
+            Some(verb) if verb.eq_ignore_ascii_case("edit") => SkillSubcommand::Edit(name),
+            Some(verb) if verb.eq_ignore_ascii_case("remove") => SkillSubcommand::Remove(name),
+            Some(verb) => SkillSubcommand::Unknown {
+                name,
+                verb: verb.to_string(),
+            },
         },
     }
 }
@@ -394,9 +410,8 @@ pub fn skill_report(subcommand: &SkillSubcommand) -> SkillReport {
             Err(message) => SkillReport::Error(message),
             Ok(name) => SkillReport::Remove(name),
         },
-        SkillSubcommand::Unknown(requested) => SkillReport::Error(format!(
-            "Unknown /skill option for '{}'. Usage: /skill:<skill-name> [edit|remove], /skill list",
-            requested
+        SkillSubcommand::Unknown { name, verb } => SkillReport::Error(format!(
+            "Unknown /skill option '{verb}' for skill '{name}'. Usage: /skill:<name> [show|edit|remove], /skill list"
         )),
     }
 }
