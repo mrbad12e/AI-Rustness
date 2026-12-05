@@ -176,6 +176,13 @@ and `todo_*` are kept in every lane: they are the delegation's coordination
 channel, not a repo or network capability. The scope is a *tool-list* bound; the
 agent's permission rules still decide what a kept tool may touch.
 
+`todo_*` being present does **not** make the list shared. Each item is owned by
+the session whose turn created it (`tools::with_todo_owner` sets the owner from
+`session.id`), so a child's checklist stays out of the leader's `todo_list` and
+the leader's ids are not resolvable from the child. The TUI groups the items by
+owner and reports only the presented session's progress. Notes are the bus;
+TODOs are per-session scratch state.
+
 This is the fix for the observed overlap where an `external-scouter` child spent
 about a quarter of its calls re-reading repository files an `explorer` had
 already mapped: a web task can now be delegated with `scope: "web"`, which makes

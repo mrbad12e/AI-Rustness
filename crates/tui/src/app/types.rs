@@ -623,6 +623,9 @@ pub struct Todos {
     pub total: usize,
     pub active: usize,
     pub completed: usize,
+    /// The session the UI is presenting. Its group is drawn first and the
+    /// status line reports its progress; other owners are separate groups.
+    pub main_owner: Option<String>,
 }
 
 /// One TODO row: the handle `todo_list` prints, its title, and its state.
@@ -631,6 +634,10 @@ pub struct TodoRow {
     pub id: String,
     pub title: String,
     pub completed: bool,
+    /// Session id that owns the item; the pane groups on this.
+    pub owner: String,
+    /// Display name for the owner (`leader`, `explorer`, ...).
+    pub owner_label: String,
 }
 
 impl Todos {
@@ -649,6 +656,18 @@ impl Todos {
                     id: item.get("id")?.as_str()?.to_string(),
                     title: item.get("title")?.as_str()?.to_string(),
                     completed: item.get("completed")?.as_bool()?,
+                    // Pre-owner snapshots (and hand-written test fixtures) have
+                    // no owner; treat them as one unlabelled group.
+                    owner: item
+                        .get("owner")
+                        .and_then(|owner| owner.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    owner_label: item
+                        .get("owner_label")
+                        .and_then(|label| label.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
                 })
             })
             .collect::<Option<Vec<_>>>()?;
@@ -657,16 +676,39 @@ impl Todos {
             total: count("total"),
             active: count("active"),
             completed: count("completed"),
+            main_owner: value
+                .get("main_owner")
+                .and_then(|owner| owner.as_str())
+                .map(str::to_string),
             items,
         })
     }
 
-    /// `2/5`-style progress, or `None` for an empty list.
+    /// `2/5`-style progress over every owner, or `None` for an empty list.
     pub fn done_of(&self) -> Option<(usize, usize)> {
         if self.total == 0 {
             None
         } else {
             Some((self.completed, self.total))
+        }
+    }
+
+    /// Progress for the presented session only. Falls back to the whole list
+    /// when no main owner is known (older snapshots, tests), and returns `None`
+    /// when the main session has no items of its own — a running child must not
+    /// put its plan in the leader's gauge.
+    pub fn main_done_of(&self) -> Option<(usize, usize)> {
+        let Some(main) = &self.main_owner else {
+            return self.done_of();
+        };
+        let items: Vec<&TodoRow> = self.items.iter().filter(|item| &item.owner == main).collect();
+        if items.is_empty() {
+            None
+        } else {
+            Some((
+                items.iter().filter(|item| item.completed).count(),
+                items.len(),
+            ))
         }
     }
 }

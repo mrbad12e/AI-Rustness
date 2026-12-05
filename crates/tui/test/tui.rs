@@ -1850,6 +1850,22 @@ fn todos_from_json_parses_the_snapshot() {
 }
 
 #[test]
+fn todos_from_json_reads_owner_groups_and_main_owner() {
+    let raw = r#"{"items":[
+        {"id":"aaaaaaaaaaaaaaaa","title":"leader step","completed":false,"owner":"s1","owner_label":"leader"},
+        {"id":"bbbbbbbbbbbbbbbb","title":"explorer step","completed":true,"owner":"s2","owner_label":"explorer"}
+    ],"total":2,"active":1,"completed":1,"main_owner":"s1"}"#;
+    let parsed = Todos::from_json(raw).expect("snapshot parses");
+    assert_eq!(parsed.main_owner.as_deref(), Some("s1"));
+    assert_eq!(parsed.items[0].owner, "s1");
+    assert_eq!(parsed.items[0].owner_label, "leader");
+    assert_eq!(parsed.items[1].owner, "s2");
+    // The gauge is the presented session's list, not the combination.
+    assert_eq!(parsed.main_done_of(), Some((0, 1)));
+    assert_eq!(parsed.done_of(), Some((1, 2)));
+}
+
+#[test]
 fn todos_from_json_rejects_malformed_input() {
     // A version skew must not look like an empty list, which would read as
     // "the model has no plan".

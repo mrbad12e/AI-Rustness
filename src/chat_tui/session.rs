@@ -32,6 +32,27 @@ pub(super) fn set_mention_entries(app: &mut App) {
     app.set_mentions(crate::mentions::palette_entries_here());
 }
 
+/// Give the TODO pane a fresh owner for `session` and drop the previous
+/// session's plan.
+///
+/// TODO items are in-memory process state, so a `/new`, a session switch, or a
+/// provider switch would otherwise keep showing the old session's groups. The
+/// tools are already scoped by session id; this is the display half.
+pub(super) fn reset_todos_for(session: &Session, app: &mut App) {
+    todo::todo_api().clear();
+    todo::todo_api().set_ui_owner(Some(session.id.clone()));
+    app.set_todos(Todos::default());
+}
+
+/// Point the pane at `session` without clearing (startup, or an agent that
+/// updated the current session instead of creating a new one).
+pub(super) fn adopt_todos_for(session: &Session, app: &mut App) {
+    todo::todo_api().set_ui_owner(Some(session.id.clone()));
+    app.set_todos(
+        Todos::from_json(&todo::todo_api().snapshot_json()).unwrap_or_default(),
+    );
+}
+
 pub(super) fn open_session_picker(store: &Store, app: &mut App) {
     // Only sessions the user started: sub-agent runs are evidence to resume by
     // id, not entries in the picker.
@@ -107,6 +128,9 @@ pub(super) fn switch_session(
     app.reset(session_title(session));
     app.set_thinking(options.thinking);
     app.set_stream(options.stream);
+    // The TODO list belongs to the session that created it; a switch starts a
+    // new group instead of inheriting (or showing) the previous plan.
+    reset_todos_for(session, app);
     // The working directory may differ between sessions, so the `@` palette's
     // file list is rebuilt rather than kept from the previous session.
     set_mention_entries(app);

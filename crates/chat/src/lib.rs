@@ -90,8 +90,9 @@ pub fn system_prompt() -> String {
         `scope` argument to keep lanes apart: \"repo\" for exploration, review, and edits, \
         \"web\" for external research, and \"all\" only when a task genuinely needs both. The \
         knowledge tools (`recall`, `note_*`, `memory_*`) and the `todo_*` tools are always \
-        available to a child. You are the curator: promote stable findings with `memory_add` \
-        yourself; children should write notes.\n\n\
+        available to a child, but a child's TODO list belongs to its own session: it is not your \
+        plan and does not appear in your list. You are the curator: promote stable findings with \
+        `memory_add` yourself; children should write notes.\n\n\
         The `web_fetch` and `web_search` tools reach the internet directly. Use them for \
         upstream documentation, release notes, issue threads, and external research; the shell \
         is network-isolated, so `curl` in `bash` will not work.",

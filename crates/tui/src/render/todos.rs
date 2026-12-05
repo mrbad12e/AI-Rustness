@@ -14,7 +14,7 @@ use std::io::{self, Write};
 
 use crossterm::style::Color;
 
-use crate::app::App;
+use crate::app::{App, TodoRow};
 use crate::markdown::Style;
 
 use super::draw_text_at;
@@ -22,6 +22,64 @@ use super::wrap::text_width;
 
 /// Width of the progress bar drawn beside the count.
 const BAR_WIDTH: usize = 20;
+
+/// One owner's slice of the list, in the order its items first appeared.
+struct Group<'a> {
+    owner: &'a str,
+    label: &'a str,
+    items: Vec<&'a TodoRow>,
+    completed: usize,
+    total: usize,
+}
+
+/// Split the list into owner groups, with the presented session's group first.
+///
+/// Items arrive newest-first overall, so grouping preserves that within each
+/// owner. A single group is drawn flat (the historical look); two or more get a
+/// header so an explorer's checklist cannot be mistaken for the leader's plan.
+fn groups(todos: &crate::app::Todos) -> Vec<Group<'_>> {
+    let mut grouped: Vec<Group<'_>> = Vec::new();
+    for item in &todos.items {
+        let index = match grouped.iter().position(|group| group.owner == item.owner) {
+            Some(index) => index,
+            None => {
+                grouped.push(Group {
+                    owner: &item.owner,
+                    label: &item.owner_label,
+                    items: Vec::new(),
+                    completed: 0,
+                    total: 0,
+                });
+                grouped.len() - 1
+            }
+        };
+        let group = &mut grouped[index];
+        group.items.push(item);
+        group.total += 1;
+        if item.completed {
+            group.completed += 1;
+        }
+    }
+    if let Some(main) = &todos.main_owner
+        && let Some(index) = grouped.iter().position(|group| group.owner == main)
+    {
+        let main_group = grouped.remove(index);
+        grouped.insert(0, main_group);
+    }
+    grouped
+}
+
+/// A group's display name, falling back to a short id for a snapshot that
+/// predates owner labels.
+fn group_label(group: &Group<'_>) -> String {
+    if !group.label.is_empty() {
+        return group.label.to_string();
+    }
+    if group.owner.is_empty() {
+        return String::new();
+    }
+    group.owner.chars().take(8).collect()
+}
 
 /// Draws the pane in columns `x..x+width` and rows `top_row..=bottom_row`.
 ///
@@ -45,7 +103,10 @@ pub(super) fn draw_todos_pane(
         return Ok(());
     }
 
-    let title = match todos.done_of() {
+    // The title and bar describe the session being presented. A child running
+    // alongside it has its own group and must not move the leader's count.
+    let progress = todos.main_done_of();
+    let title = match progress {
         Some((completed, total)) => format!("TODOs {completed}/{total}"),
         None => "TODOs".to_string(),
     };
@@ -63,14 +124,16 @@ pub(super) fn draw_todos_pane(
     )?;
 
     let mut row = top_row + 1;
-    if row <= bottom_row {
+    if let Some((completed, total)) = progress
+        && row <= bottom_row
+    {
         // The full 20-column bar where it fits; shrink it only for the narrow
         // pane widths where the fixed bar would clip the count.
-        let full = progress_row(todos.completed, todos.total);
+        let full = progress_row(completed, total);
         let progress = if text_width(&full) <= width {
             full
         } else {
-            progress_row_fitted(todos.completed, todos.total, width)
+            progress_row_fitted(completed, total, width)
         };
         draw_text_at(
             out,
@@ -84,25 +147,66 @@ pub(super) fn draw_todos_pane(
     }
 
     let item_rows = bottom_row.saturating_sub(row).saturating_add(1);
-    let overflow = todos.items.len() > item_rows;
-    let shown = if overflow {
+    let grouped = groups(todos);
+    let multi = grouped.len() > 1;
+    let needed = todos.items.len() + if multi { grouped.len() } else { 0 };
+    let overflow = needed > item_rows;
+    let budget = if overflow {
         item_rows.saturating_sub(1)
     } else {
-        item_rows.min(todos.items.len())
+        item_rows
     };
-    for item in todos.items.iter().take(shown) {
-        let box_char = if item.completed { '☑' } else { '☐' };
-        draw_text_at(
-            out,
-            x,
-            row,
-            width,
-            Style::default(),
-            &format!("{} {}  {}", box_char, item.id, item.title),
-        )?;
-        row += 1;
+
+    let mut used = 0;
+    let mut drawn_items = 0;
+    for group in &grouped {
+        if used >= budget {
+            break;
+        }
+        if multi {
+            let header = format!(
+                "▸ {} {}/{}",
+                group_label(group),
+                group.completed,
+                group.total
+            );
+            draw_text_at(
+                out,
+                x,
+                row,
+                width,
+                Style {
+                    fg: Some(Color::DarkGrey),
+                    bold: true,
+                    ..Style::default()
+                },
+                &header,
+            )?;
+            row += 1;
+            used += 1;
+            if used >= budget {
+                break;
+            }
+        }
+        for item in &group.items {
+            if used >= budget {
+                break;
+            }
+            let box_char = if item.completed { '☑' } else { '☐' };
+            draw_text_at(
+                out,
+                x,
+                row,
+                width,
+                Style::default(),
+                &format!("{} {}  {}", box_char, item.id, item.title),
+            )?;
+            row += 1;
+            used += 1;
+            drawn_items += 1;
+        }
     }
-    if overflow && row <= bottom_row {
+    if overflow && drawn_items < todos.items.len() && row <= bottom_row {
         draw_text_at(
             out,
             x,
@@ -113,7 +217,7 @@ pub(super) fn draw_todos_pane(
                 italic: true,
                 ..Style::default()
             },
-            &format!("… {} more", todos.items.len() - shown),
+            &format!("… {} more", todos.items.len() - drawn_items),
         )?;
     }
     Ok(())
@@ -157,7 +261,9 @@ fn progress_row_fitted(completed: usize, total: usize, width: usize) -> String {
 /// narrow-terminal fallback and a user-hidden pane still report progress.
 pub(super) fn todos_status(app: &App) -> Option<(String, Style)> {
     let todos = app.todos();
-    let (completed, total) = todos.done_of()?;
+    // The gauge is the presented session's progress. A child's plan has its own
+    // group in the pane and must not inflate the leader's count.
+    let (completed, total) = todos.main_done_of()?;
     let style = if completed == total {
         Style {
             fg: Some(Color::Green),
@@ -236,6 +342,29 @@ mod todo_panel_tests {
     }
 
     #[test]
+    fn pane_labels_each_owner_when_more_than_one_has_items() {
+        // The presented session's list heads the pane and owns the count; a
+        // child's plan is a separate, labelled group instead of merging into it.
+        let mut app = App::new("t");
+        let snapshot = r#"{"items":[
+            {"id":"aaaa1111","title":"leader step","completed":false,"owner":"s1","owner_label":"leader"},
+            {"id":"bbbb2222","title":"explorer step","completed":false,"owner":"s2","owner_label":"explorer"}
+        ],"total":2,"active":2,"completed":0,"main_owner":"s1"}"#;
+        app.apply(crate::app::Update::Todos(
+            crate::app::Todos::from_json(snapshot).expect("snapshot"),
+        ));
+
+        let mut buffer = Vec::new();
+        draw_todos_pane(&mut buffer, &app, 50, 30, 2, 12).unwrap();
+        let rendered = String::from_utf8_lossy(&buffer);
+        assert!(rendered.contains("TODOs 0/1"), "{rendered:?}");
+        assert!(rendered.contains("leader 0/1"), "{rendered:?}");
+        assert!(rendered.contains("explorer 0/1"), "{rendered:?}");
+        assert!(rendered.contains("leader step"), "{rendered:?}");
+        assert!(rendered.contains("explorer step"), "{rendered:?}");
+    }
+
+    #[test]
     fn pane_reports_a_truncated_list() {
         let mut app = App::new("t");
         let mut items = Vec::new();
@@ -268,10 +397,12 @@ mod todo_panel_tests {
                 id: "aaaa1111".to_string(),
                 title: "task".to_string(),
                 completed: false,
+                ..Default::default()
             }],
             total: 0,
             active: 0,
             completed: 0,
+            ..Default::default()
         }));
         let mut buffer = Vec::new();
         draw_todos_pane(&mut buffer, &app, 50, 30, 2, 10).unwrap();

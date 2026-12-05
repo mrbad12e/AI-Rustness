@@ -261,7 +261,7 @@ pub async fn run_subagent(
     store: &mut Store,
     parent: &Session,
     parent_api_key: &str,
-    parent_tools: &[&str],
+    parent_tools: &[String],
     request: &SubagentRequest,
     observer: &mut dyn ChatObserver,
     approval: ApprovalFlow<'_>,
@@ -283,7 +283,11 @@ pub async fn run_subagent(
     // excluded tools, and then narrowed to the requested lane. The child cannot
     // gain a capability by being delegated to, and a web researcher is not handed
     // the repository.
-    let tool_names = tools::subagent_tools_scoped(parent_tools, request.scope);
+    // `subagent_tools_scoped` needs &str refs while `run_turn_with` wants owned
+    // Strings; keep both forms so neither the parent's `&[String]` nor the child's
+    // `&[String]` borrows from a temporary.
+    let refs: Vec<&str> = parent_tools.iter().map(String::as_str).collect();
+    let tool_names = tools::subagent_tools_scoped(&refs, request.scope);
     if tool_names.is_empty() {
         anyhow::bail!(
             "subagent: this session has no tools a sub-agent could use in the '{}' lane, so the \
@@ -364,6 +368,7 @@ pub async fn run_subagent(
     let parent_grants = tools::sandbox::access_grants();
     let mut deny = permissions::DenyApprover;
     let counter = StepCounter::default();
+    let child_names: Vec<String> = tool_names.iter().map(|s| s.to_string()).collect();
     let outcome = deeper(|depth| {
         // A nested run has no user to ask, so a run that somehow starts at the cap
         // fails closed rather than inheriting the parent's approver.
@@ -372,6 +377,10 @@ pub async fn run_subagent(
         } else {
             approval
         };
+        // `run_turn_with` wants `&[String]` while `tool_names` is
+        // `Vec<&'static str>`; the owned copy is borrowed here, not moved, so the
+        // child's messages land in the caller's `history` (that is what
+        // `final_answer` reads) and its row updates stay visible to the report.
         Box::pin(run_turn_with(
             client,
             &mut session,
@@ -382,7 +391,7 @@ pub async fn run_subagent(
             store,
             &mut child_observer,
             approval,
-            &tool_names,
+            &child_names,
             cancel,
             Some(counter),
         ))
@@ -525,8 +534,9 @@ pub(crate) fn compose_subagent_prompt(
          - Before you finish, record durable findings with `note_add` (a file:line, a decision, a \
          gotcha) so the leader and later sub-agents can reuse them. Use `memory_add` only for a \
          stable, broadly useful fact; notes are the default.\n\
-         - Use `todo_add`/`todo_toggle` to track a multi-step run; the list is shared with the \
-         leader.\n",
+         - Use `todo_add`/`todo_toggle` to track a multi-step run. Your TODO list belongs to this \
+         sub-session: it is separate from the leader's plan and from a sibling's, so do not assume \
+         your items are visible to them (use `note_add` for shared findings).\n",
     );
     prompt.push_str(&format!(
         "\n\nTools available to you: {}.",

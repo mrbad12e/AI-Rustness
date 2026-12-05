@@ -75,9 +75,9 @@ pub async fn run_chat(
     set_mention_entries(&mut app);
     // Watch the model's TODO list so a plan is visible while it is worked on.
     publish_todos(updates_tx.clone());
-    app.set_todos(
-        Todos::from_json(&todo::todo_api().snapshot_json()).unwrap_or_default(),
-    );
+    // The pane groups items by owner and marks this session's list as the main
+    // one; a child's list appears as its own group instead of merging in.
+    adopt_todos_for(&session, &mut app);
     seed_history(&mut app, &history);
     let mut context_alert = context::ContextAlert::default();
     if auto_compact_on_threshold(
@@ -366,8 +366,10 @@ pub async fn run_chat(
                 )
                 .await?;
                 if session.id != previous_session_id {
-                    // The chosen model may report a different context window.
+                    // The chosen model may report a different context window,
+                    // and the new session gets its own TODO list.
                     context_alert = context::ContextAlert::default();
+                    reset_todos_for(&session, &mut app);
                 }
             } else if is_exit(&text) {
                 break;
@@ -534,6 +536,9 @@ pub async fn run_chat(
                         session = new_session;
                         api_key = provider.key.clone();
                         options = SessionOptions::from_json(&session.options_json);
+                        // A new session gets a new TODO owner; do not carry the
+                        // previous plan into it.
+                        reset_todos_for(&session, &mut app);
                         let (launch_dir, memory) = crate::prompt_parts(store);
                         history = initial_history(
                             &session,
@@ -554,6 +559,7 @@ pub async fn run_chat(
                     }
                     CommandOutcome::AgentActivated(ref agent_name) => {
                         // Apply the agent to the current session and reset the UI.
+                        let previous_session_id = session.id.clone();
                         match activate_agent(
                             agent_name,
                             &mut session,
@@ -573,6 +579,12 @@ pub async fn run_chat(
                                 app.set_thinking(options.thinking);
                                 app.set_stream(options.stream);
                                 seed_history(&mut app, &history);
+                                // An agent with a different provider/model
+                                // starts a new session, which also gets its own
+                                // TODO owner.
+                                if session.id != previous_session_id {
+                                    reset_todos_for(&session, &mut app);
+                                }
                                 // A new session may have a different window;
                                 // reseed the gauge without auto-compacting.
                                 context_alert = context::ContextAlert::default();

@@ -146,8 +146,9 @@ fn a_child_may_not_delegate_again() {
 fn a_lane_narrows_a_child_without_losing_the_notes_bus() {
     // A web researcher should not be handed the repository, but it must still be
     // able to read and write the notes that make a delegation a shared effort.
-    let available: Vec<&str> = tools::tools().iter().map(|spec| spec.name).collect();
-    let web = tools::subagent_tools_scoped(&available, SubagentScope::Web);
+    let available: Vec<String> = tools::tools().iter().map(|spec| spec.name.to_string()).collect();
+    let refs: Vec<&str> = available.iter().map(String::as_str).collect();
+    let web = tools::subagent_tools_scoped(&refs, SubagentScope::Web);
     assert!(web.contains(&"web_fetch"));
     assert!(!web.contains(&"read_file"));
     assert!(!web.contains(&"bash"));
@@ -155,7 +156,7 @@ fn a_lane_narrows_a_child_without_losing_the_notes_bus() {
     assert!(web.contains(&"note_add"));
     assert!(web.contains(&"todo_add"));
 
-    let repo = tools::subagent_tools_scoped(&available, SubagentScope::Repo);
+    let repo = tools::subagent_tools_scoped(&refs, SubagentScope::Repo);
     assert!(repo.contains(&"read_file"));
     assert!(!repo.contains(&"web_fetch"));
 }
@@ -272,6 +273,10 @@ fn the_child_prompt_frames_the_run_and_names_its_tools() {
     assert!(prompt.contains("scope:\"run\""), "{prompt}");
     assert!(prompt.contains("note_add"), "{prompt}");
     assert!(prompt.contains("todo_add"), "{prompt}");
+    // A child's TODO list is its own; sharing it was the bug that merged an
+    // explorer's checklist into the leader's plan.
+    assert!(prompt.contains("belongs to this sub-session"), "{prompt}");
+    assert!(!prompt.contains("list is shared with the leader"), "{prompt}");
 }
 
 #[test]

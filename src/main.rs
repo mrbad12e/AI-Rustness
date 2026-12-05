@@ -268,6 +268,35 @@ fn home_dir() -> Result<PathBuf, Box<dyn Error>> {
     Ok(PathBuf::from(env::var("HOME")?))
 }
 
+/// Loads the MCP server declarations and installs the process-wide hub.
+///
+/// Deliberately does **not** connect: the lazy-connect decision says the first
+/// `tools/call` to a server is also its connection attempt, so startup only
+/// parses JSON. A config problem is reported once and yields zero servers —
+/// never a partial load, because `command`+`args` is arbitrary code execution at
+/// connect time and a half-read config would imply servers are available when
+/// they are not.
+fn install_mcp() {
+    let project = PathBuf::from(chat::launch_dir());
+    let home = home_dir().ok();
+    let loaded = mcp::load(&project, home.as_deref());
+    for warning in &loaded.warnings {
+        eprintln!("! {warning}");
+    }
+    let servers: Vec<_> = loaded.servers.into_values().collect();
+    if servers.is_empty() {
+        // Nothing configured: install nothing, so `mcp::hub()` stays `None` and
+        // the turn loop's MCP branch is unreachable. Cost when MCP is unused is
+        // therefore zero.
+        return;
+    }
+    eprintln!(
+        "mcp: {} server(s) configured, connecting on first use",
+        servers.len()
+    );
+    mcp::install(mcp::McpHub::from_configs(servers, loaded.warnings));
+}
+
 fn clip(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -705,6 +734,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // Delegation needs the provider table and the agent directory, neither of
     // which the chat crate owns. Installed before any turn can ask for it.
     subagent::install();
+    // MCP servers are declared in `<cwd>/.agents/mcp.json` and
+    // `~/.agents/mcp.json`. Only the config files are read here: the lazy-connect
+    // decision means no server is spawned at startup, so a broken server cannot
+    // delay every session. A missing/empty/unparseable file means zero servers
+    // and a warning, never a partial load — `command`+`args` is arbitrary code
+    // execution at connect time, so half a config must not look available.
+    install_mcp();
 
     if cli.list {
         print_sessions(&store)?;

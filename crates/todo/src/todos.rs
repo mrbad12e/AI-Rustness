@@ -73,15 +73,34 @@ pub struct Todo {
 	pub title: String,
 	pub completed: bool,
 	pub created_at: String,
+	/// Stable owner id: the session whose tool call created the item. Empty for
+	/// a legacy or directly-constructed item.
+	///
+	/// The id, rather than a display name, is what isolates one session's plan
+	/// from another's: two sessions started from the same persona still get
+	/// different lists, and `/new` cannot inherit the previous plan.
+	#[serde(default)]
+	pub owner: String,
+	/// Human-readable companion to [`Todo::owner`], e.g. `leader` or the agent
+	/// name. Display only; tools scope on `owner` so two same-named agents never
+	/// collide.
+	#[serde(default)]
+	pub owner_label: String,
 }
 
 impl Todo {
 	pub fn new(title: String) -> Self {
+		Self::owned(title, "", "")
+	}
+
+	pub fn owned(title: String, owner: impl Into<String>, owner_label: impl Into<String>) -> Self {
 		Self {
 			id: TodoId::new(),
 			title,
 			completed: false,
 			created_at: now_rfc3339(),
+			owner: owner.into(),
+			owner_label: owner_label.into(),
 		}
 	}
 }
@@ -90,11 +109,23 @@ impl Todo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewTodo {
 	pub title: String,
+	#[serde(default)]
+	pub owner: String,
+	#[serde(default)]
+	pub owner_label: String,
 }
 
 impl NewTodo {
 	pub fn new(title: String) -> Self {
-		Self { title }
+		Self::owned(title, "", "")
+	}
+
+	pub fn owned(title: String, owner: impl Into<String>, owner_label: impl Into<String>) -> Self {
+		Self {
+			title,
+			owner: owner.into(),
+			owner_label: owner_label.into(),
+		}
 	}
 }
 
@@ -140,6 +171,9 @@ pub trait TodoStore: Send + Sync {
 
 	/// Return aggregate counts.
 	fn stats(&self) -> TodoStats;
+
+	/// Remove every TODO, for a new session in the same process.
+	fn clear(&self);
 }
 
 fn now_rfc3339() -> String {

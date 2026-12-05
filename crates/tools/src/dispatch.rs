@@ -248,7 +248,10 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 /// Keeps a single result from exhausting the context window. The head and tail
 /// are preserved because the beginning usually names the problem and the end
 /// usually carries the error or the most recent output.
-pub(super) fn clip_tool_output(text: String) -> String {
+///
+/// `pub` so `crates/mcp` can clip `tools/call` output identically before the
+/// model sees it — this crate boundary is the only reason it is not `pub(crate)`.
+pub fn clip_tool_output(text: String) -> String {
 	let total = text.chars().count();
 	if total <= MAX_TOOL_OUTPUT_CHARS {
 		return text;

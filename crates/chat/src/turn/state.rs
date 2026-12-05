@@ -9,6 +9,11 @@ pub(crate) const REQUEST_ACCESS_TOOL: &str = "request_access";
 /// The tool that delegates work to a sub-agent.
 pub(crate) const SUBAGENT_TOOL: &str = "subagent";
 
+/// Every MCP tool's local alias starts with this. Built-ins are all bare
+/// `snake_case`, so the prefix collides with nothing, and it is what the turn
+/// loop tests to route a call to the MCP hub instead of `execute_tool`.
+pub(crate) const MCP_TOOL_PREFIX: &str = "mcp__";
+
 /// How long a turn waits for a human `ask` answer. `poll` is answered by the
 /// UI's event loop. A person deciding needs minutes, so the cap is generous;
 /// but it is a *backstop* for an unanswered prompt (user walked away, terminal
