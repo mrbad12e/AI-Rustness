@@ -283,6 +283,34 @@ fn default_shell_policy_denies_builtin_replacements() {
 }
 
 #[test]
+fn a_denied_bash_call_reports_which_program_was_denied() {
+	// The verdict alone cannot tell `bash ls` from a session with no `bash` tool
+	// at all, and the refusal message used to guess wrong. Naming the program is
+	// what lets the model switch program instead of abandoning the shell.
+	let policy = Policy::new().with_rules(default_session_rules("/repo"));
+
+	let ls = policy.allows_bash("ls -la").unwrap();
+	assert_eq!(ls.verdict, Verdict::Denied);
+	assert_eq!(ls.denied, vec!["ls".to_string()]);
+
+	// Every denied program is reported, in command order, and only once.
+	let both = policy.allows_bash("cd /tmp && ls && cat Cargo.toml").unwrap();
+	assert_eq!(both.verdict, Verdict::Denied);
+	assert_eq!(both.denied, vec!["ls".to_string(), "cat".to_string()]);
+
+	// An allowed command reports nothing: the shell is fine, so the message must
+	// not imply a program was refused.
+	let ok = policy.allows_bash("cd crates/tools && cargo test").unwrap();
+	assert_eq!(ok.verdict, Verdict::Allowed);
+	assert!(ok.denied.is_empty(), "{:?}", ok.denied);
+
+	// A program that merely asks is not denied, so it must not be named either.
+	let ask = policy.allows_bash("rm -rf target").unwrap();
+	assert_eq!(ask.verdict, Verdict::Ask);
+	assert!(ask.denied.is_empty(), "{:?}", ask.denied);
+}
+
+#[test]
 fn default_session_rules_allow_absolute_paths_inside_the_project_and_tmp() {
 	let policy = Policy::new().with_rules(default_session_rules("/work/repo"));
 

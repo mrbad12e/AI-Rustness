@@ -2,13 +2,35 @@
 
 use std::env;
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 
-fn temp_dir(name: &str) -> PathBuf {
+/// A scratch directory that deletes itself when the test ends.
+///
+/// These tests used to leave one `my-rust-harness-tools-*` directory behind each,
+/// so every run added to a pile in `/tmp` that nothing ever pruned.
+struct Scratch(PathBuf);
+
+impl Deref for Scratch {
+	type Target = Path;
+
+	fn deref(&self) -> &Path {
+		&self.0
+	}
+}
+
+impl Drop for Scratch {
+	fn drop(&mut self) {
+		// Never panic while unwinding from a failing assertion.
+		let _ = fs::remove_dir_all(&self.0);
+	}
+}
+
+fn temp_dir(name: &str) -> Scratch {
 	static NEXT: AtomicUsize = AtomicUsize::new(0);
 	let dir = env::temp_dir().join(format!(
 		"my-rust-harness-tools-{}-{}-{}",
@@ -17,7 +39,7 @@ fn temp_dir(name: &str) -> PathBuf {
 		NEXT.fetch_add(1, Ordering::Relaxed)
 	));
 	fs::create_dir_all(&dir).expect("create temp dir");
-	dir
+	Scratch(dir)
 }
 
 fn replace(path: &Path, old_str: &str, new_str: &str) -> Result<String, String> {
@@ -38,7 +60,8 @@ fn grant_guard() -> std::sync::MutexGuard<'static, ()> {
 
 #[test]
 fn str_replace_reports_the_line_it_changed() {
-	let path = temp_dir("report").join("demo.rs");
+	let dir = temp_dir("report");
+	let path = dir.join("demo.rs");
 	fs::write(&path, "fn main() {\n    let answer = 1;\n}\n").expect("write");
 
 	let result = replace(&path, "let answer = 1;", "let answer = 42;").expect("replace");
@@ -54,7 +77,8 @@ fn str_replace_reports_the_line_it_changed() {
 fn str_replace_refuses_a_snippet_that_cuts_a_token() {
 	// Regression: replacing the prefix `let answer = 4` used to rewrite the
 	// line to `let answer = 72;` and report success.
-	let path = temp_dir("torn").join("demo.rs");
+	let dir = temp_dir("torn");
+	let path = dir.join("demo.rs");
 	fs::write(&path, "let answer = 42;\n").expect("write");
 
 	let error = replace(&path, "let answer = 4", "let answer = 7").expect_err("torn token");
@@ -68,7 +92,8 @@ fn str_replace_refuses_a_snippet_that_cuts_a_token() {
 
 #[test]
 fn str_replace_refuses_a_snippet_that_starts_inside_a_token() {
-	let path = temp_dir("torn-start").join("demo.rs");
+	let dir = temp_dir("torn-start");
+	let path = dir.join("demo.rs");
 	fs::write(&path, "let max_value = 42;\n").expect("write");
 
 	let error = replace(&path, "value = 42;", "value = 7;").expect_err("torn token");
@@ -82,7 +107,8 @@ fn str_replace_refuses_a_snippet_that_starts_inside_a_token() {
 
 #[test]
 fn str_replace_lists_ambiguous_matches() {
-	let path = temp_dir("ambiguous").join("demo.rs");
+	let dir = temp_dir("ambiguous");
+	let path = dir.join("demo.rs");
 	fs::write(&path, "a = 1;\nb = 2;\na = 1;\n").expect("write");
 
 	let error = replace(&path, "a = 1;", "a = 3;").expect_err("ambiguous");
@@ -98,7 +124,8 @@ fn str_replace_lists_ambiguous_matches() {
 fn str_replace_points_at_a_whitespace_mismatch() {
 	// A tab-indented line does not contain a space-indented snippet, but the
 	// trimmed text matches, so the miss can name the line.
-	let path = temp_dir("space").join("demo.rs");
+	let dir = temp_dir("space");
+	let path = dir.join("demo.rs");
 	fs::write(&path, "fn main() {\n\tlet answer = 1;\n}\n").expect("write");
 
 	let error = replace(&path, "    let answer = 1;", "    let answer = 2;").expect_err("indent");
@@ -116,7 +143,8 @@ fn str_replace_points_at_a_whitespace_mismatch() {
 
 #[test]
 fn str_replace_explains_a_crlf_mismatch() {
-	let path = temp_dir("crlf").join("demo.rs");
+	let dir = temp_dir("crlf");
+	let path = dir.join("demo.rs");
 	fs::write(&path, "a = 1;\r\nb = 2;\r\n").expect("write");
 
 	let error = replace(&path, "a = 1;\nb = 2;", "c").expect_err("crlf");
@@ -129,7 +157,8 @@ fn str_replace_explains_a_crlf_mismatch() {
 
 #[test]
 fn str_replace_rejects_an_empty_old_str() {
-	let path = temp_dir("empty").join("demo.rs");
+	let dir = temp_dir("empty");
+	let path = dir.join("demo.rs");
 	fs::write(&path, "x\n").expect("write");
 
 	let error = replace(&path, "", "y").expect_err("empty old_str");
@@ -139,7 +168,8 @@ fn str_replace_rejects_an_empty_old_str() {
 
 #[test]
 fn str_replace_replace_all_rewrites_every_occurrence() {
-	let path = temp_dir("replace-all").join("demo.rs");
+	let dir = temp_dir("replace-all");
+	let path = dir.join("demo.rs");
 	fs::write(&path, "lines.iter();\nlines.len();\nlines.iter();\n").expect("write");
 
 	let result = replace_all(&path, "lines.iter()", "lines.0.iter()").expect("replace all");
@@ -152,7 +182,8 @@ fn str_replace_replace_all_rewrites_every_occurrence() {
 
 #[test]
 fn str_replace_replace_all_still_refuses_a_torn_token() {
-	let path = temp_dir("replace-all-torn").join("demo.rs");
+	let dir = temp_dir("replace-all-torn");
+	let path = dir.join("demo.rs");
 	fs::write(&path, "let answer = 42;\n").expect("write");
 
 	let error = replace_all(&path, "let answer = 4", "x").expect_err("torn token");
@@ -164,7 +195,8 @@ fn str_replace_replace_all_still_refuses_a_torn_token() {
 fn str_replace_explains_a_snippet_that_skips_part_of_the_file() {
 	// The model combined the `Entry` struct with the `impl` that follows the
 	// separate `Tool` struct. The miss should name the gap, not just "not found".
-	let path = temp_dir("near-miss").join("demo.rs");
+	let dir = temp_dir("near-miss");
+	let path = dir.join("demo.rs");
 	fs::write(
 		&path,
 		"#[derive(Debug)]\npub struct Entry {\n    pub tool: Option<Tool>,\n}\n\n/// A tool request.\npub(crate) struct Tool {\n    pub name: String,\n}\n\nimpl Entry {\n    pub fn new() -> Self { Self }\n}\n",
@@ -261,11 +293,48 @@ fn request_access_rejects_missing_paths_the_root_and_unknown_modes() {
 	let dir = temp_dir("access-mode");
 	let mode = execute_tool(
 		"request_access",
-		&serde_json::json!({"path": dir, "access": "execute"}),
+		&serde_json::json!({"path": &*dir, "access": "execute"}),
 	)
 	.expect_err("unknown mode must be refused");
 	assert!(mode.contains("'read' or 'write'"), "{mode}");
 	assert!(sandbox::access_grants().is_empty());
+}
+
+#[test]
+fn request_access_tells_an_unreadable_directory_apart_from_a_missing_one() {
+	// Regression: every `canonicalize` failure ended in "Name an existing
+	// directory.", so a live session was told `/root/.agents/skills` did not
+	// exist when it did and merely was not readable — an invitation to retry.
+	let _guard = grant_guard();
+	let base = temp_dir("access-kinds");
+	let secret = base.join("secret");
+	fs::create_dir_all(&secret).expect("secret dir");
+
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+		fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+		// Root ignores the mode bits, so EACCES is unreachable there and the
+		// branch below would be dead: skip rather than assert a false negative.
+		let unreadable = secret.canonicalize().is_err();
+		if unreadable {
+			let error = execute_tool("request_access", &serde_json::json!({"path": secret}))
+				.expect_err("an unreadable directory must be refused");
+			assert!(error.contains("cannot read it"), "{error}");
+			assert!(
+				!error.contains("Name an existing directory"),
+				"EACCES must not be reported as a missing directory: {error}"
+			);
+		}
+		fs::set_permissions(&secret, fs::Permissions::from_mode(0o755)).expect("restore mode");
+	}
+
+	let missing = execute_tool(
+		"request_access",
+		&serde_json::json!({"path": "/definitely/not/here"}),
+	)
+	.expect_err("a missing directory must be refused");
+	assert!(missing.contains("Name an existing directory"), "{missing}");
 }
 
 #[test]
@@ -742,8 +811,7 @@ fn read_lines_description_names_the_shell_commands_it_replaces() {
 fn knowledge_db() -> &'static std::path::Path {
 	static DB: OnceLock<PathBuf> = OnceLock::new();
 	DB.get_or_init(|| {
-		let dir = std::env::temp_dir().join(format!("harness-knowledge-{}", process::id()));
-		let _ = fs::create_dir_all(&dir);
+		let dir = knowledge_root();
 		let path = dir.join("k.db");
 		set_knowledge_db(&path);
 		// Memory is files now: point the roots at this temp dir as well, or the
@@ -758,12 +826,76 @@ fn knowledge_db() -> &'static std::path::Path {
 	})
 }
 
+/// The directory those process-wide paths live in, prepared exactly once.
+///
+/// This is the one temp location in the suite that cannot use [`Scratch`]: the
+/// database behind it is a `OnceLock` static, which is never dropped, so a guard's
+/// lifetime has nothing to bind to. So it is placed where something else already
+/// owns the cleanup — `target/`, the cache AGENTS.md documents as reclaimable, which
+/// `cargo clean` removes wholesale. The name still carries the process id, because a
+/// concurrent `cargo test -p tools` must not share one SQLite file, and the
+/// alternative (fixed name under `/tmp`) makes two runs corrupt each other's fixture.
+fn knowledge_root() -> &'static Path {
+	static ROOT: OnceLock<PathBuf> = OnceLock::new();
+	ROOT.get_or_init(|| {
+		let parent = knowledge_root_parent();
+		prune_dead_fixtures(&parent);
+		let dir = parent.join(format!("harness-tools-test-{}", process::id()));
+		// A recycled process id must not inherit a previous run's database.
+		let _ = fs::remove_dir_all(&dir);
+		if fs::create_dir_all(&dir).is_err() {
+			// A read-only `target/` (some CI checkouts) must not fail the suite.
+			return std::env::temp_dir().join(format!("harness-knowledge-{}", process::id()));
+		}
+		dir
+	})
+}
+
+/// Remove fixtures left by test processes that no longer exist.
+///
+/// Without this the pid-keyed name makes the directory inherently one-per-run, which
+/// is how `/tmp` collected hundreds. It is skipped when liveness cannot be observed,
+/// because then a *concurrent* run's live directory is indistinguishable from a
+/// stale one and deleting it would corrupt that run's fixture.
+fn prune_dead_fixtures(parent: &Path) {
+	if !Path::new("/proc/self").exists() {
+		return;
+	}
+	let Ok(entries) = fs::read_dir(parent) else {
+		return;
+	};
+	for entry in entries.flatten() {
+		let name = entry.file_name();
+		let Some(pid) = name
+			.to_str()
+			.and_then(|name| name.strip_prefix("harness-tools-test-"))
+		else {
+			continue;
+		};
+		if !Path::new("/proc").join(pid).exists() {
+			let _ = fs::remove_dir_all(entry.path());
+		}
+	}
+}
+
+/// `target/` when Cargo built this test binary, otherwise the temp directory.
+///
+/// `cargo` puts a unit test's executable under
+/// `target/<profile>/build/<pkg>/<hash>/out/`, so the nearest ancestor named
+/// `target` is the directory `cargo clean` wipes.
+fn knowledge_root_parent() -> PathBuf {
+	let target = std::env::current_exe().ok().and_then(|exe| {
+		exe.ancestors()
+			.find(|path| path.file_name().is_some_and(|name| name == "target"))
+			.map(Path::to_path_buf)
+	});
+	target.unwrap_or_else(std::env::temp_dir)
+}
+
 /// The project directory the memory tools were pointed at.
 fn memory_project_dir() -> PathBuf {
 	knowledge_db();
-	std::env::temp_dir()
-		.join(format!("harness-knowledge-{}", process::id()))
-		.join("project")
+	knowledge_root().join("project")
 }
 
 #[test]

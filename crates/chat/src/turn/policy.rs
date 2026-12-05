@@ -153,6 +153,24 @@ pub(crate) fn refused_result(tool_name: &str, reason: &str) -> String {
     format!("[tool error: {tool_name}] {reason}\n{NOT_RETRYABLE_HINT}")
 }
 
+/// Why a tool call was refused, so the message can name the right cause.
+///
+/// The distinction is not cosmetic: `bash ls` and a session without the `bash`
+/// tool at all both end up as "permission denied: command ls", and the old
+/// message guessed "shell commands are denied in this session" for both. In a
+/// session where `cd`, `echo` and `cargo` are allowlisted that sentence is
+/// simply false, and it points the model at `list_dir` when the built-in read
+/// tools may be denied too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DenialCause<'a> {
+    /// The tool axis refused the tool itself, so nothing about this tool works.
+    Tool,
+    /// The tool is allowed; a program inside its command line was not.
+    Programs(&'a [String]),
+    /// Anything else: a target path, a URL, a todo target.
+    Target,
+}
+
 /// The result written for a tool call the policy refused, with the shell hint
 /// added when `bash` itself is what was refused.
 ///
@@ -163,14 +181,31 @@ pub(crate) fn refused_result(tool_name: &str, reason: &str) -> String {
 /// retried it — and every retry is a paid request. One delegation spent four
 /// requests in three seconds re-issuing a denied `ls` before the burst tripped
 /// the provider's rate limit and killed the run.
-pub(crate) fn denied_result(tool_name: &str, reason: &str) -> String {
+pub(crate) fn denied_result(tool_name: &str, reason: &str, cause: DenialCause<'_>) -> String {
     let mut text = refused_result(tool_name, reason);
-    if tool_name == "bash" {
-        text.push_str(
+    if tool_name != "bash" {
+        return text;
+    }
+    match cause {
+        // The `bash` tool itself is not available: nothing about the shell works.
+        DenialCause::Tool => text.push_str(
             "\nShell commands are denied in this session; use the built-in file \
              tools (read_file, read_lines, grep, list_dir, find_files) instead of \
              ls, cat, grep or find.",
-        );
+        ),
+        // Only these programs are banned, because a built-in does the job better.
+        // Denying one program says nothing about the rest of the shell, so the
+        // hint must not claim the session is shellless.
+        DenialCause::Programs(programs) if !programs.is_empty() => {
+            let names: Vec<&str> = programs.iter().map(String::as_str).collect();
+            text.push_str(&format!(
+                "\nThe shell itself is available: only these programs are denied — {} — because a \
+                 built-in tool replaces each one. Use read_file, read_lines, grep, list_dir or \
+                 find_files for reading, and str_replace or write_file for editing.",
+                names.join(", ")
+            ));
+        }
+        _ => {}
     }
     text
 }

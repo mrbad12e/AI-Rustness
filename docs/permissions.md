@@ -165,7 +165,11 @@ names a program or a whole command line:
   e.g. `cargo test`. Matched against *the whole line*.
 
 `Policy::allows_bash` evaluates both and combines the results: **deny beats ask,
-ask beats allow**.
+ask beats allow**. The `BashVerdict` it returns also carries `denied`: the
+programs inside the line that were refused outright. The refusal message needs
+that, because a denied `ls` and a session with no `bash` tool at all both look
+like "permission denied: command ls" otherwise — and the model was told "shell
+commands are denied in this session" while `cd`, `echo` and `cargo` worked.
 
 This is what makes the profile usable. A single rule `deny_command("sed")`
 catches all of these:
@@ -495,13 +499,16 @@ The model calls `request_access` with `path` and `access` (`"read"` default, or
 | Condition | Result |
 | --- | --- |
 | empty path | refused |
-| path cannot be canonicalized | `'{path}' cannot be granted: … Name an existing directory.` |
+| path cannot be canonicalized, missing | `'{path}' cannot be granted: … Name an existing directory.` |
+| path cannot be canonicalized, `EACCES` | `'{path}' cannot be granted: … the path exists but this session cannot read it, so another argument will not help` |
 | canonical path is `/` | `refusing to grant the whole filesystem` |
 | not a directory | `'{path}' is not a directory; grant the directory that contains it` |
 
 Canonicalization is required because bubblewrap cannot bind a path that does not
 exist, and because silently granting an ancestor would hand out more than the
-user approved.
+user approved. The two `canonicalize` failures are reported differently on
+purpose: `EACCES` means the directory may well exist, so telling the model to
+"name an existing directory" would send it retrying the same path forever.
 
 `request_access` is the one tool that **forces an approval even on an
 unrestricted session** — the request *is* the consent question. A path already

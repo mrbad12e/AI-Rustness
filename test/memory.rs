@@ -4,16 +4,37 @@
 //! front ends depend on: the report text, prefix resolution, editing, and the
 //! fact that memory is a set of files the user can open.
 
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::repl::{
     DreamReport, edit_memory_by_prefix, memory_report, remove_memory_by_prefix, short_id,
 };
 
+/// A scene directory that deletes itself when the test ends. Memory is per-project
+/// files, so these tests need real directories; without the guard each run left one
+/// `harness-memory-*` directory in `/tmp` that nothing pruned.
+struct Scratch(PathBuf);
+
+impl Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // Never panic while unwinding from a failing assertion.
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Memory is per-project files, so every test gets its own directory. There is no
 /// database involved at all, which is the point: no `Store` is opened here.
-fn project() -> PathBuf {
+fn project() -> Scratch {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "harness-memory-{}-{}",
@@ -21,14 +42,14 @@ fn project() -> PathBuf {
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch(dir)
 }
 
 fn dir_of(project: &std::path::Path) -> String {
     project.to_string_lossy().to_string()
 }
 
-fn project_with_memory(bodies: &[&str]) -> (PathBuf, Vec<String>) {
+fn project_with_memory(bodies: &[&str]) -> (Scratch, Vec<String>) {
     let dir = project();
     let memory = memory_for(&dir);
     let mut ids = Vec::new();

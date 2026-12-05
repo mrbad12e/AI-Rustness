@@ -305,6 +305,7 @@ pub(super) async fn run_turn_inner<'a>(
             let policy = policy_for_session(session);
 
             let mut asked: Vec<Action> = Vec::new();
+            let mut denied_programs: Vec<String> = Vec::new();
             let tool_verdict = policy.allows(&tool_action).unwrap_or(Verdict::Denied);
             if tool_verdict == Verdict::Ask {
                 asked.push(tool_action.clone());
@@ -313,6 +314,7 @@ pub(super) async fn run_turn_inner<'a>(
                 Some(command) => match policy.allows_bash(command) {
                     Ok(result) => {
                         asked.extend(result.asks);
+                        denied_programs = result.denied;
                         result.verdict
                     }
                     Err(_) => Verdict::Denied,
@@ -328,7 +330,21 @@ pub(super) async fn run_turn_inner<'a>(
                     None => Verdict::Allowed,
                 },
             };
+            // The two axes are kept apart until here so the message can name the
+            // one that refused: a missing `bash` tool and a denied `ls` program
+            // both arrive as a command-target denial otherwise. `combine` makes
+            // either denial final, so testing `tool_verdict` alone is enough.
             let mut verdict = combine(tool_verdict, target_verdict);
+            let cause = if verdict != Verdict::Denied {
+                DenialCause::Target
+            } else if tool_verdict == Verdict::Denied {
+                DenialCause::Tool
+            } else if denied_programs.is_empty() {
+                // A target that is not a program: a path, a URL, a todo.
+                DenialCause::Target
+            } else {
+                DenialCause::Programs(&denied_programs)
+            };
             // What the approver is shown, and what a session approval grants.
             let display_action = access_grant.as_ref().map(|grant| {
                 if grant.write {
@@ -492,7 +508,7 @@ pub(super) async fn run_turn_inner<'a>(
                 let result_str = if repeat {
                     refused_result(&call.function.name, "already refused this turn")
                 } else {
-                    denied_result(&call.function.name, &reason)
+                    denied_result(&call.function.name, &reason, cause)
                 };
                 let is_error = true;
                 observer.tool_result(&call.function.name, &result_str, is_error);

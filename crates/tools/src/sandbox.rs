@@ -59,10 +59,19 @@ pub fn grant_directory(path: &str, write: bool) -> Result<AccessGrant, String> {
     if trimmed.is_empty() {
         return Err("request_access: 'path' must not be empty".to_string());
     }
+    // `canonicalize` fails for two very different reasons, and only one of them
+    // is the caller's mistake. Appending "Name an existing directory." to an
+    // EACCES told the model that `/root/.agents/skills` did not exist when it
+    // did — it was simply not ours to look into. A hint the caller cannot act
+    // on is worse than none: it invites a retry with another path.
     let canonical = std::fs::canonicalize(trimmed).map_err(|error| {
-        format!(
-            "request_access: '{trimmed}' cannot be granted: {error}. Name an existing directory."
-        )
+        let hint = match error.kind() {
+            io::ErrorKind::PermissionDenied => {
+                "the path exists but this session cannot read it, so another argument will not help"
+            }
+            _ => "Name an existing directory.",
+        };
+        format!("request_access: '{trimmed}' cannot be granted: {error}. {hint}")
     })?;
     let canonical = canonical.to_string_lossy().to_string();
     if canonical == "/" {

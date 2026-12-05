@@ -1,6 +1,7 @@
 //! Tests for curated memory: the file format, the scoped store, and the block.
 
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{
@@ -8,9 +9,34 @@ use crate::{
 	short_id,
 };
 
+/// A project directory that deletes itself when the test ends, so a test run does
+/// not leave one `harness-mem-*` directory per test in `/tmp` forever.
+struct Scratch(PathBuf);
+
+impl Deref for Scratch {
+	type Target = Path;
+
+	fn deref(&self) -> &Path {
+		&self.0
+	}
+}
+
+impl AsRef<Path> for Scratch {
+	fn as_ref(&self) -> &Path {
+		&self.0
+	}
+}
+
+impl Drop for Scratch {
+	fn drop(&mut self) {
+		// Cleanup must never panic: it runs while a failing test unwinds.
+		let _ = std::fs::remove_dir_all(&self.0);
+	}
+}
+
 /// A temp directory acting as a project root. Memory is files, so the tests need
 /// real paths; each call gets its own so they cannot see each other's entries.
-fn project() -> PathBuf {
+fn project() -> Scratch {
 	static COUNTER: AtomicUsize = AtomicUsize::new(0);
 	let dir = std::env::temp_dir().join(format!(
 		"harness-mem-{}-{}",
@@ -18,7 +44,7 @@ fn project() -> PathBuf {
 		COUNTER.fetch_add(1, Ordering::Relaxed)
 	));
 	std::fs::create_dir_all(&dir).unwrap();
-	dir
+	Scratch(dir)
 }
 
 /// A store whose global scope also lives in a temp directory. Without this the

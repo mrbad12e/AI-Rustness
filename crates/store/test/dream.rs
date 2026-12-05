@@ -1,6 +1,7 @@
 //! Tests for the dreaming (curation) pass.
 
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{
@@ -8,8 +9,37 @@ use crate::{
 	parse_verdicts, select_candidates,
 };
 
+/// A project directory that deletes itself when the test ends.
+///
+/// These tests used to leave one `harness-*` directory behind per test, so a
+/// handful of `cargo test` runs filled `/tmp` with empty folders that nothing ever
+/// pruned. Cleaning up here costs nothing and needs no dependency.
+struct Scratch(PathBuf);
+
+impl Deref for Scratch {
+	type Target = Path;
+
+	fn deref(&self) -> &Path {
+		&self.0
+	}
+}
+
+impl AsRef<Path> for Scratch {
+	fn as_ref(&self) -> &Path {
+		&self.0
+	}
+}
+
+impl Drop for Scratch {
+	fn drop(&mut self) {
+		// A failed cleanup must not turn a passing assertion into a panic while
+		// unwinding from a failing one.
+		let _ = std::fs::remove_dir_all(&self.0);
+	}
+}
+
 /// Memory is files, so each test gets its own project directory.
-fn project() -> PathBuf {
+fn project() -> Scratch {
 	static COUNTER: AtomicUsize = AtomicUsize::new(0);
 	let dir = std::env::temp_dir().join(format!(
 		"harness-dream-{}-{}",
@@ -17,7 +47,7 @@ fn project() -> PathBuf {
 		COUNTER.fetch_add(1, Ordering::Relaxed)
 	));
 	std::fs::create_dir_all(&dir).unwrap();
-	dir
+	Scratch(dir)
 }
 
 fn memory_for(dir: &std::path::Path) -> MemoryStore {
