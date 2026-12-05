@@ -331,6 +331,7 @@ fn compose_subagent_prompt_includes_established_notes_block() {
         model: "model-a".to_string(),
         agent: "explorer".to_string(),
         system_prompt: "You explore code.".to_string(),
+        skills: String::new(),
         permissions: vec![],
     };
     let request = SubagentRequest::parse(&json!({"task": "find the parser"})).unwrap();
@@ -361,6 +362,7 @@ fn the_child_prompt_frames_the_run_and_names_its_tools() {
         model: "model-a".to_string(),
         agent: "explorer".to_string(),
         system_prompt: "You explore code.".to_string(),
+        skills: String::new(),
         permissions: vec![],
     };
     let request = SubagentRequest::parse(&json!({"task": "find the parser"})).unwrap();
@@ -405,12 +407,41 @@ fn a_persona_less_child_gets_a_standalone_prompt() {
         model: "model-a".to_string(),
         agent: String::new(),
         system_prompt: String::new(),
+        skills: String::new(),
         permissions: vec![],
     };
     let request = SubagentRequest::parse(&json!({"task": "t"})).unwrap();
     let prompt = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[]);
     // Without an agent there is still an identity, not an empty system prompt.
     assert!(prompt.starts_with("You are a sub-agent"));
+}
+
+#[test]
+fn the_child_prompt_names_installed_skills_when_the_host_supplies_them() {
+    // A skill lives outside the launch directory, so a read grant alone is not
+    // enough: the child must be told where the file is. The host (the binary)
+    // supplies the line; this crate only places it.
+    let parent = parent_session(vec![]);
+    let mut target = SubagentTarget {
+        provider: "test".to_string(),
+        base_url: "http://localhost/v1".to_string(),
+        api_key: String::new(),
+        model: "model-a".to_string(),
+        agent: "explorer".to_string(),
+        system_prompt: "You explore code.".to_string(),
+        skills: String::new(),
+        permissions: vec![],
+    };
+    let request = SubagentRequest::parse(&json!({"task": "t"})).unwrap();
+
+    // Nothing installed / not supplied: absent rather than an empty section.
+    let plain = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[]);
+    assert!(!plain.contains("Installed skills"), "{plain}");
+
+    target.skills = "Installed skills live in `/home/x/.agents/skills` as `<name>/SKILL.md`."
+        .to_string();
+    let with_skills = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[]);
+    assert!(with_skills.contains("/home/x/.agents/skills"), "{with_skills}");
 }
 
 // ------------------------------------------------------------------ the host

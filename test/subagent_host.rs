@@ -233,6 +233,74 @@ fn the_absolute_scope_does_not_let_a_relative_spelling_escape() {
 }
 
 #[test]
+fn a_child_can_read_an_installed_skill_but_not_the_provider_keys() {
+    // The gap this closes: a skill lives outside the launch directory, so a child
+    // inherited only the blanket `deny_read("/**")` and could not read a skill a
+    // task named. The narrow grant rides the same channel as the cwd scope — it
+    // is re-applied only where the parent permits it — and it must not bring the
+    // rest of `~/.agents` with it, because `config.json` holds API keys.
+    let parent = permissions::default_session_rules("/work/repo");
+    let agent = vec![Rule::allow_tool("read_file"), Rule::allow_tool("list_dir")];
+    let bounded = bounded_rules(&parent, &agent, "/work/repo");
+
+    let home = permissions::home_dir();
+    assert!(!home.trim().is_empty(), "a test machine needs a home directory");
+
+    assert_eq!(
+        allows(
+            &bounded,
+            &Action::read_file(&format!("{home}/.agents/skills/find-skills/SKILL.md"))
+        ),
+        Verdict::Allowed,
+        "a sub-agent must be able to read a skill its task names"
+    );
+    for target in [
+        format!("{home}/.agents/config.json"),
+        format!("{home}/.agents/memory/note.md"),
+        format!("{home}/.agents/agents/explorer.json"),
+    ] {
+        assert_eq!(
+            allows(&bounded, &Action::read_file(&target)),
+            Verdict::Denied,
+            "{target} must stay unreadable to a child"
+        );
+    }
+    // And the project scope it already had is untouched by the new rule.
+    assert_eq!(
+        allows(&bounded, &Action::read_file("src/main.rs")),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        allows(&bounded, &Action::read_file("/etc/passwd")),
+        Verdict::Denied
+    );
+}
+
+#[test]
+fn a_parent_that_denies_the_skills_directory_keeps_that_on_the_child() {
+    // The grant is filtered by the parent's own policy like every other scope, so
+    // a profile that really denies `~/.agents` does not leak it to a child.
+    let home = permissions::home_dir();
+    let parent = vec![
+        Rule::deny_read(format!("{home}/.agents/skills/**")),
+        Rule::deny_read("/**"),
+        Rule::allow_read("/work/repo/**"),
+        Rule::allow_read("**"),
+    ];
+    let agent = vec![Rule::allow_tool("read_file")];
+    let bounded = bounded_rules(&parent, &agent, "/work/repo");
+
+    assert_eq!(
+        allows(
+            &bounded,
+            &Action::read_file(&format!("{home}/.agents/skills/x/SKILL.md"))
+        ),
+        Verdict::Denied,
+        "the parent's deny is first-match-wins and is inherited"
+    );
+}
+
+#[test]
 fn a_web_agent_gets_network_only_when_the_parent_permits_it() {
     // The default profile now allows web_fetch/web_search for the leader, so a
     // scouter or scraper child can be useful. The agent must still carry its own

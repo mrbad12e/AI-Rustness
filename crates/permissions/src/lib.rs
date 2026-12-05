@@ -24,9 +24,9 @@
 mod rules;
 
 pub use rules::{
-	combine, default_session_rules, parse_programs, scoped_path_rules, AccessGrant, Action,
-	ActionKind, Approval, ApprovalRequest, Approver, BashVerdict, Decision, DenyApprover, Policy,
-	Rule,
+	combine, default_session_rules, home_dir, parse_programs, scoped_path_rules, skill_read_rules,
+	AccessGrant, Action, ActionKind, Approval, ApprovalRequest, Approver, BashVerdict, Decision,
+	DenyApprover, Policy, Rule,
 };
 
 /// Result of a permission check.

@@ -99,13 +99,17 @@ impl HarnessSubagentHost {
 ///   *unrestricted* to `chat::run_turn`, so the parent's rules are used instead of
 ///   leaving the child open.
 ///
-/// The one allow that *is* re-applied is the absolute spelling of the launch
-/// directory and `/tmp` — and only where the parent itself permits it. The
-/// default profile expresses that grant as a `deny_read("/**")`/`allow_read(cwd)`
-/// pair; carrying the deny but not its allow would refuse `write_file
-/// /repo/src/main.rs` to a child whose agent allows it, even though the child
-/// shares the parent's cwd and `bash` sandbox. Probing the parent's own policy
-/// keeps this from widening a parent that denies absolute paths deliberately.
+/// The allows that *are* re-applied are the absolute spelling of the launch
+/// directory and `/tmp`, plus read access to `<home>/.agents/skills/**` — and only
+/// where the parent itself permits them. The default profile expresses the path
+/// grant as a `deny_read("/**")`/`allow_read(cwd)` pair; carrying the deny but not
+/// its allow would refuse `write_file /repo/src/main.rs` to a child whose agent
+/// allows it, even though the child shares the parent's cwd and `bash` sandbox.
+/// Skills ride the same mechanism for the same reason: they live outside the
+/// launch directory, so inheriting only the blanket deny would let a child see a
+/// skill named in its task and be unable to read it — the specific gap this
+/// closes. Probing the parent's own policy keeps either from widening a parent
+/// that denies those paths deliberately.
 pub fn bounded_rules(parent: &[Rule], agent: &[Rule], cwd: &str) -> Vec<Rule> {
     if parent.is_empty() {
         return agent.to_vec();
@@ -121,11 +125,22 @@ pub fn bounded_rules(parent: &[Rule], agent: &[Rule], cwd: &str) -> Vec<Rule> {
     // `read_file("doc/subagents.md")` matched nothing and fell through to
     // deny-by-default, and a sub-agent had to be told absolute paths to do
     // anything. `/tmp` stays absolute-only because no relative path can reach it.
+    //
+    // The installed-skills grant is added *after* `with_relative_scope`, on
+    // purpose. That helper gives every `/<abs>/**` rule a relative `**` twin so a
+    // child can name project files the way a model naturally does. Skills are
+    // absolute by nature and have no relative spelling, so a twin would add the
+    // blanket `**` allow for no benefit — and that is the one pattern whose
+    // placement has to be reasoned about. Adding it here, after the twin pass,
+    // means it is a single absolute read rule and gives the child no relative
+    // reach at all.
     let (read_scope, write_scope) = permissions::scoped_path_rules(cwd);
     let read_scope = with_relative_scope(read_scope);
     let write_scope = with_relative_scope(write_scope);
-    let read_scope: Vec<Rule> = read_scope
+    // Read only: a skill is an input, so it never joins `write_scope`.
+    let read_scope = read_scope
         .into_iter()
+        .chain(permissions::skill_read_rules(&permissions::home_dir()))
         .filter(|rule| parent_permits(&parent_policy, ActionKind::ReadFile, &rule.pattern))
         .collect();
     let write_scope: Vec<Rule> = write_scope
@@ -259,6 +274,10 @@ impl SubagentHost for HarnessSubagentHost {
                 .as_ref()
                 .map(|agent| agent.system_prompt.clone())
                 .unwrap_or_default(),
+            // A skill is readable by now (`skill_read_rules` in the scope below),
+            // but its path is absolute and outside the child's cwd, so the prompt
+            // has to name it. `None` when nothing is installed.
+            skills: commands::skills_hint().unwrap_or_default(),
             permissions,
         })
     }

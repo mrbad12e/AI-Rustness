@@ -749,6 +749,32 @@ pub fn skills_text(skills: &[SkillInfo]) -> String {
     format!("Skills:\n{}", rows.join("\n"))
 }
 
+/// The installed skills, as one line for a child's prompt.
+///
+/// A read grant nothing knows about is a capability nothing uses: a skill lives
+/// at an absolute path outside the launch directory, so a sub-agent handed one by
+/// name (`/skill:<name>`, or "follow the `review` skill") has no way to guess
+/// where the file is. `None` when there are no skills or the directory cannot be
+/// read, so the block is simply omitted rather than telling a child to look at
+/// nothing.
+///
+/// This only *names* skills; loading one is still `/skill:<name>`, which is a
+/// front-end command (`commands::skill_report`). A child cannot run it.
+pub fn skills_hint() -> Option<String> {
+    let skills = list_skills().ok()?;
+    if skills.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+    let dir = skill_dir().ok()?;
+    Some(format!(
+        "Installed skills live in `{}` as `<name>/SKILL.md`; read one with `read_file` when your \
+         task names it. Installed: {}.",
+        dir.display(),
+        names.join(", ")
+    ))
+}
+
 /// Prints prior turns so a resumed session doesn't start blind. The model always
 /// receives the full transcript; this is only the human-visible summary.
 pub fn print_history(history: &[ChatMessage]) {

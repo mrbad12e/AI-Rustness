@@ -264,12 +264,30 @@ allow_read("<cwd>")
 allow_read("<cwd>/**")
 allow_read("/tmp")
 allow_read("/tmp/**")
+allow_read("<home>/.agents/skills")     ← installed skills (see below)
+allow_read("<home>/.agents/skills/**")
 deny_read("/**")                ← every other absolute path
 allow_read("**")                ← relative paths (the project)
 allow_read("todo:todos")
 
 deny_write(...)                 ← the same shape
 ```
+
+`<home>/.agents/skills` and its subtree are the one read grant outside the
+repository and `/tmp`. A skill is an *instruction* a session may be told to
+follow, but `SKILL.md` lives under `$HOME`, so before this rule every read fell
+through to the blanket `deny_read("/**")`: a model could run `/skill list`, see a
+skill named, and still be unable to read it. The directory itself is granted as
+well as its subtree, mirroring the `<cwd>` pair, because enumerating the skills
+directory is how a session discovers what is installed.
+
+**It stops at `skills/` deliberately.** The same directory holds
+`~/.agents/config.json` — the provider API keys — and `~/.agents/memory/*.md`,
+which already reaches a session through `PromptParts.memory`. A blanket
+`~/.agents/**` grant would put a working credential one prompt-injected sentence
+away, so `config.json` and `harness.db` stay denied, and the grant is read-only:
+a skill is an input, and only the user's editor writes one
+(`commands::edit_skill_command`).
 
 The traversal denies run first, so `<cwd>/../etc` and `/tmp/../etc` stay out.
 **The patterns are matched against the raw argument the model supplied**, not a
@@ -282,7 +300,10 @@ with the sandbox.
 The same pair is re-added when a session delegates: a sub-agent inherits the
 parent's denies but not its allows, so `bounded_rules` probes the parent for
 `<cwd>/probe` and `/tmp/probe` and re-inserts `scoped_path_rules` before the
-inherited blanket deny — see [`subagents.md`](subagents.md).
+inherited blanket deny — see [`subagents.md`](subagents.md). The skills grant
+rides the same channel, filtered by the same probe: a child learns where the
+skills are, and the read rule that makes them reachable, but a parent that
+denies `~/.agents/skills/**` itself keeps that denial on the child.
 
 Note that write *targets* are broadly allowed. Writes are gated on the tool
 axis (`ask_tool`) instead, which is why `write_file` prompts but `read_file`

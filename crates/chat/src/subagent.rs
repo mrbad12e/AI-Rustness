@@ -91,6 +91,15 @@ pub struct SubagentTarget {
     pub agent: String,
     /// The instructions the sub-agent runs under.
     pub system_prompt: String,
+    /// Where the installed skills are, and which ones exist, as one line for the
+    /// child's prompt; empty to omit it.
+    ///
+    /// Supplied by the host rather than read here: skills live in `~/.agents`,
+    /// which this crate knows nothing about, and a prompt built from ambient
+    /// state would not be testable. It is separate from `permissions` on purpose
+    /// — a read grant nothing is told about is a capability nothing uses, and a
+    /// child cannot run the `/skill` command that names it.
+    pub skills: String,
     /// The rules that bound what it may do, already combined with the parent's.
     pub permissions: Vec<Rule>,
 }
@@ -673,6 +682,15 @@ pub(crate) fn compose_subagent_prompt(
          sub-session: it is separate from the leader's plan and from a sibling's, so do not assume \
          your items are visible to them (use `note_add` for shared findings).\n",
     );
+    // A skill lives at an absolute path outside the launch directory, so a child
+    // told to follow one by name cannot find it by guessing. The permission rule
+    // that lets it read the file is only half the feature; the host supplies this
+    // line because `~/.agents` is the binary's business, not this crate's.
+    // Omitted entirely when no skills are installed.
+    let skills = target.skills.trim();
+    if !skills.is_empty() {
+        prompt.push_str(&format!("\n\n{skills}"));
+    }
     prompt.push_str(&format!(
         "\n\nTools available to you: {}.",
         tool_names.join(", ")
