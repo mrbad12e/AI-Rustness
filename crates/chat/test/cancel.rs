@@ -423,6 +423,95 @@ async fn a_failed_request_is_an_ok_turn_that_says_why() {
     );
 }
 
+/// A wide retry budget must not defeat Esc.
+///
+/// The turn only checks the cancel token at tool boundaries, which a wait between
+/// attempts never reaches — so without an interruptible wait, a provider's 15s
+/// `Retry-After` (or a deliberately widened budget) would leave the user watching
+/// a frozen screen. The wait is cut short instead of being followed by a check.
+#[tokio::test]
+async fn a_cancel_interrupts_the_wait_between_attempts() {
+    use std::time::{Duration, Instant};
+
+    let base_url = serve_rate_limit();
+
+    let db = std::env::temp_dir().join(format!(
+        "chat-cancel-wait-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut store = store::Store::open(&db).unwrap();
+    let _cleanup = ScratchDb(db);
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let mut session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &[],
+            ..store::NewSession::default()
+        })
+        .unwrap();
+
+    let mut history = vec![ChatMessage {
+        role: "user".to_string(),
+        content: Some("go".to_string()),
+        tool_call_id: None,
+        tool_calls: None,
+    }];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    // Cancel while the first backoff (1s) is in flight.
+    let requester = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        requester.cancel();
+    });
+
+    let mut observer = RecordingObserver::default();
+    let mut approver = permissions::DenyApprover;
+    let started = Instant::now();
+    let report = run_turn(
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await
+    .expect("a stopped turn is not a turn-level error");
+    let elapsed = started.elapsed();
+
+    // The full budget is 5 attempts over ~15s. Anything approaching that would
+    // mean the wait, not the cancel, decided when the turn ended.
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the wait must be interrupted, took {elapsed:?}"
+    );
+    let failure = report
+        .failure
+        .as_deref()
+        .expect("the reason must survive the turn");
+    assert!(
+        failure.contains("cancelled by the user while waiting to retry"),
+        "an interrupted wait must say so rather than looking like a provider error: {failure:?}"
+    );
+}
+
 /// Collects the error strings the turn reports, so the test can also pin that
 /// the user still sees the failure on screen.
 #[derive(Default)]

@@ -12,12 +12,17 @@
 //! is capped by `max_output_tokens`, so a request can never grow past the
 //! budget it is trying to free.
 
+use std::time::Duration;
+
 use anyhow::{anyhow, Result};
+use chat_protocol::SessionOptions;
 use context::SUMMARY_MAX_OUTPUT_TOKENS;
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
 use store::Session;
+
+use crate::retry::{is_retryable_status, retry_delay, wait_before_retry};
 
 /// Body of a Responses API request. Only the three fields the endpoint needs
 /// are sent: the model, the single `input` string, and the output cap.
@@ -29,12 +34,21 @@ pub(crate) struct ResponsesRequest<'a> {
 }
 
 /// Sends one Responses API request and returns the assistant text.
+///
+/// Retrying here matters more than it looks: this is the request `/compact`
+/// spends a whole conversation summary on, and a single `429` used to discard
+/// that work outright rather than wait a moment for it. The policy is the chat
+/// turn's ([`crate::retry`]), including the session's attempt budget, and the
+/// body is rebuilt per attempt so a retry cannot re-send a consumed one.
 pub async fn complete_responses(
     client: &Client,
     session: &Session,
     api_key: &str,
     input: &str,
 ) -> Result<String> {
+    let options = SessionOptions::from_json(&session.options_json).with_retry_overrides_from_env();
+    let max_attempts = options.effective_retry_attempts();
+    let max_wait = Duration::from_secs(options.effective_retry_max_wait_secs());
     let url = format!("{}/responses", session.base_url.trim_end_matches('/'));
     let payload = ResponsesRequest {
         model: &session.model,
@@ -42,25 +56,43 @@ pub async fn complete_responses(
         max_output_tokens: SUMMARY_MAX_OUTPUT_TOKENS,
     };
 
-    let mut request = client.post(&url).json(&payload);
-    if !api_key.is_empty() {
-        request = request.bearer_auth(api_key);
+    let mut last_error = anyhow!("responses request failed");
+    for attempt in 0..max_attempts {
+        let mut request = client.post(&url).json(&payload);
+        if !api_key.is_empty() {
+            request = request.bearer_auth(api_key);
+        }
+
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                last_error = anyhow!("Failed to send responses request: {}", error);
+                if attempt + 1 < max_attempts {
+                    tokio::time::sleep(retry_delay(attempt)).await;
+                }
+                continue;
+            }
+        };
+
+        let status = response.status();
+        let wait = wait_before_retry(Some(response.headers()), attempt, max_wait);
+        let body = response
+            .text()
+            .await
+            .map_err(|error| anyhow!("Failed to read responses body: {}", error))?;
+        if !status.is_success() {
+            last_error = anyhow!("HTTP error {}: {}", status, body);
+            if is_retryable_status(status) && attempt + 1 < max_attempts {
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            return Err(last_error);
+        }
+
+        return extract_text(&body);
     }
 
-    let response = request
-        .send()
-        .await
-        .map_err(|error| anyhow!("Failed to send responses request: {}", error))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|error| anyhow!("Failed to read responses body: {}", error))?;
-    if !status.is_success() {
-        return Err(anyhow!("HTTP error {}: {}", status, body));
-    }
-
-    extract_text(&body)
+    Err(last_error)
 }
 
 /// Pulls the assistant text out of a Responses API body.

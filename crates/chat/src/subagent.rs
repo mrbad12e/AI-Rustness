@@ -244,6 +244,18 @@ impl SubagentReport {
             );
         } else if let Some(stopped) = &self.stopped {
             out.push_str(&format!("\n\n[stopped: {stopped}]"));
+            // A rate limit is the common way a delegation stops early, and the
+            // parent model has no other way to know that trying again is
+            // reasonable rather than pointless. Left unsaid, it reads like a
+            // permanent failure and the work is silently dropped.
+            if crate::retry::is_retryable_failure(stopped) {
+                out.push_str(
+                    "\n\n[retryable: this failure is temporary (a rate limit, a server error, or \
+                     a dropped connection). Re-issue the same `subagent` call — with the same task \
+                     — if you still need this result; another attempt will usually get through. \
+                     Do not re-issue it if the answer above is already enough.]",
+                );
+            }
         }
         out.push_str("\n\n");
         if self.answer.is_empty() {

@@ -362,7 +362,7 @@ pub async fn run_chat(
                         ..NewSession::default()
                     })?;
                     let options_json = new_session.options_json.clone();
-                    let options = SessionOptions::from_json(&options_json);
+                    let options = SessionOptions::from_json(&options_json).with_retry_overrides_from_env();
                     let model = new_session.model.clone();
                     let short_id = short_session_id(&new_session.id);
                     println!(

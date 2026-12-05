@@ -1,7 +1,11 @@
 //! Sending requests and decoding JSON or SSE responses.
 
-use chat_protocol::{ChatObserver, FunctionCall, ToolCall};
+use std::time::Duration;
 
+use chat_protocol::{ChatObserver, SessionOptions, ToolCall, FunctionCall};
+
+use crate::cancel::CancelToken;
+use crate::retry::{is_retryable_status, retry_delay, wait_before_retry};
 use crate::wire::{ChatResponse, ChatResponseMessage, StreamChunk};
 
 /// Which blocks were already delivered through streaming deltas.
@@ -60,53 +64,13 @@ fn format_value(error: &serde_json::Value) -> String {
 
 /// How many times one chat request is attempted before giving up.
 ///
-/// Five, not the three the `/models` fetch uses. Measured on a free NIM tier,
-/// three attempts were useless: with a 250ms base they all landed inside 750ms,
-/// so a per-minute budget — which resets once per 1.5s at 40 RPM — billed all
-/// three against the same window and every attempt failed. The schedule below
-/// spreads the attempts over ~15s instead, which can cross a window boundary.
-const MAX_ATTEMPTS: usize = 5;
-
-/// Exponential backoff between attempts, capped so the whole retry budget stays
-/// usable inside an interactive turn: 1s + 2s + 4s + 8s ≈ 15s worst case.
-const RETRY_BASE_DELAY_MS: u64 = 1_000;
-const RETRY_MAX_DELAY_MS: u64 = 8_000;
-
-/// The longest `Retry-After` this will honour.
-///
-/// A provider may ask for the rest of the minute; obeying that is the point of
-/// the header. A provider that asks for an hour is asking to hang an
-/// interactive turn, so the wait is clamped and the next attempt may fail —
-/// which is better than a frozen UI and is what `TurnReport::failure` reports.
-const RETRY_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// `429 Too Many Requests` and server errors are worth retrying; other client
-/// errors (bad key, wrong URL, no such model) are not — retrying those only
-/// delays the message the user needs.
-fn is_retryable_status(status: reqwest::StatusCode) -> bool {
-    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
-}
-
-/// Exponential backoff for the given zero-based attempt.
-fn retry_delay(attempt: usize) -> std::time::Duration {
-    let factor = 1u64 << attempt.min(4);
-    std::time::Duration::from_millis((RETRY_BASE_DELAY_MS * factor).min(RETRY_MAX_DELAY_MS))
-}
-
-/// The provider's `Retry-After`, when it sent one this can act on.
-///
-/// The spec allows either a delay in seconds or an HTTP date; only the numeric
-/// form is honoured, because a date would need the wall clock and a skewed one
-/// is worse than plain backoff. `Retry-After: 0` is deliberately ignored so a
-/// provider that answers instantly is not hammered in a tight loop.
-fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
-    let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
-    let seconds: u64 = value.trim().parse().ok()?;
-    if seconds == 0 {
-        return None;
-    }
-    Some(std::time::Duration::from_secs(seconds).min(RETRY_MAX_WAIT))
-}
+/// The number lives in `SessionOptions` now (default
+/// `chat_protocol::DEFAULT_RETRY_ATTEMPTS`, five), because the right budget
+/// depends on the provider's rate limit and not on this code: five attempts over
+/// the ~15s that `crate::retry`'s backoff spans can cross a per-minute window,
+/// which three sub-second attempts could not. The schedule and the
+/// `Retry-After` clamp are in [`crate::retry`] and
+/// [`SessionOptions::effective_retry_max_wait_secs`].
 
 /// Sends one chat request and returns the assembled message plus which blocks
 /// were already delivered through streaming deltas.
@@ -114,38 +78,52 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Durati
 /// The request is built by `build` rather than taken ready-made so it can be
 /// re-issued on a retry: `RequestBuilder` cannot be cloned by this build of
 /// reqwest (no `clone` feature), and rebuilding a small JSON body is cheaper
-/// than widening the dependency's feature set for it.
+/// than widening the dependency's feature set for it. Retrying is why the
+/// budget is a parameter at all: `options` carries the attempt count and the
+/// `Retry-After` clamp (see `SessionOptions::effective_retry_attempts`).
 ///
 /// Only the parts that can safely be repeated are repeated: a connection
-/// failure, a timeout, `429`, and `5xx`. Once the response body has started
-/// streaming, a failure is returned instead of retried — deltas for the
-/// abandoned attempt were already forwarded to the observer, so a second
-/// attempt would duplicate them in the transcript.
+/// failure, a timeout, `429`, and `5xx` (see [`crate::retry`]). Once the
+/// response body has started streaming, a failure is returned instead of
+/// retried — deltas for the abandoned attempt were already forwarded to the
+/// observer, so a second attempt would duplicate them in the transcript.
+///
+/// A wait is interruptible: `cancel` is tested before and during every backoff
+/// sleep. Without that, "retry a few more times" and "Esc stops the turn" would
+/// be in direct conflict, because the turn only otherwise checks the token at
+/// tool boundaries — so a wide budget would leave the user watching a frozen
+/// screen with no way out.
 pub(crate) async fn send_request<F>(
     build: F,
     stream: bool,
     thinking: bool,
     observer: &mut dyn ChatObserver,
+    options: &SessionOptions,
+    cancel: &CancelToken,
 ) -> Result<(ChatResponseMessage, StreamedOutput), String>
 where
     F: Fn() -> reqwest::RequestBuilder,
 {
+    let max_attempts = options.effective_retry_attempts();
+    let max_wait = Duration::from_secs(options.effective_retry_max_wait_secs());
     let mut last_error = String::from("chat request failed");
 
-    for attempt in 0..MAX_ATTEMPTS {
+    for attempt in 0..max_attempts {
         let response = match build().send().await {
             Ok(response) => response,
             Err(error) => {
                 last_error = format!("Failed to send chat request: {}", describe_error(&error));
-                if attempt + 1 < MAX_ATTEMPTS {
+                if attempt + 1 < max_attempts {
                     let delay = retry_delay(attempt);
                     observer.info(&format!(
-                        "{} — retrying in {}s (attempt {}/{MAX_ATTEMPTS})",
+                        "{} — retrying in {}s (attempt {}/{max_attempts})",
                         last_error,
                         delay.as_secs_f32().round() as u64,
                         attempt + 1
                     ));
-                    tokio::time::sleep(delay).await;
+                    if wait_or_cancel(delay, cancel).await {
+                        return Err(cancelled());
+                    }
                 }
                 continue;
             }
@@ -153,20 +131,19 @@ where
 
         let status = response.status();
         if !status.is_success() {
-            let wait = retry_after(response.headers());
+            let wait = wait_before_retry(Some(response.headers()), attempt, max_wait);
             let body = response.text().await.unwrap_or_default();
             last_error = format!("HTTP error {}: {}", status, body);
-            if is_retryable_status(status) && attempt + 1 < MAX_ATTEMPTS {
-                // A provider that says how long to wait knows better than the
-                // backoff schedule; that is the whole point of the header.
-                let delay = wait.unwrap_or_else(|| retry_delay(attempt));
+            if is_retryable_status(status) && attempt + 1 < max_attempts {
                 observer.info(&format!(
-                    "{} — retrying in {}s (attempt {}/{MAX_ATTEMPTS})",
+                    "{} — retrying in {}s (attempt {}/{max_attempts})",
                     status,
-                    delay.as_secs(),
+                    wait.as_secs(),
                     attempt + 1
                 ));
-                tokio::time::sleep(delay).await;
+                if wait_or_cancel(wait, cancel).await {
+                    return Err(cancelled());
+                }
                 continue;
             }
             return Err(last_error);
@@ -177,6 +154,37 @@ where
 
     Err(last_error)
 }
+
+/// The reason reported when the user stops a turn while it is waiting to retry.
+fn cancelled() -> String {
+    CANCELLED_WHILE_RETRYING.to_string()
+}
+
+/// Reported to the user *and* carried in `TurnReport::failure`, so a delegation
+/// that stopped this way can distinguish an interruption from a provider error.
+pub(crate) const CANCELLED_WHILE_RETRYING: &str =
+    "cancelled by the user while waiting to retry the model request";
+
+/// Sleeps for `delay`, returning `true` if the turn was cancelled meanwhile.
+///
+/// The sleep is cut short rather than merely followed by a check, so a 15s
+/// `Retry-After` does not keep Esc waiting 15s.
+async fn wait_or_cancel(delay: Duration, cancel: &CancelToken) -> bool {
+    let deadline = tokio::time::Instant::now() + delay;
+    while tokio::time::Instant::now() < deadline {
+        if cancel.is_cancelled() {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        // Poll the token often enough that a cancellation is felt promptly,
+        // without busy-waiting on a long wait.
+        tokio::time::sleep(remaining.min(CANCEL_POLL_INTERVAL)).await;
+    }
+    cancel.is_cancelled()
+}
+
+/// How often a waiting request re-checks the cancel token.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Decodes a successful response: SSE when the provider honoured `stream`, and
 /// ordinary JSON when it did not.

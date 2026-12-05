@@ -142,7 +142,8 @@ pub(super) async fn run_turn_inner<'a>(
 
         // The request is rebuilt per attempt by `send_request`, which owns the
         // retry (a `429`/`5xx` or a connection failure is retried; a failed
-        // stream is not, because its deltas were already reported).
+        // stream is not, because its deltas were already reported). The wait is
+        // interruptible by `cancel`, so a wide retry budget cannot outlast Esc.
         let (msg, streamed) = match Box::pin(send_request(
             || {
                 let mut request = client.post(&chat_url).json(&payload);
@@ -154,6 +155,8 @@ pub(super) async fn run_turn_inner<'a>(
             options.stream,
             options.thinking,
             observer,
+            options,
+            cancel,
         ))
         .await
         {

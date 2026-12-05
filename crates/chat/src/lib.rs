@@ -9,6 +9,7 @@
 //! - `history`: persisted rows <-> API-shaped messages.
 //! - `observer`: plain-stdout output.
 //! - `responses`: one-shot Responses API request (used by compaction).
+//! - `retry`: the one retry policy every provider request shares.
 //! - `stream`: HTTP send plus JSON/SSE decoding.
 //! - `turn`: the tool-calling loop.
 //! - `wire`: request/response JSON shapes.
@@ -18,6 +19,7 @@ mod complete;
 mod history;
 mod observer;
 mod responses;
+pub mod retry;
 mod stream;
 pub mod subagent;
 mod turn;

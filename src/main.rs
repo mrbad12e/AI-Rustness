@@ -819,7 +819,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 )
             })?;
 
-        let mut options = SessionOptions::from_json(&loaded.session.options_json);
+        let mut options =
+            SessionOptions::from_json(&loaded.session.options_json).with_retry_overrides_from_env();
         let mut options_changed = false;
         if let Some(thinking) = cli.thinking
             && options.thinking != thinking

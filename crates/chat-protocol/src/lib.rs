@@ -36,6 +36,51 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
+/// How many times one model request is attempted before the turn gives up.
+///
+/// Five, not three. Measured on a free NIM tier, three attempts with a 250ms
+/// base all landed inside 750ms, so a per-minute budget — which resets once per
+/// 1.5s at 40 RPM — billed all three against the same window and every attempt
+/// failed. The backoff in `chat::retry` spreads five attempts over ~15s, which
+/// can cross a window boundary.
+pub const DEFAULT_RETRY_ATTEMPTS: usize = 5;
+
+/// More attempts than this is not a retry budget, it is a hung turn.
+pub const MAX_RETRY_ATTEMPTS: usize = 10;
+
+/// The longest single wait a provider's `Retry-After` may impose, in seconds.
+///
+/// A provider may ask for the rest of the minute; obeying that is the point of
+/// the header. A provider that asks for an hour is asking to hang an interactive
+/// turn, so the wait is clamped and the next attempt may fail — which is better
+/// than a frozen UI and is what `TurnReport::failure` reports.
+pub const DEFAULT_RETRY_MAX_WAIT_SECS: u64 = 15;
+
+/// Even a deliberately widened budget cannot ask for a wait past this.
+pub const MAX_RETRY_MAX_WAIT_SECS: u64 = 60;
+
+/// Raises the attempt budget for this process: `HARNESS_RETRY_ATTEMPTS=8`.
+///
+/// A knob rather than a session field because the right budget describes the
+/// network and the account's quota — a free tier that resets per minute needs
+/// more patience than a paid one — and neither is a property of the
+/// conversation. It is also not persisted for the same reason: a resumed session
+/// must pick up the budget of the binary actually running it.
+pub const RETRY_ATTEMPTS_ENV: &str = "HARNESS_RETRY_ATTEMPTS";
+
+/// Widens the honoured `Retry-After`, in seconds: `HARNESS_RETRY_MAX_WAIT_SECS=30`.
+pub const RETRY_MAX_WAIT_ENV: &str = "HARNESS_RETRY_MAX_WAIT_SECS";
+
+/// A positive integer from the environment, or `None`.
+///
+/// A blank, non-numeric, or zero value is ignored rather than treated as an
+/// instruction: `0` attempts would mean "never send the request", which is never
+/// what an operator means by setting this.
+fn parse_positive<T: std::str::FromStr + PartialEq + Default>(value: &str) -> Option<T> {
+    let parsed: T = value.trim().parse().ok()?;
+    (parsed != T::default()).then_some(parsed)
+}
+
 /// Persisted per-session request options. Old rows default missing fields.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SessionOptions {
@@ -45,10 +90,33 @@ pub struct SessionOptions {
     pub stream: bool,
     #[serde(default = "default_tool_choice")]
     pub tool_choice: String,
+    /// Attempts per model request. **Not persisted** (see `stream` above for
+    /// what is): the retry budget describes the network the *running binary*
+    /// sees, not a property of the conversation, and writing it into
+    /// `options_json` would freeze a resumed session on the budget of whichever
+    /// build last saved it — including the old, too-short one. A resumed session
+    /// therefore gets the current default, not the session's own.
+    ///
+    /// `default = …` is load-bearing *with* `skip`: a skipped field otherwise
+    /// deserializes to `usize::default()`, which is 0 attempts and therefore no
+    /// retry at all — silently reintroducing the bug this budget exists for.
+    #[serde(skip, default = "default_retry_attempts")]
+    pub retry_attempts: usize,
+    /// Longest `Retry-After` honoured, in seconds. Not persisted, same reason.
+    #[serde(skip, default = "default_retry_max_wait_secs")]
+    pub retry_max_wait_secs: u64,
 }
 
 fn default_tool_choice() -> String {
     "auto".to_string()
+}
+
+fn default_retry_attempts() -> usize {
+    DEFAULT_RETRY_ATTEMPTS
+}
+
+fn default_retry_max_wait_secs() -> u64 {
+    DEFAULT_RETRY_MAX_WAIT_SECS
 }
 
 /// Extended thinking is the default mode; `--no-thinking` or Ctrl-T turns it off.
@@ -62,6 +130,8 @@ impl Default for SessionOptions {
             thinking: default_thinking(),
             stream: true,
             tool_choice: default_tool_choice(),
+            retry_attempts: DEFAULT_RETRY_ATTEMPTS,
+            retry_max_wait_secs: DEFAULT_RETRY_MAX_WAIT_SECS,
         }
     }
 }
@@ -74,6 +144,61 @@ impl SessionOptions {
 
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).expect("session options are always serializable")
+    }
+
+    /// The attempt budget actually used, with out-of-range values pulled back.
+    ///
+    /// Zero would mean "never send the request", which is never what a caller
+    /// means, and an unbounded value is a hung turn; both are clamped here so
+    /// the retry loop can treat the number as trustworthy.
+    pub fn effective_retry_attempts(&self) -> usize {
+        self.retry_attempts.clamp(1, MAX_RETRY_ATTEMPTS)
+    }
+
+    /// The `Retry-After` clamp actually used, in seconds.
+    pub fn effective_retry_max_wait_secs(&self) -> u64 {
+        self.retry_max_wait_secs.clamp(1, MAX_RETRY_MAX_WAIT_SECS)
+    }
+
+    /// Applies `HARNESS_RETRY_ATTEMPTS` / `HARNESS_RETRY_MAX_WAIT_SECS` on top of
+    /// the stored options.
+    ///
+    /// Called once where options are loaded for a session, so every path — the
+    /// chat turn, compaction, and an agent's background completion — reads the
+    /// same budget. Ignored values are left as they were, so a typo in an env
+    /// var cannot silently disable retrying.
+    pub fn with_retry_overrides_from_env(mut self) -> Self {
+        if let Some(value) = std::env::var(RETRY_ATTEMPTS_ENV)
+            .ok()
+            .as_deref()
+            .and_then(parse_positive::<usize>)
+        {
+            self.retry_attempts = value;
+        }
+        if let Some(value) = std::env::var(RETRY_MAX_WAIT_ENV)
+            .ok()
+            .as_deref()
+            .and_then(parse_positive::<u64>)
+        {
+            self.retry_max_wait_secs = value;
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blank_or_zero_env_value_is_not_an_instruction() {
+        // `0` attempts would mean "never send the request".
+        assert_eq!(parse_positive::<usize>("0"), None);
+        assert_eq!(parse_positive::<usize>(""), None);
+        assert_eq!(parse_positive::<usize>("  "), None);
+        assert_eq!(parse_positive::<usize>("many"), None);
+        assert_eq!(parse_positive::<usize>("8"), Some(8));
+        assert_eq!(parse_positive::<u64>(" 30 "), Some(30));
     }
 }
 

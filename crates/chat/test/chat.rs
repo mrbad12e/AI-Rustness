@@ -36,6 +36,55 @@ fn options_default_and_round_trip() {
     assert_eq!(reparsed.tool_choice, "auto");
 }
 
+/// The retry budget is a property of the running binary, not of the session, so
+/// it must not survive a round trip — and a skipped field must still arrive with
+/// its default rather than `0`.
+///
+/// This is a regression test: `#[serde(skip)]` alone deserializes to
+/// `usize::default()`, which is 0 attempts, so every stored session would have
+/// retried nothing at all while the default-built ones retried five times.
+#[test]
+fn retry_budget_defaults_on_parse_but_is_not_persisted() {
+    use chat_protocol::{DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_MAX_WAIT_SECS};
+
+    // A stored row from before this existed, and any stored row at all, gets the
+    // current default — never 0, which would mean "never send the request".
+    let stored = SessionOptions::from_json(r#"{"thinking":true,"stream":false,"tool_choice":"auto"}"#);
+    assert_eq!(stored.retry_attempts, DEFAULT_RETRY_ATTEMPTS);
+    assert_eq!(stored.retry_max_wait_secs, DEFAULT_RETRY_MAX_WAIT_SECS);
+    assert_eq!(SessionOptions::from_json("{}").retry_attempts, DEFAULT_RETRY_ATTEMPTS);
+    assert_eq!(SessionOptions::from_json("not json").retry_attempts, DEFAULT_RETRY_ATTEMPTS);
+
+    // A widened budget is a runtime override, so it is not written to disk: a
+    // resumed session must not be frozen on whichever build last saved the row.
+    let mut widened = SessionOptions::default();
+    widened.retry_attempts = 9;
+    widened.retry_max_wait_secs = 40;
+    let json = widened.to_json();
+    assert!(!json.contains("retry"), "the budget must not be persisted: {json}");
+    let reparsed = SessionOptions::from_json(&json);
+    assert_eq!(reparsed.retry_attempts, DEFAULT_RETRY_ATTEMPTS);
+    assert_eq!(reparsed.retry_max_wait_secs, DEFAULT_RETRY_MAX_WAIT_SECS);
+}
+
+/// Out-of-range budgets are pulled back, so the retry loop can trust the number:
+/// 0 would mean "never send", and an unbounded value is a hung turn.
+#[test]
+fn retry_budget_is_clamped_to_something_usable() {
+    use chat_protocol::MAX_RETRY_ATTEMPTS;
+
+    let mut options = SessionOptions::default();
+    options.retry_attempts = 0;
+    options.retry_max_wait_secs = 0;
+    assert_eq!(options.effective_retry_attempts(), 1);
+    assert_eq!(options.effective_retry_max_wait_secs(), 1);
+
+    options.retry_attempts = usize::MAX;
+    options.retry_max_wait_secs = u64::MAX;
+    assert_eq!(options.effective_retry_attempts(), MAX_RETRY_ATTEMPTS);
+    assert_eq!(options.effective_retry_max_wait_secs(), 60);
+}
+
 #[test]
 fn system_prompt_prioritizes_builtin_tools_and_agents_md() {
     let prompt = system_prompt();

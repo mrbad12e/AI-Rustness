@@ -172,15 +172,17 @@ fn retries_only_transient_or_rate_limited_statuses() {
     }
 }
 
+/// The schedule comes from `chat::retry`, so `/models` and the chat turn cannot
+/// disagree about how long to wait again (they did: 250ms here, 1s there).
 #[test]
 fn retry_delay_backs_off_with_a_cap() {
     use std::time::Duration;
 
-    assert_eq!(retry_delay(0), Duration::from_millis(250));
-    assert_eq!(retry_delay(1), Duration::from_millis(500));
-    assert_eq!(retry_delay(2), Duration::from_millis(1_000));
-    assert_eq!(retry_delay(3), Duration::from_millis(2_000));
-    assert_eq!(retry_delay(99), Duration::from_millis(2_000));
+    assert_eq!(retry_delay(0), Duration::from_millis(1_000));
+    assert_eq!(retry_delay(1), Duration::from_millis(2_000));
+    assert_eq!(retry_delay(2), Duration::from_millis(4_000));
+    assert_eq!(retry_delay(3), Duration::from_millis(8_000));
+    assert_eq!(retry_delay(99), Duration::from_millis(8_000));
 }
 
 #[test]

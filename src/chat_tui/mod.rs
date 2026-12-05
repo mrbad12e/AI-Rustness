@@ -535,7 +535,7 @@ pub async fn run_chat(
                         })?;
                         session = new_session;
                         api_key = provider.key.clone();
-                        options = SessionOptions::from_json(&session.options_json);
+                        options = SessionOptions::from_json(&session.options_json).with_retry_overrides_from_env();
                         // A new session gets a new TODO owner; do not carry the
                         // previous plan into it.
                         reset_todos_for(&session, &mut app);
@@ -775,7 +775,14 @@ pub async fn run_chat(
                         tool_call_id: None,
                         tool_calls: None,
                     }];
-                    let result = complete(&client, &session, &api_key, &history).await;
+                    let result = complete(
+                        &client,
+                        &session,
+                        &api_key,
+                        &history,
+                        &chat::CancelToken::default(),
+                    )
+                    .await;
                     let _ = tx.send(result);
                 });
                 generation = Some(AgentGeneration { task, rx });

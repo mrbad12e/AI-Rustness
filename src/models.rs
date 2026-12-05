@@ -4,6 +4,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::time::Duration;
 
+use chat::retry::{is_retryable_status, retry_delay, wait_before_retry};
+
 #[derive(Deserialize)]
 pub struct ModelItem {
     pub id: String,
@@ -199,16 +201,23 @@ async fn enrich_context_windows(
 }
 
 /// How many times a models request is attempted before giving up.
+///
+/// Lower than the chat turn's budget on purpose: `/models` is an interactive
+/// command the user is waiting on, not work whose loss costs a whole turn, so it
+/// gives up sooner. The backoff and `Retry-After` handling are the chat turn's
+/// (`chat::retry`), so the two cannot drift apart again.
 const MAX_ATTEMPTS: usize = 3;
 /// Per-attempt bound so one hung provider cannot consume every retry.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
-const RETRY_BASE_DELAY_MS: u64 = 250;
-const RETRY_MAX_DELAY_MS: u64 = 2_000;
+/// The longest `Retry-After` a `/models` fetch will honour: shorter than the
+/// chat turn's clamp, because the whole command is bounded by
+/// [`fetch_models_timeout`].
+const RETRY_MAX_WAIT: Duration = Duration::from_secs(10);
 
 /// Fetches the provider's model list, retrying transient failures.
 ///
 /// Connection errors, per-attempt timeouts, `429`, and `5xx` responses are
-/// retried with exponential backoff (250ms, 500ms, … capped at 2s). Other
+/// retried with exponential backoff, honouring a numeric `Retry-After`. Other
 /// client errors and malformed responses are returned immediately: retrying
 /// them would only hide the real problem.
 pub async fn fetch_models(
@@ -249,10 +258,11 @@ pub async fn fetch_models(
 
         let status = response.status();
         if !status.is_success() {
+            let wait = wait_before_retry(Some(response.headers()), attempt, RETRY_MAX_WAIT);
             let body = response.text().await.unwrap_or_default();
             last_error = format!("HTTP error {}: {}", status, clip_error_body(&body));
             if is_retryable_status(status) && attempt + 1 < MAX_ATTEMPTS {
-                tokio::time::sleep(retry_delay(attempt)).await;
+                tokio::time::sleep(wait).await;
                 continue;
             }
             return Err(last_error.into());
@@ -268,19 +278,6 @@ pub async fn fetch_models(
     }
 
     Err(last_error.into())
-}
-
-/// `429 Too Many Requests` and server errors are worth retrying; other client
-/// errors (bad key, wrong URL, no such route) are not.
-fn is_retryable_status(status: reqwest::StatusCode) -> bool {
-    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
-}
-
-/// Exponential backoff between attempts, capped so a small retry budget cannot
-/// stall an interactive command.
-fn retry_delay(attempt: usize) -> Duration {
-    let factor = 1u64 << attempt.min(4);
-    Duration::from_millis((RETRY_BASE_DELAY_MS * factor).min(RETRY_MAX_DELAY_MS))
 }
 
 /// Keeps a provider's error page from being dumped in full into the transcript.
