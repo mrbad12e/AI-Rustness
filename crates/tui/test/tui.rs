@@ -706,6 +706,36 @@ fn scrolling_moves_away_from_and_back_to_bottom() {
 }
 
 #[test]
+fn scrollbar_thumb_tracks_the_visible_window() {
+    // Content that fits has no scrollbar at all.
+    assert_eq!(crate::render::scrollbar_thumb(5, 10, 0), None);
+    // A long transcript has a minimal thumb at the bottom while following, and
+    // at the top once scrolled all the way up.
+    assert_eq!(crate::render::scrollbar_thumb(100, 10, 0), Some((9, 1)));
+    assert_eq!(crate::render::scrollbar_thumb(100, 10, 90), Some((0, 1)));
+    // A thumb is never shorter than one row even when the viewport is small.
+    assert_eq!(crate::render::scrollbar_thumb(11, 10, 0), Some((1, 9)));
+}
+
+#[test]
+fn transcript_draws_a_scrollbar_only_when_it_overflows() {
+    let mut app = App::new("t");
+    for index in 0..40 {
+        app.push(Role::Info, format!("row {index}"));
+    }
+    let screen = draw_screen(&mut app, 60, 12);
+    assert!(screen.contains('┃'), "a long transcript must show a thumb: {screen}");
+
+    let mut short = App::new("t");
+    short.push(Role::Info, "only row");
+    let screen = draw_screen(&mut short, 60, 12);
+    assert!(
+        !screen.contains('┃'),
+        "content that fits must not draw a thumb: {screen}"
+    );
+}
+
+#[test]
 fn mouse_wheel_scrolls_the_transcript() {
     let mut app = App::new("test");
     app.handle_event(mouse(MouseEventKind::ScrollUp, 5));

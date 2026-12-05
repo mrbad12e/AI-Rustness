@@ -54,6 +54,10 @@ const TODO_PANE_MIN_COLS: usize = 24;
 const TODO_PANE_MAX_COLS: usize = 40;
 const TRANSCRIPT_MIN_COLS: usize = 40;
 
+/// Below this transcript width a scrollbar would cost too much of the text, so
+/// it is skipped.
+const SCROLLBAR_MIN_WIDTH: usize = 20;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
     pub x: u16,
@@ -187,12 +191,20 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
         &title,
     )?;
 
+    // A scrollbar is always given its own column (when the transcript is wide
+    // enough) instead of being painted over the text or only reserving space
+    // once overflow appears. Reserving up front means the wrap cache is keyed
+    // by a steady width and the text does not reflow the first time a long
+    // session starts scrolling.
+    let scrollbar_width = usize::from(body_width >= SCROLLBAR_MIN_WIDTH);
+    let text_width = body_width.saturating_sub(scrollbar_width).max(1);
+
     // Fills each entry's layout cache as it goes, so a repaint only wraps the
     // entries that actually changed. Narrowing for the pane misses the cache
     // once; it is stable from then on.
     let show_tool_output = app.shows_tool_output();
     let (lines, entry_indices) =
-        cached_wrapped_lines(app.transcript_entries_mut(), body_width, show_tool_output);
+        cached_wrapped_lines(app.transcript_entries_mut(), text_width, show_tool_output);
     let transcript_rows = status_y.saturating_sub(1);
     let max_scroll = lines.len().saturating_sub(transcript_rows);
 
@@ -214,7 +226,17 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     debug_assert_eq!(entry_indices.len(), lines.len());
     app.row_to_entry = entry_indices[start..end].to_vec();
     for (row, line) in lines[start..end].iter().enumerate() {
-        draw_spans(out, 1 + row, body_width, &line.spans)?;
+        draw_spans(out, 1 + row, text_width, &line.spans)?;
+    }
+    if scrollbar_width > 0 {
+        draw_scrollbar(
+            out,
+            text_width,
+            1,
+            end - start,
+            lines.len(),
+            scroll,
+        )?;
     }
 
     // Layout constants for the shared right column.
@@ -378,6 +400,58 @@ fn draw_text(
     text: &str,
 ) -> io::Result<()> {
     draw_spans(out, row, width, &[Span::new(text, style)])
+}
+
+/// The thumb's `(start, height)` inside a `rows`-tall track, or `None` when the
+/// content fits and no scrollbar is drawn.
+///
+/// `scroll` is measured from the bottom, matching [`App::scroll`], so the thumb
+/// sits at the bottom while the view is following new output.
+pub(crate) fn scrollbar_thumb(
+    total: usize,
+    rows: usize,
+    scroll: usize,
+) -> Option<(usize, usize)> {
+    if rows == 0 || total <= rows {
+        return None;
+    }
+    let max_scroll = total - rows;
+    // Proportional, but never smaller than one cell, so a huge transcript still
+    // has a grabbable position.
+    let height = (rows * rows / total).clamp(1, rows);
+    let travel = rows - height;
+    let top = max_scroll.saturating_sub(scroll.min(max_scroll));
+    let start = top * travel / max_scroll;
+    Some((start, height))
+}
+
+/// Draws the transcript's scrollbar in its reserved column.
+fn draw_scrollbar(
+    out: &mut impl Write,
+    x: usize,
+    top: usize,
+    rows: usize,
+    total: usize,
+    scroll: usize,
+) -> io::Result<()> {
+    let Some((thumb_start, thumb_height)) = scrollbar_thumb(total, rows, scroll) else {
+        return Ok(());
+    };
+    let track = Style {
+        fg: Some(Color::DarkGrey),
+        dim: true,
+        ..Style::default()
+    };
+    let thumb = Style::fg(Color::Cyan);
+    for row in 0..rows {
+        let (glyph, style) = if row >= thumb_start && row < thumb_start + thumb_height {
+            ("┃", thumb)
+        } else {
+            ("│", track)
+        };
+        draw_text_at(out, x, top + row, 1, style, glyph)?;
+    }
+    Ok(())
 }
 
 /// Draws text at a column, clipped to `width`. Used by the docked TODO pane,
