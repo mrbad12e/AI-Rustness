@@ -177,6 +177,7 @@ fn a_report_names_the_session_and_carries_the_answer() {
         cancelled: false,
         stopped: None,
         run_notes: vec![],
+        run_note_total: 0,
     };
     let text = report.to_tool_text();
     assert!(text.contains("sub-agent 'explorer'"));
@@ -200,6 +201,7 @@ fn an_empty_answer_says_so_instead_of_looking_blank() {
         cancelled: false,
         stopped: None,
         run_notes: vec![],
+        run_note_total: 0,
     };
     let text = report.to_tool_text();
     assert!(text.contains("a sub-agent"));
@@ -218,6 +220,7 @@ fn a_cancelled_run_reports_cancelled_before_the_answer() {
         cancelled: true,
         stopped: None,
         run_notes: vec![],
+        run_note_total: 0,
     };
     let text = report.to_tool_text();
     assert!(text.contains("cancelled by the user"));
@@ -238,6 +241,7 @@ fn a_stopped_run_reports_its_caveat_before_the_answer() {
         cancelled: false,
         stopped: Some("provider failed".to_string()),
         run_notes: vec![],
+        run_note_total: 0,
     };
     let text = report.to_tool_text();
     let caveat = text.find("[stopped: provider failed]").expect("caveat");
@@ -268,6 +272,7 @@ fn a_throttled_run_tells_the_parent_it_is_worth_another_attempt() {
                 .to_string(),
         ),
         run_notes: vec![],
+        run_note_total: 0,
     };
     let text = report.to_tool_text();
     assert!(
@@ -298,6 +303,7 @@ fn a_cancelled_run_never_invites_a_retry() {
         // looked transient, the user's intent outranks the retry advice.
         stopped: Some("HTTP error 429 Too Many Requests".to_string()),
         run_notes: vec![],
+        run_note_total: 0,
     };
     let text = report.to_tool_text();
     assert!(text.contains("cancelled by the user"), "{text}");
@@ -318,14 +324,14 @@ fn digest(subject: &str, first_line: &str) -> NoteDigest {
 fn run_notes_digest_empty_when_no_notes() {
     // The block must render to nothing, so callers can append it unconditionally
     // without leaving a blank section in a prompt or a report.
-    assert_eq!(render_run_notes(&[]), "");
+    assert_eq!(render_run_notes(&[], 0), "");
 }
 
 #[test]
 fn run_notes_digest_truncates_long_subject_and_body() {
     let long_subject = "s".repeat(120);
     let long_line = "b".repeat(300);
-    let text = render_run_notes(&[digest(&long_subject, &long_line)]);
+    let text = render_run_notes(&[digest(&long_subject, &long_line)], 1);
 
     // Caps are 40 and 90 chars *including* the ellipsis that replaces the cut.
     let line = text.lines().nth(1).expect("one bullet");
@@ -347,11 +353,42 @@ fn run_notes_digest_caps_at_eight() {
     let notes: Vec<NoteDigest> = (0..20)
         .map(|i| digest(&format!("subject {i}"), &format!("line {i}")))
         .collect();
-    let text = render_run_notes(&notes);
-    assert_eq!(
-        text.lines().count(),
-        1 + 8,
-        "the header plus at most 8 bullets: {text}"
+    let text = render_run_notes(&notes, notes.len());
+    // Counted separately from the total line count: a cap change should fail this
+    // assertion, not arrive as a confusing mismatch with the notice below.
+    let bullets = text
+        .lines()
+        .filter(|line| line.trim_start().starts_with('•'))
+        .count();
+    assert_eq!(bullets, 8, "at most 8 bullets: {text}");
+}
+
+#[test]
+fn run_notes_digest_admits_when_more_exist() {
+    // The digest used to clip silently, so a child could not know to call
+    // `note_search`. It now says so, and as a lower bound: the caller only asks
+    // the store for a probe of 9, so the true count may be higher.
+    let eight: Vec<NoteDigest> = (0..8)
+        .map(|i| digest(&format!("subject {i}"), &format!("line {i}")))
+        .collect();
+
+    let clipped = render_run_notes(&eight, 9);
+    assert!(
+        clipped.contains("at least 1 more note in this run"),
+        "one note past the cap is singular: {clipped}"
+    );
+
+    let clipped = render_run_notes(&eight, 10);
+    assert!(
+        clipped.contains("at least 2 more notes in this run"),
+        "two notes past the cap are plural: {clipped}"
+    );
+
+    // Exactly at the cap there is nothing to admit, so the line must not appear.
+    let whole = render_run_notes(&eight, 8);
+    assert!(
+        !whole.contains("more note"),
+        "a complete digest must not claim it was cut: {whole}"
     );
 }
 
@@ -367,6 +404,7 @@ fn to_tool_text_appends_run_notes_digest() {
         cancelled: false,
         stopped: None,
         run_notes: vec![digest("src/parse.rs", "the tokenizer is hand-written")],
+        run_note_total: 1,
     };
     let text = report.to_tool_text();
     // The answer is what the leader reads first; the digest follows it so the
@@ -396,7 +434,7 @@ fn compose_subagent_prompt_includes_established_notes_block() {
     let request = SubagentRequest::parse(&json!({"task": "find the parser"})).unwrap();
     let notes = vec![digest("src/parse.rs", "the tokenizer is hand-written")];
 
-    let with_notes = compose_subagent_prompt(&parent, &target, &["grep"], &request, &notes);
+    let with_notes = compose_subagent_prompt(&parent, &target, &["grep"], &request, &notes, notes.len());
     assert!(
         with_notes.contains("Already established this run:"),
         "a child must be told what the run already knows: {with_notes}"
@@ -405,7 +443,7 @@ fn compose_subagent_prompt_includes_established_notes_block() {
 
     // Nothing recorded: the section is absent rather than empty, so a first
     // child's prompt is not padded with a header for an empty list.
-    let without = compose_subagent_prompt(&parent, &target, &["grep"], &request, &[]);
+    let without = compose_subagent_prompt(&parent, &target, &["grep"], &request, &[], 0);
     assert!(!without.contains("Already established this run:"));
 }
 
@@ -425,7 +463,7 @@ fn the_child_prompt_frames_the_run_and_names_its_tools() {
         permissions: vec![],
     };
     let request = SubagentRequest::parse(&json!({"task": "find the parser"})).unwrap();
-    let prompt = compose_subagent_prompt(&parent, &target, &["read_file", "grep"], &request, &[]);
+    let prompt = compose_subagent_prompt(&parent, &target, &["read_file", "grep"], &request, &[], 0);
 
     // The persona comes first, as the child's own instructions.
     assert!(prompt.starts_with("You explore code."));
@@ -470,7 +508,7 @@ fn a_persona_less_child_gets_a_standalone_prompt() {
         permissions: vec![],
     };
     let request = SubagentRequest::parse(&json!({"task": "t"})).unwrap();
-    let prompt = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[]);
+    let prompt = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[], 0);
     // Without an agent there is still an identity, not an empty system prompt.
     assert!(prompt.starts_with("You are a sub-agent"));
 }
@@ -494,12 +532,12 @@ fn the_child_prompt_names_installed_skills_when_the_host_supplies_them() {
     let request = SubagentRequest::parse(&json!({"task": "t"})).unwrap();
 
     // Nothing installed / not supplied: absent rather than an empty section.
-    let plain = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[]);
+    let plain = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[], 0);
     assert!(!plain.contains("Installed skills"), "{plain}");
 
     target.skills = "Installed skills live in `/home/x/.agents/skills` as `<name>/SKILL.md`."
         .to_string();
-    let with_skills = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[]);
+    let with_skills = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[], 0);
     assert!(with_skills.contains("/home/x/.agents/skills"), "{with_skills}");
 }
 

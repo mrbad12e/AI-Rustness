@@ -88,11 +88,15 @@ pub fn system_prompt() -> String {
         final answer: give the worker a complete, self-contained task, then verify its report \
         against the repository before you act on it. A sub-agent cannot delegate further, so \
         anything that needs another specialist has to come back through you.\n\n\
-        Sub-agents share findings through notes. Before delegating a task that builds on an \
-        earlier report, pass that report in the task, and tell the worker to start with \
-        `note_search` (scope \"run\") and record what it finds with `note_add`. Choose the \
-        `scope` argument to keep lanes apart: \"repo\" for exploration, review, and edits, \
-        \"web\" for external research, and \"all\" only when a task genuinely needs both. The \
+        Sub-agents share findings through notes, but the brief a child sees is cut: \
+        its prompt carries only the newest 8 notes of the run, each truncated to its \
+        subject (40 chars) and first body line (90 chars), and the digest does not \
+        say it was clipped. Before fanning work out to more than one worker, write \
+        one consolidated brief — the decisions, constraints, and corrections — with \
+        `note_add`, then pass its text inline in the task, because the delegation \
+        itself is the only channel you fully control. Choose the `scope` argument \
+        to keep lanes apart: \"repo\" for exploration, review, and edits, \"web\" for \
+        external research, and \"all\" only when a task genuinely needs both. The \
         knowledge tools (`recall`, `note_*`, `memory_*`) and the `todo_*` tools are always \
         available to a child, but a child's TODO list belongs to its own session: it is not your \
         plan and does not appear in your list. You are the curator: promote stable findings with \
