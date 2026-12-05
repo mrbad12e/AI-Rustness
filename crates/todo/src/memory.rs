@@ -35,7 +35,7 @@ impl TodoStore for MemoryTodoStore {
 		if new.title.trim().is_empty() {
 			bail!("refusing to create a TODO with an empty title");
 		}
-		let todo = Todo::new(new.title);
+		let todo = Todo::owned(new.title, new.owner, new.owner_label);
 		let id = todo.id;
 		self.inner.write().unwrap().insert(id, todo.clone());
 		Ok(todo)
@@ -102,5 +102,9 @@ impl TodoStore for MemoryTodoStore {
 			}
 		}
 		stats
+	}
+
+	fn clear(&self) {
+		self.inner.write().unwrap().clear();
 	}
 }

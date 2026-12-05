@@ -28,6 +28,10 @@ pub struct Entry {
     pub(crate) tool: Option<Tool>,
     /// User-set collapse state for thinking entries.
     pub(crate) collapsed: bool,
+    /// User-set expansion for a `bash`/`execute` request or result row. The
+    /// default keeps a short preview visible; clicking the row swaps between
+    /// that preview and the full body.
+    pub(crate) expanded: bool,
     /// Wrapped lines, reused while the entry, width, and tool toggle agree.
     /// `None` means the entry needs (re)wrapping at the current width.
     pub(crate) layout: Option<EntryLayout>,
@@ -117,6 +121,19 @@ pub(crate) struct Tool {
 /// otherwise push the rest of the turn off screen.
 pub(crate) const DIFF_LINES: usize = 8;
 
+/// Lines of a `bash`/`execute` command or result shown while it is collapsed.
+/// A long command is the common case, and four lines are enough to tell what
+/// it is doing without turning every tool call into a wall of shell.
+pub(crate) const TOOL_PREVIEW_LINES: usize = 4;
+
+/// Lines of a command body kept for expansion. Past this the row reports the
+/// remainder instead of pinning an unbounded script in memory.
+pub(crate) const TOOL_EXPAND_LINES: usize = 200;
+
+/// Character budget for the retained command body. A command can be one huge
+/// line, so the line cap alone does not bound it.
+const TOOL_BODY_MAX_CHARS: usize = 16 * 1024;
+
 /// Files larger than this are summarized without keeping the body for the
 /// Ctrl-O preview, so a huge `write_file` cannot pin megabytes in the App.
 pub(super) const PREVIEW_MAX_BYTES: usize = 64 * 1024;
@@ -174,14 +191,18 @@ impl Command {
         let lines: Vec<&str> = command.lines().collect();
         let line_count = lines.len();
         let total_chars = command.chars().count();
-        // Only the first `DIFF_LINES` body lines can ever be drawn, so a long
-        // script costs that many strings instead of its whole length.
-        let body: Vec<String> = lines
-            .iter()
-            .skip(1)
-            .take(DIFF_LINES)
-            .map(|line| line.to_string())
-            .collect();
+        // Keep only what expansion can draw, and bound a single enormous line
+        // as well, so a long script costs a bounded number of bytes instead of
+        // its whole length.
+        let mut body = Vec::new();
+        let mut chars = 0;
+        for line in lines.iter().skip(1) {
+            if body.len() >= TOOL_EXPAND_LINES || chars >= TOOL_BODY_MAX_CHARS {
+                break;
+            }
+            chars += line.chars().count() + 1;
+            body.push(line.to_string());
+        }
         Self {
             first: lines.first().map(|line| line.to_string()).unwrap_or_default(),
             line_count,
@@ -263,6 +284,7 @@ impl Entry {
             streaming: false,
             tool: None,
             collapsed: false,
+            expanded: false,
             layout: None,
             owner: None,
         }
@@ -322,6 +344,32 @@ impl Entry {
     /// Drops the cache so the next frame re-wraps (text, collapse, or width changed).
     pub(crate) fn invalidate_layout(&mut self) {
         self.layout = None;
+    }
+
+    /// Whether this row is part of a `bash`/`execute` exchange whose input or
+    /// output is worth previewing in place.
+    pub(crate) fn tool_preview_name(&self) -> Option<&str> {
+        let tool = self.tool.as_ref()?;
+        match (&tool.view, self.role) {
+            (
+                ToolView::Typed(TypedView::Bash { .. } | TypedView::Execute { .. }),
+                Role::ToolCall,
+            ) => Some(tool.name.as_str()),
+            // A failed command is an error row: those always show in full, so
+            // they are not a collapsible preview.
+            (ToolView::Result { name }, Role::Tool)
+                if name == "bash" || name == "execute" =>
+            {
+                Some(name.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a click on this row toggles it. Thinking blocks and shell
+    /// previews are the only collapsible transcript rows.
+    pub(crate) fn collapse_toggleable(&self) -> bool {
+        self.role == Role::Thinking || self.tool_preview_name().is_some()
     }
 }
 
@@ -623,6 +671,9 @@ pub struct Todos {
     pub total: usize,
     pub active: usize,
     pub completed: usize,
+    /// The session the UI is presenting. Its group is drawn first and the
+    /// status line reports its progress; other owners are separate groups.
+    pub main_owner: Option<String>,
 }
 
 /// One TODO row: the handle `todo_list` prints, its title, and its state.
@@ -631,6 +682,10 @@ pub struct TodoRow {
     pub id: String,
     pub title: String,
     pub completed: bool,
+    /// Session id that owns the item; the pane groups on this.
+    pub owner: String,
+    /// Display name for the owner (`leader`, `explorer`, ...).
+    pub owner_label: String,
 }
 
 impl Todos {
@@ -649,6 +704,18 @@ impl Todos {
                     id: item.get("id")?.as_str()?.to_string(),
                     title: item.get("title")?.as_str()?.to_string(),
                     completed: item.get("completed")?.as_bool()?,
+                    // Pre-owner snapshots (and hand-written test fixtures) have
+                    // no owner; treat them as one unlabelled group.
+                    owner: item
+                        .get("owner")
+                        .and_then(|owner| owner.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    owner_label: item
+                        .get("owner_label")
+                        .and_then(|label| label.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
                 })
             })
             .collect::<Option<Vec<_>>>()?;
@@ -657,16 +724,39 @@ impl Todos {
             total: count("total"),
             active: count("active"),
             completed: count("completed"),
+            main_owner: value
+                .get("main_owner")
+                .and_then(|owner| owner.as_str())
+                .map(str::to_string),
             items,
         })
     }
 
-    /// `2/5`-style progress, or `None` for an empty list.
+    /// `2/5`-style progress over every owner, or `None` for an empty list.
     pub fn done_of(&self) -> Option<(usize, usize)> {
         if self.total == 0 {
             None
         } else {
             Some((self.completed, self.total))
+        }
+    }
+
+    /// Progress for the presented session only. Falls back to the whole list
+    /// when no main owner is known (older snapshots, tests), and returns `None`
+    /// when the main session has no items of its own — a running child must not
+    /// put its plan in the leader's gauge.
+    pub fn main_done_of(&self) -> Option<(usize, usize)> {
+        let Some(main) = &self.main_owner else {
+            return self.done_of();
+        };
+        let items: Vec<&TodoRow> = self.items.iter().filter(|item| &item.owner == main).collect();
+        if items.is_empty() {
+            None
+        } else {
+            Some((
+                items.iter().filter(|item| item.completed).count(),
+                items.len(),
+            ))
         }
     }
 }
@@ -734,6 +824,41 @@ pub(crate) struct SubagentHit {
     pub row: usize,
     pub x: usize,
     pub id: String,
+}
+
+/// Which section of the docked right column a row belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelSection {
+    Todos,
+    Subagents,
+}
+
+/// The rows one section of the docked column occupied in the last frame.
+/// `top` is the section's title row, which also toggles collapse on a click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PanelSectionLayout {
+    pub(crate) section: PanelSection,
+    pub(crate) top: usize,
+    pub(crate) bottom: usize,
+}
+
+/// Geometry of the docked right column for the current frame, recorded by the
+/// renderer so mouse input knows when it is over the pane, which section it is
+/// over, and whether it landed on a section's collapse header.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PanelLayout {
+    /// Left edge of the pane's content, so a click on the separator stays a
+    /// transcript click.
+    pub(crate) x: usize,
+    pub(crate) sections: Vec<PanelSectionLayout>,
+}
+
+/// User state for one docked section: collapsed to just its title, and how far
+/// its rows are scrolled from the top.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PanelSectionState {
+    pub(crate) collapsed: bool,
+    pub(crate) scroll: usize,
 }
 
 /// One row in the sub-agent pane, newest last.

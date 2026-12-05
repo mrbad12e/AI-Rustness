@@ -21,6 +21,10 @@ pub struct TodoItem {
     pub id: String,
     pub title: String,
     pub completed: bool,
+    /// The session id that owns the item; what `todo_list`/`todo_toggle` scope on.
+    pub owner: String,
+    /// Display name for the owner, e.g. `leader` or `explorer`.
+    pub owner_label: String,
 }
 
 impl TodoItem {
@@ -29,6 +33,8 @@ impl TodoItem {
             id: todo.id.short(),
             title: todo.title.clone(),
             completed: todo.completed,
+            owner: todo.owner.clone(),
+            owner_label: todo.owner_label.clone(),
         }
     }
 }
@@ -41,6 +47,10 @@ pub struct TodoSnapshot {
     pub total: usize,
     pub active: usize,
     pub completed: usize,
+    /// The session the UI is currently presenting. The pane draws that list
+    /// first and the status line reports its progress; other owners (sub-agent
+    /// runs) are shown as separate groups.
+    pub main_owner: Option<String>,
 }
 
 impl TodoSnapshot {
@@ -59,6 +69,7 @@ impl TodoSnapshot {
             total: stats.total,
             active: stats.active,
             completed: stats.completed,
+            main_owner: None,
         }
     }
 }
@@ -74,6 +85,9 @@ pub struct TodoApi {
     /// Invoked with a fresh snapshot after every successful mutation, so a
     /// front end can show the list without polling or guessing what changed.
     listener: Arc<Mutex<Option<Arc<dyn Fn(TodoSnapshot) + Send + Sync>>>>,
+    /// The session the UI is showing, so a snapshot can mark which group is the
+    /// main list. Set by the front end; tools never read it.
+    ui_owner: Arc<Mutex<Option<String>>>,
 }
 
 impl TodoApi {
@@ -81,7 +95,15 @@ impl TodoApi {
         Self {
             store: Arc::new(MemoryTodoStore::new()),
             listener: Arc::new(Mutex::new(None)),
+            ui_owner: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Tell the UI which owner is the session it is presenting. The snapshot
+    /// carries this id so the pane can place that group first and the status
+    /// line can report its progress.
+    pub fn set_ui_owner(&self, owner: Option<String>) {
+        *self.ui_owner.lock().unwrap() = owner;
     }
 
     /// Register a callback that runs after each successful mutation.
@@ -103,11 +125,23 @@ impl TodoApi {
     }
 
     fn snapshot(&self) -> TodoSnapshot {
-        TodoSnapshot::store_snapshot(self.store.as_ref())
+        let mut snapshot = TodoSnapshot::store_snapshot(self.store.as_ref());
+        snapshot.main_owner = self.ui_owner.lock().unwrap().clone();
+        snapshot
     }
 
     pub fn add(&self, title: String) -> Result<Todo> {
-        let todo = self.store.add(NewTodo::new(title))?;
+        self.add_owned(title, "", "")
+    }
+
+    /// Add an item owned by `owner` (a session id) and labelled `label`.
+    pub fn add_owned(
+        &self,
+        title: String,
+        owner: impl Into<String>,
+        label: impl Into<String>,
+    ) -> Result<Todo> {
+        let todo = self.store.add(NewTodo::owned(title, owner, label))?;
         self.emit();
         Ok(todo)
     }
@@ -130,12 +164,49 @@ impl TodoApi {
         Ok(())
     }
 
+    /// Remove every item. Used when the UI starts or switches sessions so a
+    /// previous session's plan cannot linger in the pane.
+    pub fn clear(&self) {
+        self.store.clear();
+        self.emit();
+    }
+
     pub fn get(&self, id: TodoId) -> Result<Todo> {
         self.store.get(id)
     }
 
+    /// List items, optionally restricted to one owner.
+    pub fn list_for(&self, owner: Option<&str>, filter: TodoFilter) -> Vec<Todo> {
+        self.store
+            .list(filter)
+            .into_iter()
+            .filter(|todo| match owner {
+                None => true,
+                Some(owner) => todo.owner == owner,
+            })
+            .collect()
+    }
+
+    /// List every owner's items (the historical behaviour).
     pub fn list(&self, filter: TodoFilter) -> Vec<Todo> {
         self.store.list(filter)
+    }
+
+    /// Aggregate counts, optionally restricted to one owner.
+    pub fn stats_for(&self, owner: Option<&str>) -> TodoStats {
+        if owner.is_none() {
+            return self.store.stats();
+        }
+        let mut stats = TodoStats::default();
+        for todo in self.list_for(owner, TodoFilter::All) {
+            stats.total += 1;
+            if todo.completed {
+                stats.completed += 1;
+            } else {
+                stats.active += 1;
+            }
+        }
+        stats
     }
 
     pub fn stats(&self) -> TodoStats {
@@ -150,6 +221,13 @@ impl TodoApi {
     /// Resolve a full UUID or a prefix of it, or of the short handle, to a
     /// single id. Errors explain what to try next.
     pub fn resolve(&self, raw: &str) -> Result<TodoId> {
+        self.resolve_for(None, raw)
+    }
+
+    /// Like [`TodoApi::resolve`], but only considers items owned by `owner`.
+    /// A sub-agent must not be able to toggle the leader's plan (or a sibling's)
+    /// just because it guessed a handle.
+    pub fn resolve_for(&self, owner: Option<&str>, raw: &str) -> Result<TodoId> {
         let raw = raw.trim();
         if raw.is_empty() {
             // `starts_with("")` matches everything, so an empty id would either
@@ -159,11 +237,22 @@ impl TodoApi {
             ));
         }
         if let Ok(id) = TodoId::parse(raw) {
+            // A full id is still checked against the owner when one is given:
+            // scoping only the prefix search would leave the escalation path
+            // (paste a sibling's full id) wide open.
+            if let Some(owner) = owner {
+                let todo = self.store.get(id)?;
+                if todo.owner != owner {
+                    return Err(anyhow::anyhow!(
+                        "TODO {} belongs to another session; run todo_list to see this session's ids",
+                        id.short()
+                    ));
+                }
+            }
             return Ok(id);
         }
         let matches: Vec<Todo> = self
-            .store
-            .list(TodoFilter::All)
+            .list_for(owner, TodoFilter::All)
             .into_iter()
             .filter(|todo| {
                 // A prefix of either the displayed handle or the full UUID.
@@ -319,6 +408,54 @@ fn short_handles_stay_unique_within_a_burst() {
         assert!(snapshots[1].items[0].completed);
         assert_eq!(snapshots[2].items[0].title, "renamed");
         assert_eq!(snapshots[3].total, 0);
+    }
+
+    #[test]
+    fn owners_isolate_lists_resolution_and_snapshots() {
+        let api = TodoApi::new();
+        let leader = api
+            .add_owned("leader plan".to_string(), "sess-leader", "leader")
+            .unwrap();
+        let child = api
+            .add_owned("explorer step".to_string(), "sess-explorer", "explorer")
+            .unwrap();
+
+        // Each owner sees only its own items.
+        let leader_items = api.list_for(Some("sess-leader"), TodoFilter::All);
+        assert_eq!(leader_items.len(), 1);
+        assert_eq!(leader_items[0].title, "leader plan");
+        assert_eq!(leader_items[0].owner_label, "leader");
+        let child_items = api.list_for(Some("sess-explorer"), TodoFilter::All);
+        assert_eq!(child_items.len(), 1);
+        assert_eq!(child_items[0].title, "explorer step");
+
+        // Stats are scoped too, so `todo_list` cannot report another session's count.
+        assert_eq!(api.stats_for(Some("sess-explorer")).total, 1);
+        assert_eq!(api.stats_for(None).total, 2);
+
+        // A full id from another owner is refused, not resolved.
+        let error = api
+            .resolve_for(Some("sess-leader"), &child.id.to_string())
+            .unwrap_err();
+        assert!(error.to_string().contains("another session"), "{error}");
+        assert_eq!(
+            api.resolve_for(Some("sess-leader"), &leader.id.short()).unwrap(),
+            leader.id
+        );
+
+        // The snapshot carries every group plus the UI's main-owner marker.
+        api.set_ui_owner(Some("sess-leader".to_string()));
+        let parsed: Value = serde_json::from_str(&api.snapshot_json()).expect("snapshot json");
+        assert_eq!(parsed["total"], 2);
+        assert_eq!(parsed["main_owner"], "sess-leader");
+        let items = parsed["items"].as_array().expect("items");
+        assert!(items.iter().any(|item| item["owner"] == "sess-explorer"
+            && item["owner_label"] == "explorer"));
+
+        // Clearing drops every owner's list (the `/new` path).
+        api.clear();
+        assert_eq!(api.stats().total, 0);
+        assert!(api.list_for(Some("sess-leader"), TodoFilter::All).is_empty());
     }
 
     #[test]

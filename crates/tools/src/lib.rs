@@ -3,7 +3,7 @@
 pub mod sandbox;
 
 use crate::sandbox::{run_command, SandboxedCommand};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs;
 use std::io;
@@ -32,11 +32,16 @@ pub(crate) use web::*;
 
 pub use dispatch::execute_tool;
 
-#[cfg(test)]
-pub(crate) use dispatch::clip_tool_output;
-pub use knowledge::set_knowledge_db;
+/// Clips tool output to the shared 40k-char cap; re-exported so `crates/mcp`
+/// can apply the same limit to `tools/call` output without reaching into
+/// `dispatch` internals.
+pub use dispatch::clip_tool_output;
+pub use knowledge::{set_knowledge_db, with_note_scope};
 pub use memory::set_memory_roots;
-pub use spec::{subagent_tools, tools, ToolSpec, SUBAGENT_EXCLUDED_TOOLS};
+pub use spec::{
+	subagent_tools, subagent_tools_scoped, tools, SubagentScope, ToolSpec, SUBAGENT_EXCLUDED_TOOLS,
+};
+pub use todos::with_todo_owner;
 
 #[cfg(test)]
 #[path = "../test/tools.rs"]

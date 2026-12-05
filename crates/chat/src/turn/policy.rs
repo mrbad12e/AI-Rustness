@@ -139,3 +139,38 @@ pub(crate) fn already_granted(wanted: &AccessGrant) -> bool {
 pub(crate) fn cancellation_result(tool_name: &str) -> String {
     format!("[tool error: {tool_name}] cancelled before this tool ran")
 }
+
+/// Appended to every refusal so the model cannot mistake a decision for a
+/// transient error and spend a request discovering it is still refused.
+pub(crate) const NOT_RETRYABLE_HINT: &str =
+    "This is a policy decision, not a transient failure: retrying it in this turn \
+     cannot succeed and only wastes a request.";
+
+/// A refusal whose cause is worth naming: a reason plus the shared hint.
+///
+/// `reason` is already a complete denial sentence, so it is not reformatted.
+pub(crate) fn refused_result(tool_name: &str, reason: &str) -> String {
+    format!("[tool error: {tool_name}] {reason}\n{NOT_RETRYABLE_HINT}")
+}
+
+/// The result written for a tool call the policy refused, with the shell hint
+/// added when `bash` itself is what was refused.
+///
+/// A denial is a *decision*, not a failure: the same call cannot succeed later
+/// in the same turn, because the rules it was judged against cannot change
+/// (see the note on `denied_tools` in `inner.rs`). The old message read
+/// "permission denied: bash ls", which looks like a transient error, so a model
+/// retried it — and every retry is a paid request. One delegation spent four
+/// requests in three seconds re-issuing a denied `ls` before the burst tripped
+/// the provider's rate limit and killed the run.
+pub(crate) fn denied_result(tool_name: &str, reason: &str) -> String {
+    let mut text = refused_result(tool_name, reason);
+    if tool_name == "bash" {
+        text.push_str(
+            "\nShell commands are denied in this session; use the built-in file \
+             tools (read_file, read_lines, grep, list_dir, find_files) instead of \
+             ls, cat, grep or find.",
+        );
+    }
+    text
+}

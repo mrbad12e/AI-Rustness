@@ -142,6 +142,8 @@ pub struct SubagentRequest {
     pub task: String,
     /// The agent to run as; empty for none.
     pub agent: String,
+    /// Which lane the child may work in. Narrower than the parent's tool list.
+    pub scope: tools::SubagentScope,
     pub model: Option<String>,
     pub provider: Option<String>,
 }
@@ -171,9 +173,18 @@ impl SubagentRequest {
         } else {
             agent
         };
+        let scope = match args.get("scope").and_then(Value::as_str) {
+            Some(raw) => tools::SubagentScope::parse(raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "subagent: 'scope' must be one of all, repo, web (got '{raw}')"
+                )
+            })?,
+            None => tools::SubagentScope::All,
+        };
         Ok(Self {
             task,
             agent,
+            scope,
             model: field("model"),
             provider: field("provider"),
         })
@@ -198,6 +209,9 @@ pub struct SubagentReport {
     /// Set when the run stopped early (a request failed, or the user cancelled
     /// it). The answer is still reported, with this caveat attached.
     pub stopped: Option<String>,
+    /// What the leader's notes already established for this run, so the parent
+    /// model sees earlier findings alongside this child's answer.
+    pub run_notes: Vec<NoteDigest>,
 }
 
 impl SubagentReport {
@@ -224,12 +238,25 @@ impl SubagentReport {
         }
         out.push_str("\n\n");
         if self.answer.is_empty() {
-            out.push_str(
+            // A run that stopped early has a reason in the caveat above, and it
+            // would be misleading to suggest the work "may have been done".
+            out.push_str(if self.stopped.is_some() {
+                "(the sub-agent produced no final message: it stopped before it could answer, so \
+                 there is no report to read. The reason is in the caveat above; its session has \
+                 whatever it did manage before stopping.)"
+            } else {
                 "(the sub-agent produced no final message; read its session with --resume if \
-                 the work may have been done anyway)",
-            );
+                 the work may have been done anyway)"
+            });
         } else {
             out.push_str(&self.answer);
+        }
+        // The run's recorded findings follow the answer: the leader reads the
+        // report, then what the delegation tree already established, without
+        // spending a `note_search` call on it.
+        if !self.run_notes.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(&render_run_notes(&self.run_notes));
         }
         out
     }
@@ -250,7 +277,7 @@ pub async fn run_subagent(
     store: &mut Store,
     parent: &Session,
     parent_api_key: &str,
-    parent_tools: &[&str],
+    parent_tools: &[String],
     request: &SubagentRequest,
     observer: &mut dyn ChatObserver,
     approval: ApprovalFlow<'_>,
@@ -269,16 +296,50 @@ pub async fn run_subagent(
         .context("resolving the sub-agent")?;
 
     // The tool list is computed from what the parent actually had, minus the
-    // excluded tools, so the child cannot gain a capability by being delegated to.
-    let tool_names = tools::subagent_tools(parent_tools);
+    // excluded tools, and then narrowed to the requested lane. The child cannot
+    // gain a capability by being delegated to, and a web researcher is not handed
+    // the repository.
+    // `subagent_tools_scoped` needs &str refs while `run_turn_with` wants owned
+    // Strings; keep both forms so neither the parent's `&[String]` nor the child's
+    // `&[String]` borrows from a temporary.
+    let refs: Vec<&str> = parent_tools.iter().map(String::as_str).collect();
+    let tool_names = tools::subagent_tools_scoped(&refs, request.scope);
     if tool_names.is_empty() {
         anyhow::bail!(
-            "subagent: this session has no tools a sub-agent could use, so the delegation \
-             would have nothing to work with"
+            "subagent: this session has no tools a sub-agent could use in the '{}' lane, so the \
+             delegation would have nothing to work with",
+            request.scope.label()
         );
     }
 
-    let prompt = compose_subagent_prompt(parent, &target, &tool_names, request);
+    // What this delegation tree has already recorded, so the child does not
+    // re-derive it. The run id is the *root* session id, the same rule
+    // `run_turn_inner` uses for `note_run`: a child's notes carry the leader's
+    // id so the whole tree shares one tag. Read before the child is created so
+    // the digest can go into its prompt.
+    let run_id = if parent.parent_id.is_empty() {
+        parent.id.clone()
+    } else {
+        parent.parent_id.clone()
+    };
+    let established: Vec<NoteDigest> = store
+        .notes_in_run(&run_id, 8)
+        .unwrap_or_default()
+        .iter()
+        .map(|hit| NoteDigest {
+            subject: hit.note.subject.clone(),
+            first_line: hit
+                .note
+                .body
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        })
+        .collect();
+
+    let prompt = compose_subagent_prompt(parent, &target, &tool_names, request, &established);
     let options = SessionOptions::default();
     let cwd = if parent.cwd.trim().is_empty() {
         crate::launch_dir()
@@ -350,6 +411,7 @@ pub async fn run_subagent(
     let parent_grants = tools::sandbox::access_grants();
     let mut deny = permissions::DenyApprover;
     let counter = StepCounter::default();
+    let child_names: Vec<String> = tool_names.iter().map(|s| s.to_string()).collect();
     let outcome = deeper(|depth| {
         // A nested run has no user to ask, so a run that somehow starts at the cap
         // fails closed rather than inheriting the parent's approver.
@@ -358,6 +420,10 @@ pub async fn run_subagent(
         } else {
             approval
         };
+        // `run_turn_with` wants `&[String]` while `tool_names` is
+        // `Vec<&'static str>`; the owned copy is borrowed here, not moved, so the
+        // child's messages land in the caller's `history` (that is what
+        // `final_answer` reads) and its row updates stay visible to the report.
         Box::pin(run_turn_with(
             client,
             &mut session,
@@ -368,7 +434,7 @@ pub async fn run_subagent(
             store,
             &mut child_observer,
             approval,
-            &tool_names,
+            &child_names,
             cancel,
             Some(counter),
         ))
@@ -376,10 +442,17 @@ pub async fn run_subagent(
     .await;
     tools::sandbox::set_access_grants(parent_grants);
 
-    // `run_turn_with` reports a provider failure through the observer instead of
-    // an `Err`, so the report is built from whatever the child managed to say.
+    // `run_turn_with` returns `Ok` for a failed model request — the reason is in
+    // `TurnReport::failure` — so the report is built from whatever the child
+    // managed to say, plus that failure when there is one.
     let (steps, cancelled, stopped) = match &outcome {
-        Ok(report) => (report.steps, report.cancelled, None),
+        Ok(report) => (
+            report.steps,
+            report.cancelled,
+            // A cancelled run already carries the better `cancelled` caveat, and
+            // its "failure" would be the cancellation itself.
+            report.failure.clone().filter(|_| !report.cancelled),
+        ),
         Err(error) => (0, false, Some(format!("{:#}", error))),
     };
 
@@ -388,6 +461,31 @@ pub async fn run_subagent(
     // be left running. A bail before `subagent_started` never reaches this, and
     // that is correct — no child existed to finish.
     observer.subagent_finished(&info, steps, stopped.as_deref());
+    // The child's OWN notes, as a digest on the report. Re-queried after the run
+    // because the child was writing notes during it: `established` above is what
+    // it inherited, this is what it contributed. Without it the leader must call
+    // `note_search` (or re-read the source) to learn what the child found.
+    //
+    // Notes the child wrote are tagged with the ROOT run id (that is what
+    // `note_scope` puts on the row), so the run filter is the attribution — no
+    // separate session filter is needed or wanted. Adding one would silently drop
+    // untagged notes, which `notes_in_run` deliberately keeps in scope.
+    let run_notes: Vec<NoteDigest> = store
+        .notes_in_run(&run_id, 8)
+        .unwrap_or_default()
+        .iter()
+        .map(|hit| NoteDigest {
+            subject: hit.note.subject.clone(),
+            first_line: hit
+                .note
+                .body
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        })
+        .collect();
     let report = SubagentReport {
         session_id: session.id.clone(),
         agent: target.agent,
@@ -397,6 +495,7 @@ pub async fn run_subagent(
         steps,
         cancelled,
         stopped,
+        run_notes,
     };
     Ok(report)
 }
@@ -408,6 +507,17 @@ pub struct TurnReport {
     /// wrote a `[tool error: …] cancelled before this tool ran` result for
     /// every tool call it did not run, so the transcript stays replayable.
     pub cancelled: bool,
+    /// Why the run stopped before the model finished its answer, when it did.
+    ///
+    /// The loop treats a failed model request as "stop this turn", not as an
+    /// `Err`: the transcript is still valid and an interactive user can resume.
+    /// That leaves the *reason* with nowhere to go — `observer.error` shows it on
+    /// screen but writes no message row — so it is carried here instead. A
+    /// delegation depends on this: without it a child whose provider answered
+    /// `429` returned `Ok` with an empty answer, and the parent model was told
+    /// only that the child "produced no final message", with no way to tell a
+    /// rate limit from a crash from a prompt the child ignored.
+    pub failure: Option<String>,
 }
 
 /// Counts the tool calls one delegated run makes.
@@ -451,6 +561,48 @@ fn final_answer(history: &[ChatMessage]) -> String {
         .to_string()
 }
 
+/// A note reduced to what fits in the established-notes block: a subject and
+/// the first body line, both hard-capped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteDigest {
+    pub subject: String,
+    pub first_line: String,
+}
+
+/// Renders the "already established this run" block from a run's live notes.
+///
+/// Returns an empty string when there are no notes, so callers can always
+/// append it without worrying about a blank section. Caps (hard): max 8 notes,
+/// subject ≤40 chars, first body line ≤90 chars, truncating with `…`. Only
+/// the first `\n`-delimited line of a note body is used.
+pub(crate) fn render_run_notes(notes: &[NoteDigest]) -> String {
+    if notes.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("Already established this run:\n");
+    for note in notes.iter().take(8) {
+        let subject = if note.subject.trim().is_empty() {
+            "->".to_string()
+        } else {
+            truncate(&note.subject, 40)
+        };
+        let first_line = truncate(&note.first_line, 90);
+        out.push_str(&format!("  • {subject} — {first_line}\n"));
+    }
+    out
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    let taken: String = text.chars().take(max).collect();
+    if taken.chars().count() < text.chars().count() {
+        let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    } else {
+        taken
+    }
+}
+
 /// Builds the child's system prompt: its persona (if any), then the delegation
 /// framing that tells it what it is and how to answer.
 pub(crate) fn compose_subagent_prompt(
@@ -458,6 +610,7 @@ pub(crate) fn compose_subagent_prompt(
     target: &SubagentTarget,
     tool_names: &[&str],
     request: &SubagentRequest,
+    run_notes: &[NoteDigest],
 ) -> String {
     let mut prompt = target.system_prompt.trim().to_string();
     if prompt.is_empty() {
@@ -493,10 +646,48 @@ pub(crate) fn compose_subagent_prompt(
         // opts to "read the instructions" should find the task there too.
         prompt.push_str(&format!("\n\nYour task:\n{}", request.task));
     }
+    // What an earlier sub-agent (or the leader) already established for this run,
+    // placed after the task restatement and before the tool list.
+    if !run_notes.is_empty() {
+        prompt.push_str(&format!("\n\n{}", render_run_notes(run_notes)));
+    }
+    prompt.push_str(&format!(
+        "\n\nYour lane: {}. {}",
+        request.scope.description(),
+        match request.scope {
+            tools::SubagentScope::Web => "Use the web tools; local files and the shell are unavailable.",
+            tools::SubagentScope::Repo => "Use the local file and shell tools; the web is unavailable.",
+            tools::SubagentScope::All => "Both local and web tools are available.",
+        }
+    ));
+    prompt.push_str(
+        "\n\nKnowledge handoff (shared with the leader and the other sub-agents):\n\
+         - Your tools include `recall`, `note_search`, `note_add`, `memory_add`, `memory_search`, \
+         and the `todo_*` tools; they are kept even when your lane is narrow.\n\
+         - Before re-deriving something, run `note_search` with `scope:\"run\"` to read what this \
+         delegation has already recorded, and `recall` to search earlier sessions.\n\
+         - Before you finish, record durable findings with `note_add` (a file:line, a decision, a \
+         gotcha) so the leader and later sub-agents can reuse them. Use `memory_add` only for a \
+         stable, broadly useful fact; notes are the default.\n\
+         - Use `todo_add`/`todo_toggle` to track a multi-step run. Your TODO list belongs to this \
+         sub-session: it is separate from the leader's plan and from a sibling's, so do not assume \
+         your items are visible to them (use `note_add` for shared findings).\n",
+    );
     prompt.push_str(&format!(
         "\n\nTools available to you: {}.",
         tool_names.join(", ")
     ));
+    // A denied tool once cost a whole delegation: the child re-issued `bash ls`
+    // four times in three seconds, and the burst tripped the provider's rate
+    // limit before it ever got to the task. The refusal message now says this
+    // too, but saying it up front is cheaper than one wasted request.
+    prompt.push_str(
+        "\n\nTool refusals are final. If a tool answers `permission denied` or `not allowed`, do \
+         not call it again with different arguments in the hope it will work: the refusal is a \
+         policy decision for this session and will not change. Switch to a tool in the list above, \
+         and if the task genuinely needs the denied one, say so in your report and carry on with \
+         what you can do.",
+    );
     prompt
 }
 

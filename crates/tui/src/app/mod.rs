@@ -102,6 +102,12 @@ pub struct App {
     subagent_hits: Vec<SubagentHit>,
     /// Whether the docked sub-agent pane section is ambient or overridden.
     subagents_pane: SubagentPane,
+    /// Collapse/scroll state of the docked TODO section.
+    todos_section: PanelSectionState,
+    /// Collapse/scroll state of the docked sub-agent section.
+    subagents_section: PanelSectionState,
+    /// Row geometry of the docked column, recorded by the renderer each frame.
+    panel_layout: PanelLayout,
     /// Maps each visible transcript row (0 = the first row under the title) to
     /// the entry it came from, so mouse clicks can toggle collapse on thinking
     /// entries. Populated by the renderer after the scroll offset is applied.
@@ -150,6 +156,9 @@ impl App {
             focused_child: None,
             subagent_hits: Vec::new(),
             subagents_pane: SubagentPane::Auto,
+            todos_section: PanelSectionState::default(),
+            subagents_section: PanelSectionState::default(),
+            panel_layout: PanelLayout::default(),
         }
     }
 

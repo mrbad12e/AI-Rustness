@@ -13,12 +13,36 @@ pub(super) async fn run_turn_inner<'a>(
     approval: ApprovalFlow<'a>,
     steering: &'a Steering,
     cancel: &'a CancelToken,
-    tool_names: &'a [&'a str],
+    tool_names: &'a [String],
     counter: Option<StepCounter>,
 ) -> Result<TurnReport> {
     let mut counter = counter;
     let clean_base = session.base_url.trim_end_matches('/');
     let chat_url = format!("{}/chat/completions", clean_base);
+
+    // The root session id of this turn: a child's `parent_id` is the leader's id,
+    // and delegation is at most one level deep, so the whole delegation tree shares
+    // this id. Tagging notes with it turns the notes table into a shared bus: a
+    // later sub-agent can `note_search` scope "run" and read what an earlier one
+    // recorded, and the leader sees the same pool.
+    let note_run = if session.parent_id.is_empty() {
+        session.id.clone()
+    } else {
+        session.parent_id.clone()
+    };
+
+    // TODO items belong to the session whose turn created them, not to the whole
+    // delegation tree. The leader's plan and an explorer's checklist are separate
+    // work: sharing one list made the pane unreadable and let either side toggle
+    // the other's items. The label is display-only (the id is what scopes).
+    let todo_owner = session.id.clone();
+    let todo_label = if !session.agent.is_empty() {
+        session.agent.clone()
+    } else if session.parent_id.is_empty() {
+        "leader".to_string()
+    } else {
+        "sub-agent".to_string()
+    };
 
     // Directory grants belong to the session row, not to the process: reset the
     // sandbox registry at every turn so a one-turn `y` approval from an earlier
@@ -31,17 +55,53 @@ pub(super) async fn run_turn_inner<'a>(
     // in the delegation frame, which is where the parent's value is still known.
     tools::sandbox::set_access_grants(session.sandbox_grants.clone());
 
-    let offered: Vec<&tools::ToolSpec> = tools()
+    // Built once, at the turn boundary. `api_tools` is never rebuilt between
+    // rounds: mutating the tool array mid-turn invalidates the provider's prompt
+    // cache and can make the model's earlier reasoning about the available tools
+    // wrong. A lazily connected server's tools therefore appear from the *next*
+    // turn on, which is the documented lazy-connect behaviour.
+    let mut offered: Vec<tools::ToolSpec> = tools()
         .iter()
-        .filter(|spec| tool_names.contains(&spec.name))
+        .filter(|spec| tool_names.iter().any(|n| n == spec.name.as_ref()))
+        .cloned()
         .collect();
+    // MCP tools are discovered at runtime, so they cannot come from the static
+    // list. They are filtered by the same `tool_names`, and a child's list never
+    // contains an `mcp__` alias, so this is doubly excluded from sub-agents.
+    if let Some(hub) = mcp::hub() {
+        for spec in hub.tools() {
+            if tool_names.iter().any(|n| n == spec.name.as_ref())
+                && !offered.iter().any(|known| known.name == spec.name)
+            {
+                offered.push(spec);
+            }
+        }
+    }
     let api_tools: Vec<ApiTool> = offered
         .iter()
         .map(|t| ApiTool {
             r#type: "function".to_string(),
-            function: (*t).clone(),
+            function: t.clone(),
         })
         .collect();
+
+    // Why the loop stopped short, if it did. Set at the two `break 'tool_round`
+    // sites that mean "something went wrong" and read into `TurnReport` at the
+    // end; the cancellation break sets nothing because `cancelled` already says it.
+    let mut failure: Option<String> = None;
+
+    // Every (tool, target) this turn has already refused, with the reason. It
+    // outlives the round on purpose: the rules it is judged against do not
+    // change between rounds, so a refusal stays true for the whole turn. See the
+    // `repeat` handling below for why this exists.
+    //
+    // The alternative — removing a denied tool from `api_tools` — is not
+    // available: that array is built once per turn and never rebuilt, because
+    // mutating it invalidates the provider's prompt cache (see the note at its
+    // definition). So the model keeps being offered the tool and has to be told
+    // in words, in history, that asking is wasted.
+    let mut denied_tools: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
 
     'tool_round: loop {
         // The user can ask the turn to stop. We honour it at tool boundaries
@@ -80,17 +140,29 @@ pub(super) async fn run_turn_inner<'a>(
             tool_choice: Some(options.tool_choice.clone()),
         };
 
-        let mut chat_req = client.post(&chat_url).json(&payload);
-        if !api_key.is_empty() {
-            chat_req = chat_req.bearer_auth(api_key);
-        }
-
-        let (msg, streamed) =
-            match Box::pin(send_request(chat_req, options.stream, options.thinking, observer))
-                .await
-            {
+        // The request is rebuilt per attempt by `send_request`, which owns the
+        // retry (a `429`/`5xx` or a connection failure is retried; a failed
+        // stream is not, because its deltas were already reported).
+        let (msg, streamed) = match Box::pin(send_request(
+            || {
+                let mut request = client.post(&chat_url).json(&payload);
+                if !api_key.is_empty() {
+                    request = request.bearer_auth(api_key);
+                }
+                request
+            },
+            options.stream,
+            options.thinking,
+            observer,
+        ))
+        .await
+        {
                 Ok(result) => result,
                 Err(error) => {
+                    // Keep the reason for the caller: `observer.error` is the
+                    // only thing the *user* sees, and it writes no message row,
+                    // so a delegation would otherwise lose the cause entirely.
+                    failure = Some(error.clone());
                     observer.error(&error);
                     break 'tool_round;
                 }
@@ -195,6 +267,13 @@ pub(super) async fn run_turn_inner<'a>(
             // call touches (a path, a command line, or a URL).
             let access_request = tool_name == REQUEST_ACCESS_TOOL;
             let delegated = tool_name == SUBAGENT_TOOL;
+            // MCP tools are the only names in the `mcp__` namespace: built-ins
+            // are all bare snake_case. The alias is local only — `hub.call`
+            // looks it up and sends the server's real name. `action_for_tool`
+            // deliberately returns `None` for these: a stdio server has no path,
+            // command, or URL the harness can attribute, so `Action::tool`
+            // above is the whole gate and `ask_tool("*")` makes it ask.
+            let is_mcp = tool_name.starts_with(MCP_TOOL_PREFIX);
             let access_grant = if access_request {
                 access_grant_for_args(&args)
             } else {
@@ -352,8 +431,57 @@ pub(super) async fn run_turn_inner<'a>(
                     }
                 }
             };
-            if let Some(reason) = denial {
-                let result_str = format!("[tool error: {}]\n{}", call.function.name, reason);
+            // A denial is a policy decision and cannot flip inside a turn: the
+            // rules only grow (an approval inserts one), and the tool axis is
+            // never relaxed here. So a second identical call is already known to
+            // fail, and letting the model ask again costs a full request for
+            // nothing. Measured: one delegation burned four requests in three
+            // seconds re-issuing a denied `ls`, and the burst tripped the
+            // provider's rate limit and killed the run.
+            //
+            // The refusal is still *recorded* per call, because every tool call
+            // needs a result row. It is also still pushed to history: the
+            // assistant message that asked for it is already in history with
+            // this `tool_call_id`, and a provider rejects a request whose
+            // tool calls have no matching results. So a repeat is answered
+            // briefly and told to stop, rather than dropped.
+            //
+            // Only a refusal the *policy* made is remembered. A refusal the
+            // *user* made is deliberately not: `Approval::Deny` answers that
+            // prompt only, and an approval timeout may be a UI that is slow or
+            // absent, so neither is evidence that asking again would fail. Those
+            // repeats are re-asked as before, which is also what makes a
+            // timeout recoverable at all.
+            //
+            // The target is part of the key so the model is told once about each
+            // thing it may not touch, not once about the tool.
+            let remembered = matches!(verdict, Verdict::Denied);
+            let denial_key = denial.map(|reason| {
+                let target = match &command {
+                    Some(command) => command.clone(),
+                    None => target_action
+                        .as_ref()
+                        .map(|action| action.target.clone())
+                        .unwrap_or_default(),
+                };
+                (tool_name.clone(), target, reason)
+            });
+            let repeat = remembered
+                && denial_key
+                    .as_ref()
+                    .is_some_and(|key| denied_tools.contains(key));
+            // Insert before the `if let` that moves the key out.
+            if remembered && !repeat {
+                if let Some(key) = denial_key.clone() {
+                    denied_tools.insert(key);
+                }
+            }
+            if let Some((_, _, reason)) = denial_key {
+                let result_str = if repeat {
+                    refused_result(&call.function.name, "already refused this turn")
+                } else {
+                    denied_result(&call.function.name, &reason)
+                };
                 let is_error = true;
                 observer.tool_result(&call.function.name, &result_str, is_error);
                 store.append_message(
@@ -362,6 +490,13 @@ pub(super) async fn run_turn_inner<'a>(
                     &NewMessage::tool(&call.id, &call.function.name, &result_str, is_error),
                 )?;
                 *next_seq += 1;
+                if repeat {
+                    observer.warning(&format!(
+                        "{} was already refused this turn; telling the model not to \
+                         ask again",
+                        call.function.name
+                    ));
+                }
                 history.push(ChatMessage {
                     role: "tool".to_string(),
                     content: Some(result_str),
@@ -390,12 +525,53 @@ pub(super) async fn run_turn_inner<'a>(
                     approval,
                 ))
                 .await
+            } else if is_mcp {
+                // An MCP call is awaited for the same reason a delegation is:
+                // `execute_tool` is synchronous and runs on a blocking worker
+                // that has no runtime to drive the server's stdio side. This
+                // branch is deliberately *after* `delegated`, so a name can
+                // never be both.
+                //
+                // The per-call timeout is the only bound on a hung server:
+                // `CancelToken` is checked at tool boundaries, so a `tools/call`
+                // that never answers would otherwise ignore Esc entirely.
+                match mcp::hub() {
+                    None => Err(
+                        "mcp: no MCP client is installed in this process".to_string()
+                    ),
+                    Some(hub) => {
+                        match tokio::time::timeout(
+                            mcp::MCP_CALL_TIMEOUT,
+                            hub.call(&tool_name, &args),
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => Err(format!(
+                                "mcp: {} did not answer within {}s; the server may be hung",
+                                tool_name,
+                                mcp::MCP_CALL_TIMEOUT.as_secs()
+                            )),
+                        }
+                    }
+                }
             } else {
                 // Run blocking tool work off the async worker so the UI can
-                // paint the request while a slow command runs.
+                // paint the request while a slow command runs. The note scope is
+                // set inside the blocking task because that is the thread
+                // `execute_tool` actually runs on.
                 let name = tool_name.clone();
                 let args = args.clone();
-                match tokio::task::spawn_blocking(move || execute_tool(&name, &args)).await {
+                let run = note_run.clone();
+                let owner = todo_owner.clone();
+                let label = todo_label.clone();
+                match tokio::task::spawn_blocking(move || {
+                    tools::with_todo_owner(Some(&owner), Some(&label), || {
+                        tools::with_note_scope(Some(&run), || execute_tool(&name, &args))
+                    })
+                })
+                .await
+                {
                     Ok(result) => result,
                     Err(error) => Err(format!("tool task failed: {}", error)),
                 }
@@ -466,6 +642,7 @@ pub(super) async fn run_turn_inner<'a>(
     Ok(TurnReport {
         steps,
         cancelled: cancel.is_cancelled(),
+        failure,
     })
 }
 
@@ -483,7 +660,7 @@ pub(super) async fn delegate(
     store: &mut Store,
     observer: &mut dyn ChatObserver,
     args: &Value,
-    tool_names: &[&str],
+    tool_names: &[String],
     cancel: &CancelToken,
     approval: ApprovalFlow<'_>,
 ) -> Result<String, String> {

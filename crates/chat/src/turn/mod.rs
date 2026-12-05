@@ -79,7 +79,27 @@ pub async fn run_turn(
     steering: &Steering,
     cancel: &CancelToken,
 ) -> Result<TurnReport> {
-    let available: Vec<&str> = tools().iter().map(|spec| spec.name).collect();
+    let mut available: Vec<String> =
+        tools().iter().map(|spec| spec.name.to_string()).collect();
+    // MCP aliases join the offered set at the turn boundary. A sub-agent never
+    // reaches here: `run_turn_with` is its entry point and its list comes from
+    // `subagent_tools_scoped`, which yields `&'static str` built-in names only.
+    if let Some(hub) = mcp::hub() {
+        // Lazy discovery, off the turn: connecting a bad server can take the
+        // whole connect timeout, so the *first* turn offers built-ins only and
+        // the servers' tools appear from the next turn on (the documented
+        // lazy-connect behaviour). A failed pass is retried by a later turn.
+        hub.ensure_discovered();
+        for warning in hub.take_warnings() {
+            observer.info(&warning);
+        }
+        for spec in hub.tools() {
+            let name = spec.name.to_string();
+            if !available.contains(&name) {
+                available.push(name);
+            }
+        }
+    }
     run_turn_inner(
         client,
         session,
@@ -126,7 +146,7 @@ pub async fn run_turn_with<'a>(
     store: &'a mut Store,
     observer: &'a mut dyn ChatObserver,
     approval: ApprovalFlow<'a>,
-    tool_names: &'a [&'a str],
+    tool_names: &'a [String],
     cancel: &'a CancelToken,
     counter: Option<StepCounter>,
 ) -> Result<TurnReport> {

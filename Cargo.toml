@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/chat-protocol", "crates/tools", "crates/store", "crates/context", "crates/chat", "crates/commands", "crates/agents", "crates/mentions", "crates/todo", "crates/tui-markdown", "crates/tui", "crates/shells", "crates/permissions"]
-default-members = [".", "crates/chat-protocol", "crates/tools", "crates/store", "crates/context", "crates/chat", "crates/commands", "crates/agents", "crates/mentions", "crates/todo", "crates/tui-markdown", "crates/tui", "crates/shells", "crates/permissions"]
+members = [".", "crates/chat-protocol", "crates/tools", "crates/store", "crates/context", "crates/chat", "crates/commands", "crates/agents", "crates/mentions", "crates/todo", "crates/tui-markdown", "crates/tui", "crates/shells", "crates/permissions", "crates/mcp"]
+default-members = [".", "crates/chat-protocol", "crates/tools", "crates/store", "crates/context", "crates/chat", "crates/commands", "crates/agents", "crates/mentions", "crates/todo", "crates/tui-markdown", "crates/tui", "crates/shells", "crates/permissions", "crates/mcp"]
 resolver = "3"
 
 [workspace.package]
@@ -32,6 +32,7 @@ chat = { path = "crates/chat" }
 commands = { path = "crates/commands" }
 context = { path = "crates/context" }
 mentions = { path = "crates/mentions" }
+mcp = { path = "crates/mcp" }
 permissions = { path = "crates/permissions" }
 reqwest.workspace = true
 serde.workspace = true

@@ -706,6 +706,36 @@ fn scrolling_moves_away_from_and_back_to_bottom() {
 }
 
 #[test]
+fn scrollbar_thumb_tracks_the_visible_window() {
+    // Content that fits has no scrollbar at all.
+    assert_eq!(crate::render::scrollbar_thumb(5, 10, 0), None);
+    // A long transcript has a minimal thumb at the bottom while following, and
+    // at the top once scrolled all the way up.
+    assert_eq!(crate::render::scrollbar_thumb(100, 10, 0), Some((9, 1)));
+    assert_eq!(crate::render::scrollbar_thumb(100, 10, 90), Some((0, 1)));
+    // A thumb is never shorter than one row even when the viewport is small.
+    assert_eq!(crate::render::scrollbar_thumb(11, 10, 0), Some((1, 9)));
+}
+
+#[test]
+fn transcript_draws_a_scrollbar_only_when_it_overflows() {
+    let mut app = App::new("t");
+    for index in 0..40 {
+        app.push(Role::Info, format!("row {index}"));
+    }
+    let screen = draw_screen(&mut app, 60, 12);
+    assert!(screen.contains('┃'), "a long transcript must show a thumb: {screen}");
+
+    let mut short = App::new("t");
+    short.push(Role::Info, "only row");
+    let screen = draw_screen(&mut short, 60, 12);
+    assert!(
+        !screen.contains('┃'),
+        "content that fits must not draw a thumb: {screen}"
+    );
+}
+
+#[test]
 fn mouse_wheel_scrolls_the_transcript() {
     let mut app = App::new("test");
     app.handle_event(mouse(MouseEventKind::ScrollUp, 5));
@@ -731,6 +761,145 @@ fn clicking_a_scrolled_row_toggles_the_visible_thinking_entry() {
         app.handle_event(mouse(MouseEventKind::Down(MouseButton::Left), 1)),
         Some(Action::ToggleCollapse(visible_entry))
     );
+}
+
+#[test]
+fn clicking_the_todos_pane_title_collapses_and_expands_it() {
+    let mut app = App::new("t");
+    let snapshot = r#"{"items":[
+        {"id":"aaaa1111","title":"first step","completed":false},
+        {"id":"bbbb2222","title":"second step","completed":false}
+    ],"total":2,"active":2,"completed":0}"#;
+    app.apply(Update::Todos(
+        Todos::from_json(snapshot).expect("todos snapshot"),
+    ));
+
+    let screen = draw_screen(&mut app, 100, 24);
+    assert!(screen.contains("first step"), "{screen}");
+    let (x, top) = app
+        .panel_layout()
+        .sections
+        .iter()
+        .find(|section| section.section == crate::app::PanelSection::Todos)
+        .map(|section| (app.panel_layout().x, section.top))
+        .expect("todos section must be drawn");
+
+    app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: (x + 1) as u16,
+        row: top as u16,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(app.todos_pane_collapsed());
+
+    let screen = draw_screen(&mut app, 100, 24);
+    assert!(screen.contains("TODOs 0/2"), "{screen}");
+    assert!(!screen.contains("first step"), "collapsed must hide items: {screen}");
+
+    // The same title row expands it again.
+    app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: (x + 1) as u16,
+        row: top as u16,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(!app.todos_pane_collapsed());
+    let screen = draw_screen(&mut app, 100, 24);
+    assert!(screen.contains("first step"), "{screen}");
+}
+
+#[test]
+fn mouse_wheel_over_the_pane_scrolls_its_list_not_the_transcript() {
+    let mut app = App::new("t");
+    let items = (0..20)
+        .map(|index| {
+            format!(
+                r#"{{"id":"id{index:08}","title":"task {index}","completed":false}}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let snapshot = format!(r#"{{"items":[{items}],"total":20,"active":20,"completed":0}}"#);
+    app.apply(Update::Todos(
+        Todos::from_json(&snapshot).expect("todos snapshot"),
+    ));
+
+    let screen = draw_screen(&mut app, 100, 14);
+    assert!(screen.contains("task 0"), "{screen}");
+    let x = app.panel_layout().x;
+
+    app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: (x + 1) as u16,
+        row: 4,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.scroll(), 0, "the transcript must keep its position");
+    let screen = draw_screen(&mut app, 100, 14);
+    assert!(
+        !screen.contains("task 0") || screen.contains("more"),
+        "scrolled pane must not still start at the first item: {screen}"
+    );
+    assert!(screen.contains("task 3"), "{screen}");
+
+    // The wheel left of the pane still scrolls the transcript, not the pane.
+    app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: 0,
+        row: 4,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(app.scroll(), 3);
+    assert_eq!(
+        app.panel_scroll(crate::app::PanelSection::Todos),
+        3,
+        "the transcript wheel must not move the pane"
+    );
+}
+
+#[test]
+fn clicking_a_thinking_row_in_a_focused_child_collapses_it() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        1,
+        "read_file: src/lib.rs",
+    )));
+    app.apply(Update::Thinking("child reasoning".to_string()));
+    app.apply(Update::SubagentFinished {
+        id: "child-1".to_string(),
+        steps: 1,
+        stopped: None,
+    });
+    app.toggle_focus("child-1");
+
+    let screen = draw_screen(&mut app, 120, 24);
+    assert!(screen.contains("child reasoning"), "{screen}");
+    let row = (1..24)
+        .find(|row| {
+            app.row_to_entry
+                .get(*row as usize - 1)
+                .and_then(|index| app.transcript_entry(*index))
+                .is_some_and(|entry| entry.role == Role::Thinking)
+        })
+        .expect("the child's thinking row must be on screen");
+
+    let action = app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let Some(Action::ToggleCollapse(index)) = action else {
+        panic!("clicking a child thinking row must toggle it, got {action:?}");
+    };
+    app.toggle_collapse(index);
+
+    let screen = draw_screen(&mut app, 120, 24);
+    assert!(screen.contains("thinking collapsed"), "{screen}");
+    assert!(!screen.contains("child reasoning"), "{screen}");
 }
 
 #[test]
@@ -1092,7 +1261,7 @@ fn write_file_tool_call_shows_path_and_size_not_content() {
 }
 
 #[test]
-fn long_bash_tool_call_is_summarized() {
+fn short_multiline_bash_tool_call_previews_its_body() {
     let mut app = App::new("t");
     let command = "python3 << 'PYEOF'\nimport os\nprint(os.getcwd())\nPYEOF";
     app.apply(Update::ToolCall {
@@ -1102,8 +1271,106 @@ fn long_bash_tool_call_is_summarized() {
 
     let text = rendered(&app);
     assert!(text.contains("→ bash python3 << 'PYEOF'"), "{}", text);
-    assert!(text.contains("4 lines"), "{}", text);
-    assert!(!text.contains("import os"), "{}", text);
+    // Four lines fit in the preview, so nothing is hidden and there is no
+    // expand marker to chase.
+    assert!(text.contains("│ import os"), "{}", text);
+    assert!(text.contains("│ PYEOF"), "{}", text);
+    assert!(!text.contains("more lines"), "{}", text);
+}
+
+#[test]
+fn long_bash_tool_call_previews_four_lines_then_click_expands() {
+    let mut app = App::new("t");
+    let command = (0..10)
+        .map(|index| format!("echo step-{index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.apply(Update::ToolCall {
+        name: "bash".to_string(),
+        arguments: serde_json::json!({"command": command}).to_string(),
+    });
+
+    let text = rendered(&app);
+    assert!(text.contains("→ bash echo step-0"), "{}", text);
+    // First line is the header; three body lines complete the four-line preview.
+    assert!(text.contains("│ echo step-1"), "{}", text);
+    assert!(text.contains("│ echo step-3"), "{}", text);
+    assert!(!text.contains("│ echo step-4"), "{}", text);
+    assert!(text.contains("6 more lines · click to expand"), "{}", text);
+
+    let screen = draw_screen(&mut app, 60, 24);
+    assert!(screen.contains("click to expand"), "{screen}");
+    let (row, entry) = (0..app.row_to_entry.len())
+        .find_map(|row| {
+            let entry = app.row_to_entry[row];
+            (app.entries()[entry].role == Role::ToolCall).then_some((row, entry))
+        })
+        .expect("the bash request row must be on screen");
+    let action = app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row: (row + 1) as u16,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(action, Some(Action::ToggleCollapse(entry)));
+    app.toggle_collapse(entry);
+
+    let text = rendered(&app);
+    assert!(text.contains("│ echo step-9"), "{}", text);
+    assert!(text.contains("click to collapse"), "{}", text);
+
+    // Clicking again returns to the four-line preview.
+    app.toggle_collapse(entry);
+    assert!(!rendered(&app).contains("│ echo step-4"));
+}
+
+#[test]
+fn bash_result_previews_four_lines_then_click_expands() {
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "bash".to_string(),
+        arguments: serde_json::json!({"command": "make"}).to_string(),
+    });
+    let output = (0..8)
+        .map(|index| format!("build line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.apply(Update::Tool {
+        name: "bash".to_string(),
+        text: format!("[tool result: bash]\n{output}"),
+        is_error: false,
+    });
+
+    // Successful shell output is previewed without Ctrl-O, unlike other tools.
+    let text = rendered(&app);
+    assert!(text.contains("│ build line 0"), "{}", text);
+    assert!(text.contains("│ build line 3"), "{}", text);
+    assert!(!text.contains("build line 4"), "{}", text);
+    assert!(text.contains("4 more lines · click to expand"), "{}", text);
+    assert!(!text.contains("[tool result:"), "{}", text);
+
+    let screen = draw_screen(&mut app, 60, 24);
+    let _ = screen;
+    let entry = (0..app.entries().len())
+        .find(|index| app.entries()[*index].role == Role::Tool)
+        .expect("the result row must exist");
+    app.toggle_collapse(entry);
+
+    let text = rendered(&app);
+    assert!(text.contains("│ build line 7"), "{}", text);
+    assert!(text.contains("click to collapse"), "{}", text);
+}
+
+#[test]
+fn bash_output_with_no_body_says_so() {
+    let mut app = App::new("t");
+    app.apply(Update::Tool {
+        name: "execute".to_string(),
+        text: "[tool result: execute]\n".to_string(),
+        is_error: false,
+    });
+
+    assert!(rendered(&app).contains("(no output)"), "{}", rendered(&app));
 }
 
 #[test]
@@ -1119,6 +1386,30 @@ fn long_single_line_bash_command_is_clipped() {
     assert!(text.contains("→ bash cargo "), "{}", text);
     assert!(text.contains('…'), "{}", text);
     assert!(!text.contains(&"x".repeat(200)), "{}", text);
+}
+
+#[test]
+fn long_single_line_bash_expands_below_the_header() {
+    let mut app = App::new("t");
+    let command = format!("cargo {}", "x".repeat(120));
+    app.apply(Update::ToolCall {
+        name: "bash".to_string(),
+        arguments: serde_json::json!({"command": command}).to_string(),
+    });
+
+    let text = rendered(&app);
+    assert!(text.contains("click to expand"), "{}", text);
+    let wrapped = |text: &str| {
+        text.lines()
+            .filter(|line| line.starts_with("│ ") && line.contains('x'))
+            .count()
+    };
+    assert_eq!(wrapped(&text), 0, "a long one-liner is clipped before expanding");
+
+    app.toggle_collapse(0);
+    let text = rendered(&app);
+    assert!(wrapped(&text) >= 3, "{text}");
+    assert!(text.contains("click to collapse"), "{}", text);
 }
 
 #[test]
@@ -1173,13 +1464,16 @@ fn write_file_preview_expands_with_ctrl_o() {
 #[test]
 fn long_bash_body_expands_with_ctrl_o() {
     let mut app = App::new("t");
-    let command = "python3 << 'PYEOF'\nimport os\nprint(os.getcwd())\nPYEOF";
+    let command = "python3 << 'PYEOF'\nimport os\nprint(1)\nprint(2)\nprint(3)\nPYEOF";
     app.apply(Update::ToolCall {
         name: "bash".to_string(),
         arguments: serde_json::json!({"command": command}).to_string(),
     });
 
-    assert!(!rendered(&app).contains("import os"));
+    let text = rendered(&app);
+    assert!(text.contains("│ import os"), "{}", text);
+    assert!(!text.contains("│ PYEOF"), "{}", text);
+
     app.handle_key(ctrl(KeyCode::Char('o')));
     let text = rendered(&app);
     assert!(text.contains("│ import os"), "{}", text);
@@ -1847,6 +2141,22 @@ fn todos_from_json_parses_the_snapshot() {
     assert_eq!(parsed.items[0].id, "855b19206eb7a248");
     assert_eq!(parsed.items[0].title, "write the panel");
     assert!(!parsed.items[0].completed);
+}
+
+#[test]
+fn todos_from_json_reads_owner_groups_and_main_owner() {
+    let raw = r#"{"items":[
+        {"id":"aaaaaaaaaaaaaaaa","title":"leader step","completed":false,"owner":"s1","owner_label":"leader"},
+        {"id":"bbbbbbbbbbbbbbbb","title":"explorer step","completed":true,"owner":"s2","owner_label":"explorer"}
+    ],"total":2,"active":1,"completed":1,"main_owner":"s1"}"#;
+    let parsed = Todos::from_json(raw).expect("snapshot parses");
+    assert_eq!(parsed.main_owner.as_deref(), Some("s1"));
+    assert_eq!(parsed.items[0].owner, "s1");
+    assert_eq!(parsed.items[0].owner_label, "leader");
+    assert_eq!(parsed.items[1].owner, "s2");
+    // The gauge is the presented session's list, not the combination.
+    assert_eq!(parsed.main_done_of(), Some((0, 1)));
+    assert_eq!(parsed.done_of(), Some((1, 2)));
 }
 
 #[test]

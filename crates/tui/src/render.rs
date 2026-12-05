@@ -14,7 +14,9 @@ use crossterm::style::{
 };
 use crossterm::terminal::{Clear, ClearType};
 
-use crate::app::{App, ContextLevel, PickerKind};
+use crate::app::{
+    App, ContextLevel, PanelLayout, PanelSection, PanelSectionLayout, PickerKind,
+};
 use crate::markdown::{Span, Style};
 
 mod commands;
@@ -51,6 +53,10 @@ const TODO_PANE_MIN_WIDTH: usize = 72;
 const TODO_PANE_MIN_COLS: usize = 24;
 const TODO_PANE_MAX_COLS: usize = 40;
 const TRANSCRIPT_MIN_COLS: usize = 40;
+
+/// Below this transcript width a scrollbar would cost too much of the text, so
+/// it is skipped.
+const SCROLLBAR_MIN_WIDTH: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
@@ -185,12 +191,20 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
         &title,
     )?;
 
+    // A scrollbar is always given its own column (when the transcript is wide
+    // enough) instead of being painted over the text or only reserving space
+    // once overflow appears. Reserving up front means the wrap cache is keyed
+    // by a steady width and the text does not reflow the first time a long
+    // session starts scrolling.
+    let scrollbar_width = usize::from(body_width >= SCROLLBAR_MIN_WIDTH);
+    let text_width = body_width.saturating_sub(scrollbar_width).max(1);
+
     // Fills each entry's layout cache as it goes, so a repaint only wraps the
     // entries that actually changed. Narrowing for the pane misses the cache
     // once; it is stable from then on.
     let show_tool_output = app.shows_tool_output();
     let (lines, entry_indices) =
-        cached_wrapped_lines(app.transcript_entries_mut(), body_width, show_tool_output);
+        cached_wrapped_lines(app.transcript_entries_mut(), text_width, show_tool_output);
     let transcript_rows = status_y.saturating_sub(1);
     let max_scroll = lines.len().saturating_sub(transcript_rows);
 
@@ -212,7 +226,17 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     debug_assert_eq!(entry_indices.len(), lines.len());
     app.row_to_entry = entry_indices[start..end].to_vec();
     for (row, line) in lines[start..end].iter().enumerate() {
-        draw_spans(out, 1 + row, body_width, &line.spans)?;
+        draw_spans(out, 1 + row, text_width, &line.spans)?;
+    }
+    if scrollbar_width > 0 {
+        draw_scrollbar(
+            out,
+            text_width,
+            1,
+            end - start,
+            lines.len(),
+            scroll,
+        )?;
     }
 
     // Layout constants for the shared right column.
@@ -226,6 +250,13 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     // Clicks on the pane focus a child's transcript; the renderer records each
     // row it draws so a later click knows which child it landed on.
     let mut subagent_hits = Vec::new();
+    // The docked column's row geometry, so mouse input can tell a panel click
+    // or wheel from a transcript one. Reset every frame: a hidden pane must not
+    // keep last frame's clickable regions.
+    let mut panel_layout = PanelLayout {
+        x: body_width + 2,
+        sections: Vec::new(),
+    };
     if pane_visible {
         let separator = Style::fg(Color::DarkGrey);
         for row in 1..status_y {
@@ -236,24 +267,42 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
         let pane_bottom = status_y.saturating_sub(1);
         let pane_rows = pane_bottom.saturating_sub(pane_top).saturating_add(1);
 
-        // Natural heights: title + progress bar + every item row for TODOs.
+        // Natural heights: title + progress bar + every item row for TODOs. A
+        // collapsed section is just its title.
+        let todo_collapsed = app.todos_pane_collapsed();
+        let subagent_collapsed = app.subagents_pane_collapsed();
         let todo_item_count = app.todos().items.len();
-        let todo_natural = SECTION_TITLE + 1 + todo_item_count;
+        let todo_natural = if todo_collapsed {
+            SECTION_TITLE
+        } else {
+            SECTION_TITLE + 1 + todo_item_count
+        };
+        let todo_min = if todo_collapsed { SECTION_TITLE } else { 2 };
+        let subagent_min = if subagent_collapsed {
+            SECTION_TITLE
+        } else {
+            SUBAGENT_MIN_ROWS
+        };
 
         // Split the column between the two sections. A section that cannot get
         // at least its minimum is treated as not wanting the column at all, so
         // the other one is not squeezed by a sliver it cannot draw.
-        let todo_wants = todo_wants && pane_rows >= 2;
-        let subagent_wants = subagent_wants && pane_rows >= SUBAGENT_MIN_ROWS;
+        let todo_wants = todo_wants && pane_rows >= todo_min;
+        let subagent_wants = subagent_wants && pane_rows >= subagent_min;
         let (todo_rows, subagent_rows) = match (todo_wants, subagent_wants) {
             (true, true) => {
-                let needed = todo_natural + DIVIDER_ROW + SUBAGENT_MIN_ROWS;
+                let needed = todo_natural + DIVIDER_ROW + subagent_min;
                 if needed <= pane_rows {
                     (todo_natural, pane_rows - todo_natural - DIVIDER_ROW)
+                } else if todo_min + DIVIDER_ROW + subagent_min <= pane_rows {
+                    // Both fit at their minimum: TODOs keep their natural
+                    // height up to the space the sub-agents need.
+                    let todo_rows = todo_natural.min(pane_rows - DIVIDER_ROW - subagent_min);
+                    (todo_rows, pane_rows - DIVIDER_ROW - todo_rows)
                 } else {
                     // Sub-agents win: a live delegation is live state, a TODO
                     // list is a plan. Shrink or drop TODOs.
-                    let subagent_rows = SUBAGENT_MIN_ROWS.min(pane_rows);
+                    let subagent_rows = subagent_min.min(pane_rows);
                     let todo_rows = pane_rows
                         .saturating_sub(subagent_rows)
                         .saturating_sub(DIVIDER_ROW);
@@ -278,6 +327,11 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
                 row,
                 todo_bottom,
             )?;
+            panel_layout.sections.push(PanelSectionLayout {
+                section: PanelSection::Todos,
+                top: row,
+                bottom: todo_bottom,
+            });
             row = todo_bottom.saturating_add(1);
         }
 
@@ -305,9 +359,15 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
                 row,
                 subagent_bottom,
             )?;
+            panel_layout.sections.push(PanelSectionLayout {
+                section: PanelSection::Subagents,
+                top: row,
+                bottom: subagent_bottom,
+            });
         }
     }
     app.set_subagent_hits(subagent_hits);
+    app.set_panel_layout(panel_layout);
 
     if height >= 2 {
         draw_spans(out, status_y, width, &status_line(app, width))?;
@@ -340,6 +400,58 @@ fn draw_text(
     text: &str,
 ) -> io::Result<()> {
     draw_spans(out, row, width, &[Span::new(text, style)])
+}
+
+/// The thumb's `(start, height)` inside a `rows`-tall track, or `None` when the
+/// content fits and no scrollbar is drawn.
+///
+/// `scroll` is measured from the bottom, matching [`App::scroll`], so the thumb
+/// sits at the bottom while the view is following new output.
+pub(crate) fn scrollbar_thumb(
+    total: usize,
+    rows: usize,
+    scroll: usize,
+) -> Option<(usize, usize)> {
+    if rows == 0 || total <= rows {
+        return None;
+    }
+    let max_scroll = total - rows;
+    // Proportional, but never smaller than one cell, so a huge transcript still
+    // has a grabbable position.
+    let height = (rows * rows / total).clamp(1, rows);
+    let travel = rows - height;
+    let top = max_scroll.saturating_sub(scroll.min(max_scroll));
+    let start = top * travel / max_scroll;
+    Some((start, height))
+}
+
+/// Draws the transcript's scrollbar in its reserved column.
+fn draw_scrollbar(
+    out: &mut impl Write,
+    x: usize,
+    top: usize,
+    rows: usize,
+    total: usize,
+    scroll: usize,
+) -> io::Result<()> {
+    let Some((thumb_start, thumb_height)) = scrollbar_thumb(total, rows, scroll) else {
+        return Ok(());
+    };
+    let track = Style {
+        fg: Some(Color::DarkGrey),
+        dim: true,
+        ..Style::default()
+    };
+    let thumb = Style::fg(Color::Cyan);
+    for row in 0..rows {
+        let (glyph, style) = if row >= thumb_start && row < thumb_start + thumb_height {
+            ("┃", thumb)
+        } else {
+            ("│", track)
+        };
+        draw_text_at(out, x, top + row, 1, style, glyph)?;
+    }
+    Ok(())
 }
 
 /// Draws text at a column, clipped to `width`. Used by the docked TODO pane,

@@ -275,11 +275,21 @@ TUI's docked TODO pane — so the list the user sees is the list these tools
 mutate. It is in-memory only: the list lasts for the process and is not
 persisted across restarts.
 
-IDs resolve leniently: `resolve_todo_id` accepts a full UUID or any unique
-prefix of either the full UUID or the full UUID's short handle that `todo_list`
-prints. An empty id is rejected and an ambiguous prefix lists its candidates.
+**Items are owner-scoped.** A `Todo` carries the session id that created it
+(`owner`) and a display label (`owner_label`). `chat::run_turn` wraps each
+blocking tool call in `tools::with_todo_owner`, so `todo_list` and id resolution
+only ever see the calling session's items. A sub-agent's checklist therefore
+cannot appear in the leader's plan, and a full id from another session is
+refused rather than resolved. The UI snapshot still carries every group plus
+`main_owner`, so the pane can label them; the title, progress bar, and status
+gauge count only the presented session.
 
-`todo_list` reports the filter it applied *alongside* whole-list totals, so a
+IDs resolve leniently *within the owner*: `resolve_todo_id` accepts a full UUID
+or any unique prefix of either the full UUID or the full UUID's short handle
+that `todo_list` prints. An empty id is rejected and an ambiguous prefix lists
+its candidates.
+
+`todo_list` reports the filter it applied *alongside* that owner's totals, so a
 filtered view cannot be mistaken for the complete list.
 
 `todo:*` targets in the permission profile map here: `todo_list` is a

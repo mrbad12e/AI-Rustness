@@ -306,7 +306,7 @@ fn a_granted_directory_becomes_writable_inside_the_sandbox() {
 		return;
 	}
 
-	let mut probe = sandbox::SandboxedCommand::new("true", &[] as &[&str]).expect("probe command");
+	let probe = sandbox::SandboxedCommand::new("true", &[] as &[&str]).expect("probe command");
 	if !probe.is_sandboxed() {
 		let _ = fs::remove_dir_all(&dir);
 		return;
@@ -492,6 +492,82 @@ fn todo_list_counts_name_their_scope() {
 	assert!(completed.contains("list totals"), "{}", completed);
 
 	execute_tool("todo_remove", &serde_json::json!({"id": short})).expect("cleanup");
+}
+
+#[test]
+fn todo_tools_are_scoped_to_the_calling_session() {
+	// One process-wide store, but each tool call only sees the items its own
+	// session created. This is what stopped an explorer's checklist from
+	// appearing in the leader's plan (and from being togglable by id).
+	let leader = format!("session-leader-{}", process::id());
+	let explorer = format!("session-explorer-{}", process::id());
+	let leader_title = format!("leader plan {}", process::id());
+	let explorer_title = format!("explorer step {}", process::id());
+
+	let added = with_todo_owner(Some(&leader), Some("leader"), || {
+		execute_tool("todo_add", &serde_json::json!({"title": leader_title}))
+	})
+	.expect("leader add");
+	let rest = added.strip_prefix("Added TODO ").expect("prefix");
+	let (leader_short, _) = rest.split_once(": ").expect("id and title");
+
+	let added = with_todo_owner(Some(&explorer), Some("explorer"), || {
+		execute_tool("todo_add", &serde_json::json!({"title": explorer_title}))
+	})
+	.expect("explorer add");
+	let rest = added.strip_prefix("Added TODO ").expect("prefix");
+	let (explorer_short, _) = rest.split_once(": ").expect("id and title");
+
+	// Each session sees only its own list, and the output names the owner.
+	let leader_list = with_todo_owner(Some(&leader), Some("leader"), || {
+		execute_tool("todo_list", &serde_json::json!({}))
+	})
+	.expect("leader list");
+	assert!(leader_list.contains("owner: leader"), "{leader_list}");
+	assert!(leader_list.contains(&leader_title), "{leader_list}");
+	assert!(!leader_list.contains(&explorer_title), "{leader_list}");
+
+	let explorer_list = with_todo_owner(Some(&explorer), Some("explorer"), || {
+		execute_tool("todo_list", &serde_json::json!({}))
+	})
+	.expect("explorer list");
+	assert!(explorer_list.contains("owner: explorer"), "{explorer_list}");
+	assert!(explorer_list.contains(&explorer_title), "{explorer_list}");
+	assert!(!explorer_list.contains(&leader_title), "{explorer_list}");
+
+	// A sibling's short handle does not resolve at all: the error names no owner
+	// and leaks nothing about the other session's list.
+	let stolen_short = with_todo_owner(Some(&leader), Some("leader"), || {
+		execute_tool(
+			"todo_toggle",
+			&serde_json::json!({"id": explorer_short, "completed": true}),
+		)
+	});
+	let error = stolen_short.expect_err("cross-session toggle must fail");
+	assert!(error.contains("no TODO matches"), "{error}");
+
+	// Even a full id from another owner is refused explicitly, so pasting one in
+	// cannot edit a sibling's work.
+	let explorer_full = todo_api()
+		.resolve_for(Some(&explorer), explorer_short)
+		.expect("the owner can resolve its own handle");
+	let stolen_full = with_todo_owner(Some(&leader), Some("leader"), || {
+		execute_tool(
+			"todo_toggle",
+			&serde_json::json!({"id": explorer_full.to_string(), "completed": true}),
+		)
+	});
+	let error = stolen_full.expect_err("cross-session full id must fail");
+	assert!(error.contains("another session"), "{error}");
+
+	with_todo_owner(Some(&leader), Some("leader"), || {
+		execute_tool("todo_remove", &serde_json::json!({"id": leader_short}))
+	})
+	.expect("leader cleanup");
+	with_todo_owner(Some(&explorer), Some("explorer"), || {
+		execute_tool("todo_remove", &serde_json::json!({"id": explorer_short}))
+	})
+	.expect("explorer cleanup");
 }
 
 #[test]
@@ -815,4 +891,119 @@ fn knowledge_tools_registered_with_descriptions_the_model_can_use() {
 	assert!(memory.description.contains("costs context"), "{}", memory.description);
 	let note = tools().iter().find(|s| s.name == "note_add").unwrap();
 	assert!(note.description.contains("NOT shown"), "{}", note.description);
+}
+
+#[test]
+fn notes_are_scoped_to_a_delegation_run() {
+	knowledge_db();
+	let query = "runbusuniquequeryterm";
+
+	// A note written inside a run is tagged with that run.
+	let added = with_note_scope(Some("run-alpha"), || {
+		execute_tool(
+			"note_add",
+			&serde_json::json!({
+				"body": "runbusuniquequeryterm recorded by the explorer",
+				"kind": "fact"
+			}),
+		)
+	})
+	.expect("note_add in scope");
+	assert!(added.contains("delegation run"), "{added}");
+
+	// The same run can find it.
+	let same = with_note_scope(Some("run-alpha"), || {
+		execute_tool(
+			"note_search",
+			&serde_json::json!({"query": query, "scope": "run"}),
+		)
+	})
+	.expect("scoped search");
+	assert!(same.contains("recorded by the explorer"), "{same}");
+
+	// A different run cannot: it is another delegation's scratch.
+	let other = with_note_scope(Some("run-beta"), || {
+		execute_tool(
+			"note_search",
+			&serde_json::json!({"query": query, "scope": "run"}),
+		)
+	})
+	.expect("other run search");
+	assert!(!other.contains("recorded by the explorer"), "{other}");
+
+	// An untagged note is shared, so a run search still finds it.
+	execute_tool(
+		"note_add",
+		&serde_json::json!({"body": "runbusuniquequeryterm recorded untagged"}),
+	)
+	.expect("untagged note_add");
+	let untagged = with_note_scope(Some("run-beta"), || {
+		execute_tool(
+			"note_search",
+			&serde_json::json!({"query": query, "scope": "run"}),
+		)
+	})
+	.expect("untagged search");
+	assert!(untagged.contains("recorded untagged"), "{untagged}");
+
+	// The default scope is still global.
+	let all = execute_tool("note_search", &serde_json::json!({"query": query}))
+		.expect("global search");
+	assert!(all.contains("recorded by the explorer"), "{all}");
+}
+
+#[test]
+fn note_search_scope_rejects_an_unknown_value() {
+	knowledge_db();
+	let error = execute_tool(
+		"note_search",
+		&serde_json::json!({"query": "x", "scope": "workspace"}),
+	)
+	.expect_err("unknown scope");
+	assert!(error.contains("must be 'all' or 'run'"), "{error}");
+}
+
+#[test]
+fn a_scope_narrows_a_subagents_tools_and_keeps_the_shared_ones() {
+	let available: Vec<&str> = tools().iter().map(|spec| spec.name.as_ref()).collect();
+
+	// A repo child gets the local tools and no network.
+	let repo = subagent_tools_scoped(&available, SubagentScope::Repo);
+	assert!(repo.contains(&"read_file"));
+	assert!(repo.contains(&"bash"));
+	assert!(!repo.contains(&"web_fetch"));
+	assert!(!repo.contains(&"web_search"));
+	// Knowledge and TODO tools survive every lane: they are the shared bus.
+	assert!(repo.contains(&"note_add"));
+	assert!(repo.contains(&"note_search"));
+	assert!(repo.contains(&"todo_add"));
+	// Recursion is still removed.
+	assert!(!repo.contains(&"subagent"));
+	assert!(!repo.contains(&"request_access"));
+
+	// A web child gets the network and no local file/shell tools.
+	let web = subagent_tools_scoped(&available, SubagentScope::Web);
+	assert!(web.contains(&"web_fetch"));
+	assert!(web.contains(&"web_search"));
+	assert!(!web.contains(&"read_file"));
+	assert!(!web.contains(&"list_dir"));
+	assert!(!web.contains(&"bash"));
+	assert!(!web.contains(&"execute"));
+	assert!(web.contains(&"note_add"));
+	assert!(web.contains(&"memory_search"));
+	assert!(web.contains(&"todo_list"));
+
+	// `all` keeps both lanes.
+	let all = subagent_tools_scoped(&available, SubagentScope::All);
+	assert!(all.contains(&"read_file"));
+	assert!(all.contains(&"web_fetch"));
+}
+
+#[test]
+fn subagent_scope_parses_labels_and_rejects_typos() {
+	assert_eq!(SubagentScope::parse("repo"), Some(SubagentScope::Repo));
+	assert_eq!(SubagentScope::parse(" web "), Some(SubagentScope::Web));
+	assert_eq!(SubagentScope::parse(""), Some(SubagentScope::All));
+	assert_eq!(SubagentScope::parse("workspace"), None);
+	assert_eq!(SubagentScope::Repo.label(), "repo");
 }

@@ -209,7 +209,16 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 				.and_then(Value::as_str)
 				.ok_or("note_search: missing 'query' argument")?;
 			let limit = positive_usize(&args["limit"]).unwrap_or(10);
-			note_search(query, limit)
+			let scope = match args.get("scope").and_then(Value::as_str) {
+				None | Some("all") => NoteSearchScope::All,
+				Some("run") => NoteSearchScope::Run,
+				Some(other) => {
+					return Err(format!(
+						"note_search: 'scope' must be 'all' or 'run', got '{other}'"
+					));
+				}
+			};
+			note_search(query, limit, scope)
 		}
 		"memory_add" => {
 			let body = args
@@ -239,7 +248,10 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 /// Keeps a single result from exhausting the context window. The head and tail
 /// are preserved because the beginning usually names the problem and the end
 /// usually carries the error or the most recent output.
-pub(super) fn clip_tool_output(text: String) -> String {
+///
+/// `pub` so `crates/mcp` can clip `tools/call` output identically before the
+/// model sees it — this crate boundary is the only reason it is not `pub(crate)`.
+pub fn clip_tool_output(text: String) -> String {
 	let total = text.chars().count();
 	if total <= MAX_TOOL_OUTPUT_CHARS {
 		return text;
