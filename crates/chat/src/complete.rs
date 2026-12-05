@@ -63,7 +63,7 @@ pub async fn complete(
         cancel,
     )
     .await
-    .map_err(|error| anyhow!(error))?;
+    .map_err(|failure| anyhow!(failure.message("chat request")))?;
     message
         .content
         .map(|content| content.trim().to_string())

@@ -141,9 +141,10 @@ pub(super) async fn run_turn_inner<'a>(
         };
 
         // The request is rebuilt per attempt by `send_request`, which owns the
-        // retry (a `429`/`5xx` or a connection failure is retried; a failed
-        // stream is not, because its deltas were already reported). The wait is
-        // interruptible by `cancel`, so a wide retry budget cannot outlast Esc.
+        // retry (`Failure::is_retryable` decides: a `429`/`5xx`, a timeout, or a
+        // connection failure is retried; a failed stream is not, because its
+        // deltas were already reported). The wait is interruptible by `cancel`, so
+        // a wide retry budget cannot outlast Esc.
         let (msg, streamed) = match Box::pin(send_request(
             || {
                 let mut request = client.post(&chat_url).json(&payload);
@@ -165,8 +166,16 @@ pub(super) async fn run_turn_inner<'a>(
                     // Keep the reason for the caller: `observer.error` is the
                     // only thing the *user* sees, and it writes no message row,
                     // so a delegation would otherwise lose the cause entirely.
-                    failure = Some(error.clone());
-                    observer.error(&error);
+                    //
+                    // A cancellation is not an error to explain — the user did it
+                    // and `cancelled`/`subagent.rs` already say so — so the advice
+                    // line is reserved for a failure the user could act on.
+                    let message = error.message("chat request");
+                    failure = Some(message.clone());
+                    observer.error(&message);
+                    if let Some(advice) = error.advice() {
+                        observer.warning(advice);
+                    }
                     break 'tool_round;
                 }
             };

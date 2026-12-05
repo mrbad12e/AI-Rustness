@@ -9,7 +9,9 @@
 //! - `history`: persisted rows <-> API-shaped messages.
 //! - `observer`: plain-stdout output.
 //! - `responses`: one-shot Responses API request (used by compaction).
-//! - `retry`: the one retry policy every provider request shares.
+//! - `retry`: the one retry policy every provider request shares, including the
+//!   `Failure` classification (429 / 5xx / timeout / connection / context-length /
+//!   auth) that also carries the advice shown to the user.
 //! - `stream`: HTTP send plus JSON/SSE decoding.
 //! - `turn`: the tool-calling loop.
 //! - `wire`: request/response JSON shapes.

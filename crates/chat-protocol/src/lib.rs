@@ -59,6 +59,18 @@ pub const DEFAULT_RETRY_MAX_WAIT_SECS: u64 = 15;
 /// Even a deliberately widened budget cannot ask for a wait past this.
 pub const MAX_RETRY_MAX_WAIT_SECS: u64 = 60;
 
+/// How long one attempt may go without hearing from the provider, in seconds.
+///
+/// Ten minutes, because this bounds *silence*, not work: a non-streaming
+/// completion legitimately thinks for minutes before the first byte, whereas a
+/// streamed reply has already shown its first delta within seconds. The same value
+/// bounds the gap between two SSE chunks for that reason — a stream that has gone
+/// this long without a byte is dead, not thinking.
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 600;
+
+/// A bound of zero is "no silence bound at all"; past this it is not a timeout.
+pub const MAX_REQUEST_TIMEOUT_SECS: u64 = 3_600;
+
 /// Raises the attempt budget for this process: `HARNESS_RETRY_ATTEMPTS=8`.
 ///
 /// A knob rather than a session field because the right budget describes the
@@ -70,6 +82,10 @@ pub const RETRY_ATTEMPTS_ENV: &str = "HARNESS_RETRY_ATTEMPTS";
 
 /// Widens the honoured `Retry-After`, in seconds: `HARNESS_RETRY_MAX_WAIT_SECS=30`.
 pub const RETRY_MAX_WAIT_ENV: &str = "HARNESS_RETRY_MAX_WAIT_SECS";
+
+/// Bounds how long an attempt may go without hearing from the provider:
+/// `HARNESS_REQUEST_TIMEOUT_SECS=120`. `0` disables the bound.
+pub const REQUEST_TIMEOUT_ENV: &str = "HARNESS_REQUEST_TIMEOUT_SECS";
 
 /// A positive integer from the environment, or `None`.
 ///
@@ -105,6 +121,15 @@ pub struct SessionOptions {
     /// Longest `Retry-After` honoured, in seconds. Not persisted, same reason.
     #[serde(skip, default = "default_retry_max_wait_secs")]
     pub retry_max_wait_secs: u64,
+    /// How long one attempt may go without hearing from the provider.
+    ///
+    /// Two places read it: the whole request must start answering within it, and
+    /// a stream must produce its next chunk within it. Without a bound, a
+    /// half-open connection — the case a `429`-heavy free tier hits most, because
+    /// the gateway drops rather than answers — hangs the turn with no error to
+    /// retry and no message for the user, which is worse than any status code.
+    #[serde(skip, default = "default_request_timeout_secs")]
+    pub request_timeout_secs: u64,
 }
 
 fn default_tool_choice() -> String {
@@ -117,6 +142,10 @@ fn default_retry_attempts() -> usize {
 
 fn default_retry_max_wait_secs() -> u64 {
     DEFAULT_RETRY_MAX_WAIT_SECS
+}
+
+fn default_request_timeout_secs() -> u64 {
+    DEFAULT_REQUEST_TIMEOUT_SECS
 }
 
 /// Extended thinking is the default mode; `--no-thinking` or Ctrl-T turns it off.
@@ -132,6 +161,7 @@ impl Default for SessionOptions {
             tool_choice: default_tool_choice(),
             retry_attempts: DEFAULT_RETRY_ATTEMPTS,
             retry_max_wait_secs: DEFAULT_RETRY_MAX_WAIT_SECS,
+            request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
         }
     }
 }
@@ -155,9 +185,25 @@ impl SessionOptions {
         self.retry_attempts.clamp(1, MAX_RETRY_ATTEMPTS)
     }
 
-    /// The `Retry-After` clamp actually used, in seconds.
-    pub fn effective_retry_max_wait_secs(&self) -> u64 {
-        self.retry_max_wait_secs.clamp(1, MAX_RETRY_MAX_WAIT_SECS)
+    /// The `Retry-After` clamp actually used, in seconds; `None` is "no clamp".
+    ///
+    /// The stored `0` is the only way to say "wait as long as the provider asks".
+    /// That is a deliberate opt-in rather than a default: a `Retry-After: 3600`
+    /// obeyed by default is an hour-long frozen turn, which is why the default
+    /// clamps. A caller that sets it has asked for patience and gets it.
+    pub fn effective_retry_max_wait_secs(&self) -> Option<u64> {
+        match self.retry_max_wait_secs {
+            0 => None,
+            seconds => Some(seconds.clamp(1, MAX_RETRY_MAX_WAIT_SECS)),
+        }
+    }
+
+    /// The silence bound actually used, in seconds; `None` is "no bound".
+    pub fn effective_request_timeout_secs(&self) -> Option<u64> {
+        match self.request_timeout_secs {
+            0 => None,
+            seconds => Some(seconds.clamp(1, MAX_REQUEST_TIMEOUT_SECS)),
+        }
     }
 
     /// Applies `HARNESS_RETRY_ATTEMPTS` / `HARNESS_RETRY_MAX_WAIT_SECS` on top of
@@ -181,6 +227,13 @@ impl SessionOptions {
             .and_then(parse_positive::<u64>)
         {
             self.retry_max_wait_secs = value;
+        }
+        if let Some(value) = std::env::var(REQUEST_TIMEOUT_ENV)
+            .ok()
+            .as_deref()
+            .and_then(parse_positive::<u64>)
+        {
+            self.request_timeout_secs = value;
         }
         self
     }

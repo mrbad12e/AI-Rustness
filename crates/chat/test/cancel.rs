@@ -517,11 +517,18 @@ async fn a_cancel_interrupts_the_wait_between_attempts() {
 #[derive(Default)]
 struct RecordingObserver {
     errors: Vec<String>,
+    /// The advice lines. A failure the user can act on is worth more than the
+    /// status code alone, so the test asserts the turn actually emitted them.
+    warnings: Vec<String>,
 }
 
 impl chat_protocol::ChatObserver for RecordingObserver {
     fn error(&mut self, text: &str) {
         self.errors.push(text.to_string());
+    }
+
+    fn warning(&mut self, text: &str) {
+        self.warnings.push(text.to_string());
     }
 }
 
@@ -676,6 +683,92 @@ async fn a_throttled_request_is_retried_and_the_turn_recovers() {
         .filter_map(|m| m.content.as_deref())
         .collect();
     assert_eq!(assistant, vec!["recovered"]);
+}
+
+/// A `Retry-After` longer than the session will honour stops the turn instead of
+/// being clamped and hammered.
+///
+/// The clamp alone was a trap: a provider asking for two minutes got five
+/// attempts spread over a window that was still shut, so the turn spent the whole
+/// budget to arrive at the failure it could have reported at once — and the user
+/// saw four "retrying in 15s" lines that could not have helped.
+#[tokio::test]
+async fn a_wait_longer_than_the_budget_stops_instead_of_hammering() {
+    use std::sync::atomic::Ordering;
+
+    let (base_url, hits) = serve_then_succeed(usize::MAX, Some("120"));
+
+    let db = std::env::temp_dir().join(format!(
+        "chat-retry-too-long-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut store = store::Store::open(&db).unwrap();
+    let _cleanup = ScratchDb(db);
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let mut session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &[],
+            ..store::NewSession::default()
+        })
+        .unwrap();
+
+    let mut history = vec![ChatMessage {
+        role: "user".to_string(),
+        content: Some("go".to_string()),
+        tool_call_id: None,
+        tool_calls: None,
+    }];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    let mut observer = RecordingObserver::default();
+    let mut approver = permissions::DenyApprover;
+    let report = run_turn(
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await
+    .expect("a failed request is not a turn-level error");
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "a wait this session cannot honour must not be retried"
+    );
+    let failure = report.failure.as_deref().expect("the reason must survive");
+    assert!(failure.contains("429"), "{failure:?}");
+
+    // The user is told why waiting is what helps even though this turn stopped:
+    // the failure is still a rate limit, and the sub-agent caveat says the same.
+    assert!(
+        observer.warnings.iter().any(|line| line.contains("120")),
+        "the too-long wait must be explained: {:?}",
+        observer.warnings
+    );
+    assert!(
+        report.failure.is_some(),
+        "the failure must be reported, not silently retried into the budget"
+    );
 }
 
 /// A non-retryable status is reported at once instead of being retried.

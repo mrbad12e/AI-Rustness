@@ -5,7 +5,7 @@ use std::time::Duration;
 use chat_protocol::{ChatObserver, SessionOptions, ToolCall, FunctionCall};
 
 use crate::cancel::CancelToken;
-use crate::retry::{is_retryable_status, retry_delay, wait_before_retry};
+use crate::retry::{retry_after_seconds, wait_before_retry, Failure};
 use crate::wire::{ChatResponse, ChatResponseMessage, StreamChunk};
 
 /// Which blocks were already delivered through streaming deltas.
@@ -82,11 +82,18 @@ fn format_value(error: &serde_json::Value) -> String {
 /// budget is a parameter at all: `options` carries the attempt count and the
 /// `Retry-After` clamp (see `SessionOptions::effective_retry_attempts`).
 ///
-/// Only the parts that can safely be repeated are repeated: a connection
-/// failure, a timeout, `429`, and `5xx` (see [`crate::retry`]). Once the
-/// response body has started streaming, a failure is returned instead of
-/// retried — deltas for the abandoned attempt were already forwarded to the
-/// observer, so a second attempt would duplicate them in the transcript.
+/// Only what can safely be repeated is repeated ([`Failure::is_retryable`]): a
+/// connection failure, a timeout, `429`, and `5xx`. Once the response body has
+/// started streaming, a failure is returned instead of retried — deltas for the
+/// abandoned attempt were already forwarded to the observer, so a second attempt
+/// would duplicate them in the transcript.
+///
+/// Every attempt is bounded twice, because the failure worth defending against is
+/// silence rather than slowness: the response must *start* within
+/// `request_timeout_secs`, and a stream must deliver its next chunk within the
+/// same bound. Without either, a half-open connection hung the turn with no error
+/// to retry and nothing to show — the worst outcome, since a `429` at least says
+/// what happened.
 ///
 /// A wait is interruptible: `cancel` is tested before and during every backoff
 /// sleep. Without that, "retry a few more times" and "Esc stops the turn" would
@@ -100,30 +107,53 @@ pub(crate) async fn send_request<F>(
     observer: &mut dyn ChatObserver,
     options: &SessionOptions,
     cancel: &CancelToken,
-) -> Result<(ChatResponseMessage, StreamedOutput), String>
+) -> Result<(ChatResponseMessage, StreamedOutput), Failure>
 where
     F: Fn() -> reqwest::RequestBuilder,
 {
     let max_attempts = options.effective_retry_attempts();
-    let max_wait = Duration::from_secs(options.effective_retry_max_wait_secs());
-    let mut last_error = String::from("chat request failed");
+    let max_wait = options
+        .effective_retry_max_wait_secs()
+        .map(Duration::from_secs);
+    let attempt_timeout = options.effective_request_timeout_secs().map(Duration::from_secs);
+    let mut last_error = Failure::Connection {
+        detail: "chat request failed".to_string(),
+    };
 
     for attempt in 0..max_attempts {
-        let response = match build().send().await {
+        let sent = match attempt_timeout {
+            // Bounding `send` and not just the read is the point: a provider that
+            // accepts the connection and then never answers is the case a
+            // read-side timeout cannot catch.
+            Some(limit) => match tokio::time::timeout(limit, build().send()).await {
+                Ok(result) => result,
+                Err(_) => {
+                    last_error = Failure::Timeout {
+                        detail: format!(
+                            "no response within {}s (HARNESS_REQUEST_TIMEOUT_SECS)",
+                            limit.as_secs()
+                        ),
+                    };
+                    if let Some(done) =
+                        back_off(&last_error, attempt, max_attempts, max_wait, observer, cancel)
+                            .await
+                    {
+                        return Err(done);
+                    }
+                    continue;
+                }
+            },
+            None => build().send().await,
+        };
+
+        let response = match sent {
             Ok(response) => response,
             Err(error) => {
-                last_error = format!("Failed to send chat request: {}", describe_error(&error));
-                if attempt + 1 < max_attempts {
-                    let delay = retry_delay(attempt);
-                    observer.info(&format!(
-                        "{} — retrying in {}s (attempt {}/{max_attempts})",
-                        last_error,
-                        delay.as_secs_f32().round() as u64,
-                        attempt + 1
-                    ));
-                    if wait_or_cancel(delay, cancel).await {
-                        return Err(cancelled());
-                    }
+                last_error = Failure::from_transport(&error, describe_error(&error));
+                if let Some(done) =
+                    back_off(&last_error, attempt, max_attempts, max_wait, observer, cancel).await
+                {
+                    return Err(done);
                 }
                 continue;
             }
@@ -131,39 +161,76 @@ where
 
         let status = response.status();
         if !status.is_success() {
-            let wait = wait_before_retry(Some(response.headers()), attempt, max_wait);
+            let wait = retry_after_seconds(response.headers()).map(Duration::from_secs);
             let body = response.text().await.unwrap_or_default();
-            last_error = format!("HTTP error {}: {}", status, body);
-            if is_retryable_status(status) && attempt + 1 < max_attempts {
-                observer.info(&format!(
-                    "{} — retrying in {}s (attempt {}/{max_attempts})",
-                    status,
-                    wait.as_secs(),
-                    attempt + 1
-                ));
-                if wait_or_cancel(wait, cancel).await {
-                    return Err(cancelled());
+            last_error = Failure::from_status(status, body, wait);
+            // The harness's patience, applied before the attempt budget: a provider
+            // asking for longer than the clamp will not be ready inside this turn,
+            // so four more attempts at `max_wait` each only hammer a window that is
+            // still shut. Stopping is the honest answer and `advice()` explains it;
+            // the failure stays `is_retryable`, so a delegation still reads it as
+            // "trying later could work".
+            if let Some(asked) = last_error.wait() {
+                if let Some(max) = max_wait {
+                    if asked > max {
+                        observer.warning(&format!(
+                            "the provider asked to wait {}s before retrying, longer than this \
+                             session will wait ({}s)",
+                            asked.as_secs(),
+                            max.as_secs()
+                        ));
+                        return Err(last_error);
+                    }
                 }
-                continue;
             }
-            return Err(last_error);
+            if let Some(done) =
+                back_off(&last_error, attempt, max_attempts, max_wait, observer, cancel).await
+            {
+                return Err(done);
+            }
+            continue;
         }
 
-        return read_response(response, stream, thinking, observer).await;
+        return read_response(response, stream, thinking, observer, attempt_timeout).await;
     }
 
     Err(last_error)
 }
 
-/// The reason reported when the user stops a turn while it is waiting to retry.
-fn cancelled() -> String {
-    CANCELLED_WHILE_RETRYING.to_string()
+/// Waits before the next attempt, or reports the failure if there is no next one.
+///
+/// Returns `Some(failure)` when the loop must stop: the failure is not retryable,
+/// the budget is spent, or the user cancelled during the wait. `None` means the
+/// caller should try again.
+async fn back_off(
+    failure: &Failure,
+    attempt: usize,
+    max_attempts: usize,
+    max_wait: Option<Duration>,
+    observer: &mut dyn ChatObserver,
+    cancel: &CancelToken,
+) -> Option<Failure> {
+    if !failure.is_retryable() || attempt + 1 >= max_attempts {
+        return Some(failure.clone());
+    }
+    // The provider's own instruction wins over the schedule (it knows when its
+    // window reopens); the schedule is only the fallback. A wait longer than
+    // `max_wait` never reaches here — the call site stopped the turn instead.
+    let delay = failure
+        .wait()
+        .map(|wait| max_wait.map_or(wait, |max| wait.min(max)))
+        .unwrap_or_else(|| wait_before_retry(None, attempt, max_wait));
+    observer.info(&format!(
+        "{} — retrying in {}s (attempt {}/{max_attempts})",
+        failure.message("chat request"),
+        delay.as_secs_f32().round() as u64,
+        attempt + 1
+    ));
+    if wait_or_cancel(delay, cancel).await {
+        return Some(Failure::cancelled());
+    }
+    None
 }
-
-/// Reported to the user *and* carried in `TurnReport::failure`, so a delegation
-/// that stopped this way can distinguish an interruption from a provider error.
-pub(crate) const CANCELLED_WHILE_RETRYING: &str =
-    "cancelled by the user while waiting to retry the model request";
 
 /// Sleeps for `delay`, returning `true` if the turn was cancelled meanwhile.
 ///
@@ -186,14 +253,45 @@ async fn wait_or_cancel(delay: Duration, cancel: &CancelToken) -> bool {
 /// How often a waiting request re-checks the cancel token.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Waits for `future` at most `limit`, turning a stall into a describable reason.
+///
+/// `Err` is the stall (the string says so, with the number the user would change);
+/// `Ok` is the future's own result. Bounding the *await* rather than the whole
+/// request is what catches a provider that accepted the connection and then went
+/// quiet, which no `reqwest` client-level timeout distinguishes from slow work.
+async fn read_with_timeout<F, T>(
+    limit: Option<Duration>,
+    future: F,
+) -> Result<Result<T, reqwest::Error>, String>
+where
+    F: std::future::Future<Output = Result<T, reqwest::Error>>,
+{
+    match limit {
+        Some(limit) => match tokio::time::timeout(limit, future).await {
+            Ok(result) => Ok(result),
+            Err(_) => Err(format!(
+                "the provider sent nothing for {}s (HARNESS_REQUEST_TIMEOUT_SECS)",
+                limit.as_secs()
+            )),
+        },
+        None => Ok(future.await),
+    }
+}
+
 /// Decodes a successful response: SSE when the provider honoured `stream`, and
 /// ordinary JSON when it did not.
+///
+/// `attempt_timeout` bounds *silence* through the read as well, not just through
+/// the send: a provider that answers `200`, streams two deltas and then stops
+/// sending is the same hang as one that never answers, and it is the one a user is
+/// most likely to mistake for "the model is still thinking".
 async fn read_response(
     mut response: reqwest::Response,
     stream: bool,
     thinking: bool,
     observer: &mut dyn ChatObserver,
-) -> Result<(ChatResponseMessage, StreamedOutput), String> {
+    attempt_timeout: Option<Duration>,
+) -> Result<(ChatResponseMessage, StreamedOutput), Failure> {
     let event_stream = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -201,38 +299,65 @@ async fn read_response(
         .is_some_and(|value| value.contains("text/event-stream"));
 
     if stream && event_stream {
-        return read_stream(&mut response, thinking, observer).await;
+        return read_stream(&mut response, thinking, observer, attempt_timeout).await;
     }
 
     // Servers that ignore `stream: true` still return ordinary JSON; parsing
     // the body keeps those providers working.
-    let body = response
-        .text()
-        .await
-        .map_err(|error| format!("Failed to read chat response: {}", describe_error(&error)))?;
+    let body = match read_body(response, attempt_timeout).await {
+        Ok(body) => body,
+        Err(failure) => return Err(failure),
+    };
     let parsed = serde_json::from_str::<ChatResponse>(&body).map_err(|error| {
-        format!(
+        Failure::malformed(format!(
             "Failed to parse JSON response: {}\nRaw body: {}",
             describe_error(&error),
             body
-        )
+        ))
     })?;
     let message = parsed
         .choices
         .into_iter()
         .next()
         .map(|choice| choice.message)
-        .ok_or_else(|| "response has no choice".to_string())?;
+        .ok_or_else(|| Failure::malformed("response has no choice"))?;
     Ok((message, StreamedOutput::default()))
+}
+
+/// Reads a whole (non-streamed) body under the same silence bound.
+///
+/// Takes the response by value because `Response::text` consumes it (`text(self)`,
+/// not `&self`); the streaming path keeps the `&mut` borrow instead, and the two
+/// are alternative branches of `read_response`.
+async fn read_body(
+    response: reqwest::Response,
+    attempt_timeout: Option<Duration>,
+) -> Result<String, Failure> {
+    read_with_timeout(attempt_timeout, response.text())
+        .await
+        .map_err(|detail| Failure::interrupted(detail, false))?
+        .map_err(|error| {
+            Failure::interrupted(
+                format!("Failed to read chat response: {}", describe_error(&error)),
+                false,
+            )
+        })
 }
 
 /// Reads an OpenAI-compatible SSE stream, forwarding deltas as they arrive and
 /// accumulating the complete message for persistence/replay.
+///
+/// Every await on a chunk is bounded by `attempt_timeout`, so a stream that stalls
+/// is reported as an interrupted reply instead of holding the turn forever. A
+/// failure here is *never* retried — the deltas already forwarded are the user's,
+/// and a second attempt would print them again — which is why the classification
+/// carries `received_output` rather than just "it broke".
 async fn read_stream(
     response: &mut reqwest::Response,
     thinking: bool,
     observer: &mut dyn ChatObserver,
-) -> Result<(ChatResponseMessage, StreamedOutput), String> {
+    attempt_timeout: Option<Duration>,
+) -> Result<(ChatResponseMessage, StreamedOutput), Failure> {
     let mut buffer: Vec<u8> = Vec::new();
     let mut content = String::new();
     let mut reasoning = String::new();
@@ -240,11 +365,30 @@ async fn read_stream(
     let mut streamed = false;
     let mut saw_reasoning = false;
 
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| format!("Failed while reading stream: {}", describe_error(&error)))?
-    {
+    loop {
+        let next = read_with_timeout(attempt_timeout, response.chunk())
+            .await
+            .map_err(|detail| Failure::interrupted(detail, streamed || saw_reasoning))?;
+        let chunk = match next {
+            Ok(chunk) => chunk,
+            // A transport failure mid-stream. Retrying would duplicate the deltas
+            // already shown, so it is reported with what arrived.
+            Err(error) => {
+                return Err(Failure::interrupted(
+                    describe_error(&error),
+                    streamed || saw_reasoning,
+                ))
+            }
+        };
+        let Some(chunk) = chunk else {
+            // End of stream. A compliant server sent `[DONE]` first; a stream that
+            // just stops is treated the same way, because the two are
+            // indistinguishable once the body is exhausted. What the caller gets is
+            // whatever deltas arrived, which is why a partial reply is never
+            // silently merged with a retry.
+            break;
+        };
+
         buffer.extend_from_slice(&chunk);
         while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = buffer.drain(..=position).collect();
@@ -258,7 +402,10 @@ async fn read_stream(
                 &mut streamed,
                 &mut saw_reasoning,
                 observer,
-            )?;
+            )
+            // A chunk that will not parse is the provider's fault and retrying the
+            // same bytes cannot fix it.
+            .map_err(|detail| Failure::malformed(detail))?;
         }
     }
 
@@ -275,7 +422,8 @@ async fn read_stream(
             &mut streamed,
             &mut saw_reasoning,
             observer,
-        )?;
+        )
+        .map_err(|detail| Failure::malformed(detail))?;
     }
 
     if saw_reasoning {
