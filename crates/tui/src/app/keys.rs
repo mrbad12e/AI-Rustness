@@ -326,21 +326,8 @@ impl App {
             // Esc must reach the turn: the docked pane is ambient, not a modal,
             // so it must never swallow the interrupt key.
             KeyCode::Esc if self.busy => return Some(Action::Interrupt),
-            KeyCode::Char('t') if control => return Some(Action::ToggleThinking),
             KeyCode::Char('b') if control => self.background(),
-            KeyCode::Char('s') if control => {
-                if !self.busy {
-                    return Some(Action::OpenSessions);
-                }
-            }
             KeyCode::Char('o') if control => self.toggle_tool_output(),
-            // Ctrl-K is kept because the existing muscle memory and docs use
-            // it, but Ctrl-K is readline's kill-line in many terminals; F4 and
-            // Ctrl-` are the unambiguous alternatives.
-            KeyCode::Char('k') if control => self.toggle_todos_pane(),
-            KeyCode::F(4) => self.toggle_todos_pane(),
-            KeyCode::Char('`') if control => self.toggle_todos_pane(),
-            KeyCode::Char('n') if control => self.toggle_subagents_pane(),
             KeyCode::Char('a') if control => self.move_home(),
             KeyCode::Char('e') if control => self.move_end(),
             KeyCode::Char('u') if control => self.clear_input(),

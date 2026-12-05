@@ -142,17 +142,6 @@ pub async fn run_chat(
             app.set_input(combined);
         }
 
-        if polled.toggle_thinking {
-            if app.busy() {
-                app.apply(Update::Warning(
-                    "Wait for the current turn before changing thinking mode.".to_string(),
-                ));
-            } else {
-                toggle_thinking(&mut options, store, &session, &mut app)?;
-            }
-            dirty = true;
-        }
-
         if polled.interrupt {
             app.apply(Update::Busy(false));
             app.apply(Update::Info("Interrupted.".to_string()));
@@ -168,11 +157,6 @@ pub async fn run_chat(
 
         if let Some(index) = polled.toggle_collapse {
             app.toggle_collapse(index);
-            dirty = true;
-        }
-
-        if polled.open_sessions {
-            open_session_picker(store, &mut app);
             dirty = true;
         }
 

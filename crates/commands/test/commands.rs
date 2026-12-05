@@ -119,6 +119,30 @@ fn parses_known_commands_and_toggle_values() {
         Command::parse("/stream maybe"),
         Some(Command::Stream(ToggleArg::Invalid("maybe".to_string())))
     );
+    assert_eq!(
+        Command::parse("/thinking"),
+        Some(Command::Thinking(ToggleArg::Toggle))
+    );
+    assert_eq!(
+        Command::parse("/thinking on"),
+        Some(Command::Thinking(ToggleArg::On))
+    );
+    for value in ["on", "true", "1"] {
+        assert_eq!(
+            Command::parse(&format!("/thinking {}", value)),
+            Some(Command::Thinking(ToggleArg::On))
+        );
+    }
+    for value in ["off", "false", "0"] {
+        assert_eq!(
+            Command::parse(&format!("/thinking {}", value)),
+            Some(Command::Thinking(ToggleArg::Off))
+        );
+    }
+    assert_eq!(
+        Command::parse("/thinking maybe"),
+        Some(Command::Thinking(ToggleArg::Invalid("maybe".to_string())))
+    );
     // `/mouse` mirrors `/stream`: it shares `parse_toggle`, so every accepted
     // spelling is the same for both.
     assert_eq!(
@@ -473,14 +497,6 @@ fn mouse_command_is_tui_only_in_the_repl() {
 }
 
 #[test]
-fn thinking_is_toggled_by_a_key_not_a_command() {
-    assert_eq!(
-        Command::parse("/thinking"),
-        Some(Command::Unknown("/thinking".to_string()))
-    );
-}
-
-#[test]
 fn identifies_commands_and_quit() {
     assert!(is_command("/history"));
     assert!(!is_command("history"));
@@ -551,7 +567,7 @@ fn dream_command_parses() {
 fn new_commands_appear_in_help_and_the_palette() {
     // `COMMANDS` feeds both `/help` and the TUI palette, so a spec that is missing
     // means a command nobody can discover.
-    for name in ["/memory", "/dream", "/mouse", "/loop"] {
+    for name in ["/memory", "/dream", "/mouse", "/loop", "/thinking"] {
         assert!(
             COMMANDS.iter().any(|spec| spec.name == name),
             "{name} is missing from COMMANDS"

@@ -9,9 +9,7 @@ pub(super) struct Polled {
     /// Text this call removed from the shared steering queue (the turn ended
     /// before reading it), so the caller owns it again.
     pub(super) steer_drained: Vec<String>,
-    pub(super) toggle_thinking: bool,
     pub(super) toggle_mouse_capture: bool,
-    pub(super) open_sessions: bool,
     pub(super) pick_session: Option<String>,
     pub(super) rewind: Option<i64>,
     pub(super) interrupt: bool,
@@ -53,7 +51,6 @@ pub(super) fn poll_ui(
                         polled.quit = true;
                         break;
                     }
-                    Some(Action::ToggleThinking) => polled.toggle_thinking = true,
                     Some(Action::ToggleMouseCapture) => {
                         polled.toggle_mouse_capture = true;
                         break;
@@ -64,12 +61,6 @@ pub(super) fn poll_ui(
                     }
                     Some(Action::ToggleCollapse(index)) => {
                         polled.toggle_collapse = Some(index);
-                        break;
-                    }
-                    Some(Action::OpenSessions) => {
-                        polled.open_sessions = true;
-                        // Wait for the caller to supply the session list before
-                        // consuming picker keys.
                         break;
                     }
                     Some(Action::PickSession(id)) => {

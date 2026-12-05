@@ -148,7 +148,7 @@ fn default_request_timeout_secs() -> u64 {
     DEFAULT_REQUEST_TIMEOUT_SECS
 }
 
-/// Extended thinking is the default mode; `--no-thinking` or Ctrl-T turns it off.
+/// Extended thinking is the default mode; `--no-thinking` turns it off.
 fn default_thinking() -> bool {
     true
 }

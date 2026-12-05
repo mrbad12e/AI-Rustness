@@ -50,6 +50,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "toggle response streaming",
     },
     CommandSpec {
+        name: "/thinking",
+        arguments: "[on|off]",
+        description: "toggle extended thinking",
+    },
+    CommandSpec {
         name: "/mouse",
         arguments: "[on|off]",
         description: "toggle terminal mouse capture (off = drag to select and copy)",
@@ -205,6 +210,7 @@ pub enum Command {
     Review(Option<String>),
     Loop(LoopRequest),
     Stream(ToggleArg),
+    Thinking(ToggleArg),
     /// Release or re-acquire terminal mouse capture. The terminal itself owns
     /// the state, so `commands` only parses the request.
     Mouse(ToggleArg),
@@ -299,6 +305,7 @@ impl Command {
             "/review" => Command::Review(parts.next().map(|p| p.to_string())),
             "/loop" => Command::Loop(parse_loop(input[name.len()..].trim_start())),
             "/stream" => Command::Stream(parse_toggle(parts.next())),
+            "/thinking" => Command::Thinking(parse_toggle(parts.next())),
             "/mouse" => Command::Mouse(parse_toggle(parts.next())),
             "/history" => Command::History,
             "/sessions" => Command::Sessions,
@@ -875,6 +882,18 @@ fn set_stream(
     Ok(())
 }
 
+fn set_thinking(
+    desired: bool,
+    options: &mut SessionOptions,
+    store: &mut Store,
+    session: &Session,
+) -> Result<()> {
+    options.thinking = desired;
+    store.update_options(&session.id, &options.to_json())?;
+    println!("Thinking mode {}.", if desired { "ON" } else { "OFF" });
+    Ok(())
+}
+
 /// Handles a slash command in place. `options` is mutated and persisted so the
 /// next request and the next resume both see the change.
 pub fn handle(
@@ -910,6 +929,23 @@ pub fn handle(
             println!("Unknown value '{}'. Usage: /stream [on|off]", value);
             Ok(Handled::Done)
         }
+        Some(Command::Thinking(ToggleArg::Toggle)) => {
+            let desired = !options.thinking;
+            set_thinking(desired, options, store, session)?;
+            Ok(Handled::Done)
+        }
+        Some(Command::Thinking(ToggleArg::On)) => {
+            set_thinking(true, options, store, session)?;
+            Ok(Handled::Done)
+        }
+        Some(Command::Thinking(ToggleArg::Off)) => {
+            set_thinking(false, options, store, session)?;
+            Ok(Handled::Done)
+        }
+        Some(Command::Thinking(ToggleArg::Invalid(value))) => {
+            println!("Unknown value '{}'. Usage: /thinking [on|off]", value);
+            Ok(Handled::Done)
+        }
         // Mouse capture is a terminal-level mode owned by the TUI; the REPL hands
         // the mouse to the terminal for its whole lifetime, so there is nothing
         // to toggle here. Saying so beats silently doing nothing.
@@ -927,7 +963,7 @@ pub fn handle(
         }
         Some(Command::Sessions) => {
             println!(
-                "Session switching is available in the TUI (Ctrl-S or /sessions); use --list and --resume here."
+                "Session switching is available in the TUI via /sessions; use --list and --resume here."
             );
             Ok(Handled::Done)
         }

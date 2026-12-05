@@ -639,31 +639,6 @@ pub struct PermissionPrompt {
     pub grant: String,
 }
 
-/// Whether the docked TODO pane is on screen.
-///
-/// `Auto` is the ambient default: the pane exists exactly while the model has a
-/// list. `Shown`/`Hidden` are the user's explicit overrides, so the toggle key
-/// can bring it back and `reset` can return to ambient for a new session.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum TodosPane {
-    #[default]
-    Auto,
-    Shown,
-    Hidden,
-}
-
-/// Whether the docked sub-agent pane section is on screen.
-///
-/// Mirrors [`TodosPane`]: `Auto` is ambient while there are delegations,
-/// `Shown`/`Hidden` are user overrides, and `reset` returns to `Auto`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SubagentPane {
-    #[default]
-    Auto,
-    Shown,
-    Hidden,
-}
-
 /// The TODO list as the pane draws it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Todos {
@@ -770,9 +745,6 @@ pub enum Action {
     /// cleared and the text should be handed to the running turn.
     Steer(String),
     Quit,
-    ToggleThinking,
-    /// Open the session picker; the caller supplies `Update::Sessions`.
-    OpenSessions,
     /// Interrupt an in-progress model turn (ESC while busy).
     Interrupt,
     /// Toggle collapse of a thinking entry at the given index.

@@ -17,15 +17,6 @@ pub(super) fn set_thinking(
     Ok(())
 }
 
-pub(super) fn toggle_thinking(
-    options: &mut SessionOptions,
-    store: &mut Store,
-    session: &Session,
-    app: &mut App,
-) -> Result<()> {
-    set_thinking(!options.thinking, options, store, session, app)
-}
-
 pub(super) fn set_stream(
     desired: bool,
     options: &mut SessionOptions,
@@ -138,7 +129,7 @@ pub(super) fn handle_command(
         }
         Command::History => {
             app.apply(Update::Info(format!(
-                "{} messages in this session. Use ↑/↓, PgUp/PgDn, Shift-↑/↓, or Ctrl-Home/Ctrl-End to scroll. Ctrl-S or /sessions opens the session picker. Shift-Enter adds a newline to the input.",
+                "{} messages in this session. Use ↑/↓, PgUp/PgDn, Shift-↑/↓, or Ctrl-Home/Ctrl-End to scroll. /sessions opens the session picker. Shift-Enter adds a newline to the input.",
                 history_len
             )));
         }
@@ -222,7 +213,7 @@ pub(super) fn handle_command(
         }
         Command::Help => {
             app.apply(Update::Info(format!(
-                "{}\n\nTUI: Enter send · Shift-Enter newline · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-S sessions · Ctrl-T thinking · Ctrl-C quit · type / for commands\nMouse: /mouse off (or Ctrl-G) releases capture so drag selects and copies; Shift+drag always bypasses capture, including inside tmux",
+                "{}\n\nTUI: Enter send · Shift-Enter newline · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-C quit · type / for commands\nMouse: /mouse off (or Ctrl-G) releases capture so drag selects and copies; Shift+drag always bypasses capture, including inside tmux",
                 help_text()
             )));
         }
@@ -238,6 +229,21 @@ pub(super) fn handle_command(
         Command::Stream(ToggleArg::Invalid(value)) => {
             app.apply(Update::Error(format!(
                 "Unknown value '{}'. Usage: /stream [on|off]",
+                value
+            )));
+        }
+        Command::Thinking(ToggleArg::Toggle) => {
+            set_thinking(!options.thinking, options, store, session, app)?;
+        }
+        Command::Thinking(ToggleArg::On) => {
+            set_thinking(true, options, store, session, app)?;
+        }
+        Command::Thinking(ToggleArg::Off) => {
+            set_thinking(false, options, store, session, app)?;
+        }
+        Command::Thinking(ToggleArg::Invalid(value)) => {
+            app.apply(Update::Error(format!(
+                "Unknown value '{}'. Usage: /thinking [on|off]",
                 value
             )));
         }
