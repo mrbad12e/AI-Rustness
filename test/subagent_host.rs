@@ -238,7 +238,7 @@ fn a_child_can_read_an_installed_skill_but_not_the_provider_keys() {
     // inherited only the blanket `deny_read("/**")` and could not read a skill a
     // task named. The narrow grant rides the same channel as the cwd scope — it
     // is re-applied only where the parent permits it — and it must not bring the
-    // rest of `~/.agents` with it, because `config.json` holds API keys.
+    // rest of `~/.agents` with it, because `credential/config.json` holds API keys.
     let parent = permissions::default_session_rules("/work/repo");
     let agent = vec![Rule::allow_tool("read_file"), Rule::allow_tool("list_dir")];
     let bounded = bounded_rules(&parent, &agent, "/work/repo");
@@ -255,7 +255,7 @@ fn a_child_can_read_an_installed_skill_but_not_the_provider_keys() {
         "a sub-agent must be able to read a skill its task names"
     );
     for target in [
-        format!("{home}/.agents/config.json"),
+        format!("{home}/.agents/credential/config.json"),
         format!("{home}/.agents/memory/note.md"),
         format!("{home}/.agents/agents/explorer.json"),
     ] {

@@ -23,7 +23,10 @@ pub(super) fn draw_permission(
         rows.push(format!("allow for this session: {}", prompt.grant));
     }
     rows.push(String::new());
-    rows.push("[y] allow once   [a] allow for this session   [n] deny".to_string());
+    rows.push(
+        "[y] allow once   [a] allow for this session   [p] allow for this project   [n] deny"
+            .to_string(),
+    );
     draw_panel(
         out,
         " Permission required ",

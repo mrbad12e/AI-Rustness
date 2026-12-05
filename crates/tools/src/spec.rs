@@ -54,22 +54,22 @@ pub fn tools() -> &'static [ToolSpec] {
 			ToolSpec::new(
 				"read_file",
 				"Read a UTF-8 text file.",
-				json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to read."}},"required":["path"],"additionalProperties":false}),
+				json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to read. A leading `~` is expanded to the home directory."}},"required":["path"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"read_lines",
 				"Read a range of lines from a UTF-8 text file. Line numbers are 1-based and inclusive, so this replaces `sed -n 'START,ENDp'` and `head`/`tail`. Prefer it over bash for reading a slice of a file.",
-				json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to read."},"start":{"type":"integer","description":"First line to return (1-based). Defaults to 1."},"end":{"type":"integer","description":"Last line to return (inclusive). Defaults to end of file."}},"required":["path"],"additionalProperties":false}),
+				json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to read. A leading `~` is expanded to the home directory."},"start":{"type":"integer","description":"First line to return (1-based). Defaults to 1."},"end":{"type":"integer","description":"Last line to return (inclusive). Defaults to end of file."}},"required":["path"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"str_replace",
 				"Replace exact text in a UTF-8 file. By default old_str must occur exactly once; set replace_all to rewrite every occurrence. Prefer this over bash/sed/python for text edits. Copy old_str from a fresh read_file/read_lines result, complete lines preferred; a snippet that starts or ends inside a word or number is rejected because it would change only part of it.",
-				json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to edit."},"old_str":{"type":"string","description":"Exact text to replace; must occur exactly once unless replace_all is true."},"new_str":{"type":"string","description":"Replacement text."},"replace_all":{"type":"boolean","description":"Replace every occurrence of old_str. Defaults to false."}},"required":["path","old_str","new_str"],"additionalProperties":false}),
+				json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to edit. A leading `~` is expanded to the home directory."},"old_str":{"type":"string","description":"Exact text to replace; must occur exactly once unless replace_all is true."},"new_str":{"type":"string","description":"Replacement text."},"replace_all":{"type":"boolean","description":"Replace every occurrence of old_str. Defaults to false."}},"required":["path","old_str","new_str"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"write_file",
 				"Write UTF-8 text to a file, creating or replacing it.",
-				json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to write."},"content":{"type":"string","description":"Full file content."}},"required":["path","content"],"additionalProperties":false}),
+				json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to write. A leading `~` is expanded to the home directory."},"content":{"type":"string","description":"Full file content."}},"required":["path","content"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"list_dir",

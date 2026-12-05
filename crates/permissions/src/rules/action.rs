@@ -1,15 +1,26 @@
 /// Kinds of actions the model can request permission for.
+///
+/// Serialize as the Rust variant (`RunCommand`) because stored session rules
+/// already use that spelling and the format must not change under them. Every
+/// variant also accepts snake_case, so a hand-written
+/// `<cwd>/.agents/settings.json` can say `run_command` — the spelling a person
+/// writes — without splitting the enum into two types.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ActionKind {
 	/// Read a file at `path`.
+	#[serde(alias = "read_file")]
 	ReadFile,
 	/// Write a file at `path`.
+	#[serde(alias = "write_file")]
 	WriteFile,
 	/// Run `command` (e.g. `bash -c ...` or a program + args).
+	#[serde(alias = "run_command")]
 	RunCommand,
 	/// Make a network request to `url`.
+	#[serde(alias = "network")]
 	Network,
 	/// Use a built-in tool by name, regardless of what it touches.
+	#[serde(alias = "tool")]
 	Tool,
 }
 

@@ -166,6 +166,14 @@ impl SandboxedCommand {
                     .arg("--bind")
                     .arg(&project)
                     .arg(&project);
+                // Hide the credential directory from every command.
+                //
+                // `--ro-bind / /` makes the filesystem read-only but leaves it
+                // *readable*, and no path rule can reach inside a shell command:
+                // `python3 -c 'open(...).read()'` (an allow-listed program) read
+                // the API keys, and `cargo run` can run code that does the same.
+                // Only removing the files from the namespace closes that.
+                mask_vault(&mut cmd);
                 // Session grants: directories the user approved through
                 // request_access. Applied after the read-only `/` and the
                 // project bind, so they overlay both.
@@ -417,4 +425,40 @@ fn find_bwrap() -> Option<PathBuf> {
     std::env::split_paths(&path)
         .map(|dir| dir.join("bwrap"))
         .find(|candidate| candidate.is_file())
+}
+
+/// Removes the credential directory from the command's view of the filesystem.
+///
+/// Two entries, in this order:
+///
+/// - `--tmpfs <home>/.agents` replaces the whole agents directory with an empty
+///   writable one, so `credential/`, the transcript database, and anything else
+///   private is simply not there. Not `--ro-bind`: the directory must not be
+///   readable either.
+/// - `--ro-bind <home>/.agents/skills …` puts the installed skills back, because
+///   a session is expected to read them (a child is told where they are). Read
+///   only is correct and, importantly, not a regression: skills are created,
+///   edited, and removed by the harness in-process (`commands::edit_skill` runs
+///   a plain `std::process::Command`), never by a sandboxed shell, so a shell
+///   that cannot write here loses no capability.
+///
+/// The mask is skipped when the directory is missing: bwrap fails on
+/// `--ro-bind` of a nonexistent source, and a home without `~/.agents` has no
+/// credential to hide. That is also why the skills bind is conditional rather
+/// than assumed.
+#[cfg(target_os = "linux")]
+fn mask_vault(cmd: &mut Command) {
+    let Some(home) = std::env::home_dir() else {
+        return;
+    };
+    let agents = home.join(".agents");
+    if !agents.is_dir() {
+        return;
+    }
+    cmd.arg("--tmpfs").arg(&agents);
+
+    let skills = agents.join("skills");
+    if skills.is_dir() {
+        cmd.arg("--ro-bind").arg(&skills).arg(&skills);
+    }
 }

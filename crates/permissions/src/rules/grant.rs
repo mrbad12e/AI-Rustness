@@ -56,6 +56,14 @@ pub enum Approval {
 	Once,
 	/// Allow this action for the rest of the session.
 	Session,
+	/// Allow this action for every session started in this directory, by
+	/// recording it in `<cwd>/.agents/settings.json`.
+	///
+	/// Only the writing side lives here; `chat` decides what to record and where,
+	/// because it owns the settings file. This is the answer a user gives for a
+	/// project that always needs the same program (`bun`, `java`, `gradle`), which
+	/// is otherwise re-approved on every launch.
+	Project,
 	/// Refuse the call.
 	Deny,
 }

@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use super::*;
 
 /// Maps a tool call to the target action it represents, if any.
@@ -7,17 +10,38 @@ use super::*;
 /// command, or network target (the knowledge tools) return `None`: the tool
 /// axis decides them, and inventing a command target would deny them by
 /// accident.
-pub(crate) fn action_for_tool(tool_name: &str, args: &Value) -> Option<Action> {
+///
+/// `resolve` selects which form of the path the action carries, and the two call
+/// sites use both:
+///
+/// - `true` gives `permissions::resolve_path`'s answer — canonical, so `~` is
+///   expanded and a symlink is reported as the file it points at. The policy
+///   judges *this*, because it is what `std::fs` will actually open.
+/// - `false` gives the raw argument, which is checked as well when the resolved
+///   form is allowed. Resolution must only ever narrow a permission: if the model
+///   writes a path the policy refuses as spelled, expanding or canonicalizing it
+///   into something allowed would turn a refusal into a grant.
+pub(crate) fn action_for_tool(tool_name: &str, args: &Value, resolve: bool) -> Option<Action> {
     let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
-    let path_or_cwd = |key: &str| match arg(key) {
-        "" => ".",
-        path => path,
+    // `~` is not a path component the filesystem understands, and the literal
+    // string `~/.agents/x` does not start with `/`, so `deny_read("/**")` used to
+    // miss it entirely. Expanding here is what makes the deny apply.
+    let path = |key: &str, fallback: &str| {
+        let value = match arg(key) {
+            "" => fallback,
+            path => path,
+        };
+        if resolve {
+            permissions::resolve_path(value)
+        } else {
+            value.to_string()
+        }
     };
     match tool_name {
-        "read_file" | "read_lines" => Some(Action::read_file(arg("path"))),
-        "list_dir" | "grep" => Some(Action::read_file(path_or_cwd("path"))),
-        "find_files" => Some(Action::read_file(path_or_cwd("base"))),
-        "write_file" | "str_replace" => Some(Action::write_file(arg("path"))),
+        "read_file" | "read_lines" => Some(Action::read_file(path("path", ""))),
+        "list_dir" | "grep" => Some(Action::read_file(path("path", "."))),
+        "find_files" => Some(Action::read_file(path("base", "."))),
+        "write_file" | "str_replace" => Some(Action::write_file(path("path", ""))),
         "bash" => Some(Action::run_command(arg("command"))),
         "execute" => Some(Action::run_command(arg("program"))),
         "web_fetch" => Some(Action::network(arg("url"))),
@@ -38,6 +62,30 @@ pub(crate) fn action_for_tool(tool_name: &str, args: &Value) -> Option<Action> {
         "subagent" => None,
         _ => None,
     }
+}
+
+/// The tool arguments with every path expanded and canonicalized.
+///
+/// The policy is checked against the resolved path, and the tool must then be
+/// given the same string or the check was about a different file than the one
+/// opened. `~` has to arrive here expanded for the same reason: the file tools
+/// pass their argument straight to `std::fs`, which has no idea what `~` means.
+///
+/// Only the three arguments that name a path are touched. Anything else the
+/// model wrote — a `grep` pattern, a `str_replace` snippet — is passed through
+/// byte for byte, because rewriting it would change what the tool does.
+pub(crate) fn with_resolved_paths(tool_name: &str, args: &Value) -> Value {
+    let key = match tool_name {
+        "read_file" | "read_lines" | "list_dir" | "grep" | "write_file" | "str_replace" => "path",
+        "find_files" => "base",
+        _ => return args.clone(),
+    };
+    let Some(Value::String(raw)) = args.get(key) else {
+        return args.clone();
+    };
+    let mut resolved = args.clone();
+    resolved[key] = Value::String(permissions::resolve_path(raw));
+    resolved
 }
 
 /// The full command line for the tools that run one, so the shell policy can
@@ -80,7 +128,28 @@ pub(crate) fn policy_for_session(session: &Session) -> Policy {
     if session.permissions.is_empty() {
         return Policy::allow_all();
     }
+    // Four groups, in this order, because the policy is first-match-wins:
+    //
+    // 1. the vault denies and the session's directory grants,
+    // 2. the project's own `deny`/`ask` rules,
+    // 3. the approvals the user recorded for this project,
+    // 4. the session's stored rules (the default profile).
+    //
+    // The ordering is forced by the profile's shape: it ends in a catch-all
+    // `allow_read("**")` / `ask_command("*")`, so anything placed after it is
+    // unreachable. That is why the project's *narrowing* rules must come before
+    // it — a `deny` for `gradle` behind `ask_command("*")` would never fire.
+    //
+    // The vault and the directory grants stay ahead of everything so a
+    // repository, whose copy of the file arrives with `git clone`, cannot re-open
+    // the credentials or widen a path beyond what the user granted.
     let mut rules = Vec::new();
+    // The provider credentials are denied ahead of the grants, not after them.
+    // A grant is a directory the user approved, and approving the home directory
+    // would otherwise hand `~/.agents/credential/` over along with it.
+    let (vault_read, vault_write) = permissions::vault_rules();
+    rules.extend(vault_read);
+    rules.extend(vault_write);
     for grant in tools::sandbox::access_grants() {
         let path = grant.path.trim_end_matches('/').to_string();
         rules.push(Rule::allow_read(path.clone()));
@@ -90,9 +159,112 @@ pub(crate) fn policy_for_session(session: &Session) -> Policy {
             rules.push(Rule::allow_write(format!("{path}/**")));
         }
     }
-    Policy::new()
-        .with_rules(rules)
-        .with_rules(session.permissions.iter().cloned())
+    // 2. The project's file may only narrow, so its rules go here: ahead of the
+    //    profile so they can beat its catch-all, behind the vault so they cannot
+    //    grant anything back.
+    rules.extend(project_settings(session).rules());
+    // 3. The user's approvals, which *do* grant. They sit behind the vault for the
+    //    same reason, and ahead of the profile so an approved program stops asking.
+    rules.extend(project_approvals(session));
+    rules.extend(user_approvals(session).allow.iter().cloned());
+    // 4. The profile itself.
+    rules.extend(session.permissions.iter().cloned());
+    Policy::new().with_rules(rules)
+}
+
+/// Rules approved through "allow for this project" during this process.
+///
+/// The file is the durable half — `record_allowance` writes it for the next
+/// session — while this keeps the *current* turn from re-asking for something the
+/// user answered moments ago. An approval rewritten from the file would only take
+/// effect after the cache was dropped, which is too late to stop a second prompt
+/// in the same batch.
+pub(crate) fn project_approvals(session: &Session) -> Vec<Rule> {
+    let guard = project_approval_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get(&session.cwd).cloned().unwrap_or_default()
+}
+
+/// Records a project-wide approval so the rest of this turn honours it.
+pub(crate) fn remember_project_approval(cwd: &str, rules: Vec<Rule>) {
+    let mut guard = project_approval_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(cwd.to_string()).or_default();
+    for rule in rules {
+        if !entry
+            .iter()
+            .any(|existing| existing.kind == rule.kind && existing.pattern == rule.pattern)
+        {
+            entry.push(rule);
+        }
+    }
+}
+
+fn project_approval_cache() -> &'static Mutex<HashMap<String, Vec<Rule>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Vec<Rule>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Both settings files for one working directory, read once.
+///
+/// The project file is a repository's opinion and the approvals file is the
+/// user's; they are cached together because every policy build needs both and
+/// two locks would only add a lock-order question.
+#[derive(Default)]
+struct CachedSettings {
+    project: permissions::LoadedSettings,
+    user: permissions::LoadedSettings,
+}
+
+/// The user's recorded approvals for this session's project directory.
+pub(crate) fn user_approvals(session: &Session) -> permissions::LoadedSettings {
+    settings_for(&session.cwd).1
+}
+
+/// `<cwd>/.agents/settings.json` for this session's working directory.
+pub(crate) fn project_settings(session: &Session) -> permissions::LoadedSettings {
+    settings_for(&session.cwd).0
+}
+
+/// The project settings and the user's approvals, in that order.
+fn settings_for(cwd: &str) -> (permissions::LoadedSettings, permissions::LoadedSettings) {
+    let cache = settings_cache();
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(cwd)
+    {
+        return (cached.project.clone(), cached.user.clone());
+    }
+    // Read outside the lock: `load_settings` touches the filesystem and the
+    // cache must not be held across I/O.
+    let dir = std::path::Path::new(cwd);
+    let project = permissions::load_settings(dir);
+    let user = permissions::load_user_approvals(dir);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(cwd.to_string()).or_insert_with(|| {
+        Arc::new(CachedSettings {
+            project: project.clone(),
+            user: user.clone(),
+        })
+    });
+    // A concurrent builder may have inserted first; its value is equivalent.
+    (entry.project.clone(), entry.user.clone())
+}
+
+/// Forgets the cached settings for `cwd`, so the next policy reads the files again.
+pub(crate) fn forget_project_settings(cwd: &str) {
+    settings_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(cwd);
+}
+
+fn settings_cache() -> &'static Mutex<HashMap<String, Arc<CachedSettings>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<CachedSettings>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// The grant a `request_access` call asks for, or `None` when its arguments are

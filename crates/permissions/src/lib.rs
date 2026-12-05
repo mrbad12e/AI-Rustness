@@ -24,9 +24,10 @@
 mod rules;
 
 pub use rules::{
-	combine, default_session_rules, home_dir, parse_programs, scoped_path_rules, skill_read_rules,
-	AccessGrant, Action, ActionKind, Approval, ApprovalRequest, Approver, BashVerdict, Decision,
-	DenyApprover, Policy, Rule,
+	combine, default_session_rules, expand_tilde, home_dir, parse_programs, resolve_path,
+	scoped_path_rules, skill_read_rules, AccessGrant, Action, ActionKind, Approval, ApprovalRequest,
+	Approver, BashVerdict, Decision, DenyApprover, Policy, Rule, Settings, LoadedSettings, load_settings, load_user_approvals, path_for, record_allowance, user_approval_path, user_approval_root, vault_rules,
+	VAULT_DIR_SUFFIX,
 };
 
 /// Result of a permission check.

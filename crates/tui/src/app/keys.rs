@@ -175,6 +175,7 @@ impl App {
             let answer = match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => Approval::Once,
                 KeyCode::Char('a') | KeyCode::Char('A') => Approval::Session,
+                KeyCode::Char('p') | KeyCode::Char('P') => Approval::Project,
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Approval::Deny,
                 _ => return None,
             };

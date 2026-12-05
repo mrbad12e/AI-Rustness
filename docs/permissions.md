@@ -286,20 +286,62 @@ well as its subtree, mirroring the `<cwd>` pair, because enumerating the skills
 directory is how a session discovers what is installed.
 
 **It stops at `skills/` deliberately.** The same directory holds
-`~/.agents/config.json` — the provider API keys — and `~/.agents/memory/*.md`,
-which already reaches a session through `PromptParts.memory`. A blanket
-`~/.agents/**` grant would put a working credential one prompt-injected sentence
-away, so `config.json` and `harness.db` stay denied, and the grant is read-only:
-a skill is an input, and only the user's editor writes one
-(`commands::edit_skill_command`).
+`~/.agents/credential/config.json` — the provider API keys — and
+`~/.agents/memory/*.md`, which already reaches a session through
+`PromptParts.memory`. A blanket `~/.agents/**` grant would put a working
+credential one prompt-injected sentence away, so `credential/` and `harness.db`
+stay denied, and the grant is read-only: a skill is an input, and only the user's
+editor writes one (`commands::edit_skill_command`).
 
 The traversal denies run first, so `<cwd>/../etc` and `/tmp/../etc` stay out.
-**The patterns are matched against the raw argument the model supplied**, not a
-canonicalized path — a policy that means "this repository" must not also mean
-"read `/etc`". Before the scoped allows existed, the leading `deny_read("/**")`
-matched *every* absolute path, so `write_file /tmp/x` was denied while `bash`
-could write the same file; `/tmp` and the project's own absolute path now agree
-with the sandbox.
+
+**The pattern is matched against the resolved path, not the string the model
+typed.** `chat::run_turn` maps a path argument through
+`permissions::resolve_path` before the check, and hands the *same* string to the
+tool, so the file the policy judged and the file `std::fs` opens cannot differ.
+Resolution does two things:
+
+- **`~` is expanded** to the real home directory. Nothing used to expand it, so
+  `read_file("~/.agents/x")` failed with ENOENT, the model had no sanctioned way
+  to learn home (the injected launch-directory note names only `cwd`), and a
+  guess like `/home/user` burned calls on a machine where home is
+  `/mnt/drive/user`. It was also a hole: `~/.agents/credential/config.json` does
+  not begin with `/`, so `deny_read("/**")` never matched the literal string and a
+  permissive policy allowed it. The command tools (`bash`, `execute`) get the
+  expanded form too, because they hand their argument straight to the kernel.
+- **The path is canonicalized**, so a symlink is judged as the file it points
+  at. Rules are text; `fs` follows links. `read_file("/tmp/link")` matched the
+  `/tmp/**` allow while the kernel opened a file outside every root, which is
+  how a `/tmp` symlink reached the credentials. A path that does not exist yet is
+  resolved through its longest *existing* ancestor, so `write_file` through a
+  symlinked directory is still judged inside the link's real target.
+
+Resolution narrows and never widens: when the resolved form and the raw string
+differ, **both** are checked and a denial from either is final. Honouring the
+resolved allow alone would let `/tmp/link` — allowed where it points — stand in
+for any absolute path the rules refuse.
+
+The denies do not rely on spelling alone. `vault_rules` denies
+`**/.agents/credential` (the directory and its subtree) as the *first* rule of the
+default profile and again ahead of every `request_access` grant, so the
+credentials stay closed even for a session that approved the whole home directory.
+
+**But a path rule cannot reach inside a shell command.** `allows_bash` sees
+program names, and `python3 -c 'open(...).read()'` names only `python3`, which the
+profile allows. Before the mask existed, that read the API keys and the transcript
+database with no prompt, and `cargo run` could execute code that did the same. The
+sandbox closes it by removing the directory from the command's namespace:
+
+```
+--tmpfs <home>/.agents                        # credential/, harness.db, memory/ all gone
+--ro-bind <home>/.agents/skills <home>/.agents/skills   # skills stay readable
+```
+
+Read-only for the skills re-bind, and that is not a capability loss: skills and
+agents are created, edited, and removed by the harness in-process
+(`commands::edit_skill` runs a plain `std::process::Command`), never by a
+sandboxed shell. So a shell that cannot write to `~/.agents` loses nothing it was
+ever able to do, while the files worth stealing stop existing in its view.
 
 The same pair is re-added when a session delegates: a sub-agent inherits the
 parent's denies but not its allows, so `bounded_rules` probes the parent for
@@ -560,8 +602,66 @@ The sibling case is the subtle one: `/var/tmp/workshop` starts with
 
 A new session starts with **none**. They are not read from config, not global,
 and not inherited. `--prompt` and schedules use `DenyApprover`, so they can
-never acquire one. A planned follow-up would let a repository declare its
-needed directories in `.agents/`, instead of the model asking every session.
+never acquire one.
+
+## Project settings — two files, two authors
+
+Re-approving `bun` or `java` in every session is the friction that makes people
+disable the prompt entirely, so approvals can be recorded. The safety of that
+depends on **which file** holds them:
+
+| File | Author | May grant? |
+|---|---|---|
+| `<cwd>/.agents/settings.json` | the repository (arrives with `git clone`) | **no** — `deny` and `ask` only |
+| `~/.agents/projects/<hash>.json` | the user (answering "allow for this project") | **yes** — `allow` applies |
+
+The split is not tidiness. A single file cannot both persist an approval and
+refuse to grant one, and a repository's file must never grant anything: a
+`.agents/settings.json` in a hostile repo would otherwise be one `git clone` away
+from handing the model whatever it asked for. Making the user's approvals live
+outside the working tree also means `git checkout .` cannot revoke one and a
+colleague cannot inherit one.
+
+The project file's shape:
+
+```json
+{
+  "deny": [ { "kind": "run_command", "pattern": "gradle" } ],
+  "ask":  [ { "kind": "run_command", "pattern": "bun" } ]
+}
+```
+
+`kind` is `read_file`, `write_file`, `run_command`, `network`, or `tool` (the
+stored-rule spelling `RunCommand` is also accepted). An `allow` entry in this file
+is parsed and **ignored with a warning** — silently dropping it would leave the
+user believing a setting took effect. A malformed file contributes nothing and
+warns once, the same as `mcp.json`.
+
+### Why order decides whether a project rule works at all
+
+The default profile ends in `allow_read("**")` and `ask_command("*")`. Anything
+placed after those is unreachable. So `policy_for_session` builds:
+
+1. the vault denies and the session's directory grants,
+2. **the project's narrowing rules** — after the vault (cannot re-grant) but
+   before the profile (must beat its catch-all),
+3. **the user's approvals** — granting, behind the vault, ahead of the profile,
+4. the session's stored rules (the profile itself).
+
+A project `deny` for `gradle` in position 4 would never fire; that bug existed
+briefly and is pinned by `a_project_settings_file_can_deny_and_ask_but_never_grant`.
+
+### The four answers
+
+`Once`, `Session`, `Project`, `Deny` (`permissions::Approval`). `Project` inserts
+a live `allow` rule for the rest of the turn *and* appends to the user's file, so
+the next session starts already approved. A `request_access` answered with
+`Project` is treated as `Session`: its grant lives on the session row, and the
+settings format has no representation for a sandbox bind.
+
+`MY_RUST_HARNESS_APPROVALS` overrides the approvals directory, which is what lets
+a test keep its approvals out of the real `$HOME` (and lets the harness's own
+tests write at all — a sandboxed command cannot write there).
 
 ## Worked examples
 
@@ -608,8 +708,10 @@ An unmentioned tool is allowed (the tool-axis exception). Add an explicit
    `sessions.permissions` for a specific run.
 2. **Mind the order.** First match wins. Denies usually go before allows; a
    session grant goes at the front.
-3. **Match the raw argument.** Patterns see what the model wrote, not a
-   canonicalized path.
+3. **Match the resolved path.** The path tools are checked against
+   `resolve_path`'s canonical, `~`-expanded form — the one `std::fs` will open —
+   and the raw string as well when the two differ. A rule you add is matched
+   against that form, not against the literal argument.
 4. **Use a program rule for "never run X"**, a command rule for "this exact
    line is fine". The distinction is whitespace and shell syntax in the pattern.
 5. **Remember the tool axis.** A path rule does not restrict a tool, and an
@@ -626,12 +728,16 @@ An unmentioned tool is allowed (the tool-axis exception). Add an explicit
 - `crates/permissions/src/rules/` — `Action`/`ActionKind` (`action.rs`),
   `Rule`/`Decision` (`rule.rs`), `Policy`/`BashVerdict`/`allows_bash` (`policy.rs`),
   `parse_programs`/`parse_program_sites` (`command.rs`),
-  `scoped_path_rules`/`default_session_rules(cwd)` (`defaults.rs`),
+  `scoped_path_rules`/`default_session_rules(cwd)`/`vault_rules` (`defaults.rs`),
+  `expand_tilde`/`resolve_path` (`paths.rs`),
+  `load_settings`/`load_user_approvals`/`record_allowance` (`settings.rs`),
   `AccessGrant`/`Approval`/`Approver`/`DenyApprover` (`grant.rs`).
 - `crates/permissions/test/permissions.rs` — the rule and matcher tests.
+- `crates/permissions/test/paths.rs` — tilde expansion and canonicalization.
+- `crates/permissions/test/settings.rs` — the two settings files and the writer.
 - `crates/chat/src/turn/policy.rs` — enforcement: `policy_for_session`,
-  `action_for_tool`, `command_for_tool`, `access_grant_for_args`,
-  `APPROVAL_TIMEOUT`.
+  `action_for_tool` (with `resolve`), `with_resolved_paths`, `command_for_tool`,
+  `access_grant_for_args`, `APPROVAL_TIMEOUT`.
 - `crates/tools/src/sandbox.rs` — the grant registry and the bwrap/seatbelt
   confinement that makes grants real.
 - `crates/store/src/sessions.rs` — `update_permissions`.

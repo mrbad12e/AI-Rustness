@@ -21,6 +21,19 @@ impl Drop for ScratchDb {
     }
 }
 
+/// Removes a scratch *directory* when the test ends.
+///
+/// Distinct from [`ScratchDb`], which removes files: a directory needs
+/// `remove_dir_all`, and reusing the file guard silently left the tree behind
+/// (AGENTS.md requires every temp directory to be deleted on drop).
+struct ScratchDir(std::path::PathBuf);
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn default_token_is_not_cancelled() {
     let token = CancelToken::default();
@@ -1191,4 +1204,144 @@ async fn a_user_denial_is_not_remembered_as_a_policy_refusal() {
             "a user denial must not be remembered: {text}"
         );
     }
+}
+
+/// Answers `Project` the first time it is asked, then denies.
+struct ProjectOnceApprover {
+    asked: usize,
+}
+
+impl permissions::Approver for ProjectOnceApprover {
+    fn poll(&mut self, _request: &permissions::ApprovalRequest<'_>) -> Option<permissions::Approval> {
+        self.asked += 1;
+        Some(if self.asked == 1 {
+            permissions::Approval::Project
+        } else {
+            permissions::Approval::Deny
+        })
+    }
+}
+
+#[tokio::test]
+async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() {
+    // The flow the feature exists for: a project needs a program the profile only
+    // asks about, the user says "allow for this project", and the *next* session
+    // in that directory starts already approved.
+    let project = std::env::temp_dir().join(format!(
+        "chat-project-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _dir_cleanup = ScratchDir(project.clone());
+    std::fs::create_dir_all(&project).unwrap();
+    // The approvals file lives under `$HOME` by design, so point it inside this
+    // test's scratch directory: writing to the real home is both a side effect
+    // and, under the harness's own sandbox, read-only.
+    let approvals = project.join("approvals");
+    std::fs::create_dir_all(&approvals).unwrap();
+    // SAFETY: `set_var` is unsafe only because it races with concurrent readers.
+    // Nothing else in this process reads this variable, and the test owns it.
+    unsafe { std::env::set_var("MY_RUST_HARNESS_APPROVALS", &approvals) };
+
+    // `bun` is not in the default profile, so it only "asks".
+    let calls = r#"[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"bun --version\"}"}}]"#;
+    let base_url = serve_one_tool_round(calls);
+
+    let db = std::env::temp_dir().join(format!(
+        "chat-projectdb-{}.db",
+        std::process::id()
+    ));
+    let _db_cleanup = ScratchDb(db.clone());
+    let mut store = store::Store::open(&db).unwrap();
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    // Rules the user already has: a denial for `ls` proves the file did not
+    // replace the profile, it was inserted before it.
+    let profile = permissions::default_session_rules(project.to_str().unwrap());
+    let mut session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: project.to_str().unwrap(),
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &profile,
+            ..store::NewSession::default()
+        })
+        .unwrap();
+
+    let mut history = vec![ChatMessage {
+        role: "user".to_string(),
+        content: Some("check bun".to_string()),
+        tool_call_id: None,
+        tool_calls: None,
+    }];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    let mut observer = RecordingObserver::default();
+    let mut approver = ProjectOnceApprover { asked: 0 };
+    let _ = run_turn(
+        &reqwest::Client::new(),
+        &mut session,
+        "key",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await;
+    assert_eq!(approver.asked, 1, "the call should have asked exactly once");
+
+    // The approval was recorded in the *user's* file, not in the repository's:
+    // `git checkout .` must not be able to revoke it, and a colleague must not
+    // inherit it.
+    let approval = permissions::user_approval_path(&project);
+    let written = std::fs::read_to_string(&approval)
+        .expect("answering `project` must record the approval");
+    assert!(written.contains("bun"), "the approval names the program: {written}");
+    assert!(
+        !project.join(".agents/settings.json").exists(),
+        "nothing may be written into the repository on the user's behalf"
+    );
+
+    // Next session: no prompt for `bun` any more.
+    crate::turn::forget_project_settings(project.to_str().unwrap());
+    let next = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: project.to_str().unwrap(),
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &profile,
+            ..store::NewSession::default()
+        })
+        .unwrap();
+    let policy = crate::turn::policy_for_session(&next);
+    assert_eq!(
+        policy
+            .allows(&permissions::Action::run_command("bun"))
+            .unwrap(),
+        permissions::Verdict::Allowed,
+        "a recorded project approval must survive a restart"
+    );
+    // The profile is still in force behind the project block.
+    assert_eq!(
+        policy
+            .allows(&permissions::Action::run_command("ls"))
+            .unwrap(),
+        permissions::Verdict::Denied
+    );
+    crate::turn::forget_project_settings(project.to_str().unwrap());
 }

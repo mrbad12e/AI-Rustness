@@ -21,15 +21,30 @@ use super::*;
 ///
 /// The read/write patterns are matched against the raw argument the model
 /// supplied, so the traversal denies must precede the scoped allows: order is
-/// load-bearing because the first match wins.
+/// load-bearing because the first match wins. `chat::run_turn` hands this policy
+/// the *resolved* path (see [`resolve_path`]), not the raw one, so `~` and
+/// symlinks are judged in the form the filesystem will use.
 pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
-	let (mut read_scope, write_scope) = scoped_path_rules(cwd);
 	// Installed skills are instructions, not project files, so they sit outside
 	// the launch directory and are granted here — before the blanket `/**` deny
 	// below, which would otherwise be the rule that decides them. Read only: a
 	// skill is an input (see `skill_read_rules` for why not `~/.agents/**`).
-	read_scope.extend(skill_read_rules(&home_dir()));
+	let skills = skill_read_rules(&home_dir());
+	// The credential file has to be refused even for the skills directory that
+	// the rule below is about to open, so this precedes it.
+	let (vault_read, vault_write) = vault_rules();
 	let mut rules = vec![
+		// ---- the vault, before anything that grants access ----
+		//
+		// `deny_read("/**")` below refuses these paths anyway, so on their own
+		// they would be redundant. What they add is *staying* correct: the
+		// first-match-wins order means this deny still decides the credential
+		// after the scoped grants, the skills rule, and any `request_access`
+		// approval for the home directory have widened what is allowed.
+		vault_read[0].clone(),
+		vault_read[1].clone(),
+		vault_write[0].clone(),
+		vault_write[1].clone(),
 		// ---- tool axis ----
 		Rule::allow_tool("read_file"),
 		Rule::allow_tool("read_lines"),
@@ -69,6 +84,13 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		Rule::deny_read("**/.."),
 		Rule::deny_read("**/../**"),
 	];
+	// The skills grant comes after the vault deny, so `~/.agents/credential/`
+	// stays closed even though its parent directory is otherwise readable. The
+	// deny is not redundant with `deny_read("/**")` below: it is the rule that
+	// still decides the file after the scoped grants and any `request_access`
+	// approval for the home directory have widened what is allowed.
+	let (read_scope, write_scope) = scoped_path_rules(cwd);
+	rules.extend(skills);
 	rules.extend(read_scope);
 	rules.extend([
 		Rule::deny_read("/**"),
@@ -83,6 +105,8 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		Rule::deny_write("/**"),
 		Rule::allow_write("**"),
 		Rule::allow_write("todo:todos"),
+	]);
+	rules.extend([
 		// ---- bash programs: use the built-in instead of these ----
 		Rule::deny_command("sed"),
 		Rule::deny_command("awk"),
@@ -142,6 +166,44 @@ pub fn home_dir() -> String {
 		.unwrap_or_default()
 }
 
+/// The credential directory inside the agents directory, relative to its parent.
+///
+/// Named once and used by both [`vault_rules`] and the sandbox mask, so the rules
+/// and the paths they protect cannot drift apart. The provider keys
+/// (`config.json`) and the last-used model (`active.json`) both live in here,
+/// which is what makes one path worth denying and one directory worth masking.
+pub const VAULT_DIR_SUFFIX: &str = ".agents/credential";
+
+/// Deny rules that protect the provider credentials, as `(read, write)`.
+///
+/// `~/.agents/credential/config.json` holds the API keys (`ProviderConfig.key`).
+/// It is the one file a session must never read or modify, and a *deny* is what
+/// says so independently of what else is allowed: the scoped grants, a
+/// `request_access` approval for the home directory, and the skills read rule all
+/// sit above the blanket allows, so without these a narrower accident (a symlink,
+/// a grant of `~`, a new allow rule) becomes a credential leak.
+/// `policy_for_session` places them ahead of the grants for that reason.
+///
+/// The whole `credential/` directory is denied, not just the file: `active.json`
+/// sits beside it and a future credential file should not need a second rule.
+/// Matching `**/` rather than an absolute path covers every spelling at once —
+/// `~/.agents/...` after expansion, a home that is not `/home/<user>`, and a
+/// checkout that happens to contain `.agents/credential/` of its own. Denying
+/// every occurrence costs nothing real: a project's own credential directory is
+/// sensitive by the same convention.
+///
+/// Two read patterns cover the directory bounds: the directory itself, and
+/// anything inside it. The second is not redundant — `list_dir` needs the exact
+/// form to enumerate, and `read_file` needs the subtree form to open a file in it.
+pub fn vault_rules() -> (Vec<Rule>, Vec<Rule>) {
+	let exact = format!("**/{VAULT_DIR_SUFFIX}");
+	let under = format!("**/{VAULT_DIR_SUFFIX}/**");
+	(
+		vec![Rule::deny_read(exact.clone()), Rule::deny_read(under.clone())],
+		vec![Rule::deny_write(exact), Rule::deny_write(under)],
+	)
+}
+
 /// Read access to the installed skills: `<home>/.agents/skills` and its subtree.
 ///
 /// Skills are instructions a session may be told to follow, and they live in
@@ -153,9 +215,11 @@ pub fn home_dir() -> String {
 /// This is the **narrow** half of `~/.agents`, and deliberately not the whole
 /// directory:
 ///
-/// - `~/.agents/config.json` holds the provider API keys (`ProviderConfig.key`),
-///   which is the one thing a delegated session must never be able to read — it
-///   would turn any prompt-injected sentence into a working credential.
+/// - `~/.agents/credential/config.json` holds the provider API keys
+///   (`ProviderConfig.key`), which is the one thing a delegated session must
+///   never be able to read — it would turn any prompt-injected sentence into a
+///   working credential. `vault_rules` denies the whole `credential/` directory
+///   on top of this narrow grant.
 /// - `~/.agents/memory/*.md` already reaches a session through
 ///   `PromptParts.memory`, so a rule for it would only widen the policy.
 /// - `~/.agents/agents/*.json` carries the personas' own rule lists.

@@ -298,7 +298,16 @@ pub(super) async fn run_turn_inner<'a>(
             let target_action = if access_request || delegated {
                 None
             } else {
-                action_for_tool(&tool_name, &args)
+                action_for_tool(&tool_name, &args, true)
+            };
+            // The same target as the model spelled it. Resolution may only ever
+            // narrow a permission: `/tmp/link` is allowed where it points and
+            // denied as an absolute path, and honouring the resolved allow alone
+            // would let a symlink be used to reach anything outside the roots.
+            let raw_target_action = if access_request || delegated {
+                None
+            } else {
+                action_for_tool(&tool_name, &args, false)
             };
             let command = command_for_tool(&tool_name, &args);
 
@@ -322,6 +331,16 @@ pub(super) async fn run_turn_inner<'a>(
                 None => match &target_action {
                     Some(action) => {
                         let verdict = policy.allows(action).unwrap_or(Verdict::Denied);
+                        // Both forms must pass. The resolved action is the one the
+                        // filesystem will really touch, and the raw one is what the
+                        // model actually asked for; a denial from either is final.
+                        let raw_verdict = match &raw_target_action {
+                            Some(raw) if raw.target != action.target => {
+                                policy.allows(raw).unwrap_or(Verdict::Denied)
+                            }
+                            _ => Verdict::Allowed,
+                        };
+                        let verdict = combine(verdict, raw_verdict);
                         if verdict == Verdict::Ask {
                             asked.push(action.clone());
                         }
@@ -446,6 +465,38 @@ pub(super) async fn run_turn_inner<'a>(
                             "permission denied by the user: {}",
                             request.summary()
                         )),
+                        Some(Approval::Project) => {
+                            // Both halves: the live rule lets this turn continue
+                            // without re-asking, and the file makes the next
+                            // session start already approved.
+                            //
+                            // A directory request has no rule to record — its
+                            // grant lives on the session row — so it is treated as
+                            // a session answer rather than written to a file that
+                            // has no representation for a sandbox bind.
+                            if access_request {
+                                session_grant = true;
+                            } else {
+                                let rules: Vec<Rule> =
+                                    asked.iter().map(Rule::allow_action).collect();
+                                for rule in &rules {
+                                    if let Err(error) = permissions::record_allowance(
+                                        std::path::Path::new(&session.cwd),
+                                        &rule.kind,
+                                        &rule.pattern,
+                                    ) {
+                                        observer.warning(&format!(
+                                            "could not save the project approval: {error}"
+                                        ));
+                                    }
+                                }
+                                remember_project_approval(&session.cwd, rules.clone());
+                                // The cached settings are stale now; the delta cache
+                                // carries this turn and the file the next one.
+                                forget_project_settings(&session.cwd);
+                            }
+                            None
+                        }
                         None => {
                             let seconds = APPROVAL_TIMEOUT.as_secs();
                             observer.warning(&format!(
@@ -589,7 +640,10 @@ pub(super) async fn run_turn_inner<'a>(
                 // set inside the blocking task because that is the thread
                 // `execute_tool` actually runs on.
                 let name = tool_name.clone();
-                let args = args.clone();
+                // The tool gets the same resolved path the policy just approved,
+                // so the file checked and the file opened cannot differ. Only a
+                // path argument is rewritten (see `with_resolved_paths`).
+                let args = with_resolved_paths(&tool_name, &args);
                 let run = note_run.clone();
                 let owner = todo_owner.clone();
                 let label = todo_label.clone();

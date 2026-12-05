@@ -64,10 +64,13 @@ pub fn system_prompt() -> String {
         do it. Put scratch files in /tmp, not in the repository.\n\n\
         The file tools (read_file, read_lines, write_file, str_replace, list_dir, \
         find_files, grep) take paths relative to the launch directory and resolve them \
-        there. Your bash calls do not share state: a `cd`, an exported variable, or a \
-        modified PATH disappears with that call, so `cd sub && cat x` is never a shortcut \
-        for reading a file. Pass a repo-root-relative path such as \
-        crates/todo/src/lib.rs to the tools and to `cargo` alike.\n\n\
+        there. A leading `~` is expanded to the user's home directory, so `~/.agents/` \
+        names the agents directory without you having to know where home is; do not guess \
+        `/home/<user>` or `/root` for a path you were given with a `~`. Your bash calls do \
+        not share state: a `cd`, an exported variable, or a modified PATH disappears with \
+        that call, so `cd sub && cat x` is never a shortcut for reading a file. Pass a \
+        repo-root-relative path such as crates/todo/src/lib.rs to the tools and to \
+        `cargo` alike.\n\n\
         The command sandbox can only write inside the launch directory and /tmp. When a \
         task needs another directory (copying a build result to a sibling project, for \
         example), call request_access with that directory and the access it needs instead \

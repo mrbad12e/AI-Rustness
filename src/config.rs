@@ -25,12 +25,63 @@ pub struct ActiveModel {
 
 pub fn config_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let home = env::var("HOME")?;
-    Ok(PathBuf::from(home).join(".agents").join("config.json"))
+    Ok(credential_dir(&home).join("config.json"))
 }
 
 pub fn active_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let home = env::var("HOME")?;
-    Ok(PathBuf::from(home).join(".agents").join("active.json"))
+    Ok(credential_dir(&home).join("active.json"))
+}
+
+/// Where the provider credentials live: `~/.agents/credential/`.
+///
+/// One directory rather than two loose files, because that is the unit the
+/// sandbox can hide. `bash` sees `~/.agents` through a `--tmpfs` mask with only
+/// `skills/` re-bound, so anything left in this directory is unreadable from a
+/// shell command — `python3 -c` included, which no path rule can stop.
+///
+/// Derived from `permissions::VAULT_DIR_SUFFIX` instead of repeating the layout,
+/// so the sandbox mask, the deny rules, and this loader cannot disagree about
+/// which directory holds the keys.
+fn credential_dir(home: &str) -> PathBuf {
+    PathBuf::from(home).join(permissions::VAULT_DIR_SUFFIX)
+}
+
+/// Carries a pre-`credential/` config forward, once.
+///
+/// Earlier versions stored `config.json` and `active.json` directly in
+/// `~/.agents`. Leaving them there would silently drop the user's providers and
+/// last-used model, which reads as "the harness forgot my API key". Moving them
+/// is small but it must not copy the keys anywhere new, so the destination is
+/// the credential directory the sandbox already hides.
+///
+/// The old `active.json` is deliberately *not* re-read from its old
+/// location afterwards: `credentials_moved` is idempotent, so a second call is a
+/// no-op once the file is gone.
+pub fn migrate_legacy_credentials() -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+    let home = env::var("HOME")?;
+    let agents = PathBuf::from(&home).join(".agents");
+    let mut moved = Vec::new();
+    for name in ["config.json", "active.json"] {
+        let old = agents.join(name);
+        let new = credential_dir(&home).join(name);
+        if !old.is_file() || new.exists() {
+            continue;
+        }
+        if let Some(parent) = new.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::rename(&old, &new) {
+            Ok(()) => moved.push(new),
+            // A cross-device rename fails; copy then remove instead.
+            Err(_) => {
+                fs::copy(&old, &new)?;
+                let _ = fs::remove_file(&old);
+                moved.push(new);
+            }
+        }
+    }
+    Ok(moved)
 }
 
 pub fn load_config() -> Result<AgentsConfig, Box<dyn Error>> {

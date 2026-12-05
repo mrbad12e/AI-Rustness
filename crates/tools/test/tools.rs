@@ -255,6 +255,64 @@ fn sandboxed_commands_get_a_writable_tmp() {
 	assert_eq!(output.trim(), "probe");
 }
 
+/// The credential directory must be *absent* from a sandboxed command, not merely
+/// read-only.
+///
+/// This is the only defense that covers `python3 -c`: the shell policy sees a
+/// program name, never the path a program opens, so `python3 -c
+/// 'open(config).read()'` read the provider keys with no prompt while every path
+/// rule thought the session was confined. `--ro-bind / /` leaves the whole
+/// filesystem readable, so nothing short of removing the files closes it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sandbox_hides_the_credential_directory_but_keeps_skills_readable() {
+	let _guard = grant_guard();
+	let Some(home) = std::env::home_dir() else {
+		return;
+	};
+	let credential = home.join(permissions::VAULT_DIR_SUFFIX);
+	// A machine with no credential directory has nothing to hide; the mask is
+	// conditional so this is a skip, not a pass by accident.
+	let _ = &credential;
+	if !home.join(".agents").is_dir() {
+		return;
+	}
+
+	// The listing itself must not mention `credential/`, `config.json`, or the
+	// transcript database: those are the things worth stealing.
+	let command = format!("ls -A {}/.agents", home.display());
+	let listing = sandbox::run_command("sh", &["-c", command.as_str()]).expect("list agents dir");
+	for secret in ["credential", "config.json", "active.json", "harness.db"] {
+		assert!(
+			!listing.split_whitespace().any(|entry| entry == secret),
+			"{secret} must not be visible inside the sandbox; saw: {listing}"
+		);
+	}
+
+	// Skills stay readable: a session is told where they are and is expected to
+	// read them. Losing this would make the mask a capability regression.
+	let skills = home.join(".agents/skills");
+	if skills.is_dir() {
+		let command = format!("ls {}/.agents/skills | wc -l", home.display());
+		let count = sandbox::run_command("sh", &["-c", command.as_str()]).expect("list skills");
+		assert!(
+			count.trim().parse::<usize>().unwrap_or(0) > 0,
+			"installed skills must stay readable inside the sandbox"
+		);
+	}
+
+	// And a command that opens the credential file must fail, whatever program
+	// it uses to do it.
+	let command = format!(
+		"cat {}/.agents/credential/config.json",
+		home.display()
+	);
+	assert!(
+		sandbox::run_command("sh", &["-c", command.as_str()]).is_err(),
+		"reading the credential file inside the sandbox must fail"
+	);
+}
+
 #[test]
 fn request_access_grants_a_directory_for_the_session() {
 	let _guard = grant_guard();
