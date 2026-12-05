@@ -1,6 +1,6 @@
 use crossterm::style::Color;
 
-use crate::app::{Command, Entry, Role, ToolView, TypedView};
+use crate::app::{Command, Entry, Role, ToolView, TypedView, TOOL_PREVIEW_LINES};
 use crate::markdown::{self, Block, Span, Style};
 
 use super::table::render_table;
@@ -16,12 +16,15 @@ use super::RenderedLine;
 /// user can collapse/expand thinking sections.
 ///
 /// Successful tool output (file contents, directory listings, grep hits) would
-/// swamp the transcript, so it stays hidden until `Ctrl-O` expands it. Failures
-/// always show, and the full output is still sent to the model and printed by
-/// the line CLI. Tool requests are summarized instead of dumping their JSON:
+/// swamp the transcript, so it stays hidden until `Ctrl-O` expands it. A
+/// `bash`/`execute` exchange is the exception: its request and result each show
+/// a short preview with a click-to-expand marker, because the first few lines
+/// of a command and its output are usually the whole story. Failures always
+/// show, and the full output is still sent to the model and printed by the
+/// line CLI. Tool requests are summarized instead of dumping their JSON:
 /// `str_replace` becomes a diff, `write_file` a path plus size, and `bash` its
-/// first line plus a line/character count. Their results, and capped previews
-/// of the request bodies under `Ctrl-O`, still expand.
+/// first line plus a body preview. Their results, and capped previews of the
+/// request bodies under `Ctrl-O`, still expand.
 pub fn wrapped_lines(
     entries: &[Entry],
     width: usize,
@@ -35,7 +38,7 @@ pub fn wrapped_lines(
 
     for (entry_index, entry) in entries.iter().enumerate() {
         let role = entry.role;
-        if role == Role::Tool && !show_tool_output {
+        if role == Role::Tool && !show_tool_output && entry.tool_preview_name().is_none() {
             continue;
         }
         push_gap(role, &mut lines, &mut entry_indices, entry_index, &previous);
@@ -51,8 +54,12 @@ pub fn wrapped_lines(
             if role != Role::ToolCall
                 || !render_tool_call(entry, width, show_tool_output, &mut lines)
             {
-                let base = role_style(role);
-                render_blocks(&entry.blocks, role, base, width, &mut lines);
+                if role != Role::Tool
+                    || !render_tool_result(entry, width, show_tool_output, &mut lines)
+                {
+                    let base = role_style(role);
+                    render_blocks(&entry.blocks, role, base, width, &mut lines);
+                }
             }
         }
         fill_entry_indices(&mut entry_indices, lines.len(), entry_index);
@@ -81,7 +88,7 @@ pub fn cached_wrapped_lines(
 
     for (entry_index, entry) in entries.iter_mut().enumerate() {
         let role = entry.role;
-        if role == Role::Tool && !show_tool_output {
+        if role == Role::Tool && !show_tool_output && entry.tool_preview_name().is_none() {
             continue;
         }
         push_gap(role, &mut lines, &mut entry_indices, entry_index, &previous);
@@ -101,8 +108,12 @@ pub fn cached_wrapped_lines(
                 if role != Role::ToolCall
                     || !render_tool_call(entry, width, show_tool_output, &mut lines)
                 {
-                    let base = role_style(role);
-                    render_blocks(&entry.blocks, role, base, width, &mut lines);
+                    if role != Role::Tool
+                        || !render_tool_result(entry, width, show_tool_output, &mut lines)
+                    {
+                        let base = role_style(role);
+                        render_blocks(&entry.blocks, role, base, width, &mut lines);
+                    }
                 }
                 let own = lines[start..].to_vec();
                 entry.store_layout(width, show_tool_output, own);
@@ -441,7 +452,7 @@ fn render_tool_call(
             true
         }
         TypedView::Bash { command } => {
-            render_command_header("bash", command, width, show_tool_output, out);
+            render_command_header("bash", command, width, show_tool_output, entry.expanded, out);
             true
         }
         TypedView::Execute { program, args } => {
@@ -450,7 +461,14 @@ fn render_tool_call(
             } else {
                 format!("{} {}", program, args.join(" "))
             };
-            render_command_header("execute", &Command::new(text), width, show_tool_output, out);
+            render_command_header(
+                "execute",
+                &Command::new(text),
+                width,
+                show_tool_output,
+                entry.expanded,
+                out,
+            );
             true
         }
         TypedView::Subagent { agent, task } => {
@@ -519,14 +537,16 @@ fn render_write_file(
     }
 }
 
-/// A shell command is summarized by its first line. Multi-line scripts (heredocs,
-/// `for` loops) get a `… N lines, M chars` note instead of every line, and a
-/// long one-liner is clipped with an ellipsis. Ctrl-O expands the body.
+/// A shell command is summarized by its first line, then by a short preview of
+/// the body. Multi-line scripts (heredocs, `for` loops) show their first
+/// [`TOOL_PREVIEW_LINES`] lines in place; clicking the row (or Ctrl-O) reveals
+/// the rest. A long one-liner is clipped in the header and expands below it.
 fn render_command_header(
     name: &str,
     command: &Command,
     width: usize,
     show_tool_output: bool,
+    expanded: bool,
     out: &mut Vec<RenderedLine>,
 ) {
     let header = if command.first.is_empty() {
@@ -537,38 +557,119 @@ fn render_command_header(
     let clipped = clip_to_width(&header, width) != header;
     push_tool_header(&header, width, out);
 
-    if command.line_count > 1 {
-        let note = format!(
-            "  … {} lines, {} chars",
-            command.line_count,
-            format_count(command.total_chars)
-        );
-        push_tool_note(&note, width, out);
-    } else if clipped {
+    // Ctrl-O is the global expansion key; a click toggles this row only.
+    let expanded = expanded || show_tool_output;
+    let style = Style::fg(Color::DarkGrey);
+
+    if command.line_count == 1 {
+        if !clipped {
+            return;
+        }
+        if expanded {
+            render_hard_lines(
+                std::slice::from_ref(&command.first),
+                width,
+                "│ ",
+                style,
+                style,
+                out,
+            );
+            push_tool_note("  ▾ click to collapse", width, out);
+        } else {
+            push_tool_note(
+                &format!(
+                    "  ▸ {} chars · click to expand",
+                    format_count(command.total_chars)
+                ),
+                width,
+                out,
+            );
+        }
+        return;
+    }
+
+    // The stored body is already bounded, so this cannot grow with the size of
+    // the script. The header already drew the first line, so the preview keeps
+    // `TOOL_PREVIEW_LINES` rows in total.
+    let body = command.body_lines();
+    let shown = if expanded {
+        body.len()
+    } else {
+        body.len().min(TOOL_PREVIEW_LINES.saturating_sub(1))
+    };
+    render_hard_lines(&body[..shown], width, "│ ", style, style, out);
+
+    let undrawn = command.line_count.saturating_sub(1 + shown);
+    if expanded {
+        if undrawn > 0 {
+            push_tool_note(
+                &format!("  ▾ click to collapse · {undrawn} lines not stored"),
+                width,
+                out,
+            );
+        } else {
+            push_tool_note("  ▾ click to collapse", width, out);
+        }
+    } else if undrawn > 0 {
         push_tool_note(
-            &format!("  … {} chars", format_count(command.total_chars)),
+            &format!("  ▸ {undrawn} more lines · click to expand"),
             width,
             out,
         );
     }
+}
 
-    if !show_tool_output {
-        return;
-    }
-    // The stored body is already capped to `DIFF_LINES`, so this cannot grow
-    // with the size of the script.
-    let body = command.body_lines();
-    if body.is_empty() {
-        return;
-    }
+/// Draws a `bash`/`execute` result as a short preview instead of hiding it
+/// behind Ctrl-O.
+///
+/// Successful tool output is normally off screen until Ctrl-O expands it. A
+/// shell command is the exception: seeing its first few output lines is how a
+/// reader tells a quiet success from a wall of build noise, and the row is
+/// clickable to reveal the rest. Other tools keep the old behaviour.
+fn render_tool_result(
+    entry: &Entry,
+    width: usize,
+    show_tool_output: bool,
+    out: &mut Vec<RenderedLine>,
+) -> bool {
+    let Some(name) = entry.tool_preview_name() else {
+        return false;
+    };
+    let prefix = format!("[tool result: {name}]");
+    let body = entry.text.strip_prefix(&prefix).unwrap_or(&entry.text);
+    let body = body.strip_prefix('\n').unwrap_or(body);
+    let body = body.strip_suffix('\n').unwrap_or(body);
+    let lines: Vec<&str> = if body.is_empty() {
+        Vec::new()
+    } else {
+        body.split('\n').collect()
+    };
+
+    let expanded = entry.expanded || show_tool_output;
+    let shown = if expanded {
+        lines.len()
+    } else {
+        lines.len().min(TOOL_PREVIEW_LINES)
+    };
     let style = Style::fg(Color::DarkGrey);
-    render_hard_lines(body, width, "│ ", style, style, out);
-    let undrawn = command
-        .line_count
-        .saturating_sub(1 + body.len());
-    if undrawn > 0 {
-        push_tool_note(&format!("  … {} more lines", undrawn), width, out);
+    if shown == 0 {
+        push_tool_note("  │ (no output)", width, out);
+    } else {
+        let body: Vec<String> = lines[..shown].iter().map(|line| (*line).to_string()).collect();
+        render_hard_lines(&body, width, "│ ", style, style, out);
     }
+
+    let hidden = lines.len().saturating_sub(shown);
+    if hidden > 0 {
+        push_tool_note(
+            &format!("  ▸ {hidden} more lines · click to expand"),
+            width,
+            out,
+        );
+    } else if expanded && lines.len() > TOOL_PREVIEW_LINES {
+        push_tool_note("  ▾ click to collapse", width, out);
+    }
+    true
 }
 
 fn push_tool_header(text: &str, width: usize, out: &mut Vec<RenderedLine>) {

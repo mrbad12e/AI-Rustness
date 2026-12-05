@@ -148,7 +148,7 @@ impl App {
             let entry_index = self.row_to_entry[row - 1];
             if self
                 .transcript_entry(entry_index)
-                .is_some_and(|entry| entry.role == Role::Thinking)
+                .is_some_and(|entry| entry.collapse_toggleable())
             {
                 return Some(Action::ToggleCollapse(entry_index));
             }

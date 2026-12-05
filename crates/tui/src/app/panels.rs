@@ -34,8 +34,9 @@ impl App {
         self.stream = stream;
     }
 
-    /// Toggle collapse state of a thinking entry at the given index in the
-    /// transcript currently on screen (the focused child's, or the session's).
+    /// Toggle collapse state of a thinking entry, or the preview/full state of
+    /// a `bash`/`execute` request or result row, at `index` in the transcript
+    /// currently on screen (the focused child's, or the session's).
     pub fn toggle_collapse(&mut self, index: usize) {
         let entry = match self.focused_child.clone() {
             Some(id) if self.child_entries.contains_key(&id) => self
@@ -44,14 +45,19 @@ impl App {
                 .and_then(|entries| entries.get_mut(index)),
             _ => self.entries.get_mut(index),
         };
-        if let Some(entry) = entry
-            && entry.role == Role::Thinking
-        {
-            entry.collapsed = !entry.collapsed;
-            // The cached lines describe the previous collapse state.
-            entry.invalidate_layout();
-            self.revision = self.revision.wrapping_add(1);
+        let Some(entry) = entry else {
+            return;
+        };
+        match entry.role {
+            Role::Thinking => entry.collapsed = !entry.collapsed,
+            Role::ToolCall | Role::Tool if entry.tool_preview_name().is_some() => {
+                entry.expanded = !entry.expanded;
+            }
+            _ => return,
         }
+        // The cached lines describe the previous collapse/expand state.
+        entry.invalidate_layout();
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Clears the transcript for a session switch.

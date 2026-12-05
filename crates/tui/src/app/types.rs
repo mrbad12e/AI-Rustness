@@ -28,6 +28,10 @@ pub struct Entry {
     pub(crate) tool: Option<Tool>,
     /// User-set collapse state for thinking entries.
     pub(crate) collapsed: bool,
+    /// User-set expansion for a `bash`/`execute` request or result row. The
+    /// default keeps a short preview visible; clicking the row swaps between
+    /// that preview and the full body.
+    pub(crate) expanded: bool,
     /// Wrapped lines, reused while the entry, width, and tool toggle agree.
     /// `None` means the entry needs (re)wrapping at the current width.
     pub(crate) layout: Option<EntryLayout>,
@@ -117,6 +121,19 @@ pub(crate) struct Tool {
 /// otherwise push the rest of the turn off screen.
 pub(crate) const DIFF_LINES: usize = 8;
 
+/// Lines of a `bash`/`execute` command or result shown while it is collapsed.
+/// A long command is the common case, and four lines are enough to tell what
+/// it is doing without turning every tool call into a wall of shell.
+pub(crate) const TOOL_PREVIEW_LINES: usize = 4;
+
+/// Lines of a command body kept for expansion. Past this the row reports the
+/// remainder instead of pinning an unbounded script in memory.
+pub(crate) const TOOL_EXPAND_LINES: usize = 200;
+
+/// Character budget for the retained command body. A command can be one huge
+/// line, so the line cap alone does not bound it.
+const TOOL_BODY_MAX_CHARS: usize = 16 * 1024;
+
 /// Files larger than this are summarized without keeping the body for the
 /// Ctrl-O preview, so a huge `write_file` cannot pin megabytes in the App.
 pub(super) const PREVIEW_MAX_BYTES: usize = 64 * 1024;
@@ -174,14 +191,18 @@ impl Command {
         let lines: Vec<&str> = command.lines().collect();
         let line_count = lines.len();
         let total_chars = command.chars().count();
-        // Only the first `DIFF_LINES` body lines can ever be drawn, so a long
-        // script costs that many strings instead of its whole length.
-        let body: Vec<String> = lines
-            .iter()
-            .skip(1)
-            .take(DIFF_LINES)
-            .map(|line| line.to_string())
-            .collect();
+        // Keep only what expansion can draw, and bound a single enormous line
+        // as well, so a long script costs a bounded number of bytes instead of
+        // its whole length.
+        let mut body = Vec::new();
+        let mut chars = 0;
+        for line in lines.iter().skip(1) {
+            if body.len() >= TOOL_EXPAND_LINES || chars >= TOOL_BODY_MAX_CHARS {
+                break;
+            }
+            chars += line.chars().count() + 1;
+            body.push(line.to_string());
+        }
         Self {
             first: lines.first().map(|line| line.to_string()).unwrap_or_default(),
             line_count,
@@ -263,6 +284,7 @@ impl Entry {
             streaming: false,
             tool: None,
             collapsed: false,
+            expanded: false,
             layout: None,
             owner: None,
         }
@@ -322,6 +344,32 @@ impl Entry {
     /// Drops the cache so the next frame re-wraps (text, collapse, or width changed).
     pub(crate) fn invalidate_layout(&mut self) {
         self.layout = None;
+    }
+
+    /// Whether this row is part of a `bash`/`execute` exchange whose input or
+    /// output is worth previewing in place.
+    pub(crate) fn tool_preview_name(&self) -> Option<&str> {
+        let tool = self.tool.as_ref()?;
+        match (&tool.view, self.role) {
+            (
+                ToolView::Typed(TypedView::Bash { .. } | TypedView::Execute { .. }),
+                Role::ToolCall,
+            ) => Some(tool.name.as_str()),
+            // A failed command is an error row: those always show in full, so
+            // they are not a collapsible preview.
+            (ToolView::Result { name }, Role::Tool)
+                if name == "bash" || name == "execute" =>
+            {
+                Some(name.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a click on this row toggles it. Thinking blocks and shell
+    /// previews are the only collapsible transcript rows.
+    pub(crate) fn collapse_toggleable(&self) -> bool {
+        self.role == Role::Thinking || self.tool_preview_name().is_some()
     }
 }
 
