@@ -1,4 +1,42 @@
+use std::cell::RefCell;
+
 use super::*;
+
+thread_local! {
+	/// The delegation run (root session id) this thread's `note_*` tools tag and
+	/// search. Set by `chat::run_turn` around each `spawn_blocking` tool call.
+	///
+	/// A thread-local rather than a process-wide handle: `execute_tool` runs on a
+	/// blocking-pool thread, and one turn is the unit that owns the scope. `None`
+	/// means "no run context", which keeps direct/test callers and any tool call
+	/// made outside a turn behaving exactly as before.
+	static NOTE_SCOPE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Run `body` with notes attributed to `run`, the root session id shared by the
+/// leader and every sub-agent it delegated to.
+///
+/// This is what makes notes a *shared bus* inside one delegation tree: the leader
+/// and its children all tag and search the same run, so a later sub-agent can
+/// find what an earlier one recorded. `None` leaves a note untagged, which is
+/// the historical behaviour.
+pub fn with_note_scope<R>(run: Option<&str>, body: impl FnOnce() -> R) -> R {
+	struct Reset(Option<String>);
+	impl Drop for Reset {
+		fn drop(&mut self) {
+			NOTE_SCOPE.with(|cell| *cell.borrow_mut() = self.0.take());
+		}
+	}
+
+	let previous = NOTE_SCOPE.with(|cell| cell.borrow().clone());
+	NOTE_SCOPE.with(|cell| *cell.borrow_mut() = run.map(str::to_string));
+	let _reset = Reset(previous);
+	body()
+}
+
+fn note_scope() -> Option<String> {
+	NOTE_SCOPE.with(|cell| cell.borrow().clone())
+}
 
 /// Database path for the knowledge tools (`recall`, `note_*`, `memory_*`).
 ///
@@ -60,23 +98,53 @@ pub(super) fn short_session(id: &str) -> String {
 
 pub(super) fn note_add(kind: &str, body: &str, subject: &str) -> Result<String, String> {
 	let store = knowledge_store()?;
+	let run = note_scope();
 	let note = store
-		.add_note(None, kind, body, subject)
+		.add_note(run.as_deref(), kind, body, subject)
 		.map_err(|e| e.to_string())?;
+	let shared = if run.is_some() {
+		" It is tagged with this delegation run, so the leader and the other sub-agents can find it with note_search scope \"run\"."
+	} else {
+		""
+	};
 	Ok(format!(
-		"Recorded note {} [{}]. Notes are not injected later; search them with note_search.",
+		"Recorded note {} [{}]. Notes are not injected later; search them with note_search.{shared}",
 		short_session(&note.id),
 		note.kind
 	))
 }
 
-pub(super) fn note_search(query: &str, limit: usize) -> Result<String, String> {
+/// Which notes `note_search` reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NoteSearchScope {
+	/// Every live note, from every session (the historical behaviour).
+	All,
+	/// The current delegation run plus untagged notes.
+	Run,
+}
+
+pub(super) fn note_search(
+	query: &str,
+	limit: usize,
+	scope: NoteSearchScope,
+) -> Result<String, String> {
 	let store = knowledge_store()?;
-	let hits = store.search_notes(query, limit).map_err(|e| e.to_string())?;
+	let run = match scope {
+		NoteSearchScope::All => None,
+		NoteSearchScope::Run => note_scope(),
+	};
+	let hits = store
+		.search_notes_scoped(query, limit, run.as_deref())
+		.map_err(|e| e.to_string())?;
 	if hits.is_empty() {
 		let total = store.count_notes().unwrap_or(0);
+		let which = if run.is_some() {
+			" in this run"
+		} else {
+			""
+		};
 		return Ok(format!(
-			"No note matches '{query}' ({total} notes stored)."
+			"No note matches '{query}'{which} ({total} notes stored)."
 		));
 	}
 	let mut out = format!("{} note(s) match '{query}':\n", hits.len());

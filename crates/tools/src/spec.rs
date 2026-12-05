@@ -113,13 +113,13 @@ pub fn tools() -> &'static [ToolSpec] {
 			},
 			ToolSpec {
 				name: "note_add",
-				description: "Record a durable fact worth keeping after this session: a non-obvious build step, a gotcha, or a decision with its reason. Notes are cheap and uncurated, and are NOT shown in later sessions automatically (only via note_search). Keep the durable fact, not a transcript.",
+				description: "Record a durable fact worth keeping after this session: a non-obvious build step, a gotcha, or a decision with its reason. Notes are cheap and uncurated, and are NOT shown in later sessions automatically (only via note_search). During a delegation the note is tagged with the run, so the leader and sibling sub-agents can find it with note_search scope 'run'. Keep the durable fact, not a transcript.",
 				parameters: json!({"type":"object","properties":{"body":{"type":"string","description":"The fact, in one or two sentences."},"kind":{"type":"string","description":"Free-form label, e.g. fact, gotcha, decision, todo. Defaults to fact."},"subject":{"type":"string","description":"What the note is about: file paths or symbols, so staleness can be re-checked."}},"required":["body"],"additionalProperties":false}),
 			},
 			ToolSpec {
 				name: "note_search",
-				description: "Search notes recorded in earlier sessions. Search here before concluding that something is undocumented.",
-				parameters: json!({"type":"object","properties":{"query":{"type":"string","description":"Words to look for; matched literally."},"limit":{"type":"integer","description":"Maximum notes to return. Defaults to 10."}},"required":["query"],"additionalProperties":false}),
+				description: "Search notes recorded in earlier sessions. Search here before concluding that something is undocumented. Inside a delegation, pass scope 'run' to read what the leader and the other sub-agents in this run have already recorded.",
+				parameters: json!({"type":"object","properties":{"query":{"type":"string","description":"Words to look for; matched literally."},"limit":{"type":"integer","description":"Maximum notes to return. Defaults to 10."},"scope":{"type":"string","enum":["all","run"],"description":"'all' (default) searches every note; 'run' searches notes tagged with this delegation run plus untagged notes."}},"required":["query"],"additionalProperties":false}),
 			},
 			ToolSpec {
 				name: "memory_add",
@@ -133,8 +133,8 @@ pub fn tools() -> &'static [ToolSpec] {
 			},
 			ToolSpec {
 				name: "subagent",
-				description: "Delegate one self-contained task to a sub-agent and get its report back. The sub-agent runs its own session with its own tool loop (so it can read, edit, and run commands itself) and returns only its final answer, keeping its exploration out of this conversation's context. Use it when the task means reading many files or producing a focused summary; do the work yourself when it is a single edit. Every sub-agent edit or command is checked against the rules of the agent it runs as, and a rule this session denies stays denied. `agent` names a persona from `/agents` (a read-only explorer is a good fit); omit it, or use `general`, to give the sub-agent your own tools. Sub-agents cannot delegate further, and this call waits for the report.",
-				parameters: json!({"type":"object","properties":{"task":{"type":"string","description":"The whole task as a self-contained prompt: what to find, change, or report, and what the answer should look like. The sub-agent sees none of this conversation."},"agent":{"type":"string","description":"Installed agent to run as, e.g. 'explorer'. Its system prompt is the sub-agent's instructions and its permission rules bound what it may do. Omit for the current tool set."},"model":{"type":"string","description":"Optional model override, so cheap exploration can go to a smaller model. Defaults to the agent's preferred model, then this session's model."},"provider":{"type":"string","description":"Optional saved provider to run the sub-agent on. Defaults to the agent's preferred provider, then this session's provider."}},"required":["task"],"additionalProperties":false}),
+				description: "Delegate one self-contained task to a sub-agent and get its report back. The sub-agent runs its own session with its own tool loop (so it can read, edit, and run commands itself) and returns only its final answer, keeping its exploration out of this conversation's context. Use it when the task means reading many files or producing a focused summary; do the work yourself when it is a single edit. Every sub-agent edit or command is checked against the rules of the agent it runs as, and a rule this session denies stays denied. `agent` names a persona from `/agents` (a read-only explorer is a good fit); omit it, or use `general`, to give the sub-agent your own tools. `scope` keeps lanes apart: 'repo' for code exploration, review, and edits (no web), 'web' for external research (no local files or shell), 'all' when a task genuinely needs both. Every child keeps the knowledge tools (`recall`, `note_*`, `memory_*`) and `todo_*`; notes are tagged with this delegation run, so the leader and sibling sub-agents can share findings with `note_search` scope 'run'. Sub-agents cannot delegate further, and this call waits for the report.",
+				parameters: json!({"type":"object","properties":{"task":{"type":"string","description":"The whole task as a self-contained prompt: what to find, change, or report, and what the answer should look like. The sub-agent sees none of this conversation."},"agent":{"type":"string","description":"Installed agent to run as, e.g. 'explorer'. Its system prompt is the sub-agent's instructions and its permission rules bound what it may do. Omit for the current tool set."},"scope":{"type":"string","enum":["all","repo","web"],"description":"Lane the child may work in. 'repo' keeps local file and shell tools and drops web; 'web' keeps web_fetch/web_search and drops local file and shell tools; 'all' (default) keeps everything. Knowledge and TODO tools are always kept."},"model":{"type":"string","description":"Optional model override, so cheap exploration can go to a smaller model. Defaults to the agent's preferred model, then this session's model."},"provider":{"type":"string","description":"Optional saved provider to run the sub-agent on. Defaults to the agent's preferred provider, then this session's provider."}},"required":["task"],"additionalProperties":false}),
 			},
 		]
 	})
@@ -159,6 +159,97 @@ pub fn subagent_tools(available: &[&str]) -> Vec<&'static str> {
 		.map(|spec| spec.name)
 		.filter(|name| !SUBAGENT_EXCLUDED_TOOLS.contains(name))
 		.filter(|name| available.contains(name))
+		.collect()
+}
+
+/// Tools that reach the network. A `web`-scoped child keeps these and loses the
+/// local tools.
+pub const WEB_TOOLS: &[&str] = &["web_fetch", "web_search"];
+
+/// Tools that read, edit, or run against the repository. A `repo`-scoped child
+/// keeps these and loses the network ones.
+pub const LOCAL_TOOLS: &[&str] = &[
+	"read_file",
+	"read_lines",
+	"str_replace",
+	"write_file",
+	"list_dir",
+	"find_files",
+	"grep",
+	"bash",
+	"execute",
+];
+
+/// Coordination tools every sub-agent keeps regardless of scope: transcript
+/// recall, the shared notes bus, curated memory, and the TODO list.
+pub const SHARED_TOOLS: &[&str] = &[
+	"recall",
+	"note_add",
+	"note_search",
+	"memory_add",
+	"memory_search",
+	"todo_add",
+	"todo_list",
+	"todo_toggle",
+	"todo_rename",
+	"todo_remove",
+];
+
+/// Which lane a sub-agent may work in.
+///
+/// This is the *tool-list* half of a lane; the agent's permission rules still
+/// bound what a kept tool may touch. It exists so a leader can ask for a web
+/// researcher without also handing it the repository — the overlap that let an
+/// `external-scouter` child spend a quarter of its calls re-reading files an
+/// `explorer` had already mapped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubagentScope {
+	#[default]
+	All,
+	Repo,
+	Web,
+}
+
+impl SubagentScope {
+	/// Parses the tool argument. `None` for an unrecognised value so the model
+	/// gets a correctable error instead of a silent fallback to `all`.
+	pub fn parse(value: &str) -> Option<Self> {
+		match value.trim().to_ascii_lowercase().as_str() {
+			"" | "all" | "mixed" | "both" => Some(Self::All),
+			"repo" | "local" | "files" | "filesystem" | "code" => Some(Self::Repo),
+			"web" | "external" | "network" | "research" => Some(Self::Web),
+			_ => None,
+		}
+	}
+
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::All => "all",
+			Self::Repo => "repo",
+			Self::Web => "web",
+		}
+	}
+
+	/// One sentence for the child's prompt.
+	pub fn description(self) -> &'static str {
+		match self {
+			Self::All => "all lanes (local files, shell, and the web)",
+			Self::Repo => "the repository lane (local files and shell, no web access)",
+			Self::Web => "the web lane (web_fetch/web_search, no local files or shell)",
+		}
+	}
+}
+
+/// The tool set for a scoped sub-agent: [`subagent_tools`] minus the tools of a
+/// lane the leader did not ask for. Knowledge and TODO tools are always kept.
+pub fn subagent_tools_scoped(available: &[&str], scope: SubagentScope) -> Vec<&'static str> {
+	subagent_tools(available)
+		.into_iter()
+		.filter(|name| match scope {
+			SubagentScope::All => true,
+			SubagentScope::Repo => !WEB_TOOLS.contains(name),
+			SubagentScope::Web => !LOCAL_TOOLS.contains(name) || SHARED_TOOLS.contains(name),
+		})
 		.collect()
 }
 

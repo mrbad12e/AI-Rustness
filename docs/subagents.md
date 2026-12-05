@@ -20,6 +20,8 @@ Companion documents: [`tools.md`](tools.md) (the `subagent` tool as a tool),
 | To know why `@explorer` did not change the session | [It is one turn, not activation](#three-ways-to-reach-a-subagent) |
 | To know what the child may do | [The rules](#the-rules-a-child-runs-under) — this is the part to get right |
 | To run a sub-agent on another provider or model | [`agent` / `model` / `provider`](#choosing-provider-model-and-persona) |
+| To keep a web researcher out of the repository | [`scope`](#lanes-scope) |
+| To share findings between sub-agents | [The notes bus](#the-notes-bus) |
 | To find a sub-agent's transcript afterwards | [`sessions.parent_id`](#the-child-is-a-real-session) |
 | To know why it cannot delegate further | [No recursion](#two-guarantees-that-are-code-not-prompt) |
 
@@ -158,6 +160,46 @@ legitimate exploration mid-batch (a 24-call `@explorer` run on this repository h
 and turned the rest of the run into budget errors. `StepCounter` now only records how
 many calls ran, for the report; `run_turn` passes `None` just as before.
 
+## Lanes (`scope`)
+
+A delegation carries a `scope` that narrows the child's tool list to one lane:
+
+| `scope` | Keeps | Drops |
+| --- | --- | --- |
+| `repo` | file tools, `bash`/`execute` | `web_fetch`, `web_search` |
+| `web` | `web_fetch`, `web_search` | file tools, `bash`/`execute` |
+| `all` (default) | everything | — |
+
+`tools::subagent_tools_scoped` applies the filter after `subagent_tools`, so the
+exclusions are still enforced. Knowledge tools (`recall`, `note_*`, `memory_*`)
+and `todo_*` are kept in every lane: they are the delegation's coordination
+channel, not a repo or network capability. The scope is a *tool-list* bound; the
+agent's permission rules still decide what a kept tool may touch.
+
+This is the fix for the observed overlap where an `external-scouter` child spent
+about a quarter of its calls re-reading repository files an `explorer` had
+already mapped: a web task can now be delegated with `scope: "web"`, which makes
+the local tools unavailable rather than merely discouraged.
+
+## The notes bus
+
+Notes are the shared bus for one delegation tree. `run_turn` computes the *root*
+session id — the leader's id for a child, its own id for a leader — and
+`tools::with_note_scope` tags every `note_add` with it. `note_search` accepts a
+`scope` argument:
+
+- `all` (default): every live note, as before.
+- `run`: notes tagged with this run plus untagged notes.
+
+So an explorer can `note_add` its map, and a later scouter or builder can
+`note_search` with `scope: "run"` and read it without the leader copying the
+report into every task. The leader sees the same pool, because it tags notes with
+its own id. Untagged notes are included, so hand-written or pre-scope notes are
+never hidden from a run search.
+
+The child prompt spells this out and tells the child to record durable findings
+before it finishes; the leader is told to curate stable facts into memory itself.
+
 ## The child is a real session
 
 `run_subagent` calls `store.create_session`, so the delegation leaves a transcript.
@@ -248,13 +290,16 @@ crates/chat/src/subagent.rs      SubagentHost/SubagentTarget, SubagentRequest,
                                  DelegationObserver
 crates/chat/src/turn/           run_turn / run_turn_with (mod.rs),
                                  run_turn_inner / delegate (inner.rs); the
-                                 `subagent` branch and `delegate()`
+                                 `subagent` branch, `delegate()`, and the note scope
 crates/tools/src/spec.rs         the `subagent` ToolSpec, SUBAGENT_EXCLUDED_TOOLS,
-                                 subagent_tools()
+                                 subagent_tools(), SubagentScope, subagent_tools_scoped()
+crates/tools/src/knowledge.rs    note scope (with_note_scope), note_add/note_search
+crates/tools/src/notes.rs (store) search_notes_scoped
 crates/permissions/src/rules/defaults.rs  default_session_rules() allows the tool
 crates/mentions/src/expand.rs    the `<agent run="subagent">` block, defuse_block_close
 crates/store/src/migrations/009_subagents.sql
 src/subagent.rs                  HarnessSubagentHost, bounded_rules
 test/subagent_host.rs            bounded_rules tests
-crates/chat/test/subagent.rs     request, step count, depth, prompt, report tests
+crates/chat/test/subagent.rs     request, scope, step count, depth, prompt, report tests
+agents/                          canonical persona JSONs (installed to ~/.agents/agents/)
 ```

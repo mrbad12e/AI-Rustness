@@ -20,6 +20,17 @@ pub(super) async fn run_turn_inner<'a>(
     let clean_base = session.base_url.trim_end_matches('/');
     let chat_url = format!("{}/chat/completions", clean_base);
 
+    // The root session id of this turn: a child's `parent_id` is the leader's id,
+    // and delegation is at most one level deep, so the whole delegation tree shares
+    // this id. Tagging notes with it turns the notes table into a shared bus: a
+    // later sub-agent can `note_search` scope "run" and read what an earlier one
+    // recorded, and the leader sees the same pool.
+    let note_run = if session.parent_id.is_empty() {
+        session.id.clone()
+    } else {
+        session.parent_id.clone()
+    };
+
     // Directory grants belong to the session row, not to the process: reset the
     // sandbox registry at every turn so a one-turn `y` approval from an earlier
     // turn (or a different session) cannot linger.
@@ -392,10 +403,17 @@ pub(super) async fn run_turn_inner<'a>(
                 .await
             } else {
                 // Run blocking tool work off the async worker so the UI can
-                // paint the request while a slow command runs.
+                // paint the request while a slow command runs. The note scope is
+                // set inside the blocking task because that is the thread
+                // `execute_tool` actually runs on.
                 let name = tool_name.clone();
                 let args = args.clone();
-                match tokio::task::spawn_blocking(move || execute_tool(&name, &args)).await {
+                let run = note_run.clone();
+                match tokio::task::spawn_blocking(move || {
+                    tools::with_note_scope(Some(&run), || execute_tool(&name, &args))
+                })
+                .await
+                {
                     Ok(result) => result,
                     Err(error) => Err(format!("tool task failed: {}", error)),
                 }

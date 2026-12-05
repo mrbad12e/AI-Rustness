@@ -20,6 +20,11 @@ use crate::connection::Store;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Note {
 	pub id: String,
+	/// The delegation run the note belongs to, or `None` when it was written
+	/// outside a turn. The value is the *root* session id: a child's note carries
+	/// the leader's id, so the whole delegation tree shares one tag and
+	/// `note_search` scope `run` can return a sibling's findings. It is not a
+	/// foreign key, so a note outlives the session (or run) that produced it.
 	pub session_id: Option<String>,
 	pub kind: String,
 	pub body: String,
@@ -90,6 +95,24 @@ impl Store {
 	/// Search note bodies. Superseded notes are excluded: they were replaced on
 	/// purpose.
 	pub fn search_notes(&self, query: &str, limit: usize) -> Result<Vec<NoteHit>> {
+		self.search_notes_scoped(query, limit, None)
+	}
+
+	/// Like [`Store::search_notes`], but with an optional delegation-run filter.
+	///
+	/// A delegation tags every note with the *root* session id, so the leader and
+	/// all of its sub-agents share one "run" and can read each other's findings.
+	/// When `run` is `Some`, only notes tagged with that id plus untagged notes
+	/// are returned. Untagged notes are included because they predate the tag (or
+	/// were written by a caller with no run context); hiding them from `run`
+	/// would make a scope that is meant to be a superset of the old behaviour
+	/// silently lose knowledge the user can still see with `all`.
+	pub fn search_notes_scoped(
+		&self,
+		query: &str,
+		limit: usize,
+		run: Option<&str>,
+	) -> Result<Vec<NoteHit>> {
 		let query = query.trim();
 		if query.is_empty() {
 			return Ok(Vec::new());
@@ -104,10 +127,11 @@ impl Store {
 			 FROM notes_fts
 			 JOIN notes n ON n.rowid = notes_fts.rowid
 			 WHERE notes_fts MATCH ?1 AND n.superseded_by IS NULL
+			   AND (?3 IS NULL OR n.session_id IS NULL OR n.session_id = ?3)
 			 ORDER BY score, n.created_at DESC
 			 LIMIT ?2",
 		)?;
-		let rows = stmt.query_map(params![expression, limit], |row| {
+		let rows = stmt.query_map(params![expression, limit, run], |row| {
 			Ok(NoteHit {
 				note: row_to_note(row)?,
 				score: row.get(8)?,

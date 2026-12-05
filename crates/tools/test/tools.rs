@@ -816,3 +816,118 @@ fn knowledge_tools_registered_with_descriptions_the_model_can_use() {
 	let note = tools().iter().find(|s| s.name == "note_add").unwrap();
 	assert!(note.description.contains("NOT shown"), "{}", note.description);
 }
+
+#[test]
+fn notes_are_scoped_to_a_delegation_run() {
+	knowledge_db();
+	let query = "runbusuniquequeryterm";
+
+	// A note written inside a run is tagged with that run.
+	let added = with_note_scope(Some("run-alpha"), || {
+		execute_tool(
+			"note_add",
+			&serde_json::json!({
+				"body": "runbusuniquequeryterm recorded by the explorer",
+				"kind": "fact"
+			}),
+		)
+	})
+	.expect("note_add in scope");
+	assert!(added.contains("delegation run"), "{added}");
+
+	// The same run can find it.
+	let same = with_note_scope(Some("run-alpha"), || {
+		execute_tool(
+			"note_search",
+			&serde_json::json!({"query": query, "scope": "run"}),
+		)
+	})
+	.expect("scoped search");
+	assert!(same.contains("recorded by the explorer"), "{same}");
+
+	// A different run cannot: it is another delegation's scratch.
+	let other = with_note_scope(Some("run-beta"), || {
+		execute_tool(
+			"note_search",
+			&serde_json::json!({"query": query, "scope": "run"}),
+		)
+	})
+	.expect("other run search");
+	assert!(!other.contains("recorded by the explorer"), "{other}");
+
+	// An untagged note is shared, so a run search still finds it.
+	execute_tool(
+		"note_add",
+		&serde_json::json!({"body": "runbusuniquequeryterm recorded untagged"}),
+	)
+	.expect("untagged note_add");
+	let untagged = with_note_scope(Some("run-beta"), || {
+		execute_tool(
+			"note_search",
+			&serde_json::json!({"query": query, "scope": "run"}),
+		)
+	})
+	.expect("untagged search");
+	assert!(untagged.contains("recorded untagged"), "{untagged}");
+
+	// The default scope is still global.
+	let all = execute_tool("note_search", &serde_json::json!({"query": query}))
+		.expect("global search");
+	assert!(all.contains("recorded by the explorer"), "{all}");
+}
+
+#[test]
+fn note_search_scope_rejects_an_unknown_value() {
+	knowledge_db();
+	let error = execute_tool(
+		"note_search",
+		&serde_json::json!({"query": "x", "scope": "workspace"}),
+	)
+	.expect_err("unknown scope");
+	assert!(error.contains("must be 'all' or 'run'"), "{error}");
+}
+
+#[test]
+fn a_scope_narrows_a_subagents_tools_and_keeps_the_shared_ones() {
+	let available: Vec<&str> = tools().iter().map(|spec| spec.name).collect();
+
+	// A repo child gets the local tools and no network.
+	let repo = subagent_tools_scoped(&available, SubagentScope::Repo);
+	assert!(repo.contains(&"read_file"));
+	assert!(repo.contains(&"bash"));
+	assert!(!repo.contains(&"web_fetch"));
+	assert!(!repo.contains(&"web_search"));
+	// Knowledge and TODO tools survive every lane: they are the shared bus.
+	assert!(repo.contains(&"note_add"));
+	assert!(repo.contains(&"note_search"));
+	assert!(repo.contains(&"todo_add"));
+	// Recursion is still removed.
+	assert!(!repo.contains(&"subagent"));
+	assert!(!repo.contains(&"request_access"));
+
+	// A web child gets the network and no local file/shell tools.
+	let web = subagent_tools_scoped(&available, SubagentScope::Web);
+	assert!(web.contains(&"web_fetch"));
+	assert!(web.contains(&"web_search"));
+	assert!(!web.contains(&"read_file"));
+	assert!(!web.contains(&"list_dir"));
+	assert!(!web.contains(&"bash"));
+	assert!(!web.contains(&"execute"));
+	assert!(web.contains(&"note_add"));
+	assert!(web.contains(&"memory_search"));
+	assert!(web.contains(&"todo_list"));
+
+	// `all` keeps both lanes.
+	let all = subagent_tools_scoped(&available, SubagentScope::All);
+	assert!(all.contains(&"read_file"));
+	assert!(all.contains(&"web_fetch"));
+}
+
+#[test]
+fn subagent_scope_parses_labels_and_rejects_typos() {
+	assert_eq!(SubagentScope::parse("repo"), Some(SubagentScope::Repo));
+	assert_eq!(SubagentScope::parse(" web "), Some(SubagentScope::Web));
+	assert_eq!(SubagentScope::parse(""), Some(SubagentScope::All));
+	assert_eq!(SubagentScope::parse("workspace"), None);
+	assert_eq!(SubagentScope::Repo.label(), "repo");
+}

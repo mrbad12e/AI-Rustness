@@ -34,9 +34,11 @@ pub use dispatch::execute_tool;
 
 #[cfg(test)]
 pub(crate) use dispatch::clip_tool_output;
-pub use knowledge::set_knowledge_db;
+pub use knowledge::{set_knowledge_db, with_note_scope};
 pub use memory::set_memory_roots;
-pub use spec::{subagent_tools, tools, ToolSpec, SUBAGENT_EXCLUDED_TOOLS};
+pub use spec::{
+	subagent_tools, subagent_tools_scoped, tools, SubagentScope, ToolSpec, SUBAGENT_EXCLUDED_TOOLS,
+};
 
 #[cfg(test)]
 #[path = "../test/tools.rs"]

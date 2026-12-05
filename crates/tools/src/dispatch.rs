@@ -209,7 +209,16 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 				.and_then(Value::as_str)
 				.ok_or("note_search: missing 'query' argument")?;
 			let limit = positive_usize(&args["limit"]).unwrap_or(10);
-			note_search(query, limit)
+			let scope = match args.get("scope").and_then(Value::as_str) {
+				None | Some("all") => NoteSearchScope::All,
+				Some("run") => NoteSearchScope::Run,
+				Some(other) => {
+					return Err(format!(
+						"note_search: 'scope' must be 'all' or 'run', got '{other}'"
+					));
+				}
+			};
+			note_search(query, limit, scope)
 		}
 		"memory_add" => {
 			let body = args

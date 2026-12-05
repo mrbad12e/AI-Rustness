@@ -40,6 +40,7 @@ pub use subagent::{
     SubagentReport, SubagentRequest, SubagentTarget, TurnReport, current_depth, run_subagent,
     set_subagent_host,
 };
+pub use tools::SubagentScope;
 pub use turn::{ApprovalFlow, Steering, run_turn, run_turn_with};
 
 #[cfg(test)]
@@ -83,6 +84,14 @@ pub fn system_prompt() -> String {
         final answer: give the worker a complete, self-contained task, then verify its report \
         against the repository before you act on it. A sub-agent cannot delegate further, so \
         anything that needs another specialist has to come back through you.\n\n\
+        Sub-agents share findings through notes. Before delegating a task that builds on an \
+        earlier report, pass that report in the task, and tell the worker to start with \
+        `note_search` (scope \"run\") and record what it finds with `note_add`. Choose the \
+        `scope` argument to keep lanes apart: \"repo\" for exploration, review, and edits, \
+        \"web\" for external research, and \"all\" only when a task genuinely needs both. The \
+        knowledge tools (`recall`, `note_*`, `memory_*`) and the `todo_*` tools are always \
+        available to a child. You are the curator: promote stable findings with `memory_add` \
+        yourself; children should write notes.\n\n\
         The `web_fetch` and `web_search` tools reach the internet directly. Use them for \
         upstream documentation, release notes, issue threads, and external research; the shell \
         is network-isolated, so `curl` in `bash` will not work.",

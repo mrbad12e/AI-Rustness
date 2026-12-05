@@ -142,6 +142,8 @@ pub struct SubagentRequest {
     pub task: String,
     /// The agent to run as; empty for none.
     pub agent: String,
+    /// Which lane the child may work in. Narrower than the parent's tool list.
+    pub scope: tools::SubagentScope,
     pub model: Option<String>,
     pub provider: Option<String>,
 }
@@ -171,9 +173,18 @@ impl SubagentRequest {
         } else {
             agent
         };
+        let scope = match args.get("scope").and_then(Value::as_str) {
+            Some(raw) => tools::SubagentScope::parse(raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "subagent: 'scope' must be one of all, repo, web (got '{raw}')"
+                )
+            })?,
+            None => tools::SubagentScope::All,
+        };
         Ok(Self {
             task,
             agent,
+            scope,
             model: field("model"),
             provider: field("provider"),
         })
@@ -269,12 +280,15 @@ pub async fn run_subagent(
         .context("resolving the sub-agent")?;
 
     // The tool list is computed from what the parent actually had, minus the
-    // excluded tools, so the child cannot gain a capability by being delegated to.
-    let tool_names = tools::subagent_tools(parent_tools);
+    // excluded tools, and then narrowed to the requested lane. The child cannot
+    // gain a capability by being delegated to, and a web researcher is not handed
+    // the repository.
+    let tool_names = tools::subagent_tools_scoped(parent_tools, request.scope);
     if tool_names.is_empty() {
         anyhow::bail!(
-            "subagent: this session has no tools a sub-agent could use, so the delegation \
-             would have nothing to work with"
+            "subagent: this session has no tools a sub-agent could use in the '{}' lane, so the \
+             delegation would have nothing to work with",
+            request.scope.label()
         );
     }
 
@@ -493,6 +507,27 @@ pub(crate) fn compose_subagent_prompt(
         // opts to "read the instructions" should find the task there too.
         prompt.push_str(&format!("\n\nYour task:\n{}", request.task));
     }
+    prompt.push_str(&format!(
+        "\n\nYour lane: {}. {}",
+        request.scope.description(),
+        match request.scope {
+            tools::SubagentScope::Web => "Use the web tools; local files and the shell are unavailable.",
+            tools::SubagentScope::Repo => "Use the local file and shell tools; the web is unavailable.",
+            tools::SubagentScope::All => "Both local and web tools are available.",
+        }
+    ));
+    prompt.push_str(
+        "\n\nKnowledge handoff (shared with the leader and the other sub-agents):\n\
+         - Your tools include `recall`, `note_search`, `note_add`, `memory_add`, `memory_search`, \
+         and the `todo_*` tools; they are kept even when your lane is narrow.\n\
+         - Before re-deriving something, run `note_search` with `scope:\"run\"` to read what this \
+         delegation has already recorded, and `recall` to search earlier sessions.\n\
+         - Before you finish, record durable findings with `note_add` (a file:line, a decision, a \
+         gotcha) so the leader and later sub-agents can reuse them. Use `memory_add` only for a \
+         stable, broadly useful fact; notes are the default.\n\
+         - Use `todo_add`/`todo_toggle` to track a multi-step run; the list is shared with the \
+         leader.\n",
+    );
     prompt.push_str(&format!(
         "\n\nTools available to you: {}.",
         tool_names.join(", ")

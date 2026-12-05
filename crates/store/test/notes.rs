@@ -107,6 +107,24 @@ fn list_notes_is_newest_first_and_hides_superseded() {
 }
 
 #[test]
+fn scoped_note_search_keeps_the_run_and_untagged_notes() {
+	let store = store();
+	let in_run = store.add_note(Some("run-a"), "fact", "run a finding", "").unwrap();
+	let other_run = store.add_note(Some("run-b"), "fact", "run b finding", "").unwrap();
+	let untagged = store.add_note(None, "fact", "untagged finding", "").unwrap();
+
+	// `None` is the historical, global search.
+	assert_eq!(store.search_notes_scoped("finding", 10, None).unwrap().len(), 3);
+
+	// A run sees its own and untagged notes, never another run's.
+	let hits = store.search_notes_scoped("finding", 10, Some("run-a")).unwrap();
+	let ids: Vec<&str> = hits.iter().map(|hit| hit.note.id.as_str()).collect();
+	assert!(ids.contains(&in_run.id.as_str()));
+	assert!(ids.contains(&untagged.id.as_str()));
+	assert!(!ids.contains(&other_run.id.as_str()));
+}
+
+#[test]
 fn notes_are_free_of_a_session_to_survive_it() {
 	// `session_id` is not a foreign key: deleting the session must not delete the
 	// knowledge that came out of it.

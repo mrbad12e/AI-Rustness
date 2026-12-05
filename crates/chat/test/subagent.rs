@@ -40,6 +40,7 @@ fn a_task_is_required_and_blank_fields_are_ignored() {
     let parsed = SubagentRequest::parse(&json!({"task": "  survey the crate  "})).unwrap();
     assert_eq!(parsed.task, "survey the crate");
     assert_eq!(parsed.agent, "");
+    assert_eq!(parsed.scope, SubagentScope::All);
     assert_eq!(parsed.model, None);
     assert_eq!(parsed.provider, None);
 
@@ -71,6 +72,23 @@ fn general_is_spelled_no_persona() {
     }
     let parsed = SubagentRequest::parse(&json!({"task": "t", "agent": "explorer"})).unwrap();
     assert_eq!(parsed.agent, "explorer");
+}
+
+#[test]
+fn the_scope_is_parsed_and_a_typo_is_a_correctable_error() {
+    let web = SubagentRequest::parse(&json!({"task": "t", "scope": "web"})).unwrap();
+    assert_eq!(web.scope, SubagentScope::Web);
+    let repo = SubagentRequest::parse(&json!({"task": "t", "scope": "repo"})).unwrap();
+    assert_eq!(repo.scope, SubagentScope::Repo);
+    // Omitted means `all`, the historical behaviour.
+    let omitted = SubagentRequest::parse(&json!({"task": "t"})).unwrap();
+    assert_eq!(omitted.scope, SubagentScope::All);
+
+    let error = SubagentRequest::parse(&json!({"task": "t", "scope": "workspace"})).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("'scope' must be one of all, repo, web"),
+        "{error:#}"
+    );
 }
 
 // ------------------------------------------------------------ the step count
@@ -122,6 +140,24 @@ fn a_child_may_not_delegate_again() {
     assert!(tools.contains(&"read_file"));
     assert!(tools.contains(&"bash"));
     assert_eq!(MAX_SUBAGENT_DEPTH, 1);
+}
+
+#[test]
+fn a_lane_narrows_a_child_without_losing_the_notes_bus() {
+    // A web researcher should not be handed the repository, but it must still be
+    // able to read and write the notes that make a delegation a shared effort.
+    let available: Vec<&str> = tools::tools().iter().map(|spec| spec.name).collect();
+    let web = tools::subagent_tools_scoped(&available, SubagentScope::Web);
+    assert!(web.contains(&"web_fetch"));
+    assert!(!web.contains(&"read_file"));
+    assert!(!web.contains(&"bash"));
+    assert!(web.contains(&"note_search"));
+    assert!(web.contains(&"note_add"));
+    assert!(web.contains(&"todo_add"));
+
+    let repo = tools::subagent_tools_scoped(&available, SubagentScope::Repo);
+    assert!(repo.contains(&"read_file"));
+    assert!(!repo.contains(&"web_fetch"));
 }
 
 // --------------------------------------------------------------- the reports
@@ -229,6 +265,13 @@ fn the_child_prompt_frames_the_run_and_names_its_tools() {
     assert!(prompt.contains("Do not ask questions"));
     assert!(prompt.contains("Your last message is your entire report"));
     assert!(prompt.contains("Do not try to delegate further"));
+    // The child is told which lane it is in and how to share findings.
+    assert!(prompt.contains("Your lane:"), "{prompt}");
+    assert!(prompt.contains("Knowledge handoff"), "{prompt}");
+    assert!(prompt.contains("note_search"), "{prompt}");
+    assert!(prompt.contains("scope:\"run\""), "{prompt}");
+    assert!(prompt.contains("note_add"), "{prompt}");
+    assert!(prompt.contains("todo_add"), "{prompt}");
 }
 
 #[test]
@@ -273,6 +316,15 @@ fn the_tool_spec_is_the_one_the_parser_reads() {
     // self-contained task, and that the child cannot delegate.
     assert!(spec.description.contains("self-contained"));
     assert!(spec.description.contains("cannot delegate further"));
+    // The lane is a closed set so a typo is a correctable error, not a silent
+    // widening to `all`.
+    let scope = spec.parameters["properties"]["scope"]["enum"]
+        .as_array()
+        .expect("scope must be an enum");
+    for lane in ["all", "repo", "web"] {
+        assert!(scope.iter().any(|value| value == lane), "missing {lane}");
+    }
+    assert!(spec.description.contains("scope"));
 }
 
 // ----------------------------------------------------------- the observer
