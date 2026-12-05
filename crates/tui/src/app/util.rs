@@ -2,8 +2,13 @@ use super::*;
 
 /// Whether a command hint describes a required argument (as opposed to the
 /// optional `[on|off]` or `[<name>|add]` forms).
+///
+/// A hint can put optional arguments before the required one — `/loop
+/// [<iterations>] <task>` — so every word is inspected, not only the first.
 pub(super) fn requires_argument(arguments: &str) -> bool {
-    arguments.trim_start().starts_with('<')
+    arguments
+        .split_whitespace()
+        .any(|part| part.starts_with('<'))
 }
 
 /// Scores a case-insensitive subsequence match, or `None` when the needle does

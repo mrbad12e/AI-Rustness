@@ -335,6 +335,22 @@ fn command_with_a_required_argument_completes_instead_of_running() {
 }
 
 #[test]
+fn command_with_a_required_argument_after_an_optional_one_completes() {
+    // `/loop [<iterations>] <task>` has an optional cap before a required task,
+    // so the palette must not run the bare command when the task is missing.
+    let mut app = App::new("test");
+    app.set_commands(vec![CommandEntry {
+        name: "/loop".to_string(),
+        arguments: "[<iterations>] <task>".to_string(),
+        description: "work autonomously".to_string(),
+    }]);
+    app.set_input("/lo");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    assert_eq!(app.input(), "/loop ");
+    assert!(app.command_menu().is_none());
+}
+
+#[test]
 fn skill_palette_offers_installed_names_and_completes_to_the_colon_form() {
     let mut app = commands_app();
     app.set_skills(vec![

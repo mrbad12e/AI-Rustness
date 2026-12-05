@@ -125,6 +125,17 @@ pub(super) fn handle_command(
             }
         }
         Command::Review(path) => return Ok(CommandOutcome::Review(path)),
+        Command::Loop(request) => {
+            if request.task.trim().is_empty() {
+                app.apply(Update::Error(format!(
+                    "Usage: /loop [<iterations>] <task> (iterations default {}, max {})",
+                    commands::DEFAULT_LOOP_ITERATIONS,
+                    commands::MAX_LOOP_ITERATIONS
+                )));
+            } else {
+                return Ok(CommandOutcome::Loop(request));
+            }
+        }
         Command::History => {
             app.apply(Update::Info(format!(
                 "{} messages in this session. Use ↑/↓, PgUp/PgDn, Shift-↑/↓, or Ctrl-Home/Ctrl-End to scroll. Ctrl-S or /sessions opens the session picker. Shift-Enter adds a newline to the input.",
@@ -262,6 +273,8 @@ pub(super) enum CommandOutcome {
     Models,
     /// Review code at the given path; carries the path (or None for cwd).
     Review(Option<String>),
+    /// Run the task across several turns; the caller owns the turn runner.
+    Loop(commands::LoopRequest),
     /// `/skill:<name> remove` is waiting for a `y` confirmation.
     SkillRemove(String),
     /// Open a skill's `SKILL.md` in `$EDITOR`; the caller owns the terminal.

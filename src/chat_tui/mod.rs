@@ -24,7 +24,7 @@ use tui::{
 
 use crate::config::AgentsConfig;
 use crate::models::fetch_models_timeout;
-use crate::repl::{activate_agent, compact_history, run_once_with, window_suffix};
+use crate::repl::{activate_agent, compact_history, run_once_report, window_suffix};
 
 mod slash;
 mod observer;
@@ -629,6 +629,48 @@ pub async fn run_chat(
                             break;
                         }
                     }
+                    CommandOutcome::Loop(request) => {
+                        let quit = run_ui_loop(
+                            client,
+                            &mut session,
+                            &api_key,
+                            &options,
+                            &mut history,
+                            &mut next_seq,
+                            store,
+                            request,
+                            &steering,
+                            &cancel,
+                            &updates_tx,
+                            &events,
+                            &updates,
+                            &mut app,
+                            &mut terminal,
+                        )
+                        .await?;
+                        if matches!(quit, TurnOutcome::Quit) {
+                            break;
+                        }
+                        if auto_compact_on_threshold(
+                            client,
+                            &session,
+                            &api_key,
+                            store,
+                            &mut history,
+                            next_seq,
+                            &updates_tx,
+                            &events,
+                            &updates,
+                            &mut app,
+                            &mut terminal,
+                            &mut context_alert,
+                        )
+                        .await?
+                        {
+                            break;
+                        }
+                        dirty = true;
+                    }
                     CommandOutcome::SkillRemove(name) => {
                         pending_skill_remove = Some(name);
                     }
@@ -656,6 +698,7 @@ pub async fn run_chat(
                     &mut next_seq,
                     store,
                     &prompt,
+                    None,
                     &steering,
                     &cancel,
                     &updates_tx,
