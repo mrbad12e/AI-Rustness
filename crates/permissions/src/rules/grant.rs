@@ -107,6 +107,36 @@ impl ApprovalRequest<'_> {
 		}
 		parts.join(", ")
 	}
+
+	/// A warning when answering `y`/`a` runs arbitrary code, empty otherwise.
+	///
+	/// The shell policy reads a command *string*, so an allowed interpreter is a
+	/// launcher: `python3 -c 'subprocess.run(["ls"])'` runs a denied program
+	/// without a prompt. The prompt used to look identical whether the grant was
+	/// `read_file` (one path, no process) or `python3` (anything at all), which
+	/// made the wider answer the easy one to give by reflex. Naming the
+	/// consequence is the only place it can be said, because by the time the
+	/// command runs the choice has already been made.
+	pub fn warning(&self) -> Option<String> {
+		let culprits: Vec<&str> = self
+			.actions
+			.iter()
+			.filter(|action| action.invokes_interpreter())
+			.map(|action| {
+				let first = action.target.split_whitespace().next().unwrap_or("");
+				first.rsplit('/').next().unwrap_or(first)
+			})
+			.collect();
+		if culprits.is_empty() {
+			return None;
+		}
+		let mut names = culprits;
+		names.dedup();
+		Some(format!(
+			"allowing {} runs arbitrary code: it can start any program, including ones this session denies",
+			names.join(", ")
+		))
+	}
 }
 
 /// Resolves `ask` verdicts.

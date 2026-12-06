@@ -203,6 +203,7 @@ impl permissions::Approver for TuiApprover {
                 tool: question.0,
                 summary: question.1,
                 grant: request.grant_summary(),
+                warning: request.warning().unwrap_or_default(),
             });
         }
         None

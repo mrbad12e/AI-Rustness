@@ -2,7 +2,7 @@ use std::io::{self, Read};
 #[cfg(target_os = "macos")]
 use std::path::Path;
 #[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -122,6 +122,12 @@ pub struct SandboxedCommand {
     command: Command,
     sandboxed: bool,
     timeout: Duration,
+    /// Home entries this command cannot see because `mask_home` removed them.
+    ///
+    /// Kept so the trade-off stays visible at the call site instead of being an
+    /// undocumented side effect: a command run this way can read the repository
+    /// and `/tmp`, but not its own cache in `$HOME`.
+    masked_home: Vec<String>,
 }
 
 impl SandboxedCommand {
@@ -148,6 +154,7 @@ impl SandboxedCommand {
                 command: cmd,
                 sandboxed: true,
                 timeout: COMMAND_TIMEOUT,
+                masked_home: Vec::new(),
             });
         }
 
@@ -155,6 +162,9 @@ impl SandboxedCommand {
         {
             if let Some(bwrap) = find_bwrap() {
                 let mut cmd = Command::new(bwrap);
+                // Set once `mask_home` replaces parts of the home directory;
+                // read back as `SandboxedCommand::masked_home`.
+                let masked_home;
                 // Default: let the command see the real /tmp (still read-only via --ro-bind / /).
                 // Make it writable so temp files behave like the host and are shared with the file tools.
                 cmd.args(["--die-with-parent", "--new-session", "--unshare-net"])
@@ -166,14 +176,15 @@ impl SandboxedCommand {
                     .arg("--bind")
                     .arg(&project)
                     .arg(&project);
-                // Hide the credential directory from every command.
+                // Hide the private part of the home directory from every
+                // command.
                 //
                 // `--ro-bind / /` makes the filesystem read-only but leaves it
                 // *readable*, and no path rule can reach inside a shell command:
                 // `python3 -c 'open(...).read()'` (an allow-listed program) read
                 // the API keys, and `cargo run` can run code that does the same.
                 // Only removing the files from the namespace closes that.
-                mask_vault(&mut cmd);
+                masked_home = mask_home(&mut cmd, &project);
                 // Session grants: directories the user approved through
                 // request_access. Applied after the read-only `/` and the
                 // project bind, so they overlay both.
@@ -191,6 +202,7 @@ impl SandboxedCommand {
                     command: cmd,
                     sandboxed: true,
                     timeout: COMMAND_TIMEOUT,
+                    masked_home,
                 });
             }
         }
@@ -208,6 +220,7 @@ impl SandboxedCommand {
                 command: cmd,
                 sandboxed: false,
                 timeout: COMMAND_TIMEOUT,
+                masked_home: Vec::new(),
             })
         }
     }
@@ -315,6 +328,12 @@ impl SandboxedCommand {
 
     pub fn is_sandboxed(&self) -> bool {
         self.sandboxed
+    }
+
+    /// Home entries this command could not see, because `mask_home` removed
+    /// them. Empty when nothing was masked.
+    pub fn masked_home(&self) -> &[String] {
+        &self.masked_home
     }
 
     pub fn command_mut(&mut self) -> &mut Command {
@@ -427,38 +446,86 @@ fn find_bwrap() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Removes the credential directory from the command's view of the filesystem.
+/// Removes the private part of the home directory from the command's view.
 ///
-/// Two entries, in this order:
+/// Returns the entries that were hidden, or `None` when there was no home
+/// directory to hide.
 ///
-/// - `--tmpfs <home>/.agents` replaces the whole agents directory with an empty
-///   writable one, so `credential/`, the transcript database, and anything else
-///   private is simply not there. Not `--ro-bind`: the directory must not be
-///   readable either.
+/// `--ro-bind / /` leaves the whole filesystem *readable*, and no path rule can
+/// reach inside a shell command: `python3 -c 'open(...).read()'` (an
+/// allow-listed program) read the API keys, and `cargo run` can run code that
+/// does the same. Only removing the files from the namespace closes that.
+///
+/// **Fail closed.** The first version masked only `<home>/.agents` and returned
+/// early when that directory was missing — which handed back a sandbox with the
+/// entire home directory readable, and it did so silently. The mask now always
+/// emits a `--tmpfs <home>`: a home directory that has no `.agents` still holds
+/// `~/.ssh`, `~/.aws`, `~/.gnupg` and the browser profile, so "nothing to hide
+/// here" was the wrong conclusion. An absent `<home>/.agents` is only a reason
+/// to skip *re-binding skills*, never to skip the mask.
+///
+/// Ordering matters and every entry is derived from the real filesystem:
+///
+/// - `--tmpfs <home>` hides everything under the home directory by replacing it
+///   with an empty writable one.
 /// - `--ro-bind <home>/.agents/skills …` puts the installed skills back, because
-///   a session is expected to read them (a child is told where they are). Read
-///   only is correct and, importantly, not a regression: skills are created,
-///   edited, and removed by the harness in-process (`commands::edit_skill` runs
-///   a plain `std::process::Command`), never by a sandboxed shell, so a shell
-///   that cannot write here loses no capability.
+///   a session is told where they are and is expected to read them. Read only is
+///   correct and not a regression: skills are created, edited, and removed by
+///   the harness in-process (`commands::edit_skill` runs a plain
+///   `std::process::Command`), never by a sandboxed shell.
+/// - `--bind <cargo home> …` and `--ro-bind <host>/.cargo …` put the build caches
+///   back. Without the first, `cargo` is unusable: its registry would live in the
+///   empty tmpfs, so every command would try to re-download crates into a
+///   network-isolated namespace and fail with "attempting to make an HTTP
+///   request, but --offline was specified". This is the deliberate trade-off of
+///   masking: a command can read the repository and `/tmp` but not its own cache,
+///   except for Cargo's, which a repository build cannot work without.
 ///
-/// The mask is skipped when the directory is missing: bwrap fails on
-/// `--ro-bind` of a nonexistent source, and a home without `~/.agents` has no
-/// credential to hide. That is also why the skills bind is conditional rather
-/// than assumed.
+/// Paths are checked with `is_dir` before they are bound, because bubblewrap
+/// fails the whole command on a `--tmpfs`/`--bind` whose source is missing.
 #[cfg(target_os = "linux")]
-fn mask_vault(cmd: &mut Command) {
+fn mask_home(cmd: &mut Command, project: &Path) -> Vec<String> {
     let Some(home) = std::env::home_dir() else {
-        return;
+        return Vec::new();
     };
-    let agents = home.join(".agents");
-    if !agents.is_dir() {
-        return;
+    // A home directory that does not exist leaves nothing to hide.
+    if !home.is_dir() {
+        return Vec::new();
     }
-    cmd.arg("--tmpfs").arg(&agents);
+    let masked = vec![home.display().to_string()];
+    cmd.arg("--tmpfs").arg(&home);
 
+    // Project directory: a checkout is routinely nested under the home
+    // directory (`~/src/project`), and hiding `/`'s home would hide the work.
+    if project.starts_with(&home) && project != home {
+        cmd.arg("--bind").arg(project).arg(project);
+    }
+
+    let agents = home.join(".agents");
     let skills = agents.join("skills");
     if skills.is_dir() {
         cmd.arg("--ro-bind").arg(&skills).arg(&skills);
     }
+
+    let cargo_home = std::env::var_os(cargo_home_var())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".cargo"));
+    if cargo_home.starts_with(&home) && cargo_home.is_dir() {
+        cmd.arg("--bind").arg(&cargo_home).arg(&cargo_home);
+    }
+    // The toolchain installed by rustup lives outside the cargo home, usually in
+    // `~/.rustup`; a `--ro-bind` is enough because a build only reads it.
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".rustup"));
+    if rustup_home.starts_with(&home) && rustup_home.is_dir() {
+        cmd.arg("--ro-bind").arg(&rustup_home).arg(&rustup_home);
+    }
+    masked
+}
+
+/// The variable Cargo itself uses to relocate its home directory.
+#[cfg(target_os = "linux")]
+fn cargo_home_var() -> &'static str {
+    "CARGO_HOME"
 }

@@ -603,6 +603,10 @@ pub enum Update {
         /// `summary` (a shell ask is per program, not per line). Empty when
         /// there is nothing extra to show.
         grant: String,
+        /// Set when allowing would hand over arbitrary code execution (an
+        /// interpreter, a compiler driver, or a process launcher), because the
+        /// policy reads a command string and never the child it starts.
+        warning: String,
     },
 }
 
@@ -612,6 +616,7 @@ pub struct PermissionPrompt {
     pub tool: String,
     pub summary: String,
     pub grant: String,
+    pub warning: String,
 }
 
 /// The TODO list as the pane draws it.

@@ -408,6 +408,18 @@ impl App {
         summary: impl Into<String>,
         grant: impl Into<String>,
     ) {
+        self.show_permission_wide(tool, summary, grant, "");
+    }
+
+    /// Opens a permission prompt, spelling out a consequence of allowing it that
+    /// the summary cannot express (see `ApprovalRequest::warning`).
+    pub fn show_permission_wide(
+        &mut self,
+        tool: impl Into<String>,
+        summary: impl Into<String>,
+        grant: impl Into<String>,
+        warning: impl Into<String>,
+    ) {
         self.picker = None;
         self.shells_panel = None;
         self.agent_form = None;
@@ -417,6 +429,7 @@ impl App {
             tool: tool.into(),
             summary: summary.into(),
             grant: grant.into(),
+            warning: warning.into(),
         });
     }
 

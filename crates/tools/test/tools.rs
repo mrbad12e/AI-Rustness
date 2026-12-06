@@ -313,6 +313,75 @@ fn the_sandbox_hides_the_credential_directory_but_keeps_skills_readable() {
 	);
 }
 
+/// The mask must hide the rest of the home directory even when the sandbox is
+/// not asked about credentials at all.
+///
+/// The first version masked only `<home>/.agents` and returned early when that
+/// directory was missing, so a home without it came back **fully readable** —
+/// the fail-open case this pins. `~/.ssh`, `~/.aws`, and the browser profile are
+/// as worth hiding as the API keys, and none of them live in `.agents`.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sandbox_hides_the_home_directory_beyond_skills_and_cargo() {
+	let _guard = grant_guard();
+	let Some(home) = std::env::home_dir() else {
+		return;
+	};
+	if !home.is_dir() {
+		return;
+	}
+
+	// The home directory itself is replaced, so an entry created here is not
+	// visible inside unless it is one of the re-bound paths below.
+	let command = format!("ls -A {}", home.display());
+	let listing = sandbox::run_command("sh", &["-c", command.as_str()])
+		.expect("listing the masked home must still work");
+	let entries: Vec<&str> = listing.split_whitespace().collect();
+	assert!(
+		entries.is_empty() || entries == [".agents"] || entries == [".cargo"],
+		"the masked home must not expose the real entries; saw: {listing}"
+	);
+	for secret in [".ssh", ".aws", ".gnupg", ".config", "Documents", "Downloads"] {
+		assert!(
+			!entries.contains(&secret),
+			"{secret} must not be visible inside the sandbox; saw: {listing}"
+		);
+	}
+
+	// A home entry that is definitely private must fail to open, not merely be
+	// absent from a listing.
+	let ssh = home.join(".ssh");
+	if ssh.is_dir() {
+		let command = format!("ls {}/.ssh", home.display());
+		assert!(
+			sandbox::run_command("sh", &["-c", command.as_str()]).is_err(),
+			"reading ~/.ssh inside the sandbox must fail"
+		);
+	}
+
+	// Cargo's registry is re-bound read-write, because a build that cannot read
+	// it would try to re-download crates into a network-isolated namespace.
+	let cargo_home = std::env::var_os("CARGO_HOME")
+		.map(std::path::PathBuf::from)
+		.unwrap_or_else(|| home.join(".cargo"));
+	if cargo_home.starts_with(&home) && cargo_home.is_dir() {
+		let command = format!("test -d {}", cargo_home.display());
+		sandbox::run_command("sh", &["-c", command.as_str()])
+			.expect("cargo home must stay readable inside the sandbox");
+	}
+
+	// And the mask is reported, so the trade-off is visible to a caller.
+	let probe = sandbox::SandboxedCommand::new("true", &[] as &[&str]).expect("probe command");
+	assert!(
+		probe
+			.masked_home()
+			.iter()
+			.any(|path| path == &home.display().to_string()),
+		"masked_home should name the home directory: {:?}",
+		probe.masked_home()
+	);
+}
+
 #[test]
 fn request_access_grants_a_directory_for_the_session() {
 	let _guard = grant_guard();
