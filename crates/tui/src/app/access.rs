@@ -644,10 +644,20 @@ impl App {
     }
 
     /// Replaces the partial skill name with the selected one, keeping the
-    /// `/skill:` form and closing the palette.
+    /// `/skill:` form.
+    ///
+    /// The trailing space is deliberate: `/skill:<name>` alone shows the skill,
+    /// and the useful form is `/skill:<name> <task>`. Completing without the
+    /// space would leave the palette matching the name itself, so the next
+    /// keystroke would be read as more of the name; with the space the user can
+    /// type the task straight away.
     pub(super) fn complete_skill(&mut self, name: &str) {
-        self.set_input(format!("/skill:{}", name));
-        self.command_dismissed = true;
+        self.set_input(format!("/skill:{} ", name));
+        self.command_selected = 0;
+        // Keep the skill list open: the next keystrokes are the task, which
+        // dismisses it on the first character anyway (`skill_query` returns
+        // `None` once the line contains a space after the name).
+        self.command_dismissed = false;
     }
 
     /// Editing the input re-arms the menus and selects the top match again.

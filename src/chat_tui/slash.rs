@@ -147,6 +147,11 @@ pub(super) fn handle_command(
                 )));
                 return Ok(CommandOutcome::SkillRemove(name));
             }
+            // The skill file is already read and the prompt composed; the caller
+            // runs the turn, because it owns the client and the live event loop.
+            commands::SkillReport::Invoke(invocation) => {
+                return Ok(CommandOutcome::SkillInvoke(invocation));
+            }
         },
         Command::Agent(subcommand) => match subcommand {
             commands::AgentSubcommand::List => {
@@ -285,5 +290,7 @@ pub(super) enum CommandOutcome {
     SkillRemove(String),
     /// Open a skill's `SKILL.md` in `$EDITOR`; the caller owns the terminal.
     SkillEdit(String),
+    /// Run a turn under an installed skill; the caller owns the turn runner.
+    SkillInvoke(commands::SkillInvocation),
 }
 

@@ -661,6 +661,72 @@ pub async fn run_chat(
                     CommandOutcome::SkillEdit(name) => {
                         pending_skill_edit = Some(name);
                     }
+                    CommandOutcome::SkillInvoke(invocation) => {
+                        // A skill invocation is an ordinary turn with a composed
+                        // prompt, so it goes through the same live loop as a
+                        // typed message: streaming, Esc, and the permission
+                        // panel all behave identically. The task's `@`-mentions
+                        // are expanded here, the skill file is not.
+                        let cwd = std::env::current_dir().unwrap_or_default();
+                        let expanded =
+                            crate::mentions::expand_with_installed_agents(&invocation.task, &cwd);
+                        for warning in &expanded.warnings {
+                            app.apply(Update::Warning(warning.clone()));
+                        }
+                        let invocation = invocation.with_task(expanded.text);
+                        app.apply(Update::Info(format!(
+                            "Running skill '{}' from {}.",
+                            invocation.name,
+                            invocation.path.display()
+                        )));
+                        // The prompt is built before the borrow of `invocation`
+                        // the loop does not need to outlive it.
+                        let prompt = invocation.prompt();
+                        cancel.reset();
+                        let quit = run_ui_turn(
+                            client,
+                            &mut session,
+                            &api_key,
+                            &options,
+                            &mut history,
+                            &mut next_seq,
+                            store,
+                            Submission::Composed {
+                                prompt: &prompt,
+                                display: &invocation.display(),
+                            },
+                            &steering,
+                            &cancel,
+                            &updates_tx,
+                            &events,
+                            &updates,
+                            &mut app,
+                            &mut terminal,
+                        )
+                        .await?;
+                        if matches!(quit, TurnOutcome::Quit) {
+                            break;
+                        }
+                        if auto_compact_on_threshold(
+                            client,
+                            &session,
+                            &api_key,
+                            store,
+                            &mut history,
+                            next_seq,
+                            &updates_tx,
+                            &events,
+                            &updates,
+                            &mut app,
+                            &mut terminal,
+                            &mut context_alert,
+                        )
+                        .await?
+                        {
+                            break;
+                        }
+                        dirty = true;
+                    }
                     CommandOutcome::None => {}
                 }
             } else {
@@ -681,8 +747,10 @@ pub async fn run_chat(
                     &mut history,
                     &mut next_seq,
                     store,
-                    &prompt,
-                    None,
+                    Submission::Typed {
+                        text: &prompt,
+                        display: None,
+                    },
                     &steering,
                     &cancel,
                     &updates_tx,

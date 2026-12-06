@@ -27,6 +27,7 @@ mod project;
 mod provider;
 mod review;
 mod session;
+mod skill;
 mod turn;
 
 pub(crate) use agent_cli::*;
@@ -36,14 +37,49 @@ pub(crate) use project::*;
 use provider::*;
 use review::*;
 pub use session::*;
+use skill::*;
 use turn::StdinApprover;
 
 fn short_session_id(id: &str) -> &str {
     id.get(..16).unwrap_or(id)
 }
 
+/// The skill invocation in a one-line prompt, or `None` when the prompt is
+/// ordinary text.
+///
+/// Only `/skill` reaches this: every other `/`-command keeps its existing
+/// meaning in `--prompt` (a literal message), and widening that here would make
+/// `--prompt "/help"` a different program from today's.
+fn skill_invocation_from_line(text: &str) -> Option<commands::SkillInvocation> {
+    match commands::Command::parse(text) {
+        Some(commands::Command::Skill(subcommand)) => match commands::skill_report(&subcommand) {
+            commands::SkillReport::Invoke(invocation) => Some(invocation),
+            commands::SkillReport::Error(message) => {
+                eprintln!("{}", message);
+                None
+            }
+            // `list`, `show`, `edit`, `remove`: management, not a turn. Leaving
+            // them as text would send `/skill list` to the model as prose.
+            _ => {
+                eprintln!(
+                    "--prompt: only /skill:<name> <task> runs a skill; use the interactive \
+                     session for /skill list, show, edit, and remove."
+                );
+                None
+            }
+        },
+        _ => None,
+    }
+}
+
 /// Appends one user message and runs the tool loop with plain stdout output.
 /// Shared by the REPL and the `--prompt` one-shot mode.
+///
+/// A `--prompt` naming a single `/skill:<name> <task>` line is run as that skill
+/// invocation, so a skill is usable from a script or a schedule and not only
+/// from the interactive loop. The spelling is strict on purpose: one command
+/// line only, because `--prompt` sends everything else as ordinary text and
+/// quietly changing that for some inputs would be worse than not supporting it.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_once(
     client: &Client,
@@ -58,6 +94,22 @@ pub async fn run_once(
     // `--prompt` never reads stdin, so an `ask` verdict fails closed here.
     let mut approver = DenyApprover;
     let cancel = CancelToken::default();
+    if let Some(invocation) = skill_invocation_from_line(text) {
+        return run_skill(
+            client,
+            session,
+            api_key,
+            options,
+            history,
+            next_seq,
+            store,
+            invocation,
+            &mut PrintObserver::default(),
+            &mut approver,
+            &cancel,
+        )
+        .await;
+    }
     run_once_with(
         client,
         session,
@@ -132,13 +184,41 @@ pub async fn run_once_report(
     }
     let text = expanded.text;
 
+    submit_turn(
+        client, session, api_key, options, history, next_seq, store, &text, observer, approver,
+        steering, cancel,
+    )
+    .await
+}
+
+/// Appends an already-composed user message and runs the turn over it.
+///
+/// Split out of [`run_once_report`] because a `/skill` invocation hands over a
+/// finished prompt: the skill's `SKILL.md`, the task, and the expanded
+/// attachments are assembled by the caller, and running the `@` expander over
+/// the result would treat text inside the skill file as mentions.
+#[allow(clippy::too_many_arguments)]
+pub async fn submit_turn(
+    client: &Client,
+    session: &mut Session,
+    api_key: &str,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    text: &str,
+    observer: &mut dyn ChatObserver,
+    approver: &mut dyn Approver,
+    steering: &Steering,
+    cancel: &CancelToken,
+) -> Result<chat::TurnReport> {
     history.push(ChatMessage {
         role: "user".to_string(),
-        content: Some(text.clone()),
+        content: Some(text.to_string()),
         tool_call_id: None,
         tool_calls: None,
     });
-    store.append_message(&session.id, *next_seq, &NewMessage::user(&text))?;
+    store.append_message(&session.id, *next_seq, &NewMessage::user(text))?;
     *next_seq += 1;
 
     run_turn(
@@ -342,6 +422,24 @@ pub async fn run_chat(
                         &mut next_seq,
                         store,
                         request,
+                    )
+                    .await?;
+                }
+                Handled::SkillInvoke(invocation) => {
+                    let mut approver = StdinApprover;
+                    let cancel = CancelToken::default();
+                    run_skill(
+                        client,
+                        &mut current_session,
+                        api_key.as_str(),
+                        &options,
+                        &mut history,
+                        &mut next_seq,
+                        store,
+                        invocation,
+                        &mut PrintObserver::default(),
+                        &mut approver,
+                        &cancel,
                     )
                     .await?;
                 }

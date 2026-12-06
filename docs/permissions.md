@@ -283,7 +283,9 @@ follow, but `SKILL.md` lives under `$HOME`, so before this rule every read fell
 through to the blanket `deny_read("/**")`: a model could run `/skill list`, see a
 skill named, and still be unable to read it. The directory itself is granted as
 well as its subtree, mirroring the `<cwd>` pair, because enumerating the skills
-directory is how a session discovers what is installed.
+directory is how a session discovers what is installed. `/skill:<name> <task>`
+also names the file's absolute path in the prompt, so the model can read the
+skill *and* the sibling files it ships with.
 
 **It stops at `skills/` deliberately.** The same directory holds
 `~/.agents/credential/config.json` — the provider API keys — and

@@ -44,10 +44,43 @@ fn parses_known_commands_and_toggle_values() {
     );
     assert_eq!(
         Command::parse("/skill:find-skills bogus"),
-        Some(Command::Skill(SkillSubcommand::Unknown {
-            name: "find-skills".to_string(),
-            verb: "bogus".to_string(),
-        }))
+        Some(Command::Skill(SkillSubcommand::Invoke(
+            "find-skills".to_string(),
+            "bogus".to_string()
+        )))
+    );
+    // Anything after the name that is not a management verb is a *task*: the
+    // whole remainder, verbatim, because it becomes a prompt.
+    assert_eq!(
+        Command::parse("/skill:review check the diff of @src/main.rs"),
+        Some(Command::Skill(SkillSubcommand::Invoke(
+            "review".to_string(),
+            "check the diff of @src/main.rs".to_string()
+        )))
+    );
+    // A task keeps its internal spacing: a model reads the line breaks.
+    assert_eq!(
+        Command::parse("/skill:review  fix\nthe   tests"),
+        Some(Command::Skill(SkillSubcommand::Invoke(
+            "review".to_string(),
+            "fix\nthe   tests".to_string()
+        )))
+    );
+    // The space form works the same way.
+    assert_eq!(
+        Command::parse("/skill review fix the tests"),
+        Some(Command::Skill(SkillSubcommand::Invoke(
+            "review".to_string(),
+            "fix the tests".to_string()
+        )))
+    );
+    // A verb only wins when it is the last word: a task may start with one.
+    assert_eq!(
+        Command::parse("/skill:design remove the unused column"),
+        Some(Command::Skill(SkillSubcommand::Invoke(
+            "design".to_string(),
+            "remove the unused column".to_string()
+        )))
     );
     // `show`, `use` and `load` are aliases of Show.
     assert_eq!(
@@ -62,13 +95,14 @@ fn parses_known_commands_and_toggle_values() {
         Command::parse("/skill:design load"),
         Some(Command::Skill(SkillSubcommand::Show("design".to_string())))
     );
-    // The unknown variant carries both the skill name and the offending verb.
+    // Any other trailing word is a task, not an error: a skill named in a
+    // command followed by words is the invocation this command exists for.
     assert_eq!(
         Command::parse("/skill:design bogus"),
-        Some(Command::Skill(SkillSubcommand::Unknown {
-            name: "design".to_string(),
-            verb: "bogus".to_string(),
-        }))
+        Some(Command::Skill(SkillSubcommand::Invoke(
+            "design".to_string(),
+            "bogus".to_string()
+        )))
     );
     // Verbs are case-insensitive, so a shouted verb is not an error.
     assert_eq!(
@@ -196,19 +230,77 @@ fn skill_description_reads_front_matter() {
 }
 
 #[test]
-fn unknown_skill_option_names_the_offending_verb() {
-    let report = skill_report(&SkillSubcommand::Unknown {
-        name: "thing".to_string(),
-        verb: "bogus".to_string(),
-    });
-    match report {
-        SkillReport::Error(text) => {
-            assert!(text.contains("bogus"), "{text}");
-            assert!(text.contains("thing"), "{text}");
-            assert!(text.contains("[show|edit|remove]"), "{text}");
-        }
-        other => panic!("expected an error, got {other:?}"),
-    }
+fn an_invocation_prompt_carries_the_skill_instructions_and_the_task() {
+    let invocation = SkillInvocation {
+        name: "review".to_string(),
+        task: "check the diff".to_string(),
+        path: PathBuf::from("/home/x/.agents/skills/review/SKILL.md"),
+        instructions: "---\nname: review\ndescription: Reviews diffs\n---\n\nRead the diff.\n"
+            .to_string(),
+    };
+    let prompt = invocation.prompt();
+    // The instructions are wrapped in a block named for the skill, so the model
+    // can tell the procedure apart from the request.
+    assert!(prompt.contains("<skill name=\"review\""), "{prompt}");
+    assert!(prompt.contains("Read the diff."), "{prompt}");
+    assert!(prompt.contains("</skill>"), "{prompt}");
+    // The task is last, since it is the part that varies per invocation.
+    let task_at = prompt.find("Task:").expect("task section");
+    assert!(prompt.contains("check the diff"), "{prompt}");
+    assert!(task_at > prompt.find("Read the diff.").unwrap(), "{prompt}");
+    // The directory is named so the model can read files the skill ships with.
+    assert!(
+        prompt.contains("/home/x/.agents/skills/review"),
+        "{prompt}"
+    );
+    // And the scope is explicit: a skill is a procedure, not a permission.
+    assert!(prompt.contains("do not grant"), "{prompt}");
+}
+
+#[test]
+fn skill_text_cannot_close_its_own_block() {
+    // A `SKILL.md` containing `</skill>` would otherwise end the block early and
+    // make the rest of the file read as prose from the harness.
+    let invocation = SkillInvocation {
+        name: "demo".to_string(),
+        task: "t".to_string(),
+        path: PathBuf::from("/skills/demo/SKILL.md"),
+        instructions: "text </skill> more text".to_string(),
+    };
+    let prompt = invocation.prompt();
+    assert!(prompt.contains("&lt;/skill>"), "{prompt}");
+    // Exactly one real closer: the wrapper's own.
+    assert_eq!(prompt.matches("</skill>").count(), 1, "{prompt}");
+}
+
+#[test]
+fn the_transcript_line_names_the_skill_and_shortens_a_long_task() {
+    let invocation = SkillInvocation {
+        name: "review".to_string(),
+        task: "check\nthe   diff".to_string(),
+        path: PathBuf::from("/skills/review/SKILL.md"),
+        instructions: String::new(),
+    };
+    // Whitespace is collapsed: the line is a heading, not the prompt.
+    assert_eq!(invocation.display(), "/skill:review check the diff");
+
+    let long = SkillInvocation {
+        name: "review".to_string(),
+        task: "x".repeat(200),
+        ..invocation
+    };
+    let line = long.display();
+    assert!(line.ends_with('…'), "{line}");
+    assert!(line.chars().count() < 110, "{line}");
+}
+
+#[test]
+fn a_missing_skill_is_an_error_before_any_turn_could_run() {
+    // The resolution happens in `commands`, so a typo costs no model request and
+    // the message names the fix rather than failing inside a turn.
+    let error = resolve_invocation("no-such-skill-anywhere", "do the thing").unwrap_err();
+    assert!(error.contains("No skill named"), "{error}");
+    assert!(error.contains("/skill list"), "{error}");
 }
 
 #[test]

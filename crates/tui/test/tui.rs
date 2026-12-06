@@ -370,14 +370,50 @@ fn skill_palette_offers_installed_names_and_completes_to_the_colon_form() {
     let menu = app.command_menu().unwrap();
     assert_eq!(menu.items[0].name, "reverse-engineer-anything");
 
-    // Enter picks the highlighted skill instead of submitting a partial name.
+    // Enter picks the highlighted skill instead of submitting a partial name,
+    // and leaves a trailing space so the task can be typed straight away.
     assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
-    assert_eq!(app.input(), "/skill:reverse-engineer-anything");
+    assert_eq!(app.input(), "/skill:reverse-engineer-anything ");
 
     // The completed form is submitted by the next Enter.
     assert_eq!(
         app.handle_key(key(KeyCode::Enter)),
-        Some(Action::Submit("/skill:reverse-engineer-anything".to_string()))
+        Some(Action::Submit(
+            "/skill:reverse-engineer-anything".to_string()
+        ))
+    );
+}
+
+#[test]
+fn a_task_typed_after_a_completed_skill_name_is_submitted_whole() {
+    // The point of the trailing space: `/skill:<name> <task>` is the form that
+    // runs the skill. Once a task is being typed the palette is out of the way
+    // (`skill_query` stops at the whitespace) and Enter sends the line as typed.
+    let mut app = commands_app();
+    app.set_skills(vec![CommandEntry {
+        name: "review".to_string(),
+        arguments: String::new(),
+        description: "reviews code".to_string(),
+    }]);
+
+    app.set_input("/skill:rev");
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), None);
+    assert_eq!(app.input(), "/skill:review ");
+    // The trailing space already ends the skill-name query, so the palette is
+    // out of the way and the next keystrokes are the task.
+    assert!(app.command_menu().is_none(), "the name query is finished");
+
+    for ch in "check the diff".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    assert_eq!(app.input(), "/skill:review check the diff");
+    assert!(
+        app.command_menu().is_none(),
+        "a task is not a skill-name query"
+    );
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/skill:review check the diff".to_string()))
     );
 }
 

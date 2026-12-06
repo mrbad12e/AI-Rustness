@@ -160,6 +160,35 @@ pub(super) enum TurnOutcome {
     Quit,
 }
 
+/// What the turn loop should send for one submission.
+///
+/// Two kinds, because they differ in one thing that matters: who expands
+/// `@`-mentions. A typed line is expanded by the turn, since the user may have
+/// written `@src/main.rs` into it. A composed prompt (a `/skill` invocation) is
+/// already assembled — the caller expanded the *task* and deliberately left the
+/// skill file alone — so running the expander over it again would treat text
+/// inside a `SKILL.md` as mentions.
+pub(super) enum Submission<'a> {
+    /// Text the user typed. `display` overrides the transcript line, which
+    /// `/loop` uses to show the user's task while sending a longer protocol.
+    Typed {
+        text: &'a str,
+        display: Option<&'a str>,
+    },
+    /// A prompt the caller composed, sent verbatim.
+    Composed { prompt: &'a str, display: &'a str },
+}
+
+impl Submission<'_> {
+    /// The line the transcript shows for this submission.
+    fn display(&self) -> &str {
+        match self {
+            Submission::Typed { text, display } => display.unwrap_or(text),
+            Submission::Composed { display, .. } => display,
+        }
+    }
+}
+
 /// Runs one turn while the UI keeps repainting and handling keys.
 ///
 /// A single [`CancelToken`] lives for the whole app loop: it is reset before
@@ -169,6 +198,7 @@ pub(super) enum TurnOutcome {
 /// this tool ran` for the calls it did not run, and finish cleanly. If it does
 /// not stop in time, the future is dropped as before and the user is told a
 /// tool did not stop.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_ui_turn(
     client: &Client,
     session: &mut Session,
@@ -177,10 +207,7 @@ pub(super) async fn run_ui_turn(
     history: &mut Vec<ChatMessage>,
     next_seq: &mut i64,
     store: &mut Store,
-    text: &str,
-    // What the transcript shows for this turn. `None` shows the sent text;
-    // `/loop` shows the user's task while sending the longer protocol.
-    display: Option<&str>,
+    submission: Submission<'_>,
     steering: &Steering,
     cancel: &CancelToken,
     updates_tx: &Sender<Update>,
@@ -189,7 +216,7 @@ pub(super) async fn run_ui_turn(
     app: &mut App,
     terminal: &mut Terminal,
 ) -> Result<TurnOutcome> {
-    app.apply(Update::User(display.unwrap_or(text).to_string()));
+    app.apply(Update::User(submission.display().to_string()));
     app.apply(Update::Busy(true));
     app.tick();
     terminal.draw(app)?;
@@ -199,20 +226,44 @@ pub(super) async fn run_ui_turn(
         current_child: None,
     };
     let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
-    let turn = run_once_report(
-        client,
-        session,
-        api_key,
-        options,
-        history,
-        next_seq,
-        store,
-        text,
-        &mut observer,
-        &mut approver,
-        steering,
-        cancel,
-    );
+    let turn = async {
+        match submission {
+            Submission::Typed { text, .. } => {
+                run_once_report(
+                    client,
+                    session,
+                    api_key,
+                    options,
+                    history,
+                    next_seq,
+                    store,
+                    text,
+                    &mut observer,
+                    &mut approver,
+                    steering,
+                    cancel,
+                )
+                .await
+            }
+            Submission::Composed { prompt, .. } => {
+                crate::repl::submit_turn(
+                    client,
+                    session,
+                    api_key,
+                    options,
+                    history,
+                    next_seq,
+                    store,
+                    prompt,
+                    &mut observer,
+                    &mut approver,
+                    steering,
+                    cancel,
+                )
+                .await
+            }
+        }
+    };
     tokio::pin!(turn);
 
     let mut dirty = false;
@@ -368,7 +419,10 @@ pub(super) async fn run_ui_loop(
         // The task is shown once, even though the first turn sends the same
         // text; continuation turns show their protocol message, which is short
         // and explains what the model was asked to do.
-        let display = (iteration == 1).then_some(request.task.as_str());
+        let submission = Submission::Typed {
+            text: &text,
+            display: (iteration == 1).then_some(request.task.as_str()),
+        };
 
         // A fresh token per iteration: Esc only cancels the turn it is pressed
         // during, and a completed iteration must not poison the next one.
@@ -382,8 +436,7 @@ pub(super) async fn run_ui_loop(
             history,
             next_seq,
             store,
-            &text,
-            display,
+            submission,
             steering,
             cancel,
             updates_tx,
