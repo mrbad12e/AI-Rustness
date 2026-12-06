@@ -539,6 +539,26 @@ fn an_interpreter_grant_is_flagged_as_arbitrary_code() {
 }
 
 #[test]
+fn an_interpreter_warning_names_each_program_once() {
+	// `Vec::dedup` only removes adjacent duplicates, so a command that mentions
+	// the same interpreter twice used to print "python3, ls, python3".
+	let actions = vec![
+		Action::run_command("python3"),
+		Action::run_command("cargo"),
+		Action::run_command("python3"),
+	];
+	let target = Action::run_command("python3 a && cargo b && python3 c");
+	let request = ApprovalRequest {
+		tool: "bash",
+		actions: &actions,
+		target: Some(&target),
+	};
+	let warning = request.warning().expect("an interpreter grant must warn");
+	assert_eq!(warning.matches("python3").count(), 1, "{warning}");
+	assert_eq!(warning.matches("cargo").count(), 1, "{warning}");
+}
+
+#[test]
 fn rule_serde_accepts_allow_and_ask() {
 	let allow: Rule = serde_json::from_str(r#"{"kind":"ReadFile","pattern":"src/**","allow":true}"#)
 		.unwrap();

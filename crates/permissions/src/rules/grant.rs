@@ -130,8 +130,14 @@ impl ApprovalRequest<'_> {
 		if culprits.is_empty() {
 			return None;
 		}
-		let mut names = culprits;
-		names.dedup();
+		let mut names: Vec<&str> = Vec::new();
+		for name in culprits {
+			// `Vec::dedup` only removes *adjacent* duplicates, so
+			// `python3, ls, python3` would keep both interpreters.
+			if !names.contains(&name) {
+				names.push(name);
+			}
+		}
 		Some(format!(
 			"allowing {} runs arbitrary code: it can start any program, including ones this session denies",
 			names.join(", ")

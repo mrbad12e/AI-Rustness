@@ -128,6 +128,9 @@ pub struct SandboxedCommand {
     /// undocumented side effect: a command run this way can read the repository
     /// and `/tmp`, but not its own cache in `$HOME`.
     masked_home: Vec<String>,
+    /// Runtime and socket paths hidden because they live outside `$HOME`, and
+    /// the home mask cannot reach them (`/run/user/<uid>`, `/tmp/.X11-unix`).
+    masked_runtime: Vec<String>,
 }
 
 impl SandboxedCommand {
@@ -144,6 +147,9 @@ impl SandboxedCommand {
                 .arg(seatbelt_profile(&project, &access_grants()))
                 .arg(command)
                 .args(&args);
+            // The harness process carries provider keys and session sockets that
+            // a granted interpreter could read; only the allowlist survives.
+            apply_sandbox_env(&mut cmd);
             // Own process group so a timeout can kill the whole tree.
             #[cfg(unix)]
             {
@@ -155,56 +161,73 @@ impl SandboxedCommand {
                 sandboxed: true,
                 timeout: COMMAND_TIMEOUT,
                 masked_home: Vec::new(),
+                masked_runtime: Vec::new(),
             });
         }
 
         #[cfg(target_os = "linux")]
         {
-            if let Some(bwrap) = find_bwrap() {
-                let mut cmd = Command::new(bwrap);
-                // Set once `mask_home` replaces parts of the home directory;
-                // read back as `SandboxedCommand::masked_home`.
-                let masked_home;
-                // Default: let the command see the real /tmp (still read-only via --ro-bind / /).
-                // Make it writable so temp files behave like the host and are shared with the file tools.
-                cmd.args(["--die-with-parent", "--new-session", "--unshare-net"])
-                    .args(["--ro-bind", "/", "/"])
-                    .args(["--dev", "/dev"])
-                    .args(["--proc", "/proc"])
-                    // Make /tmp writable by binding host /tmp through (instead of a private tmpfs).
-                    .args(["--bind", "/tmp", "/tmp"])
-                    .arg("--bind")
-                    .arg(&project)
-                    .arg(&project);
-                // Hide the private part of the home directory from every
-                // command.
-                //
-                // `--ro-bind / /` makes the filesystem read-only but leaves it
-                // *readable*, and no path rule can reach inside a shell command:
-                // `python3 -c 'open(...).read()'` (an allow-listed program) read
-                // the API keys, and `cargo run` can run code that does the same.
-                // Only removing the files from the namespace closes that.
-                masked_home = mask_home(&mut cmd, &project);
-                // Session grants: directories the user approved through
-                // request_access. Applied after the read-only `/` and the
-                // project bind, so they overlay both.
-                for grant in ordered_grants(&access_grants()) {
-                    cmd.arg(if grant.write { "--bind" } else { "--ro-bind" })
-                        .arg(&grant.path)
-                        .arg(&grant.path);
-                }
-                cmd.arg("--chdir")
-                    .arg(&project)
-                    .arg("--")
-                    .arg(command)
-                    .args(&args);
-                return Ok(Self {
-                    command: cmd,
-                    sandboxed: true,
-                    timeout: COMMAND_TIMEOUT,
-                    masked_home,
-                });
+            // Fail closed. Falling back to a plain spawn here would hand a
+            // granted interpreter the real `$HOME`, the network, and every
+            // inherited secret; the sandbox is the only read boundary the shell
+            // has, so "bwrap is missing" must stop the command, not silently
+            // widen it.
+            let Some(bwrap) = find_bwrap() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "sandbox unavailable: bubblewrap (bwrap) is not installed, so the command was not run; install bubblewrap or run the harness where it is available",
+                ));
+            };
+            let mut cmd = Command::new(bwrap);
+            // The harness process itself carries provider tokens and session
+            // sockets (`SSH_AUTH_SOCK`, `DBUS_*`, `KAGGLE_API_TOKEN`, ...). A
+            // granted interpreter can read every inherited variable, so only
+            // the allowlist reaches the command.
+            apply_sandbox_env(&mut cmd);
+            // Default: let the command see the real /tmp (still read-only via --ro-bind / /).
+            // Make it writable so temp files behave like the host and are shared with the file tools.
+            cmd.args(["--die-with-parent", "--new-session", "--unshare-net"])
+                .args(["--ro-bind", "/", "/"])
+                .args(["--dev", "/dev"])
+                .args(["--proc", "/proc"])
+                // Make /tmp writable by binding host /tmp through (instead of a private tmpfs).
+                .args(["--bind", "/tmp", "/tmp"])
+                .arg("--bind")
+                .arg(&project)
+                .arg(&project);
+            // Hide the private part of the home directory from every
+            // command.
+            //
+            // `--ro-bind / /` makes the filesystem read-only but leaves it
+            // *readable*, and no path rule can reach inside a shell command:
+            // `python3 -c 'open(...).read()'` (an allow-listed program) read
+            // the API keys, and `cargo run` can run code that does the same.
+            // Only removing the files from the namespace closes that.
+            let masked_home = mask_home(&mut cmd, &project);
+            // `$HOME` is not the only place a session credential lives: the
+            // ssh-agent, the session bus, and the X11 socket sit under
+            // `/run/user/<uid>` and `/tmp`, outside the home mask.
+            let masked_runtime = mask_runtime_sockets(&mut cmd);
+            // Session grants: directories the user approved through
+            // request_access. Applied after the read-only `/` and the
+            // project bind, so they overlay both.
+            for grant in ordered_grants(&access_grants()) {
+                cmd.arg(if grant.write { "--bind" } else { "--ro-bind" })
+                    .arg(&grant.path)
+                    .arg(&grant.path);
             }
+            cmd.arg("--chdir")
+                .arg(&project)
+                .arg("--")
+                .arg(command)
+                .args(&args);
+            return Ok(Self {
+                command: cmd,
+                sandboxed: true,
+                timeout: COMMAND_TIMEOUT,
+                masked_home,
+                masked_runtime,
+            });
         }
 
         #[allow(unreachable_code)]
@@ -221,6 +244,7 @@ impl SandboxedCommand {
                 sandboxed: false,
                 timeout: COMMAND_TIMEOUT,
                 masked_home: Vec::new(),
+                masked_runtime: Vec::new(),
             })
         }
     }
@@ -336,6 +360,12 @@ impl SandboxedCommand {
         &self.masked_home
     }
 
+    /// Runtime and socket directories this command could not see, because they
+    /// live outside `$HOME` (see `mask_runtime_sockets`).
+    pub fn masked_runtime(&self) -> &[String] {
+        &self.masked_runtime
+    }
+
     pub fn command_mut(&mut self) -> &mut Command {
         &mut self.command
     }
@@ -440,16 +470,69 @@ fn escape_seatbelt(path: &Path) -> String {
 
 #[cfg(target_os = "linux")]
 fn find_bwrap() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join("bwrap"))
+    if let Some(path) = std::env::var_os("PATH") {
+        if let Some(found) = std::env::split_paths(&path)
+            .map(|dir| dir.join("bwrap"))
+            .find(|candidate| candidate.is_file())
+        {
+            return Some(found);
+        }
+    }
+    // A harness started with a narrowed PATH must still find the sandbox it
+    // depends on; failing closed for a missing `PATH` entry would be a
+    // regression, not a security win.
+    ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"]
+        .into_iter()
+        .map(PathBuf::from)
         .find(|candidate| candidate.is_file())
+}
+
+/// Variables a sandboxed command may inherit.
+///
+/// This is an allowlist, not a deny-list. The harness process also carries
+/// provider keys and per-session sockets, and a granted interpreter can print
+/// any variable it receives; a deny-list would have to name every secret, and a
+/// new one would leak until it was added.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) const SANDBOX_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "COLORTERM",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+];
+
+/// Replaces the child environment with [`SANDBOX_ENV`] plus `LC_*`.
+///
+/// `$HOME` stays the real path even though the directory is masked: tools need
+/// a writable home to resolve `~`, and `mask_home` has already replaced what is
+/// under it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn apply_sandbox_env(cmd: &mut Command) {
+    cmd.env_clear();
+    for &name in SANDBOX_ENV {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    for (name, value) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("LC_") {
+            cmd.env(&name, value);
+        }
+    }
 }
 
 /// Removes the private part of the home directory from the command's view.
 ///
-/// Returns the entries that were hidden, or `None` when there was no home
-/// directory to hide.
+/// Returns the entries that were hidden; empty when there was no home directory
+/// to hide.
 ///
 /// `--ro-bind / /` leaves the whole filesystem *readable*, and no path rule can
 /// reach inside a shell command: `python3 -c 'open(...).read()'` (an
@@ -473,7 +556,7 @@ fn find_bwrap() -> Option<PathBuf> {
 ///   correct and not a regression: skills are created, edited, and removed by
 ///   the harness in-process (`commands::edit_skill` runs a plain
 ///   `std::process::Command`), never by a sandboxed shell.
-/// - `--bind <cargo home> …` and `--ro-bind <host>/.cargo …` put the build caches
+/// - `--bind <cargo home> …` and `--ro-bind <rustup home> …` put the build caches
 ///   back. Without the first, `cargo` is unusable: its registry would live in the
 ///   empty tmpfs, so every command would try to re-download crates into a
 ///   network-isolated namespace and fail with "attempting to make an HTTP
@@ -528,4 +611,40 @@ fn mask_home(cmd: &mut Command, project: &Path) -> Vec<String> {
 #[cfg(target_os = "linux")]
 fn cargo_home_var() -> &'static str {
     "CARGO_HOME"
+}
+
+/// Hides the per-user runtime and X11 socket directories, which live outside
+/// `$HOME` and therefore survive `mask_home`.
+///
+/// The ssh-agent, the session bus (`DBUS_SESSION_BUS_ADDRESS`), and
+/// `XAUTHORITY` all point into `/run/user/<uid>`. Clearing the environment stops
+/// a command from being handed those paths, but a program can still guess them,
+/// so the directory itself has to disappear. Masking `/tmp/.X11-unix` removes
+/// the other socket a sandboxed command could use to reach the host desktop.
+///
+/// Returns the paths that were hidden, for `SandboxedCommand::masked_runtime`.
+#[cfg(target_os = "linux")]
+fn mask_runtime_sockets(cmd: &mut Command) -> Vec<String> {
+    let mut masked = Vec::new();
+    if let Some(uid) = current_uid() {
+        let runtime = PathBuf::from(format!("/run/user/{uid}"));
+        if runtime.is_dir() {
+            cmd.arg("--tmpfs").arg(&runtime);
+            masked.push(runtime.display().to_string());
+        }
+    }
+    let x11 = PathBuf::from("/tmp/.X11-unix");
+    if x11.is_dir() {
+        cmd.arg("--tmpfs").arg(&x11);
+        masked.push(x11.display().to_string());
+    }
+    masked
+}
+
+/// The real uid of this process, read from `/proc/self` so the crate needs no
+/// `libc` dependency. `None` when `/proc` is unavailable.
+#[cfg(target_os = "linux")]
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
 }

@@ -58,6 +58,16 @@ fn grant_guard() -> std::sync::MutexGuard<'static, ()> {
 	LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Whether the platform can sandbox a command at all.
+///
+/// `SandboxedCommand::new` now fails closed when `bwrap`/`sandbox-exec` is
+/// missing, so a machine without the helper cannot exercise these tests. They
+/// skip rather than fail, because "no sandbox installed" is an environment
+/// fact, not a product regression.
+fn sandbox_available() -> bool {
+	sandbox::SandboxedCommand::new("true", &[] as &[&str]).is_ok()
+}
+
 #[test]
 fn str_replace_reports_the_line_it_changed() {
 	let dir = temp_dir("report");
@@ -233,6 +243,9 @@ fn clip_tool_output_leaves_small_results_alone() {
 #[test]
 fn execute_tool_caps_a_large_bash_result() {
 	let _guard = grant_guard();
+	if !sandbox_available() {
+		return;
+	}
 	let result = execute_tool(
 		"bash",
 		&serde_json::json!({"command": "head -c 200000 /dev/zero | tr '\\0' x"}),
@@ -246,6 +259,9 @@ fn execute_tool_caps_a_large_bash_result() {
 #[test]
 fn sandboxed_commands_get_a_writable_tmp() {
 	let _guard = grant_guard();
+	if !sandbox_available() {
+		return;
+	}
 	// `--ro-bind / /` makes the host `/tmp` read-only too, which breaks cargo
 	// test and mktemp. The sandbox binds the host `/tmp` through read-write.
 	let name = format!("my-rust-harness-tmp-probe-{}", process::id());
@@ -267,6 +283,9 @@ fn sandboxed_commands_get_a_writable_tmp() {
 #[test]
 fn the_sandbox_hides_the_credential_directory_but_keeps_skills_readable() {
 	let _guard = grant_guard();
+	if !sandbox_available() {
+		return;
+	}
 	let Some(home) = std::env::home_dir() else {
 		return;
 	};
@@ -324,6 +343,9 @@ fn the_sandbox_hides_the_credential_directory_but_keeps_skills_readable() {
 #[test]
 fn the_sandbox_hides_the_home_directory_beyond_skills_and_cargo() {
 	let _guard = grant_guard();
+	if !sandbox_available() {
+		return;
+	}
 	let Some(home) = std::env::home_dir() else {
 		return;
 	};
@@ -379,6 +401,76 @@ fn the_sandbox_hides_the_home_directory_beyond_skills_and_cargo() {
 			.any(|path| path == &home.display().to_string()),
 		"masked_home should name the home directory: {:?}",
 		probe.masked_home()
+	);
+}
+
+/// The harness process carries provider tokens and session sockets; a granted
+/// interpreter can print any variable it inherits. Only the allowlist may cross
+/// the sandbox boundary.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sandbox_drops_environment_variables_outside_the_allowlist() {
+	let _guard = grant_guard();
+	if !sandbox_available() {
+		return;
+	}
+	// `cargo test` always sets this for the test binary; the shell does not
+	// synthesize it, so "unset" inside the child is real evidence.
+	if std::env::var_os("CARGO_PKG_NAME").is_none() {
+		return;
+	}
+	let output = sandbox::run_command("sh", &["-c", "printf '%s' \"${CARGO_PKG_NAME-unset}\""])
+		.expect("probe environment");
+	assert_eq!(
+		output, "unset",
+		"CARGO_PKG_NAME must not reach a sandboxed command"
+	);
+
+	// The allowlist is not empty: a build needs PATH to find its programs.
+	let path = sandbox::run_command("sh", &["-c", "printf '%s' \"$PATH\""]).expect("probe PATH");
+	assert!(!path.is_empty(), "PATH must reach the sandbox");
+}
+
+/// `/run/user/<uid>` is outside `$HOME`, so the home mask does not cover it.
+/// The ssh-agent and session bus live there; clearing the environment hides the
+/// path, but a program can guess it, so the directory must be empty inside.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sandbox_hides_the_per_user_runtime_directory() {
+	let _guard = grant_guard();
+	if !sandbox_available() {
+		return;
+	}
+	use std::os::unix::fs::MetadataExt;
+	let Some(uid) = std::fs::metadata("/proc/self")
+		.ok()
+		.map(|meta| meta.uid())
+	else {
+		return;
+	};
+	let dir = format!("/run/user/{uid}");
+	if !Path::new(&dir).is_dir() {
+		return;
+	}
+	let has_entries = fs::read_dir(&dir)
+		.map(|mut entries| entries.next().is_some())
+		.unwrap_or(false);
+	if !has_entries {
+		return;
+	}
+	let command = format!("ls -A {dir}");
+	let listing = sandbox::run_command("sh", &["-c", command.as_str()])
+		.expect("list runtime directory");
+	assert!(
+		listing.trim().is_empty(),
+		"the per-user runtime directory must be empty inside the sandbox; saw: {listing}"
+	);
+
+	let probe = sandbox::SandboxedCommand::new("true", &[] as &[&str]).expect("probe command");
+	assert!(
+		probe.masked_runtime().iter().any(|path| path == &dir),
+		"masked_runtime should name {dir}: {:?}",
+		probe.masked_runtime()
 	);
 }
 
@@ -502,7 +594,14 @@ fn a_granted_directory_becomes_writable_inside_the_sandbox() {
 		return;
 	}
 
-	let probe = sandbox::SandboxedCommand::new("true", &[] as &[&str]).expect("probe command");
+	let probe = match sandbox::SandboxedCommand::new("true", &[] as &[&str]) {
+		Ok(probe) => probe,
+		Err(_) => {
+			// No sandbox helper: `new` fails closed, so there is nothing to test.
+			let _ = fs::remove_dir_all(&dir);
+			return;
+		}
+	};
 	if !probe.is_sandboxed() {
 		let _ = fs::remove_dir_all(&dir);
 		return;
@@ -533,6 +632,9 @@ fn a_granted_directory_becomes_writable_inside_the_sandbox() {
 #[test]
 fn a_backgrounded_child_does_not_delay_the_result() {
 	let _guard = grant_guard();
+	if !sandbox_available() {
+		return;
+	}
 	// The shell exits immediately, but `sleep` inherits stdout and holds the
 	// pipe open. `Command::output()` waited for that child (8s measured); the
 	// runner must return as soon as the shell exits.
@@ -550,6 +652,9 @@ fn a_backgrounded_child_does_not_delay_the_result() {
 #[test]
 fn a_hung_command_is_killed_at_the_timeout() {
 	let _guard = grant_guard();
+	if !sandbox_available() {
+		return;
+	}
 	let mut command = sandbox::SandboxedCommand::new("sh", &["-c", "sleep 5"])
 		.expect("sandboxed command")
 		.with_timeout(std::time::Duration::from_millis(300));
