@@ -17,6 +17,8 @@ pub enum MentionKind {
     Agent,
     File,
     Directory,
+    /// An MCP server, addressed as `@mcp:<name>`.
+    Mcp,
 }
 
 impl MentionKind {
@@ -26,6 +28,7 @@ impl MentionKind {
             MentionKind::Agent => "agent",
             MentionKind::File => "file",
             MentionKind::Directory => "dir",
+            MentionKind::Mcp => "mcp",
         }
     }
 }
@@ -64,6 +67,17 @@ impl MentionEntry {
             detail: target.clone(),
             target,
             kind: MentionKind::Directory,
+        }
+    }
+
+    /// An MCP server. The `mcp:` prefix is part of the target because that is
+    /// exactly what the user types, so the palette row can be selected without
+    /// rewriting the token.
+    pub fn mcp(name: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            target: format!("mcp:{}", name.into()),
+            kind: MentionKind::Mcp,
+            detail: detail.into(),
         }
     }
 }

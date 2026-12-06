@@ -270,12 +270,12 @@ fn home_dir() -> Result<PathBuf, Box<dyn Error>> {
 
 /// Loads the MCP server declarations and installs the process-wide hub.
 ///
-/// Deliberately does **not** connect: the lazy-connect decision says the first
-/// `tools/call` to a server is also its connection attempt, so startup only
-/// parses JSON. A config problem is reported once and yields zero servers —
-/// never a partial load, because `command`+`args` is arbitrary code execution at
-/// connect time and a half-read config would imply servers are available when
-/// they are not.
+/// Deliberately does **not** connect: a mention (`@mcp:<name>`) is the connection
+/// attempt, and the background discovery pass handles the rest, so startup only
+/// parses JSON. A config problem is reported once and yields zero servers for that
+/// file — never a partial load, because `command`+`args` is arbitrary code
+/// execution at connect time and a half-read manifest would imply a server is
+/// available when it is not.
 fn install_mcp() {
     let project = PathBuf::from(chat::launch_dir());
     let home = home_dir().ok();
@@ -290,9 +290,13 @@ fn install_mcp() {
         // therefore zero.
         return;
     }
+    // The manifest paths are the part a user needs to see: one server per file,
+    // and the project tree outranks the global one.
+    let names: Vec<&str> = servers.iter().map(|server| server.name.as_str()).collect();
     eprintln!(
-        "mcp: {} server(s) configured, connecting on first use",
-        servers.len()
+        "mcp: {} server(s) configured ({}), connecting on first use",
+        servers.len(),
+        names.join(", ")
     );
     mcp::install(mcp::McpHub::from_configs(servers, loaded.warnings));
 }

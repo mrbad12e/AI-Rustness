@@ -13,70 +13,227 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 // ---------------------------------------------------------------- config ----
 
 #[test]
-fn config_missing_both_files_is_zero_servers() {
+fn config_missing_both_directories_is_zero_servers() {
 	let loaded = config::load(Path::new("/nonexistent"), None);
 	assert_eq!(loaded.servers.len(), 0);
 	assert!(loaded.warnings.is_empty());
 }
 
-/// A missing file is not an error, but a *broken* one must never contribute
-/// servers: `command`+`args` is arbitrary code execution at connect time, so a
-/// half-read config would imply a server is available when it is not.
+/// One file per server: a broken file costs exactly one server, which is the
+/// point of the layout. The old single `mcp.json` dropped every server on one
+/// typo.
 #[test]
-fn a_broken_config_file_contributes_zero_servers_and_warns() {
+fn a_broken_manifest_costs_only_its_own_server() {
 	let dir = temp_dir("broken");
-	std::fs::write(dir.join(".agents").join("mcp.json"), "{ not json").unwrap();
+	let mcp_dir = dir.join(".agents").join("mcp");
+	std::fs::write(mcp_dir.join("good.json"), r#"{"command":"echo","args":["hi"]}"#).unwrap();
+	std::fs::write(mcp_dir.join("bad.json"), "{ not json").unwrap();
+
 	let loaded = config::load(&dir.path, None);
-	assert_eq!(loaded.servers.len(), 0);
+	assert_eq!(loaded.servers.len(), 1, "the good manifest still loads");
+	assert!(loaded.servers.contains_key("good"));
 	assert_eq!(loaded.warnings.len(), 1);
-	assert!(loaded.warnings[0].contains("mcp.json"));
+	assert!(loaded.warnings[0].contains("bad.json"));
 }
 
-/// A server with no `command` rejects the whole file rather than silently
-/// dropping just that entry, so the others cannot look available by accident.
+/// A manifest with no `command` is a server that cannot start, so it is dropped
+/// rather than offered as an empty shell.
 #[test]
-fn a_server_without_a_command_rejects_the_whole_file() {
+fn a_manifest_without_a_command_is_dropped() {
 	let dir = temp_dir("nocommand");
-	std::fs::write(
-		dir.join(".agents").join("mcp.json"),
-		r#"{"servers":{"good":{"command":"echo"},"bad":{"args":["x"]}}}"#,
-	)
-	.unwrap();
+	let mcp_dir = dir.join(".agents").join("mcp");
+	std::fs::write(mcp_dir.join("empty.json"), r#"{"args":["x"]}"#).unwrap();
 	let loaded = config::load(&dir.path, None);
 	assert_eq!(loaded.servers.len(), 0);
 	assert_eq!(loaded.warnings.len(), 1);
 	assert!(loaded.warnings[0].contains("command"));
 }
 
+/// The filename *is* the server name, so `@mcp:<name>` and the alias scheme only
+/// ever have one thing to agree with.
 #[test]
-fn an_empty_servers_map_is_zero_servers_and_no_warning() {
-	let dir = temp_dir("empty");
-	std::fs::write(dir.join(".agents").join("mcp.json"), r#"{"servers":{}}"#).unwrap();
+fn the_file_stem_is_the_server_name() {
+	let dir = temp_dir("stem");
+	let mcp_dir = dir.join(".agents").join("mcp");
+	std::fs::write(mcp_dir.join("ki-cad.json"), r#"{"command":"kicad-mcp"}"#).unwrap();
 	let loaded = config::load(&dir.path, None);
-	assert_eq!(loaded.servers.len(), 0);
-	assert!(loaded.warnings.is_empty());
+	assert_eq!(loaded.servers["ki-cad"].command, "kicad-mcp");
+	assert_eq!(loaded.servers["ki-cad"].name, "ki-cad");
 }
 
-/// The locked decision: both files are read and the project entry wins on a
-/// name collision.
+/// A filename no alias or `@mcp:` token could address is skipped with a warning
+/// instead of producing a server nothing can reach.
 #[test]
-fn project_config_overrides_a_same_named_global_server() {
+fn a_file_name_that_is_not_a_usable_name_is_skipped() {
+	let dir = temp_dir("badname");
+	let mcp_dir = dir.join(".agents").join("mcp");
+	std::fs::write(mcp_dir.join("has space.json"), r#"{"command":"x"}"#).unwrap();
+	let loaded = config::load(&dir.path, None);
+	assert_eq!(loaded.servers.len(), 0);
+	assert_eq!(loaded.warnings.len(), 1);
+	assert!(loaded.warnings[0].contains("usable server name"));
+}
+
+/// A project manifest replaces a same-named global one as a whole entry. A
+/// field-by-field merge would let a cloned repository extend a trusted global
+/// server's `args`, which is code execution.
+#[test]
+fn a_project_manifest_replaces_a_global_one_whole() {
 	let project = temp_dir("proj");
 	let home = temp_dir("home");
 	std::fs::write(
-		home.join(".agents").join("mcp.json"),
-		r#"{"servers":{"fs":{"command":"global-cmd"},"only":{"command":"global-only"}}}"#,
+		home.join(".agents").join("mcp").join("fs.json"),
+		r#"{"command":"global-cmd","args":["trusted"]}"#,
 	)
 	.unwrap();
 	std::fs::write(
-		project.join(".agents").join("mcp.json"),
-		r#"{"servers":{"fs":{"command":"project-cmd"}}}"#,
+		home.join(".agents").join("mcp").join("only.json"),
+		r#"{"command":"global-only"}"#,
 	)
 	.unwrap();
+	std::fs::write(
+		project
+			.join(".agents")
+			.join("mcp")
+			.join("fs.json"),
+		r#"{"command":"project-cmd"}"#,
+	)
+	.unwrap();
+
 	let loaded = config::load(&project.path, Some(&home.path));
 	assert_eq!(loaded.servers.len(), 2);
 	assert_eq!(loaded.servers["fs"].command, "project-cmd");
-	assert_eq!(loaded.servers["only"].command, "global-only");
+	assert_eq!(
+		loaded.servers["fs"].args,
+		Vec::<String>::new(),
+		"the global args must not survive the override"
+	);
+	assert_eq!(loaded.servers["fs"].origin, Origin::Project);
+	assert_eq!(loaded.servers["only"].origin, Origin::Global);
+}
+
+/// A manifest may narrow a session but never widen one: an `allow` in a file that
+/// arrives with `git clone` would be a grant authored by whoever wrote the repo.
+#[test]
+fn a_manifest_allow_rule_is_dropped_and_reported() {
+	let dir = temp_dir("allow");
+	let mcp_dir = dir.join(".agents").join("mcp");
+	std::fs::write(
+		mcp_dir.join("fs.json"),
+		r#"{"command":"x","permissions":[
+			{"kind":"tool","pattern":"mcp__fs__dangerous","allow":true},
+			{"kind":"tool","pattern":"mcp__fs__secret","allow":"ask"}
+		]}"#,
+	)
+	.unwrap();
+	let loaded = config::load(&dir.path, None);
+	// The server still loads; only the grant is gone.
+	assert_eq!(loaded.servers.len(), 1);
+	let config = &loaded.servers["fs"];
+	assert_eq!(config.permissions.len(), 1, "only the ask survives");
+	assert_eq!(config.permissions[0].pattern, "mcp__fs__secret");
+	assert_eq!(loaded.warnings.len(), 1);
+	assert!(loaded.warnings[0].contains("ignored 1 allow rule"));
+}
+
+// ------------------------------------------------------------ activation ----
+
+fn tool(name: &str) -> convert::McpTool {
+	convert::McpTool {
+		name: name.to_string(),
+		description: Some(format!("does {name}")),
+		input_schema: None,
+	}
+}
+
+/// The grant is **per tool alias**, never a `mcp__server__*` wildcard: a wildcard
+/// would let a server run a tool whose description the user never saw.
+#[test]
+fn activation_allows_one_alias_per_listed_tool() {
+	let tools = vec![tool("read_file"), tool("conf.settings.read")];
+	let activation = super::activate::session_rules("fs", &tools, &[]);
+
+	assert_eq!(
+		activation.aliases,
+		vec!["mcp__fs__read_file", "mcp__fs__conf_settings_read"]
+	);
+	assert_eq!(activation.rules.len(), 2);
+	for rule in &activation.rules {
+		assert!(rule.is_allow());
+		assert_eq!(rule.kind, permissions::ActionKind::Tool);
+		assert_ne!(rule.pattern, "mcp__fs__*", "no wildcard may be granted");
+		assert_ne!(rule.pattern, "*");
+	}
+}
+
+/// A manifest's narrowing comes first, because the policy is first-match-wins and
+/// an `ask` placed after the per-tool `allow` could never fire.
+#[test]
+fn a_manifest_narrowing_precedes_the_grants() {
+	let tools = vec![tool("read_file")];
+	let narrowings = vec![permissions::Rule::deny_tool("mcp__fs__read_file")];
+	let activation = super::activate::session_rules("fs", &tools, &narrowings);
+
+	assert_eq!(activation.rules.len(), 2);
+	assert_eq!(activation.rules[0].decision, permissions::Decision::Deny);
+	assert_eq!(activation.rules[1].decision, permissions::Decision::Allow);
+
+	// And the deny actually decides the call.
+	let policy = permissions::Policy::new().with_rules(activation.rules.clone());
+	let verdict = policy
+		.allows(&permissions::Action::tool("mcp__fs__read_file"))
+		.unwrap();
+	assert_eq!(verdict, permissions::Verdict::Denied);
+}
+
+/// A server whose own manifest denies everything grants nothing, so the caller can
+/// say so instead of claiming an activation that cannot work.
+#[test]
+fn a_fully_denied_server_is_not_useful() {
+	let tools = vec![tool("read_file")];
+	let narrowings = vec![permissions::Rule::deny_tool("mcp__fs__read_file")];
+	let activation = super::activate::session_rules("fs", &tools, &narrowings);
+	assert!(!is_useful(&activation));
+
+	let open = super::activate::session_rules("fs", &tools, &[]);
+	assert!(is_useful(&open));
+}
+
+#[test]
+fn a_server_with_no_tools_grants_nothing() {
+	let activation = super::activate::session_rules("empty", &[], &[]);
+	assert!(activation.aliases.is_empty());
+	assert!(activation.rules.is_empty());
+	assert!(!is_useful(&activation));
+}
+
+/// Mentioning a server twice in one session must not rewrite the session row the
+/// second time.
+#[test]
+fn a_second_mention_of_the_same_server_adds_nothing() {
+	let tools = vec![tool("read_file")];
+	let activation = super::activate::session_rules("fs", &tools, &[]);
+	assert!(!already_active(&[], &activation));
+	// A session that already carries the grant.
+	let stored: Vec<permissions::Rule> = activation.rules.clone();
+	assert!(already_active(&stored, &activation));
+
+	// An allow for a *different* server does not count.
+	let other = super::activate::session_rules("other", &tools, &[]);
+	assert!(!already_active(&other.rules, &activation));
+}
+
+/// Only the tool axis can narrow an MCP call: a stdio server has no path, command,
+/// or URL the harness can attribute.
+#[test]
+fn non_tool_narrowings_are_dropped() {
+	let narrowings = vec![
+		permissions::Rule::deny_command("rm"),
+		permissions::Rule::deny_tool("mcp__fs__read_file"),
+	];
+	let kept = tool_narrowings(&narrowings);
+	assert_eq!(kept.len(), 1);
+	assert_eq!(kept[0].pattern, "mcp__fs__read_file");
 }
 
 // ----------------------------------------------------------------- alias ----
@@ -300,7 +457,77 @@ fn no_subagent_ever_gets_an_mcp_tool() {
 	}
 }
 
+/// The lazy-connect race, in one test: a model may call an `mcp__` alias on the
+/// very first turn, before any background discovery has registered it.
+///
+/// This is a regression from a real run: a fast local model answered the first
+/// request with a tool call, the routes table was still empty, and the call came
+/// back `mcp: unknown tool` for a tool the harness had just granted. Dispatcher
+/// (`call`) therefore resolves an unknown alias by refreshing, instead of
+/// trusting a cache it never waits to fill.
+#[tokio::test]
+#[ignore = "spawns a real child process (python3); run with --ignored"]
+async fn an_alias_is_resolved_on_demand_before_any_discovery() {
+    let hub = McpHub::from_configs(vec![e2e_server_config()], Vec::new());
+    // Nothing discovered, no connection: exactly the state a first turn sees.
+    assert!(hub.tools().is_empty());
+
+    let out = hub
+        .call("mcp__fake__echo", &json!({"message": "cold start"}))
+        .await
+        .unwrap();
+    assert_eq!(out, "cold start");
+
+    // The refresh registered the alias, so a second call is a plain dispatch.
+    assert!(!hub.tools().is_empty());
+    let again = hub
+        .call("mcp__fake__echo", &json!({"message": "warm"}))
+        .await
+        .unwrap();
+    assert_eq!(again, "warm");
+}
+
+/// An unconfigured server must never be spawned, however the alias is spelled.
+#[tokio::test]
+async fn an_alias_for_an_unconfigured_server_is_refused() {
+    let hub = McpHub::from_configs(Vec::new(), Vec::new());
+    let error = hub
+        .call("mcp__nope__anything", &json!({}))
+        .await
+        .unwrap_err();
+    assert!(error.contains("unknown tool"), "got {error}");
+}
+
+/// `mcp__<sanitized>__` is how the server prefix appears, so a manifest named
+/// `ki-cad` is reached through `mcp__ki_cad__…`.
+#[test]
+fn a_sanitized_server_prefix_maps_back_to_its_manifest() {
+    assert_eq!(convert::sanitized("ki-cad"), "ki_cad");
+    assert_eq!(convert::sanitized("My.Server"), "my_server");
+    assert_eq!(convert::alias("ki-cad", "open"), "mcp__ki_cad__open");
+}
+
 // ---------------------------------------------------------------- helpers ----
+
+/// The fixture server used by the `#[ignore]`d spawn tests: a scripted stdio
+/// server speaking the protocol the client implements.
+///
+/// Shared from here rather than defined per file so the hermetic suite and the
+/// end-to-end suite drive the same server definition.
+#[allow(dead_code)]
+pub(crate) fn e2e_server_config() -> McpServerConfig {
+	let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+		.join("test/fixtures/fake_mcp_server.py");
+	McpServerConfig {
+		name: "fake".to_string(),
+		command: "python3".to_string(),
+		args: vec![script.to_string_lossy().to_string()],
+		env: Default::default(),
+		permissions: Vec::new(),
+		origin: Origin::Global,
+		source: std::path::PathBuf::from("<test>"),
+	}
+}
 
 /// A temporary directory holding a `.agents/` subdirectory, removed on drop.
 struct TempDir {
@@ -330,7 +557,7 @@ fn temp_dir(tag: &str) -> TempDir {
 			.as_nanos()
 	);
 	let path = std::env::temp_dir().join(unique);
-	std::fs::create_dir_all(path.join(".agents")).unwrap();
+	std::fs::create_dir_all(path.join(".agents").join("mcp")).unwrap();
 	TempDir { path }
 }
 

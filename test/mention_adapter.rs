@@ -2,10 +2,13 @@
 //!
 //! The tokenizer and block formats are covered in the `mentions` crate. These
 //! exercise the wiring the binary owns: turning a loaded agent into an
-//! attachment and seeding the palette.
+//! attachment, seeding the palette, and the one thing only the binary can test —
+//! `@mcp:<name>` connecting a server and writing its grant onto the session row.
 
 use std::fs;
 use std::path::PathBuf;
+
+use store::{NewSession, Store};
 
 use crate::mentions::*;
 
@@ -89,4 +92,133 @@ fn the_turn_path_resolves_agents_not_just_files() {
     assert!(!unaware.text.contains("<agent"));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The whole `@mcp:<name>` path, against a real stdio server: connect, list, attach
+/// the tools, prepend the per-tool allow rules to the session, and persist them.
+///
+/// This is the one behaviour that cannot be tested anywhere else — `mentions`
+/// cannot see a session and `crates/mcp` cannot see the session row — so it is
+/// pinned here. Ignored by default because it spawns `python3`; run it with
+/// `cargo test -- --ignored`.
+#[tokio::test]
+#[ignore = "spawns a real child process (python3); run with --ignored"]
+async fn an_mcp_mention_grants_the_session_and_persists_it() {
+    use std::collections::BTreeMap;
+
+    let dir = scratch_dir("mcp-activate");
+    // The fixture the e2e suite already uses: two-tool echo server.
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/mcp/test/fixtures/fake_mcp_server.py");
+    let config = mcp::McpServerConfig {
+        name: "fake".to_string(),
+        command: "python3".to_string(),
+        args: vec![script.to_string_lossy().to_string()],
+        env: BTreeMap::new(),
+        permissions: Vec::new(),
+        origin: mcp::Origin::Global,
+        source: PathBuf::from("<test>"),
+    };
+    // Nothing depends on this installing: if an earlier test in this binary won
+    // the `OnceLock`, the hub it installed is an equivalent empty one and the
+    // activation below fails loudly rather than silently passing.
+    let _ = mcp::install(mcp::McpHub::from_configs(vec![config], Vec::new()));
+
+    let mut store = Store::open(dir.join("harness.db")).unwrap();
+    let mut session = store
+        .create_session(NewSession {
+            provider: "test",
+            base_url: "http://localhost/v1",
+            model: "test",
+            cwd: dir.to_str().unwrap(),
+            system_prompt: "You are a test.",
+            options_json: "{}",
+            context_window: 0,
+            // The default profile's catch-all, which the grant has to beat.
+            permissions: &[permissions::Rule::ask_tool("*")],
+            ..NewSession::default()
+        })
+        .unwrap();
+
+    let expanded =
+        expand_and_activate("use @mcp:fake to echo", &dir, &mut session, &mut store).await;
+
+    // The model was told which tools it has, by their callable aliases.
+    assert!(
+        expanded.text.contains("<mcp name=\"fake\">"),
+        "{}",
+        expanded.text
+    );
+    assert!(expanded.text.contains("mcp__fake__echo"), "{}", expanded.text);
+
+    // The session now allows those aliases, ahead of `ask_tool("*")`.
+    let allowed = |name: &str| {
+        permissions::Policy::new()
+            .with_rules(session.permissions.clone())
+            .allows(&permissions::Action::tool(name))
+            .unwrap_or(permissions::Verdict::Denied)
+    };
+    assert_eq!(allowed("mcp__fake__echo"), permissions::Verdict::Allowed);
+    // A tool the server does not expose is still not granted.
+    assert_eq!(
+        allowed("mcp__fake__not_listed"),
+        permissions::Verdict::Ask
+    );
+
+    // And the grant survives a resume, because it was written to the row.
+    let reloaded = store.load_session(&session.id).unwrap();
+    assert!(
+        reloaded
+            .session
+            .permissions
+            .iter()
+            .any(|rule| rule.pattern == "mcp__fake__echo" && rule.is_allow()),
+        "the activation must be persisted, not just in memory"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A manifest's `deny` must land **in front of** the `allow` for the same tool.
+///
+/// Regression: the grants were prepended with `insert(0)` in a loop, which
+/// reverses the list, so the deny ended up behind the allow it was written to
+/// narrow and could never fire. A policy is first-match-wins, so ordering is the
+/// whole mechanism.
+#[test]
+fn manifest_deny_survives_the_prepend_in_first_match_position() {
+    use std::collections::BTreeMap;
+
+    let denied = permissions::Rule::deny_tool("mcp__fm__echo_denied");
+    let allow = permissions::Rule::allow_tool("mcp__fm__echo_denied");
+    // What `session_rules` builds: narrowing, then the per-tool grant.
+    let activation =
+        mcp::Activation { rules: vec![denied.clone(), allow.clone()], aliases: vec!["mcp__fm__echo_denied".to_string()] };
+
+    // What `expand_and_activate` does to the session.
+    let mut rules: Vec<permissions::Rule> = vec![permissions::Rule::ask_tool("*")];
+    rules.splice(0..0, activation.rules.iter().cloned());
+
+    let policy = permissions::Policy::new().with_rules(rules);
+    assert_eq!(
+        policy
+            .allows(&permissions::Action::tool("mcp__fm__echo_denied"))
+            .unwrap(),
+        permissions::Verdict::Denied,
+        "the manifest deny must decide this call, not the grant"
+    );
+    // A tool the manifest says nothing about is still allowed by the grant.
+    let mut rules: Vec<permissions::Rule> = vec![permissions::Rule::ask_tool("*")];
+    rules.splice(
+        0..0,
+        [denied, permissions::Rule::allow_tool("mcp__fm__echo_upper")],
+    );
+    let policy = permissions::Policy::new().with_rules(rules);
+    assert_eq!(
+        policy
+            .allows(&permissions::Action::tool("mcp__fm__echo_upper"))
+            .unwrap(),
+        permissions::Verdict::Allowed
+    );
+    let _ = BTreeMap::<String, String>::new();
 }

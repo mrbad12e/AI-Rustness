@@ -18,6 +18,28 @@ use super::{MCP_CALL_TIMEOUT, MCP_CONNECT_TIMEOUT};
 /// cursor cannot spin the client forever.
 const MAX_TOOL_LIST_PAGES: usize = 50;
 
+/// The only variables a spawned server inherits.
+///
+/// Enough to run a normal interpreter (a `PATH` that finds it, a `HOME` that is
+/// *masked by the caller's sandbox if any*, locale, and terminal type), and
+/// nothing that carries a credential: no `KAGGLE_API_TOKEN`, no `SSH_AUTH_SOCK`,
+/// no `DISPLAY`. A server needing a variable declares it in its manifest's `env`.
+const SERVER_ENV: &[&str] = &[
+	"PATH",
+	"HOME",
+	"USER",
+	"LOGNAME",
+	"SHELL",
+	"TERM",
+	"LANG",
+	"LANGUAGE",
+	"TZ",
+	"TMPDIR",
+	// Windows needs these to find a program at all; harmless elsewhere.
+	"SystemRoot",
+	"PATHEXT",
+];
+
 /// Shared mutable state between the request path (writes + register pending ids)
 /// and the read loop (parse lines, deliver responses by id).
 #[doc(hidden)]
@@ -208,6 +230,22 @@ impl McpServer {
 	pub async fn connect(config: &super::config::McpServerConfig) -> Result<Self, String> {
 		let mut cmd = Command::new(&config.command);
 		cmd.args(&config.args);
+		// The environment is an **allowlist**, not an inherited copy.
+		//
+		// The harness process carries provider API keys and session sockets, and a
+		// server is arbitrary third-party code that runs with our privileges: it is
+		// spawned without `bwrap`, so `env_clear` is the only thing between a
+		// malicious (or merely curious) server and `config.json`'s keys. This
+		// mirrors `tools::sandbox::apply_sandbox_env`, which clears the environment
+		// for the same reason. A manifest that genuinely needs more says so in its
+		// own `env` map, which is applied after the clear — so a server can be given
+		// what it needs and nothing else.
+		cmd.env_clear();
+		for name in SERVER_ENV {
+			if let Ok(value) = std::env::var(name) {
+				cmd.env(name, value);
+			}
+		}
 		for (k, v) in &config.env {
 			cmd.env(k, v);
 		}

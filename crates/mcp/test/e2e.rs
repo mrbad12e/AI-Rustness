@@ -16,14 +16,7 @@ use serde_json::json;
 use super::*;
 
 fn server_config() -> McpServerConfig {
-	let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-		.join("test/fixtures/fake_mcp_server.py");
-	McpServerConfig {
-		name: "fake".to_string(),
-		command: "python3".to_string(),
-		args: vec![script.to_string_lossy().to_string()],
-		env: Default::default(),
-	}
+	super::tests::e2e_server_config()
 }
 
 #[tokio::test]

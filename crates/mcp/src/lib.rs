@@ -3,16 +3,22 @@
 //! The client is hand-rolled over tokio (newline-delimited JSON-RPC) because
 //! `rmcp` is unavailable offline. See `.agents/knowledge/mcp-spec-reference.md`
 //! for the wire protocol.
+//!
+//! Servers are declared one file per server under `~/.agents/mcp/` and
+//! `<cwd>/.agents/mcp/`, and a session reaches them by naming one in a prompt:
+//! `@mcp:<name>` activates that server's tools for the rest of the session.
 
 use std::sync::OnceLock;
 use std::time::Duration;
 
+mod activate;
 mod config;
 mod convert;
 mod registry;
 mod server;
 
-pub use config::{load, LoadedServers, McpFile, McpServerConfig};
+pub use activate::{already_active, is_useful, summary as activation_summary, tool_narrowings, Activation};
+pub use config::{load, LoadedServers, McpServerConfig, Origin};
 pub use convert::{alias, call_result_text, split_alias, tool_spec};
 pub use registry::{McpHub, Route};
 pub use server::{JsonRpcPeer, McpServer};

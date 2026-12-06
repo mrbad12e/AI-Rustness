@@ -177,8 +177,12 @@ pub async fn run_once_report(
     // this is the path every normal turn takes, so using the plain expander here
     // made `@explorer` warn "no file, directory, or agent" even though the agent
     // existed and the `@` palette offered it.
+    //
+    // `@mcp:<name>` goes through the same call: it connects the server, attaches
+    // what it listed, and adds the per-tool allow rules to the session (see
+    // `mentions::expand_and_activate`). Session-scoped, so nothing is restored.
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let expanded = expand_with_installed_agents(text, &cwd);
+    let expanded = crate::mentions::expand_and_activate(text, &cwd, session, store).await;
     for warning in &expanded.warnings {
         observer.warning(warning);
     }

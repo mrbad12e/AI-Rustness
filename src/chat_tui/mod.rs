@@ -667,9 +667,19 @@ pub async fn run_chat(
                         // typed message: streaming, Esc, and the permission
                         // panel all behave identically. The task's `@`-mentions
                         // are expanded here, the skill file is not.
+                        //
+                        // `expand_and_activate` rather than the plain expander:
+                        // a skill task may name `@mcp:<name>`, and that has to
+                        // reach the session's rules before the turn starts or the
+                        // server's tools would ask one call at a time.
                         let cwd = std::env::current_dir().unwrap_or_default();
-                        let expanded =
-                            crate::mentions::expand_with_installed_agents(&invocation.task, &cwd);
+                        let expanded = crate::mentions::expand_and_activate(
+                            &invocation.task,
+                            &cwd,
+                            &mut session,
+                            store,
+                        )
+                        .await;
                         for warning in &expanded.warnings {
                             app.apply(Update::Warning(warning.clone()));
                         }
