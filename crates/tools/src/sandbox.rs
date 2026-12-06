@@ -184,13 +184,28 @@ impl SandboxedCommand {
             // granted interpreter can read every inherited variable, so only
             // the allowlist reaches the command.
             apply_sandbox_env(&mut cmd);
-            // Default: let the command see the real /tmp (still read-only via --ro-bind / /).
-            // Make it writable so temp files behave like the host and are shared with the file tools.
-            cmd.args(["--die-with-parent", "--new-session", "--unshare-net"])
-                .args(["--ro-bind", "/", "/"])
-                .args(["--dev", "/dev"])
+            // A whitelist root, not `--ro-bind / /`. The old read-only root
+            // left the whole filesystem readable, so a granted interpreter could
+            // read every world-readable path — other checkouts, `/mnt`, `/var` —
+            // even though the built-in file tools were scoped. Here `/` is a
+            // throwaway tmpfs and only the system tree, the project, `/tmp`, the
+            // toolchain caches, and explicit grants are mounted into it.
+            cmd.args([
+                "--die-with-parent",
+                "--new-session",
+                "--unshare-net",
+                // Own PID namespace: `/proc` then lists only the sandbox, so the
+                // harness process's `/proc/<pid>/environ` (tokens, sockets) is
+                // not readable from a command.
+                "--unshare-pid",
+            ])
+            .arg("--tmpfs")
+            .arg("/");
+            bind_system_roots(&mut cmd);
+            cmd.args(["--dev", "/dev"])
                 .args(["--proc", "/proc"])
-                // Make /tmp writable by binding host /tmp through (instead of a private tmpfs).
+                // The host `/tmp` stays shared and writable so temp files behave
+                // like the host and are visible to the file tools and Ctrl-B.
                 .args(["--bind", "/tmp", "/tmp"])
                 .arg("--bind")
                 .arg(&project)
@@ -198,19 +213,23 @@ impl SandboxedCommand {
             // Hide the private part of the home directory from every
             // command.
             //
-            // `--ro-bind / /` makes the filesystem read-only but leaves it
-            // *readable*, and no path rule can reach inside a shell command:
-            // `python3 -c 'open(...).read()'` (an allow-listed program) read
-            // the API keys, and `cargo run` can run code that does the same.
-            // Only removing the files from the namespace closes that.
+            // Even the whitelist root still has the home directory's re-bound
+            // entries, and no path rule can reach inside a shell command:
+            // `python3 -c 'open(...).read()'` (an allow-listed program) could
+            // read the API keys, and `cargo run` can run code that does the same.
+            // Only removing the home directory from the namespace closes that.
             let masked_home = mask_home(&mut cmd, &project);
-            // `$HOME` is not the only place a session credential lives: the
-            // ssh-agent, the session bus, and the X11 socket sit under
-            // `/run/user/<uid>` and `/tmp`, outside the home mask.
+            // Bind allow-listed program prefixes after the home mask so a
+            // toolchain installed under `$HOME` (a `~/.local/bin/git`) is not
+            // hidden by the `--tmpfs`.
+            bind_allowed_programs(&mut cmd);
+            // `/run` is absent from the whitelist root (which hides the
+            // ssh-agent and session bus); `/tmp` is bound, so the X11 socket
+            // directory needs an explicit mask. Report what is unreachable.
             let masked_runtime = mask_runtime_sockets(&mut cmd);
             // Session grants: directories the user approved through
-            // request_access. Applied after the read-only `/` and the
-            // project bind, so they overlay both.
+            // request_access. Applied after the whitelist root, the project
+            // bind, and the home mask, so they overlay all of them.
             for grant in ordered_grants(&access_grants()) {
                 cmd.arg(if grant.write { "--bind" } else { "--ro-bind" })
                     .arg(&grant.path)
@@ -487,6 +506,111 @@ fn find_bwrap() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// Directories mounted read-only into the whitelist root.
+///
+/// The root itself is a throwaway tmpfs, so anything not listed here does not
+/// exist for the command. `/usr` carries the loader, shells, and the compiler
+/// driver; `/etc` carries `ld.so.cache`, the passwd/group databases, and git's
+/// system config; `/opt` and `/sys` cover distro/toolchain layouts and the CPU
+/// topology some tools probe.
+#[cfg(target_os = "linux")]
+const SYSTEM_READ_DIRS: &[&str] = &["/usr", "/etc", "/opt", "/sys"];
+
+/// Top-level names that a usr-merged distro exposes as symlinks into `/usr`.
+///
+/// Debian/Ubuntu/Fedora put `/bin`, `/sbin`, and `/lib*` behind `/usr`; binding
+/// `/usr` alone would leave those names missing and every dynamically linked
+/// binary would fail to start.
+#[cfg(target_os = "linux")]
+const SYSTEM_LINKS: &[&str] = &["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"];
+
+/// Programs the default profile allows without asking.
+///
+/// Their resolved directories are mounted read-only when they live outside the
+/// system tree. `git` is the reason this exists: a source install can sit in a
+/// custom prefix, and losing the one allow-listed VCS program would make the
+/// default profile unusable.
+#[cfg(target_os = "linux")]
+const ALLOWED_PROGRAMS: &[&str] = &[
+    "git", "pwd", "echo", "printf", "test", "true", "false", "head", "tail", "wc", "sort",
+    "uniq", "cut", "tr",
+];
+
+/// Builds the read-only skeleton of the sandbox root.
+///
+/// Every entry is conditional on the source existing: bubblewrap fails the whole
+/// command on a missing `--ro-bind` source, and a container may not have `/opt`
+/// or `/sys`.
+#[cfg(target_os = "linux")]
+fn bind_system_roots(cmd: &mut Command) {
+    for dir in SYSTEM_READ_DIRS {
+        let path = Path::new(dir);
+        if path.is_dir() {
+            cmd.arg("--ro-bind").arg(path).arg(path);
+        }
+    }
+    for link in SYSTEM_LINKS {
+        let path = Path::new(link);
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if let Ok(target) = std::fs::read_link(path) {
+                    cmd.arg("--symlink").arg(target).arg(path);
+                }
+            }
+            Ok(meta) if meta.is_dir() => {
+                cmd.arg("--ro-bind").arg(path).arg(path);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Mounts the directories of allow-listed programs that live outside the system
+/// tree (a custom `git` prefix is the common case).
+///
+/// A `bin`/`sbin` directory is represented by its parent prefix, because a git
+/// installed at `<prefix>/bin/git` reads `<prefix>/libexec/git-core` and
+/// `<prefix>/share`; binding only the binary would make `git --version` work and
+/// a subcommand fail.
+#[cfg(target_os = "linux")]
+fn bind_allowed_programs(cmd: &mut Command) {
+    let Some(path) = std::env::var_os("PATH") else {
+        return;
+    };
+    let mut bound: Vec<PathBuf> = Vec::new();
+    for program in ALLOWED_PROGRAMS {
+        let Some(found) = std::env::split_paths(&path)
+            .map(|dir| dir.join(program))
+            .find(|candidate| candidate.is_file())
+        else {
+            continue;
+        };
+        let Ok(real) = found.canonicalize() else {
+            continue;
+        };
+        let Some(dir) = real.parent() else {
+            continue;
+        };
+        let root = match dir.file_name().and_then(|name| name.to_str()) {
+            Some("bin" | "sbin") => dir.parent().unwrap_or(dir),
+            _ => dir,
+        };
+        if is_system_path(root) || bound.iter().any(|existing| existing.as_path() == root) {
+            continue;
+        }
+        cmd.arg("--ro-bind").arg(root).arg(root);
+        bound.push(root.to_path_buf());
+    }
+}
+
+/// Whether `path` is already inside a mounted system tree.
+#[cfg(target_os = "linux")]
+fn is_system_path(path: &Path) -> bool {
+    ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt", "/sys"]
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
 /// Variables a sandboxed command may inherit.
 ///
 /// This is an allowlist, not a deny-list. The harness process also carries
@@ -534,10 +658,10 @@ fn apply_sandbox_env(cmd: &mut Command) {
 /// Returns the entries that were hidden; empty when there was no home directory
 /// to hide.
 ///
-/// `--ro-bind / /` leaves the whole filesystem *readable*, and no path rule can
-/// reach inside a shell command: `python3 -c 'open(...).read()'` (an
-/// allow-listed program) read the API keys, and `cargo run` can run code that
-/// does the same. Only removing the files from the namespace closes that.
+/// A read-only bind of `/` would leave the whole filesystem *readable*, and no
+/// path rule can reach inside a shell command: `python3 -c 'open(...).read()'`
+/// (an allow-listed program) read the API keys, and `cargo run` can run code
+/// that does the same. Only removing the files from the namespace closes that.
 ///
 /// **Fail closed.** The first version masked only `<home>/.agents` and returned
 /// early when that directory was missing — which handed back a sandbox with the
@@ -556,13 +680,11 @@ fn apply_sandbox_env(cmd: &mut Command) {
 ///   correct and not a regression: skills are created, edited, and removed by
 ///   the harness in-process (`commands::edit_skill` runs a plain
 ///   `std::process::Command`), never by a sandboxed shell.
-/// - `--bind <cargo home> …` and `--ro-bind <rustup home> …` put the build caches
-///   back. Without the first, `cargo` is unusable: its registry would live in the
-///   empty tmpfs, so every command would try to re-download crates into a
-///   network-isolated namespace and fail with "attempting to make an HTTP
-///   request, but --offline was specified". This is the deliberate trade-off of
-///   masking: a command can read the repository and `/tmp` but not its own cache,
-///   except for Cargo's, which a repository build cannot work without.
+/// - `--ro-bind <cargo home> …` and `--ro-bind <rustup home> …` put the build caches
+///   back. Read-only on purpose: a sandboxed command must not be able to replace
+///   the toolchain binaries it runs, and `--unshare-net` means the registry
+///   cannot be populated from inside anyway. A build against an already-populated
+///   cache works (verified with `cargo check`).
 ///
 /// Paths are checked with `is_dir` before they are bound, because bubblewrap
 /// fails the whole command on a `--tmpfs`/`--bind` whose source is missing.
@@ -593,15 +715,19 @@ fn mask_home(cmd: &mut Command, project: &Path) -> Vec<String> {
     let cargo_home = std::env::var_os(cargo_home_var())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".cargo"));
-    if cargo_home.starts_with(&home) && cargo_home.is_dir() {
-        cmd.arg("--bind").arg(&cargo_home).arg(&cargo_home);
+    // Read-only on purpose: a sandboxed command must not be able to replace the
+    // toolchain it runs, and `--unshare-net` means the registry cannot be
+    // populated from inside anyway. A build against an already-populated cache
+    // works (verified with `cargo check`).
+    if cargo_home.is_dir() {
+        cmd.arg("--ro-bind").arg(&cargo_home).arg(&cargo_home);
     }
     // The toolchain installed by rustup lives outside the cargo home, usually in
     // `~/.rustup`; a `--ro-bind` is enough because a build only reads it.
     let rustup_home = std::env::var_os("RUSTUP_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".rustup"));
-    if rustup_home.starts_with(&home) && rustup_home.is_dir() {
+    if rustup_home.is_dir() {
         cmd.arg("--ro-bind").arg(&rustup_home).arg(&rustup_home);
     }
     masked
@@ -613,38 +739,27 @@ fn cargo_home_var() -> &'static str {
     "CARGO_HOME"
 }
 
-/// Hides the per-user runtime and X11 socket directories, which live outside
-/// `$HOME` and therefore survive `mask_home`.
+/// Reports the runtime sockets the whitelist root already removed and masks the
+/// X11 socket directory, which survives because the host `/tmp` is bound.
 ///
-/// The ssh-agent, the session bus (`DBUS_SESSION_BUS_ADDRESS`), and
-/// `XAUTHORITY` all point into `/run/user/<uid>`. Clearing the environment stops
-/// a command from being handed those paths, but a program can still guess them,
-/// so the directory itself has to disappear. Masking `/tmp/.X11-unix` removes
-/// the other socket a sandboxed command could use to reach the host desktop.
+/// `/run` is not part of the whitelist root, so the ssh-agent
+/// (`SSH_AUTH_SOCK`), the session bus (`DBUS_SESSION_BUS_ADDRESS`), and
+/// `XAUTHORITY` are simply absent. The environment is also cleared, so a command
+/// is not handed the paths. The X11 socket lives under `/tmp`, which is shared
+/// with the host, so it needs an explicit `--tmpfs`.
 ///
 /// Returns the paths that were hidden, for `SandboxedCommand::masked_runtime`.
 #[cfg(target_os = "linux")]
 fn mask_runtime_sockets(cmd: &mut Command) -> Vec<String> {
     let mut masked = Vec::new();
-    if let Some(uid) = current_uid() {
-        let runtime = PathBuf::from(format!("/run/user/{uid}"));
-        if runtime.is_dir() {
-            cmd.arg("--tmpfs").arg(&runtime);
-            masked.push(runtime.display().to_string());
-        }
+    if Path::new("/run").is_dir() {
+        // Not mounted into the root; report it so the omission is visible.
+        masked.push("/run".to_string());
     }
-    let x11 = PathBuf::from("/tmp/.X11-unix");
+    let x11 = Path::new("/tmp/.X11-unix");
     if x11.is_dir() {
-        cmd.arg("--tmpfs").arg(&x11);
+        cmd.arg("--tmpfs").arg(x11);
         masked.push(x11.display().to_string());
     }
     masked
-}
-
-/// The real uid of this process, read from `/proc/self` so the crate needs no
-/// `libc` dependency. `None` when `/proc` is unavailable.
-#[cfg(target_os = "linux")]
-fn current_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
 }

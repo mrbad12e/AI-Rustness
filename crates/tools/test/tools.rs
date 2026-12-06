@@ -386,7 +386,7 @@ fn the_sandbox_hides_the_home_directory_beyond_skills_and_cargo() {
 	let cargo_home = std::env::var_os("CARGO_HOME")
 		.map(std::path::PathBuf::from)
 		.unwrap_or_else(|| home.join(".cargo"));
-	if cargo_home.starts_with(&home) && cargo_home.is_dir() {
+	if cargo_home.is_dir() {
 		let command = format!("test -d {}", cargo_home.display());
 		sandbox::run_command("sh", &["-c", command.as_str()])
 			.expect("cargo home must stay readable inside the sandbox");
@@ -431,9 +431,9 @@ fn the_sandbox_drops_environment_variables_outside_the_allowlist() {
 	assert!(!path.is_empty(), "PATH must reach the sandbox");
 }
 
-/// `/run/user/<uid>` is outside `$HOME`, so the home mask does not cover it.
-/// The ssh-agent and session bus live there; clearing the environment hides the
-/// path, but a program can guess it, so the directory must be empty inside.
+/// `/run` is not part of the whitelist root, so the ssh-agent and session bus
+/// are absent rather than merely empty. `/tmp/.X11-unix` survives because the
+/// host `/tmp` is bound, so it gets its own mask.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_sandbox_hides_the_per_user_runtime_directory() {
@@ -452,26 +452,101 @@ fn the_sandbox_hides_the_per_user_runtime_directory() {
 	if !Path::new(&dir).is_dir() {
 		return;
 	}
-	let has_entries = fs::read_dir(&dir)
-		.map(|mut entries| entries.next().is_some())
-		.unwrap_or(false);
-	if !has_entries {
-		return;
-	}
-	let command = format!("ls -A {dir}");
-	let listing = sandbox::run_command("sh", &["-c", command.as_str()])
-		.expect("list runtime directory");
-	assert!(
-		listing.trim().is_empty(),
-		"the per-user runtime directory must be empty inside the sandbox; saw: {listing}"
-	);
+	// `/run` is not mounted into the root, so the directory is gone entirely.
+	let command = format!("test ! -e {dir}");
+	sandbox::run_command("sh", &["-c", command.as_str()])
+		.expect("the per-user runtime directory must be absent inside the sandbox");
 
 	let probe = sandbox::SandboxedCommand::new("true", &[] as &[&str]).expect("probe command");
 	assert!(
-		probe.masked_runtime().iter().any(|path| path == &dir),
-		"masked_runtime should name {dir}: {:?}",
+		probe.masked_runtime().iter().any(|path| path == "/run"),
+		"masked_runtime should report /run: {:?}",
 		probe.masked_runtime()
 	);
+}
+
+/// The whitelist root must hide a sibling checkout: it is not the launch
+/// project and was never granted, so a `bash` read cannot reach it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sandbox_hides_other_projects() {
+	let _guard = grant_guard();
+	if !sandbox_available() {
+		return;
+	}
+	let cwd = std::env::current_dir()
+		.ok()
+		.and_then(|path| path.canonicalize().ok());
+	let Some(cwd) = cwd else {
+		return;
+	};
+	let Some(parent) = cwd.parent() else {
+		return;
+	};
+	let sibling = fs::read_dir(parent).ok().and_then(|entries| {
+		entries.filter_map(Result::ok).find_map(|entry| {
+			let path = entry
+				.path()
+				.canonicalize()
+				.unwrap_or_else(|_| entry.path());
+			(path.is_dir() && path != cwd).then_some(path)
+		})
+	});
+	let Some(sibling) = sibling else {
+		return;
+	};
+	let command = format!("test ! -e {}", sibling.display());
+	sandbox::run_command("sh", &["-c", command.as_str()]).unwrap_or_else(|error| {
+		panic!(
+			"sibling {} must be hidden from a sandboxed command: {error}",
+			sibling.display()
+		)
+	});
+}
+
+/// The harness process's environment (provider tokens, session sockets) must
+/// not be reachable through `/proc`. `--unshare-pid` makes host PIDs invisible.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sandbox_cannot_read_the_harness_process_environment() {
+	let _guard = grant_guard();
+	if !sandbox_available() {
+		return;
+	}
+	let pid = process::id();
+	let command = format!("test ! -e /proc/{pid}/environ");
+	sandbox::run_command("sh", &["-c", command.as_str()]).unwrap_or_else(|error| {
+		panic!("the harness PID {pid} must not be visible through /proc: {error}")
+	});
+}
+
+/// The whitelist root must not break the toolchain: `cargo`/`rustc` live in
+/// `CARGO_HOME`/`RUSTUP_HOME` (often outside `$HOME`), and `git` may be a
+/// custom prefix. Losing them would make the default profile unusable.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sandbox_keeps_the_allowlisted_toolchain_usable() {
+	let _guard = grant_guard();
+	if !sandbox_available() {
+		return;
+	}
+	let cargo = sandbox::run_command("sh", &["-c", "cargo --version"])
+		.expect("cargo must remain usable inside the confined sandbox");
+	assert!(cargo.contains("cargo"), "{cargo}");
+
+	// `git` is allow-listed without a prompt; only check when the host has it.
+	let has_git = std::env::var_os("PATH")
+		.map(|path| {
+			std::env::split_paths(&path)
+				.map(|dir| dir.join("git"))
+				.any(|candidate| candidate.is_file())
+		})
+		.unwrap_or(false);
+	if has_git {
+		let git = sandbox::run_command("sh", &["-c", "git --version"])
+			.expect("git must remain usable inside the confined sandbox");
+		assert!(git.contains("git version"), "{git}");
+	}
 }
 
 #[test]

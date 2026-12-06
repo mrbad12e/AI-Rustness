@@ -1,0 +1,232 @@
+# The bash sandbox
+
+What a `bash` tool call can touch once the permission policy has said yes, and
+why the answer is smaller than "the whole filesystem".
+
+Companion documents: [`permissions.md`](permissions.md) — *may this call run?*;
+[`tools.md`](tools.md) — *what the tools do*. This one is about the second
+boundary: `crates/tools/src/sandbox.rs`.
+
+## TL;DR
+
+| Path | `bash` can read | `bash` can write |
+| --- | --- | --- |
+| the launch project | yes | yes |
+| `/tmp` | yes | yes |
+| `/usr`, `/etc`, `/opt`, `/sys`, `/dev`, `/proc` | yes (read-only) | no |
+| `CARGO_HOME`, `RUSTUP_HOME` | yes (read-only) | no |
+| `~/.agents/skills` | yes (read-only) | no |
+| an `request_access` grant | yes | only if granted `write` |
+| `$HOME` (everything else) | **no** | no |
+| `/run` (ssh-agent, session bus) | **no** | no |
+| `/tmp/.X11-unix` | **no** | no |
+| another checkout / `/mnt` sibling | **no** | no |
+| the network | **no** | n/a |
+
+A command cannot reach the internet, cannot read the provider credentials, and
+cannot write outside the project, `/tmp`, and an explicit grant. It *can* still
+run a deny-listed program (`ls`, `sed`, …) if a granted interpreter launches it;
+that is a policy-nudge bypass, not an escape — the child is confined by the same
+root.
+
+## Two boundaries
+
+```
+model tool call
+      │
+      ▼
+chat::run_turn ── Policy (crates/permissions) ── Allowed / Denied / Ask
+      │
+      ▼
+execute_tool ── bwrap (crates/tools/src/sandbox.rs) ── what it can touch
+```
+
+The policy reads the **command string** and decides which programs may run. It
+is a nudge, not a parser: it sees `python3` and never the child that
+`python3 -c 'subprocess.run([...])'` starts. The sandbox is the boundary that
+does not depend on reading the command.
+
+The two are deliberately independent: a permissive policy does not widen the
+sandbox, and a narrow sandbox does not make a permissive policy safe. See
+[`permissions.md`](permissions.md#the-layers).
+
+## The root is a whitelist
+
+The first version ran the command under `--ro-bind / /`: the whole host was
+read-only but *readable*. That was enough to stop writes, and the `$HOME` mask
+stopped the credential directory, but it left every world-readable path
+available: other checkouts, `/var`, `/mnt`, `/srv`, and the harness process's
+own `/proc/<pid>/environ`.
+
+The current root is a throwaway `--tmpfs /` with only these mounted into it, in
+order:
+
+| Mount | Why |
+| --- | --- |
+| `/usr` | the dynamic loader, shells, `python3`, `gcc`, `make`, `rg`, coreutils |
+| `/etc` | `ld.so.cache`, `passwd`/`group`, `nsswitch.conf`, git's system config |
+| `/opt`, `/sys` | distro/toolchain layouts and the CPU-topology probes some tools make |
+| `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`, `/libx32` | usr-merge names recreated as symlinks into `/usr` (or bound read-only on a non-merged distro) |
+| `--dev /dev`, `--proc /proc` | device nodes and a procfs for the sandbox's own PID namespace |
+| `/tmp` | the host `/tmp`, shared read-write so temp files behave like the host and are visible to the file tools and `Ctrl-B` |
+| the launch project | read-write |
+| `CARGO_HOME`, `RUSTUP_HOME` | read-only; a build cannot replace the toolchain it runs |
+| `~/.agents/skills` | read-only; a session is told where its skills are |
+| `request_access` grants | read-only or read-write, deepest last |
+
+Everything else simply does not exist for the command. `/run` is not in the
+list, so the ssh-agent and the session bus are gone; `/tmp/.X11-unix` would
+survive the `/tmp` bind, so it gets an explicit `--tmpfs`.
+
+### Flags that matter
+
+- `--die-with-parent --new-session` — the command cannot outlive the harness,
+  and the timeout can kill its whole process tree.
+- `--unshare-net` — no network namespace, so `cargo fetch`, `curl`, and a
+  Python `socket` call all fail with "Network is unreachable".
+- `--unshare-pid` — the command gets its own PID namespace. `/proc` then lists
+  only the sandbox, so the harness process's `/proc/<pid>/environ` (which holds
+  provider tokens and session sockets) is not readable.
+- `--chdir <project>` — the working directory is the launch project, not the
+  harness's.
+
+### The custom-`git` exception
+
+`bind_allowed_programs` resolves the programs the default profile allows without
+asking (`git`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`, …). If one
+resolves outside the system tree, its prefix is mounted read-only. This exists
+for a source-installed `git` such as `<prefix>/bin/git`, which reads
+`<prefix>/libexec/git-core` and `<prefix>/share`; binding only the binary would
+run `git --version` and fail `git status`. Programs that are *not* on the
+allow-list (a custom `bun`, `java`, `node`, `pip`) are not bound — grant their
+directory with `request_access` if a task needs them.
+
+## The environment is an allowlist
+
+`apply_sandbox_env` calls `env_clear()` and re-adds only:
+
+`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `COLORTERM`, `LANG`,
+`LANGUAGE`, `TZ`, `CARGO_HOME`, `RUSTUP_HOME`, plus every `LC_*`.
+
+The harness process carries provider tokens and session sockets; a granted
+interpreter can print any variable it inherits. So `KAGGLE_API_TOKEN`,
+`SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`, `XAUTHORITY`, `DISPLAY`, and
+`GIT_ASKPASS` do not reach a command. `HOME` stays the real path because the
+directory under it is already the empty tmpfs, and tools need a writable `~`.
+
+Clearing the environment hides the *path* to a socket; the root (and the X11
+mask) removes the socket itself. Both are needed: a determined program can guess
+`/run/user/<uid>/bus`.
+
+## The home mask
+
+`mask_home` replaces the whole home directory with `--tmpfs <home>` and then
+re-binds only:
+
+- `<home>/.agents/skills` read-only,
+- `CARGO_HOME` (else `<home>/.cargo`) read-only,
+- `RUSTUP_HOME` (else `<home>/.rustup`) read-only,
+- the project itself when it lives under the home directory (`~/src/project`).
+
+The old version masked only `<home>/.agents` and returned early when that
+directory was missing, which handed back a home that was fully readable. The
+absence of `.agents` is now only a reason to skip the skills bind, never to skip
+the mask.
+
+`SandboxedCommand::masked_home()` and `masked_runtime()` report what was hidden,
+so the trade-off is visible at the call site.
+
+## What the policy still controls
+
+The sandbox says what a process may touch; the policy says which *programs* may
+run in the first place. In the default profile:
+
+- **allowed without a prompt:** `git`, `cd`, `pwd`, `echo`, `printf`, `test`,
+  `true`, `false`, `[`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`.
+- **denied, with a pointer to the built-in:** `sed`, `awk`, `cat`, `grep`,
+  `find`, `ls`, `touch`, `more`, `less`, `nl`.
+- **ask first:** everything else (`cargo`, `rustc`, `python3`, `bun`, `rm`, …).
+
+A denial is a policy decision, not a sandbox failure:
+
+- `permission denied: command X …` — a rule decided it (for example `ls`).
+- `permission denied by the user: command X` — a person answered the prompt.
+
+## Interpreter grants are still launchers
+
+Granting `python3` (or `cargo`, or `git`) means "this program may start any
+program". The policy cannot see the child, so a denied `ls` still runs under
+`python3 -c`. That is by design and disclosed in the approval prompt
+(`Action::invokes_interpreter`, `ApprovalRequest::warning`).
+
+What changed is the blast radius. The child is still inside the whitelist root:
+it cannot read `$HOME`, `/run`, another checkout, or the harness environment, it
+cannot write outside the project/`/tmp`/grant, and it cannot use the network. A
+deny-list bypass is now an efficiency and audit concern, not a credential
+escape.
+
+Full interception would need seccomp or a per-program sandbox profile. That is
+out of scope here and is the honest remaining limitation.
+
+## External directories
+
+For anything outside the project and `/tmp`, the intended path is the model's
+`request_access` tool:
+
+1. The path must exist, be a directory, and not be `/`; `..` traversal is
+   denied.
+2. It always asks, even in a session with no rules — the request *is* the
+   consent question.
+3. Answers:
+   - `y` — this turn only (in memory),
+   - `a` — this session (stored on the session row),
+   - `p` — this project (`~/.agents/projects/<hash>.json`, every session in
+     that working directory),
+   - `n` / Esc — deny.
+4. After approval both work: `bash` gets `--bind`/`--ro-bind`; the built-in file
+   tools get matching allow rules, rebuilt by `policy_for_session` on every
+   call.
+
+`--prompt` and schedules use `DenyApprover`, so they can never approve a
+directory request — they fail closed.
+
+## Decision guide
+
+- Read or edit a file in the project → **built-in tool** (`read_file`,
+  `read_lines`, `str_replace`, `write_file`).
+- Search the project → **`grep`/`find_files`**.
+- Build, test, run git, or a pipeline → **`bash`**.
+- Read a directory outside the project → **`request_access` (read)**, then a
+  built-in tool; `bash` works too once granted, but the built-in keeps the
+  output compact and policy-checked.
+- Write outside the project → **`request_access` (write)**, then either.
+- A toolchain outside `/usr`/`CARGO_HOME`/`RUSTUP_HOME` → grant its directory
+  with `request_access`, or run it outside the sandbox.
+
+## What is not protected
+
+- **Secrets in the repository or `/tmp`.** Both are readable by design. This
+  design hides the user's credentials and session sockets, not a token committed
+  to a checkout or written to a temp file.
+- **The interpreter deny-list bypass.** See above.
+- **The harness's own HTTP tools.** `web_fetch`/`web_search` are leader tools
+  that use the harness's network, not the sandbox's. A sub-agent in the `repo`
+  lane gets them removed.
+- **macOS.** `sandbox-exec` gets the environment allowlist, but the seatbelt
+  profile still allows all reads; the whitelist root is Linux/bwrap only.
+- **A compromised `bwrap` or kernel.** The sandbox is only as strong as the
+  namespace primitives it uses.
+
+## Code map
+
+| Concern | Location |
+| --- | --- |
+| root, mounts, flags | `crates/tools/src/sandbox.rs` — `SandboxedCommand::new`, `bind_system_roots` |
+| allow-listed program prefixes | `bind_allowed_programs`, `ALLOWED_PROGRAMS` |
+| environment allowlist | `SANDBOX_ENV`, `apply_sandbox_env` |
+| home mask | `mask_home` |
+| runtime/X11 masks | `mask_runtime_sockets` |
+| grants | `access_grants`, `ordered_grants`, `grant_directory` |
+| policy | `crates/permissions/src/rules/defaults.rs` |
+| grant-to-policy bridge | `crates/chat/src/turn/policy.rs` — `policy_for_session` |
+| tests | `crates/tools/test/tools.rs` (sandbox section) |
