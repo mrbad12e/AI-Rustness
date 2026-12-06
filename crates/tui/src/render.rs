@@ -583,7 +583,7 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
 
     // The TODO gauge leads the line: it is the only ambient signal that a plan
     // exists, and the mode flags already consume ~36 columns, which used to
-    // push it off narrow terminals and make Ctrl-K look dead. The rest of the
+    // push it off narrow terminals and make the pane look inert. The rest of the
     // hints still come last because anything after them is clipped away.
     let mut spans = Vec::new();
     if app.busy() {
@@ -644,27 +644,26 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
         spans.push(Span::new(usage.text.clone(), context_style(usage.level)));
     }
 
-    if !app.busy() {
-        // The mouse hint leads the line: the rest of the hints are clipped on
-        // narrow terminals, and the old `Ctrl-G select` tail was exactly what
-        // got clipped — which is why the feature looked undiscoverable. `/mouse`
-        // and Shift+drag are also the two paths that cannot collide with an
-        // editor's Ctrl-G.
+    if app.busy() {
+        // While a child's transcript is focused, Esc goes back to the session
+        // (that arm wins in `handle_key`), so the interrupt hint belongs only on
+        // the session's own transcript — two Esc hints on one line contradicted
+        // each other.
+        if app.focused_subagent().is_none() {
+            spans.push(Span::new("  Enter steer  Esc to interrupt", base));
+        } else {
+            spans.push(Span::new("  Enter steer", base));
+        }
+    } else {
+        // The mouse hint leads the line: the rest is clipped on narrow
+        // terminals. `/mouse` and Shift+drag are the two paths that cannot
+        // collide with an editor's Ctrl-G.
         spans.push(Span::new(
             if app.mouse_capture() {
-                "  /mouse select  Ctrl-S sessions  Ctrl-T thinking  Ctrl-K/F4 todos  Ctrl-N sub-agents  Ctrl-B shells"
+                "  /mouse select  Ctrl-B shells"
             } else {
-                // With capture released the mouse belongs to the terminal, so
-                // name the bypass instead of only the key that re-arms it.
-                "  /mouse on  Shift+drag copy  Ctrl-S sessions  Ctrl-T thinking"
+                "  /mouse on  Shift+drag copy"
             },
-            base,
-        ));
-    } else {
-        // While working, Enter means something different, so say so: the text
-        // joins the running turn instead of waiting for the next one.
-        spans.push(Span::new(
-            "  Enter steer  Esc stop",
             base,
         ));
     }

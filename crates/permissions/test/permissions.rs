@@ -1,6 +1,102 @@
 use super::*;
 
 #[test]
+fn installed_skills_are_readable_but_credentials_are_not() {
+	// A skill is an instruction a session is expected to follow, and it lives in
+	// `~/.agents/skills/<name>/SKILL.md` — outside the launch directory, so
+	// without this rule every read fell through to `deny_read("/**")` and a model
+	// could see `/skill list` work while being unable to read the file it named.
+	let policy = Policy::new().with_rules(default_session_rules("/repo"));
+
+	// Build the rule the way the profile does, so the test follows the real home
+	// directory instead of pinning one machine's path.
+	let home = home_dir();
+	assert!(!home.trim().is_empty(), "a test machine needs a home directory");
+	let skill = format!("{home}/.agents/skills/find-skills/SKILL.md");
+	assert_eq!(
+		policy.allows(&Action::read_file(&skill)).unwrap(),
+		Verdict::Allowed,
+		"a skill must be readable: {skill}"
+	);
+	// Listing the skills directory is how a child discovers what is installed, so
+	// the directory itself is granted too — the same shape `scoped_path_rules`
+	// uses for the launch directory. What must stay denied is the `~/.agents`
+	// parent above it.
+	assert_eq!(
+		policy
+			.allows(&Action::read_file(&format!("{home}/.agents/skills")))
+			.unwrap(),
+		Verdict::Allowed,
+		"a child must be able to list the installed skills"
+	);
+	assert_eq!(
+		policy
+			.allows(&Action::read_file(&format!("{home}/.agents/skills/")))
+			.unwrap(),
+		Verdict::Allowed
+	);
+	assert_eq!(
+		policy
+			.allows(&Action::read_file(&format!("{home}/.agents")))
+			.unwrap(),
+		Verdict::Denied,
+		"the grant stops below ~/.agents"
+	);
+
+	// The point of stopping at `skills/`: the same directory holds the provider
+	// API keys, and a readable `config.json` would turn a prompt-injected
+	// sentence into a working credential.
+	for target in [
+		format!("{home}/.agents/config.json"),
+		format!("{home}/.agents/memory/note.md"),
+		format!("{home}/.agents/agents/explorer.json"),
+		format!("{home}/.agents/harness.db"),
+	] {
+		assert_eq!(
+			policy.allows(&Action::read_file(&target)).unwrap(),
+			Verdict::Denied,
+			"{target} must stay unreadable"
+		);
+	}
+
+	// A skill is an input, never something a model writes.
+	assert_eq!(
+		policy.allows(&Action::write_file(&skill)).unwrap(),
+		Verdict::Denied,
+		"the skills grant is read-only"
+	);
+}
+
+#[test]
+fn a_skills_grant_with_no_home_directory_adds_no_rules() {
+	// `home_dir()` returning "" must not decay into the *relative* pattern
+	// `.agents/skills/**`, which any project could satisfy by creating that
+	// directory. The same reasoning as `scoped_path_rules("")`.
+	assert!(skill_read_rules("").is_empty());
+	assert!(skill_read_rules("   ").is_empty());
+	assert!(skill_read_rules("/").is_empty());
+
+	// A real home yields the directory and its subtree, both absolute reads, and
+	// nothing relative.
+	let rules = skill_read_rules("/home/x");
+	assert_eq!(rules.len(), 2);
+	for rule in &rules {
+		assert_eq!(rule.kind, ActionKind::ReadFile);
+		assert_eq!(rule.decision, Decision::Allow);
+		assert!(rule.pattern.starts_with('/'), "{}", rule.pattern);
+	}
+	assert_eq!(rules[0].pattern, "/home/x/.agents/skills");
+	assert_eq!(rules[1].pattern, "/home/x/.agents/skills/**");
+
+	// A trailing slash is trimmed rather than producing `//`, which no path
+	// would ever match textually.
+	assert_eq!(
+		skill_read_rules("/home/x/")[1].pattern,
+		"/home/x/.agents/skills/**"
+	);
+}
+
+#[test]
 fn default_policy_denies_everything() {
 	let policy = Policy::new();
 	assert_eq!(
@@ -112,7 +208,6 @@ fn default_tool_axis_uses_builtins_and_asks_before_writes() {
 		"find_files",
 		"grep",
 		"bash",
-		"execute",
 		"todo_add",
 		"recall",
 	] {
@@ -170,11 +265,22 @@ fn default_shell_policy_denies_builtin_replacements() {
 	let pipeline = policy.allows_bash("cat Cargo.toml | grep name").unwrap();
 	assert_eq!(pipeline.verdict, Verdict::Denied);
 
+	// Builds and language runtimes are not in the basic profile: they can run
+	// arbitrary code, so they ask like any other unlisted program.
 	let build = policy.allows_bash("cd crates/tools && cargo test").unwrap();
-	assert_eq!(build.verdict, Verdict::Allowed);
+	assert_eq!(build.verdict, Verdict::Ask);
+	assert_eq!(build.asks, vec![Action::run_command("cargo")]);
 
 	let python = policy.allows_bash("python3 -c 'print(1)'").unwrap();
-	assert_eq!(python.verdict, Verdict::Allowed);
+	assert_eq!(python.verdict, Verdict::Ask);
+	assert_eq!(python.asks, vec![Action::run_command("python3")]);
+
+	let rustc = policy.allows_bash("rustc --version").unwrap();
+	assert_eq!(rustc.verdict, Verdict::Ask);
+
+	// Basic shell tooling is still allowed without a prompt.
+	let git = policy.allows_bash("git status --short").unwrap();
+	assert_eq!(git.verdict, Verdict::Allowed);
 
 	// A program with no rule asks and reports what to grant.
 	let unknown = policy.allows_bash("rm -rf target").unwrap();
@@ -184,6 +290,34 @@ fn default_shell_policy_denies_builtin_replacements() {
 	// `sh -c` is parsed so the inner program is still checked.
 	let inner = policy.allows_bash("sh -c 'sed -i s/a/b/ x'").unwrap();
 	assert_eq!(inner.verdict, Verdict::Denied);
+}
+
+#[test]
+fn a_denied_bash_call_reports_which_program_was_denied() {
+	// The verdict alone cannot tell `bash ls` from a session with no `bash` tool
+	// at all, and the refusal message used to guess wrong. Naming the program is
+	// what lets the model switch program instead of abandoning the shell.
+	let policy = Policy::new().with_rules(default_session_rules("/repo"));
+
+	let ls = policy.allows_bash("ls -la").unwrap();
+	assert_eq!(ls.verdict, Verdict::Denied);
+	assert_eq!(ls.denied, vec!["ls".to_string()]);
+
+	// Every denied program is reported, in command order, and only once.
+	let both = policy.allows_bash("cd /tmp && ls && cat Cargo.toml").unwrap();
+	assert_eq!(both.verdict, Verdict::Denied);
+	assert_eq!(both.denied, vec!["ls".to_string(), "cat".to_string()]);
+
+	// An allowed command reports nothing: the shell is fine, so the message must
+	// not imply a program was refused.
+	let ok = policy.allows_bash("cd crates/tools && git status").unwrap();
+	assert_eq!(ok.verdict, Verdict::Allowed);
+	assert!(ok.denied.is_empty(), "{:?}", ok.denied);
+
+	// A program that merely asks is not denied, so it must not be named either.
+	let ask = policy.allows_bash("rm -rf target").unwrap();
+	assert_eq!(ask.verdict, Verdict::Ask);
+	assert!(ask.denied.is_empty(), "{:?}", ask.denied);
 }
 
 #[test]
@@ -235,11 +369,11 @@ fn an_allowed_pipeline_is_not_vetoed_by_its_downstream_filter() {
 	// The producer is allowed; the filter only trims its output. Before this,
 	// one denied `tail`/`head`/`grep` turned the whole line into a denial.
 	for command in [
-		"cargo build 2>&1 | tail -5",
+		"git diff 2>&1 | tail -5",
 		"git diff src/main.rs | head -50",
-		"cargo test 2>&1 | grep -c warning",
-		"cargo metadata -q | head -c 100",
-		"cd crates/tools && cargo test | tail -20",
+		"git status 2>&1 | grep -c warning",
+		"git diff --stat | head -c 100",
+		"cd crates/tools && git status | tail -20",
 	] {
 		assert_eq!(
 			policy.allows_bash(command).unwrap().verdict,
@@ -277,9 +411,11 @@ fn a_heredoc_body_is_not_parsed_as_programs() {
 	let policy = Policy::new().with_rules(default_session_rules("/repo"));
 
 	// The script starts lines with `tail` and `head`, which used to be read as
-	// programs and veto the whole `python3 - <<'PY'` command.
+	// programs and veto the whole `python3 - <<'PY'` command. `python3` is not in
+	// the basic profile any more, so the verdict is Ask — but the body must still
+	// contribute no programs, or the ask would name `tail`/`head` instead.
 	let script = "python3 - <<'PY'\ntail = \"\"\"\nhead = 1\nPY\n";
-	assert_eq!(policy.allows_bash(script).unwrap().verdict, Verdict::Allowed);
+	assert_eq!(policy.allows_bash(script).unwrap().verdict, Verdict::Ask);
 	assert_eq!(parse_programs(script), vec!["python3"]);
 
 	// The line that opens the heredoc is still checked.
@@ -359,6 +495,67 @@ fn grant_summary_names_the_actions_a_session_allow_would_store() {
 	// A session grant is per program, so the prompt must not pretend it covers
 	// only the command line the user was shown.
 	assert_eq!(request.grant_summary(), "command mkdir, command sleep");
+	// Neither program can start another one, so there is nothing to warn about.
+	assert_eq!(request.warning(), None);
+}
+
+#[test]
+fn an_interpreter_grant_is_flagged_as_arbitrary_code() {
+	// The policy only reads the command string, so `python3` stands for whatever
+	// it execs. This is the case that made a denied `sed`/`ls` run anyway.
+	assert!(Action::run_command("python3 -c 'print(1)'").invokes_interpreter());
+	// Versioned interpreters are the same door; a virtualenv is just a path.
+	assert!(Action::run_command("python3.12 x.py").invokes_interpreter());
+	assert!(Action::run_command("/repo/myenv/bin/python x.py").invokes_interpreter());
+	assert!(Action::run_command("~/myenv/bin/python").invokes_interpreter());
+	assert!(Action::run_command("cargo test").invokes_interpreter());
+	// The shell itself is the widest case, and the tool axis is the same door.
+	assert!(Action::tool("bash").invokes_interpreter());
+
+	// A single-purpose program is not a launcher, so the warning would be noise.
+	assert!(!Action::run_command("mkdir -p x").invokes_interpreter());
+	assert!(!Action::run_command("grep -n x file").invokes_interpreter());
+	assert!(!Action::read_file("src/main.rs").invokes_interpreter());
+	assert!(!Action::network("https://example.com").invokes_interpreter());
+	assert!(!Action::tool("read_file").invokes_interpreter());
+	// `git` is deliberately included: a pager, a hook, and `git -c core.pager=…`
+	// all start another program.
+	assert!(Action::run_command("git log").invokes_interpreter());
+
+	let actions = vec![
+		Action::run_command("mkdir"),
+		Action::run_command("python3"),
+	];
+	let target = Action::run_command("mkdir x && python3 y.py");
+	let request = ApprovalRequest {
+		tool: "bash",
+		actions: &actions,
+		target: Some(&target),
+	};
+	let warning = request.warning().expect("an interpreter grant must warn");
+	assert!(warning.contains("python3"), "{warning}");
+	// The plain program in the same command must not be named as the culprit.
+	assert!(!warning.contains("mkdir"), "{warning}");
+}
+
+#[test]
+fn an_interpreter_warning_names_each_program_once() {
+	// `Vec::dedup` only removes adjacent duplicates, so a command that mentions
+	// the same interpreter twice used to print "python3, ls, python3".
+	let actions = vec![
+		Action::run_command("python3"),
+		Action::run_command("cargo"),
+		Action::run_command("python3"),
+	];
+	let target = Action::run_command("python3 a && cargo b && python3 c");
+	let request = ApprovalRequest {
+		tool: "bash",
+		actions: &actions,
+		target: Some(&target),
+	};
+	let warning = request.warning().expect("an interpreter grant must warn");
+	assert_eq!(warning.matches("python3").count(), 1, "{warning}");
+	assert_eq!(warning.matches("cargo").count(), 1, "{warning}");
 }
 
 #[test]

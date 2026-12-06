@@ -335,6 +335,22 @@ fn command_with_a_required_argument_completes_instead_of_running() {
 }
 
 #[test]
+fn command_with_a_required_argument_after_an_optional_one_completes() {
+    // `/loop [<iterations>] <task>` has an optional cap before a required task,
+    // so the palette must not run the bare command when the task is missing.
+    let mut app = App::new("test");
+    app.set_commands(vec![CommandEntry {
+        name: "/loop".to_string(),
+        arguments: "[<iterations>] <task>".to_string(),
+        description: "work autonomously".to_string(),
+    }]);
+    app.set_input("/lo");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    assert_eq!(app.input(), "/loop ");
+    assert!(app.command_menu().is_none());
+}
+
+#[test]
 fn skill_palette_offers_installed_names_and_completes_to_the_colon_form() {
     let mut app = commands_app();
     app.set_skills(vec![
@@ -607,13 +623,9 @@ fn editing_handles_unicode_and_cursor_moves() {
 }
 
 #[test]
-fn control_keys_quit_and_toggle_thinking() {
+fn control_c_quits() {
     let mut app = App::new("test");
     assert_eq!(app.handle_key(ctrl(KeyCode::Char('c'))), Some(Action::Quit));
-    assert_eq!(
-        app.handle_key(ctrl(KeyCode::Char('t'))),
-        Some(Action::ToggleThinking)
-    );
 }
 
 #[test]
@@ -1365,8 +1377,8 @@ fn bash_result_previews_four_lines_then_click_expands() {
 fn bash_output_with_no_body_says_so() {
     let mut app = App::new("t");
     app.apply(Update::Tool {
-        name: "execute".to_string(),
-        text: "[tool result: execute]\n".to_string(),
+        name: "bash".to_string(),
+        text: "[tool result: bash]\n".to_string(),
         is_error: false,
     });
 
@@ -1423,23 +1435,6 @@ fn short_bash_tool_call_stays_on_one_line() {
     let text = rendered(&app);
     assert!(text.contains("→ bash cargo test"), "{}", text);
     assert!(!text.contains('…'), "{}", text);
-}
-
-#[test]
-fn execute_tool_call_shows_program_and_args() {
-    let mut app = App::new("t");
-    app.apply(Update::ToolCall {
-        name: "execute".to_string(),
-        arguments: serde_json::json!({
-            "program": "cargo",
-            "args": ["test", "-p", "tui"],
-        })
-        .to_string(),
-    });
-
-    let text = rendered(&app);
-    assert!(text.contains("→ execute cargo test -p tui"), "{}", text);
-    assert!(!text.contains("\"args\""), "{}", text);
 }
 
 #[test]
@@ -1548,12 +1543,7 @@ fn ctrl_b_starts_a_background_shell_and_ctrl_d_kills_it() {
 #[test]
 fn session_picker_navigates_and_selects() {
     let mut app = App::new("t");
-    assert_eq!(
-        app.handle_key(ctrl(KeyCode::Char('s'))),
-        Some(Action::OpenSessions)
-    );
-
-    app.apply(Update::Sessions(vec![
+    app.open_sessions(vec![
         SessionChoice {
             id: "a".to_string(),
             title: "Alpha".to_string(),
@@ -1564,7 +1554,7 @@ fn session_picker_navigates_and_selects() {
             title: "Beta".to_string(),
             detail: "4 msgs".to_string(),
         },
-    ]));
+    ]);
     assert_eq!(app.picker().map(|picker| picker.selected), Some(0));
 
     assert_eq!(app.handle_key(key(KeyCode::Down)), None);
@@ -1886,6 +1876,33 @@ fn agent_form_back_navigation_keeps_the_prompt_editable() {
 }
 
 #[test]
+fn agent_form_default_permissions_are_basic_commands_with_an_ask_catch_all() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    let form = app.agent_form().unwrap();
+
+    // The agent-creation allowlist follows the session profile: version control
+    // stays allowed, and builds/language runtimes are not pre-approved.
+    assert!(
+        form.permissions
+            .iter()
+            .any(|rule| rule.pattern == "git" && rule.is_allow())
+    );
+    assert!(
+        form.permissions.iter().any(|rule| {
+            rule.pattern == "*" && rule.decision == permissions::Decision::Ask
+        })
+    );
+    assert!(
+        !form
+            .permissions
+            .iter()
+            .any(|rule| rule.pattern.starts_with("cargo")),
+        "cargo must not be pre-approved for a new agent"
+    );
+}
+
+#[test]
 fn agent_form_permissions_toggle_and_save() {
     let mut app = App::new("test");
     app.start_agent_form();
@@ -2169,48 +2186,10 @@ fn todos_from_json_rejects_malformed_input() {
 }
 
 #[test]
-fn todo_pane_is_ambient_while_the_model_has_a_plan() {
-    let mut app = App::new("t");
-    assert_eq!(app.todos_pane(), TodosPane::Auto);
-    assert!(!app.todos_panel());
-
-    // No keypress needed: a plan makes the pane appear. That is the fix for
-    // "Ctrl-K does nothing" when the model never had a list.
-    app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
-    assert!(app.todos_panel());
-
-    // Ctrl-K collapses it for this session.
-    assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
-    assert_eq!(app.todos_pane(), TodosPane::Hidden);
-    assert!(!app.todos_panel());
-
-    // Ctrl-K brings it back; F4 is the unambiguous alias.
-    assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
-    assert!(app.todos_panel());
-    assert_eq!(app.handle_key(key(KeyCode::F(4))), None);
-    assert!(!app.todos_panel());
-}
-
-#[test]
-fn ctrl_k_on_an_empty_list_explains_what_would_fill_it() {
-    // The old silent no-op was indistinguishable from a dead key, and the loop
-    // repainted the same screen. A message is the difference.
-    let mut app = App::new("t");
-    assert_eq!(app.handle_key(ctrl(KeyCode::Char('k'))), None);
-    assert!(!app.todos_panel());
-    let rendered = rendered(&app);
-    assert!(rendered.contains("No TODOs yet"), "{rendered}");
-    assert!(rendered.contains("todo_add"), "{rendered}");
-}
-
-#[test]
-fn esc_does_not_close_the_todo_pane_and_still_interrupts() {
+fn esc_still_interrupts_while_a_todo_list_is_visible() {
     // The pane is ambient, not modal: Esc must reach the turn.
     let mut app = App::new("t");
     app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
-    assert!(app.todos_panel());
-
-    assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
     assert!(app.todos_panel());
 
     app.set_busy(true);
@@ -2218,36 +2197,30 @@ fn esc_does_not_close_the_todo_pane_and_still_interrupts() {
 }
 
 #[test]
-fn emptying_the_list_returns_the_pane_to_ambient() {
+fn todo_pane_appears_with_a_plan_and_disappears_without() {
     let mut app = App::new("t");
-    app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
-    app.handle_key(ctrl(KeyCode::Char('k')));
-    assert_eq!(app.todos_pane(), TodosPane::Hidden);
-
-    // The model finished and cleared its list.
-    app.apply(Update::Todos(Todos::default()));
-    assert_eq!(app.todos_pane(), TodosPane::Auto);
     assert!(!app.todos_panel());
-
-    // A later plan appears without a keypress, because the pane re-armed.
-    app.apply(Update::Todos(todos(&[("bbbb2222", "next plan", false)])));
+    app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
     assert!(app.todos_panel());
+    app.apply(Update::Todos(Todos::default()));
+    assert!(!app.todos_panel());
 }
 
 #[test]
-fn reset_rearms_the_todo_pane_for_a_new_session() {
+fn removed_control_keys_are_inert_and_do_not_swallow_input() {
     let mut app = App::new("t");
-    app.apply(Update::Todos(todos(&[("aaaa1111", "first task", false)])));
-    app.handle_key(ctrl(KeyCode::Char('k')));
-    assert_eq!(app.todos_pane(), TodosPane::Hidden);
-
-    app.reset("other session");
-    assert_eq!(app.todos_pane(), TodosPane::Auto);
-    assert!(!app.todos_panel());
-    assert_eq!(app.todos().total, 0);
-
-    app.apply(Update::Todos(todos(&[("cccc3333", "new plan", false)])));
-    assert!(app.todos_panel());
+    app.set_input("hello");
+    for removed in [
+        ctrl(KeyCode::Char('t')),
+        ctrl(KeyCode::Char('s')),
+        ctrl(KeyCode::Char('k')),
+        key(KeyCode::F(4)),
+        ctrl(KeyCode::Char('`')),
+        ctrl(KeyCode::Char('n')),
+    ] {
+        assert_eq!(app.handle_key(removed), None);
+    }
+    assert_eq!(app.input(), "hello");
 }
 
 #[test]
@@ -2294,13 +2267,14 @@ fn todo_gauge_leads_the_status_line_and_survives_narrow_terminals() {
     assert!(gauge < modes, "{rendered}");
     assert!(!rendered.contains("aaaa1111"), "pane must be skipped: {rendered}");
 
-    // Hiding the pane keeps the gauge: progress stays visible without it.
-    app.handle_key(ctrl(KeyCode::Char('k')));
+    // The gauge stays visible regardless of pane state: progress is reported
+    // whenever the model has a list. At 120 columns the pane itself is drawn,
+    // so its items appear; the gauge still leads the line.
     let mut buffer = Vec::new();
     draw(&mut buffer, &mut app, 120, 24).unwrap();
     let rendered = String::from_utf8_lossy(&buffer);
     assert!(rendered.contains("todos 1/2"), "{rendered}");
-    assert!(!rendered.contains("aaaa1111"), "{rendered}");
+    assert!(rendered.contains("aaaa1111"), "pane drawn at 120 columns: {rendered}");
 }
 
 #[test]
@@ -2312,6 +2286,33 @@ fn the_todo_pane_is_not_an_overlay() {
     // Click-to-collapse and the other has_overlay-gated behaviours must keep
     // working while the model has a plan.
     assert!(!app.has_overlay());
+}
+
+#[test]
+fn busy_status_line_says_esc_to_interrupt() {
+    let mut app = App::new("t");
+    app.set_busy(true);
+    let screen = draw_screen(&mut app, 120, 24);
+    assert!(screen.contains("Esc to interrupt"), "{screen}");
+    assert!(!screen.contains("Esc back"), "{screen}");
+    assert!(!screen.contains("Esc stop"), "old wording must be gone: {screen}");
+}
+
+#[test]
+fn a_focused_subagent_shows_esc_back_without_a_second_esc_hint() {
+    let mut app = App::new("t");
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        0,
+        "",
+    )));
+    app.set_busy(true);
+    app.toggle_focus("child-1");
+    let screen = draw_screen(&mut app, 120, 24);
+    assert!(screen.contains("Esc back"), "{screen}");
+    assert!(!screen.contains("Esc to interrupt"), "Esc goes back in this state: {screen}");
 }
 
 #[test]
@@ -3237,66 +3238,7 @@ fn narrow_terminal_hides_column_but_shows_gauge() {
     );
 }
 
-#[test]
-fn ctrl_n_toggles_subagent_section() {
-    let mut app = App::new("t");
-    assert_eq!(app.subagents_pane(), SubagentPane::Auto);
-    assert!(!app.subagents_panel());
 
-    app.apply(Update::SubagentStarted(subagent_row(
-        "child-1",
-        "explorer",
-        SubagentStatus::Running,
-        0,
-        "",
-    )));
-    assert!(app.subagents_panel());
-
-    // Ctrl-N hides it.
-    assert_eq!(app.handle_key(ctrl(KeyCode::Char('n'))), None);
-    assert_eq!(app.subagents_pane(), SubagentPane::Hidden);
-    assert!(!app.subagents_panel());
-
-    // Ctrl-N shows it again.
-    assert_eq!(app.handle_key(ctrl(KeyCode::Char('n'))), None);
-    assert_eq!(app.subagents_pane(), SubagentPane::Shown);
-    assert!(app.subagents_panel());
-}
-
-#[test]
-fn ctrl_n_on_empty_list_explains_and_rearms_auto() {
-    let mut app = App::new("t");
-    assert_eq!(app.handle_key(ctrl(KeyCode::Char('n'))), None);
-
-    let screen = draw_screen(&mut app, 120, 24);
-    assert!(
-        screen.contains("No sub-agents yet"),
-        "empty toggle must explain itself: {screen}"
-    );
-    assert!(
-        screen.contains("subagent tool"),
-        "must name the subagent tool: {screen}"
-    );
-    assert_eq!(app.subagents_pane(), SubagentPane::Auto);
-}
-
-#[test]
-fn reset_rearms_subagent_pane() {
-    let mut app = App::new("t");
-    app.apply(Update::SubagentStarted(subagent_row(
-        "child-1",
-        "explorer",
-        SubagentStatus::Running,
-        0,
-        "",
-    )));
-    app.handle_key(ctrl(KeyCode::Char('n')));
-    assert_eq!(app.subagents_pane(), SubagentPane::Hidden);
-
-    app.reset("other session");
-    assert_eq!(app.subagents_pane(), SubagentPane::Auto);
-    assert!(app.subagents().is_empty());
-}
 
 #[test]
 fn esc_interrupts_while_subagent_pane_is_visible_and_busy() {

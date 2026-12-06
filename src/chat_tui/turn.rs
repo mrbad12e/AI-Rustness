@@ -9,9 +9,7 @@ pub(super) struct Polled {
     /// Text this call removed from the shared steering queue (the turn ended
     /// before reading it), so the caller owns it again.
     pub(super) steer_drained: Vec<String>,
-    pub(super) toggle_thinking: bool,
     pub(super) toggle_mouse_capture: bool,
-    pub(super) open_sessions: bool,
     pub(super) pick_session: Option<String>,
     pub(super) rewind: Option<i64>,
     pub(super) interrupt: bool,
@@ -53,7 +51,6 @@ pub(super) fn poll_ui(
                         polled.quit = true;
                         break;
                     }
-                    Some(Action::ToggleThinking) => polled.toggle_thinking = true,
                     Some(Action::ToggleMouseCapture) => {
                         polled.toggle_mouse_capture = true;
                         break;
@@ -64,12 +61,6 @@ pub(super) fn poll_ui(
                     }
                     Some(Action::ToggleCollapse(index)) => {
                         polled.toggle_collapse = Some(index);
-                        break;
-                    }
-                    Some(Action::OpenSessions) => {
-                        polled.open_sessions = true;
-                        // Wait for the caller to supply the session list before
-                        // consuming picker keys.
                         break;
                     }
                     Some(Action::PickSession(id)) => {
@@ -161,8 +152,10 @@ pub(super) fn flush_deltas(app: &mut App, assistant: &mut String, thinking: &mut
 
 /// How a turn ended.
 pub(super) enum TurnOutcome {
-    /// The turn finished (or was interrupted) and was fully handled.
-    Ended,
+    /// The turn finished (or was interrupted) and was fully handled. The report
+    /// is `None` when the future had to be dropped after the cancellation grace
+    /// period, or when the turn itself returned an error.
+    Ended(Option<chat::TurnReport>),
     /// The user quit the app.
     Quit,
 }
@@ -185,6 +178,9 @@ pub(super) async fn run_ui_turn(
     next_seq: &mut i64,
     store: &mut Store,
     text: &str,
+    // What the transcript shows for this turn. `None` shows the sent text;
+    // `/loop` shows the user's task while sending the longer protocol.
+    display: Option<&str>,
     steering: &Steering,
     cancel: &CancelToken,
     updates_tx: &Sender<Update>,
@@ -193,7 +189,7 @@ pub(super) async fn run_ui_turn(
     app: &mut App,
     terminal: &mut Terminal,
 ) -> Result<TurnOutcome> {
-    app.apply(Update::User(text.to_string()));
+    app.apply(Update::User(display.unwrap_or(text).to_string()));
     app.apply(Update::Busy(true));
     app.tick();
     terminal.draw(app)?;
@@ -203,7 +199,7 @@ pub(super) async fn run_ui_turn(
         current_child: None,
     };
     let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
-    let turn = run_once_with(
+    let turn = run_once_report(
         client,
         session,
         api_key,
@@ -304,7 +300,7 @@ pub(super) async fn run_ui_turn(
                         app.apply(Update::Info(
                             "A tool did not stop in time; the turn was dropped.".to_string(),
                         ));
-                        return Ok(TurnOutcome::Ended);
+                        return Ok(TurnOutcome::Ended(None));
                     }
                 }
             }
@@ -312,12 +308,147 @@ pub(super) async fn run_ui_turn(
     };
 
     app.apply(Update::Busy(false));
-    if let Err(error) = outcome {
-        app.apply(Update::Error(format!("{:#}", error)));
-    }
+    let report = match outcome {
+        Ok(report) => Some(report),
+        Err(error) => {
+            app.apply(Update::Error(format!("{:#}", error)));
+            None
+        }
+    };
     app.tick();
     terminal.draw(app)?;
-    Ok(TurnOutcome::Ended)
+    Ok(TurnOutcome::Ended(report))
+}
+
+/// Runs `/loop` in the TUI: one ordinary [`run_ui_turn`] per iteration, with the
+/// UI live between and during them.
+///
+/// Esc cancels the turn that is running (the same [`CancelToken`] path as a
+/// normal turn); the loop then stops instead of starting the next iteration. The
+/// run also stops on a provider failure, on `LOOP_DONE`, on a repeated no-op
+/// answer, and at the iteration cap.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_ui_loop(
+    client: &Client,
+    session: &mut Session,
+    api_key: &str,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    request: commands::LoopRequest,
+    steering: &Steering,
+    cancel: &CancelToken,
+    updates_tx: &Sender<Update>,
+    events: &Receiver<Event>,
+    updates: &Receiver<Update>,
+    app: &mut App,
+    terminal: &mut Terminal,
+) -> Result<TurnOutcome> {
+    let max = request.max_iterations;
+    app.apply(Update::Info(format!(
+        "Loop: running up to {} iteration(s); end a message with {} to finish early. Esc cancels the run.",
+        max,
+        commands::LOOP_DONE
+    )));
+
+    let mut previous_answer: Option<String> = None;
+    let mut previous_ran_tools = false;
+    let mut last_report: Option<chat::TurnReport> = None;
+    for iteration in 1..=max {
+        let text = if iteration == 1 {
+            request.task.clone()
+        } else {
+            app.apply(Update::Info(format!(
+                "Loop iteration {} of {}...",
+                iteration, max
+            )));
+            commands::loop_continuation(iteration, max)
+        };
+        // The task is shown once, even though the first turn sends the same
+        // text; continuation turns show their protocol message, which is short
+        // and explains what the model was asked to do.
+        let display = (iteration == 1).then_some(request.task.as_str());
+
+        // A fresh token per iteration: Esc only cancels the turn it is pressed
+        // during, and a completed iteration must not poison the next one.
+        cancel.reset();
+        let tools_before = crate::repl::tool_result_count(history);
+        let outcome = run_ui_turn(
+            client,
+            session,
+            api_key,
+            options,
+            history,
+            next_seq,
+            store,
+            &text,
+            display,
+            steering,
+            cancel,
+            updates_tx,
+            events,
+            updates,
+            app,
+            terminal,
+        )
+        .await?;
+        let report = match outcome {
+            TurnOutcome::Ended(report) => report,
+            TurnOutcome::Quit => return Ok(TurnOutcome::Quit),
+        };
+        let cancelled = cancel.is_cancelled();
+        let failure = report.as_ref().and_then(|report| report.failure.clone());
+        let tools_ran = crate::repl::tool_result_count(history) > tools_before;
+        last_report = report;
+
+        if cancelled {
+            app.apply(Update::Info(
+                "Loop stopped: the turn was cancelled.".to_string(),
+            ));
+            return Ok(TurnOutcome::Ended(last_report));
+        }
+        if let Some(failure) = failure {
+            app.apply(Update::Error(format!(
+                "Loop stopped after an error: {}",
+                failure
+            )));
+            return Ok(TurnOutcome::Ended(last_report));
+        }
+
+        let answer = crate::repl::last_assistant_answer(history).unwrap_or_default();
+        if commands::loop_is_done(&answer) {
+            app.apply(Update::Info(format!(
+                "Loop complete after {} iteration(s).",
+                iteration
+            )));
+            return Ok(TurnOutcome::Ended(last_report));
+        }
+        // Both turns must be no-ops: a model that pauses once after real work
+        // may still take the next step on the following turn.
+        if !tools_ran
+            && !previous_ran_tools
+            && commands::loop_is_stuck(previous_answer.as_deref(), &answer)
+        {
+            app.apply(Update::Info(format!(
+                "Loop stopped: the model repeated its answer without taking any action. The task did not report {}.",
+                commands::LOOP_DONE
+            )));
+            return Ok(TurnOutcome::Ended(last_report));
+        }
+        previous_answer = Some(answer);
+        previous_ran_tools = tools_ran;
+
+        if iteration == max {
+            app.apply(Update::Info(format!(
+                "Loop stopped after the {} iteration cap; the task did not report {}.",
+                max,
+                commands::LOOP_DONE
+            )));
+        }
+    }
+
+    Ok(TurnOutcome::Ended(last_report))
 }
 
 /// Runs `/compact` while keeping the TUI responsive and cancellable with

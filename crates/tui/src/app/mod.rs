@@ -56,8 +56,6 @@ pub struct App {
     shells_panel: Option<ShellPicker>,
     /// The model's TODO list, pushed by the binary after every change.
     todos: Todos,
-    /// Whether the docked TODO pane is ambient or explicitly overridden.
-    todos_pane: TodosPane,
     /// The interactive agent creation form, when `/agents add` is active.
     agent_form: Option<AgentForm>,
     /// A model tool call waiting on an `ask` permission rule.
@@ -100,8 +98,6 @@ pub struct App {
     focused_child: Option<String>,
     /// Clickable pane rows recorded by the renderer for the current frame.
     subagent_hits: Vec<SubagentHit>,
-    /// Whether the docked sub-agent pane section is ambient or overridden.
-    subagents_pane: SubagentPane,
     /// Collapse/scroll state of the docked TODO section.
     todos_section: PanelSectionState,
     /// Collapse/scroll state of the docked sub-agent section.
@@ -133,7 +129,6 @@ impl App {
             shells: Shells::new(),
             shells_panel: None,
             todos: Todos::default(),
-            todos_pane: TodosPane::Auto,
             agent_form: None,
             permission: None,
             tick: 0,
@@ -155,7 +150,6 @@ impl App {
             route_child: None,
             focused_child: None,
             subagent_hits: Vec::new(),
-            subagents_pane: SubagentPane::Auto,
             todos_section: PanelSectionState::default(),
             subagents_section: PanelSectionState::default(),
             panel_layout: PanelLayout::default(),

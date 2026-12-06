@@ -88,10 +88,6 @@ pub(crate) enum TypedView {
     Bash {
         command: Command,
     },
-    Execute {
-        program: String,
-        args: Vec<String>,
-    },
     /// A delegation: which agent, and the start of the task it was given.
     Subagent {
         agent: String,
@@ -162,10 +158,6 @@ pub(super) fn tool_view(name: &str, arguments: &str) -> ToolView {
         }),
         "bash" => parse_string_field(arguments, "command").map(|command| TypedView::Bash {
             command: Command::new(command),
-        }),
-        "execute" => parse_execute(arguments).map(|(program, args)| TypedView::Execute {
-            program,
-            args,
         }),
         // A delegation is drawn as one line: the agent it went to and the first line
         // of the task. The task is usually a paragraph, and the report that follows
@@ -239,18 +231,6 @@ pub(super) fn parse_write_file(arguments: &str) -> Option<(String, String)> {
         value.get("path")?.as_str()?.to_string(),
         value.get("content")?.as_str()?.to_string(),
     ))
-}
-
-pub(super) fn parse_execute(arguments: &str) -> Option<(String, Vec<String>)> {
-    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
-    let program = value.get("program")?.as_str()?.to_string();
-    let args = value
-        .get("args")?
-        .as_array()?
-        .iter()
-        .filter_map(|arg| arg.as_str().map(str::to_string))
-        .collect();
-    Some((program, args))
 }
 
 pub(super) fn parse_string_field(arguments: &str, key: &str) -> Option<String> {
@@ -346,22 +326,17 @@ impl Entry {
         self.layout = None;
     }
 
-    /// Whether this row is part of a `bash`/`execute` exchange whose input or
-    /// output is worth previewing in place.
+    /// Whether this row is part of a `bash` exchange whose input or output is
+    /// worth previewing in place.
     pub(crate) fn tool_preview_name(&self) -> Option<&str> {
         let tool = self.tool.as_ref()?;
         match (&tool.view, self.role) {
-            (
-                ToolView::Typed(TypedView::Bash { .. } | TypedView::Execute { .. }),
-                Role::ToolCall,
-            ) => Some(tool.name.as_str()),
+            (ToolView::Typed(TypedView::Bash { .. }), Role::ToolCall) => {
+                Some(tool.name.as_str())
+            }
             // A failed command is an error row: those always show in full, so
             // they are not a collapsible preview.
-            (ToolView::Result { name }, Role::Tool)
-                if name == "bash" || name == "execute" =>
-            {
-                Some(name.as_str())
-            }
+            (ToolView::Result { name }, Role::Tool) if name == "bash" => Some(name.as_str()),
             _ => None,
         }
     }
@@ -628,6 +603,10 @@ pub enum Update {
         /// `summary` (a shell ask is per program, not per line). Empty when
         /// there is nothing extra to show.
         grant: String,
+        /// Set when allowing would hand over arbitrary code execution (an
+        /// interpreter, a compiler driver, or a process launcher), because the
+        /// policy reads a command string and never the child it starts.
+        warning: String,
     },
 }
 
@@ -637,31 +616,7 @@ pub struct PermissionPrompt {
     pub tool: String,
     pub summary: String,
     pub grant: String,
-}
-
-/// Whether the docked TODO pane is on screen.
-///
-/// `Auto` is the ambient default: the pane exists exactly while the model has a
-/// list. `Shown`/`Hidden` are the user's explicit overrides, so the toggle key
-/// can bring it back and `reset` can return to ambient for a new session.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum TodosPane {
-    #[default]
-    Auto,
-    Shown,
-    Hidden,
-}
-
-/// Whether the docked sub-agent pane section is on screen.
-///
-/// Mirrors [`TodosPane`]: `Auto` is ambient while there are delegations,
-/// `Shown`/`Hidden` are user overrides, and `reset` returns to `Auto`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SubagentPane {
-    #[default]
-    Auto,
-    Shown,
-    Hidden,
+    pub warning: String,
 }
 
 /// The TODO list as the pane draws it.
@@ -770,9 +725,6 @@ pub enum Action {
     /// cleared and the text should be handed to the running turn.
     Steer(String),
     Quit,
-    ToggleThinking,
-    /// Open the session picker; the caller supplies `Update::Sessions`.
-    OpenSessions,
     /// Interrupt an in-progress model turn (ESC while busy).
     Interrupt,
     /// Toggle collapse of a thinking entry at the given index.

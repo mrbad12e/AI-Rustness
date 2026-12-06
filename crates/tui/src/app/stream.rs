@@ -190,7 +190,8 @@ impl App {
                 tool,
                 summary,
                 grant,
-            } => self.show_permission_with_grant(tool, summary, grant),
+                warning,
+            } => self.show_permission_wide(tool, summary, grant, warning),
             Update::Steered { text } => {
                 self.push(Role::User, format!("(steering)\n{}", text));
             }

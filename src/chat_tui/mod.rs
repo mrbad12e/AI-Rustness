@@ -24,7 +24,7 @@ use tui::{
 
 use crate::config::AgentsConfig;
 use crate::models::fetch_models_timeout;
-use crate::repl::{activate_agent, compact_history, run_once_with, window_suffix};
+use crate::repl::{activate_agent, compact_history, run_once_report, window_suffix};
 
 mod slash;
 mod observer;
@@ -142,17 +142,6 @@ pub async fn run_chat(
             app.set_input(combined);
         }
 
-        if polled.toggle_thinking {
-            if app.busy() {
-                app.apply(Update::Warning(
-                    "Wait for the current turn before changing thinking mode.".to_string(),
-                ));
-            } else {
-                toggle_thinking(&mut options, store, &session, &mut app)?;
-            }
-            dirty = true;
-        }
-
         if polled.interrupt {
             app.apply(Update::Busy(false));
             app.apply(Update::Info("Interrupted.".to_string()));
@@ -168,11 +157,6 @@ pub async fn run_chat(
 
         if let Some(index) = polled.toggle_collapse {
             app.toggle_collapse(index);
-            dirty = true;
-        }
-
-        if polled.open_sessions {
-            open_session_picker(store, &mut app);
             dirty = true;
         }
 
@@ -535,7 +519,7 @@ pub async fn run_chat(
                         })?;
                         session = new_session;
                         api_key = provider.key.clone();
-                        options = SessionOptions::from_json(&session.options_json);
+                        options = SessionOptions::from_json(&session.options_json).with_retry_overrides_from_env();
                         // A new session gets a new TODO owner; do not carry the
                         // previous plan into it.
                         reset_todos_for(&session, &mut app);
@@ -629,6 +613,48 @@ pub async fn run_chat(
                             break;
                         }
                     }
+                    CommandOutcome::Loop(request) => {
+                        let quit = run_ui_loop(
+                            client,
+                            &mut session,
+                            &api_key,
+                            &options,
+                            &mut history,
+                            &mut next_seq,
+                            store,
+                            request,
+                            &steering,
+                            &cancel,
+                            &updates_tx,
+                            &events,
+                            &updates,
+                            &mut app,
+                            &mut terminal,
+                        )
+                        .await?;
+                        if matches!(quit, TurnOutcome::Quit) {
+                            break;
+                        }
+                        if auto_compact_on_threshold(
+                            client,
+                            &session,
+                            &api_key,
+                            store,
+                            &mut history,
+                            next_seq,
+                            &updates_tx,
+                            &events,
+                            &updates,
+                            &mut app,
+                            &mut terminal,
+                            &mut context_alert,
+                        )
+                        .await?
+                        {
+                            break;
+                        }
+                        dirty = true;
+                    }
                     CommandOutcome::SkillRemove(name) => {
                         pending_skill_remove = Some(name);
                     }
@@ -656,6 +682,7 @@ pub async fn run_chat(
                     &mut next_seq,
                     store,
                     &prompt,
+                    None,
                     &steering,
                     &cancel,
                     &updates_tx,
@@ -732,7 +759,14 @@ pub async fn run_chat(
                         tool_call_id: None,
                         tool_calls: None,
                     }];
-                    let result = complete(&client, &session, &api_key, &history).await;
+                    let result = complete(
+                        &client,
+                        &session,
+                        &api_key,
+                        &history,
+                        &chat::CancelToken::default(),
+                    )
+                    .await;
                     let _ = tx.send(result);
                 });
                 generation = Some(AgentGeneration { task, rx });

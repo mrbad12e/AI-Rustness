@@ -165,7 +165,11 @@ names a program or a whole command line:
   e.g. `cargo test`. Matched against *the whole line*.
 
 `Policy::allows_bash` evaluates both and combines the results: **deny beats ask,
-ask beats allow**.
+ask beats allow**. The `BashVerdict` it returns also carries `denied`: the
+programs inside the line that were refused outright. The refusal message needs
+that, because a denied `ls` and a session with no `bash` tool at all both look
+like "permission denied: command ls" otherwise — and the model was told "shell
+commands are denied in this session" while `cd`, `echo` and `git` worked.
 
 This is what makes the profile usable. A single rule `deny_command("sed")`
 catches all of these:
@@ -189,9 +193,9 @@ exactly what `a` will store.
 
 ### Pipelines: a downstream filter does not veto the line
 
-Combining verdicts naively made `cargo build 2>&1 | tail -5` a denial, because
-`tail` was denied even though `cargo` was allowed and the model only wanted to
-trim the build output. A filter at the end of a pipe is not a file read, so its
+Combining verdicts naively made `git diff 2>&1 | tail -5` a denial, because
+`tail` was denied even though `git` was allowed and the model only wanted to
+trim the output. A filter at the end of a pipe is not a file read, so its
 read-replacement rule is skipped when:
 
 - the program is downstream of a `|`, and
@@ -206,9 +210,9 @@ denied or there is no allowed producer at all.
 
 `parse_programs` strips `<<'EOF' … EOF` bodies before splitting. Without that,
 every line of a Python script was parsed as a program, so a script containing
-`tail = """` made `tail` look invoked and denied `python3 - <<'PY'` even though
-`python3` itself was allowed. The line that opens the heredoc is still checked,
-so `cat <<'EOF' > x` stays denied.
+`tail = """` made `tail` look invoked and vetoed `python3 - <<'PY'` even though
+the only real program on the line was `python3`. The line that opens the heredoc
+is still checked, so `cat <<'EOF' > x` stays denied.
 
 ### What `parse_programs` is and is not
 
@@ -233,7 +237,7 @@ Read it as five groups, in evaluation order.
 ### 1. Tools allowed
 
 `read_file`, `read_lines`, `list_dir`, `find_files`, `grep`, `bash`,
-`execute`, every `todo_*`, `recall`, `note_add`, `note_search`, `memory_add`,
+every `todo_*`, `recall`, `note_add`, `note_search`, `memory_add`,
 `memory_search`, `web_fetch`, `web_search`.
 
 The web tools are allowed so the session can be the leader of a research
@@ -264,6 +268,8 @@ allow_read("<cwd>")
 allow_read("<cwd>/**")
 allow_read("/tmp")
 allow_read("/tmp/**")
+allow_read("<home>/.agents/skills")     ← installed skills (see below)
+allow_read("<home>/.agents/skills/**")
 deny_read("/**")                ← every other absolute path
 allow_read("**")                ← relative paths (the project)
 allow_read("todo:todos")
@@ -271,18 +277,81 @@ allow_read("todo:todos")
 deny_write(...)                 ← the same shape
 ```
 
+`<home>/.agents/skills` and its subtree are the one read grant outside the
+repository and `/tmp`. A skill is an *instruction* a session may be told to
+follow, but `SKILL.md` lives under `$HOME`, so before this rule every read fell
+through to the blanket `deny_read("/**")`: a model could run `/skill list`, see a
+skill named, and still be unable to read it. The directory itself is granted as
+well as its subtree, mirroring the `<cwd>` pair, because enumerating the skills
+directory is how a session discovers what is installed.
+
+**It stops at `skills/` deliberately.** The same directory holds
+`~/.agents/credential/config.json` — the provider API keys — and
+`~/.agents/memory/*.md`, which already reaches a session through
+`PromptParts.memory`. A blanket `~/.agents/**` grant would put a working
+credential one prompt-injected sentence away, so `credential/` and `harness.db`
+stay denied, and the grant is read-only: a skill is an input, and only the user's
+editor writes one (`commands::edit_skill_command`).
+
 The traversal denies run first, so `<cwd>/../etc` and `/tmp/../etc` stay out.
-**The patterns are matched against the raw argument the model supplied**, not a
-canonicalized path — a policy that means "this repository" must not also mean
-"read `/etc`". Before the scoped allows existed, the leading `deny_read("/**")`
-matched *every* absolute path, so `write_file /tmp/x` was denied while `bash`
-could write the same file; `/tmp` and the project's own absolute path now agree
-with the sandbox.
+
+**The pattern is matched against the resolved path, not the string the model
+typed.** `chat::run_turn` maps a path argument through
+`permissions::resolve_path` before the check, and hands the *same* string to the
+tool, so the file the policy judged and the file `std::fs` opens cannot differ.
+Resolution does two things:
+
+- **`~` is expanded** to the real home directory. Nothing used to expand it, so
+  `read_file("~/.agents/x")` failed with ENOENT, the model had no sanctioned way
+  to learn home (the injected launch-directory note names only `cwd`), and a
+  guess like `/home/user` burned calls on a machine where home is
+  `/mnt/drive/user`. It was also a hole: `~/.agents/credential/config.json` does
+  not begin with `/`, so `deny_read("/**")` never matched the literal string and a
+  permissive policy allowed it. `bash` gets the expanded form too, because it
+  hands its argument straight to the kernel.
+- **The path is canonicalized**, so a symlink is judged as the file it points
+  at. Rules are text; `fs` follows links. `read_file("/tmp/link")` matched the
+  `/tmp/**` allow while the kernel opened a file outside every root, which is
+  how a `/tmp` symlink reached the credentials. A path that does not exist yet is
+  resolved through its longest *existing* ancestor, so `write_file` through a
+  symlinked directory is still judged inside the link's real target.
+
+Resolution narrows and never widens: when the resolved form and the raw string
+differ, **both** are checked and a denial from either is final. Honouring the
+resolved allow alone would let `/tmp/link` — allowed where it points — stand in
+for any absolute path the rules refuse.
+
+The denies do not rely on spelling alone. `vault_rules` denies
+`**/.agents/credential` (the directory and its subtree) as the *first* rule of the
+default profile and again ahead of every `request_access` grant, so the
+credentials stay closed even for a session that approved the whole home directory.
+
+**But a path rule cannot reach inside a shell command.** `allows_bash` sees
+program names, and `python3 -c 'open(...).read()'` names only `python3`. The
+default profile now asks before `python3` (it is not a basic command), but an
+approval — or any other allowed interpreter — would still let the command read
+whatever the path rules protect. Before the mask existed, that read the API keys
+and the transcript database with no prompt. The sandbox closes it by removing the
+directory from the command's namespace:
+
+```
+--tmpfs <home>/.agents                        # credential/, harness.db, memory/ all gone
+--ro-bind <home>/.agents/skills <home>/.agents/skills   # skills stay readable
+```
+
+Read-only for the skills re-bind, and that is not a capability loss: skills and
+agents are created, edited, and removed by the harness in-process
+(`commands::edit_skill` runs a plain `std::process::Command`), never by a
+sandboxed shell. So a shell that cannot write to `~/.agents` loses nothing it was
+ever able to do, while the files worth stealing stop existing in its view.
 
 The same pair is re-added when a session delegates: a sub-agent inherits the
 parent's denies but not its allows, so `bounded_rules` probes the parent for
 `<cwd>/probe` and `/tmp/probe` and re-inserts `scoped_path_rules` before the
-inherited blanket deny — see [`subagents.md`](subagents.md).
+inherited blanket deny — see [`subagents.md`](subagents.md). The skills grant
+rides the same channel, filtered by the same probe: a child learns where the
+skills are, and the read rule that makes them reachable, but a parent that
+denies `~/.agents/skills/**` itself keeps that denial on the child.
 
 Note that write *targets* are broadly allowed. Writes are gated on the tool
 axis (`ask_tool`) instead, which is why `write_file` prompts but `read_file`
@@ -298,22 +367,22 @@ Denied, because a built-in does it better and safer:
 
 `sed`, `awk`, `cat`, `grep`, `find`, `ls`, `touch`, `more`, `less`, `nl`
 
-Allowed, because building needs them:
+Allowed as basic shell tooling:
 
-`cargo`, `rustc`, `git`, `python3`, `python`, `cd`, `pwd`, `echo`, `printf`,
-`test`, `true`, `false`, `[`
+`git`, `cd`, `pwd`, `echo`, `printf`, `test`, `true`, `false`, `[`
 
 Also allowed are the bounded output filters `head`, `tail`, `wc`, `sort`,
-`uniq`, `cut`, `tr`. They used to be denied too, but they are how build output
-is trimmed; asking for `| tail -5` was a prompt per command, and `read_lines`
+`uniq`, `cut`, `tr`. They used to be denied too, but they are how output is
+trimmed; asking for `| tail -5` was a prompt per command, and `read_lines`
 still serves a file better.
 
-Command-level allows come next (before the wildcard program rule, so the whole
-line is matched first): `cargo test`, `cargo build`, `cargo check`,
-`cargo clippy`, `cargo fmt`.
+Deliberately **not** allowlisted: `cargo`, `rustc`, `python3`, and `python`.
+A language runtime or build can execute arbitrary code, so they fall through to
+`ask_command("*")` with every other unlisted program; the user can approve one
+for the session or for the project.
 
 Finally `ask_command("*")`: anything else asks, and the user can approve it for
-the session.
+the session or for the project.
 
 Network has `allow_network("**")` for the web tools; the shell is still isolated.
 
@@ -348,7 +417,8 @@ If you are debugging "why was the model allowed to do that?", check
 ### What `policy_for_session` adds first
 
 Before the session's own rules, it prepends read/write rules derived from the
-session's **directory grants**:
+**directory grants** in the sandbox registry — the session's `a` grants plus the
+user's project-level `access` entries, merged at the start of the turn:
 
 ```
 allow_read(<path>),  allow_read(<path>/**)
@@ -384,8 +454,8 @@ each rule toggleable between allow and deny:
 | read `*.md` | allow |
 | read `*.toml` | allow |
 | write `src/**` | allow |
-| command `cargo test` | allow |
-| command `cargo build` | allow |
+| command `git` | allow |
+| command `*` | ask |
 | read `todo:todos` | allow |
 | write `todo:todos` | allow |
 
@@ -474,13 +544,16 @@ The model calls `request_access` with `path` and `access` (`"read"` default, or
 | Condition | Result |
 | --- | --- |
 | empty path | refused |
-| path cannot be canonicalized | `'{path}' cannot be granted: … Name an existing directory.` |
+| path cannot be canonicalized, missing | `'{path}' cannot be granted: … Name an existing directory.` |
+| path cannot be canonicalized, `EACCES` | `'{path}' cannot be granted: … the path exists but this session cannot read it, so another argument will not help` |
 | canonical path is `/` | `refusing to grant the whole filesystem` |
 | not a directory | `'{path}' is not a directory; grant the directory that contains it` |
 
 Canonicalization is required because bubblewrap cannot bind a path that does not
 exist, and because silently granting an ancestor would hand out more than the
-user approved.
+user approved. The two `canonicalize` failures are reported differently on
+purpose: `EACCES` means the directory may well exist, so telling the model to
+"name an existing directory" would send it retrying the same path forever.
 
 `request_access` is the one tool that **forces an approval even on an
 unrestricted session** — the request *is* the consent question. A path already
@@ -489,16 +562,28 @@ through to the tool's own error instead of prompting.
 
 ### Where grants live
 
-On the session row (`sessions.sandbox_grants`), and — at runtime — in a
-process-wide registry in `crates/tools/src/sandbox.rs`. `chat::run_turn` resets
-that registry from the session at the start of **every turn**, so:
+A grant has two possible durable homes:
 
-- `a` (session approval) persists and survives a resume;
+- `sessions.sandbox_grants` for `a` (allow for this session);
+- `~/.agents/projects/<hash>.json` → `access` for `p` (allow for this project).
+
+At runtime both are merged into a process-wide registry in
+`crates/tools/src/sandbox.rs`. `chat::run_turn` resets that registry from
+`turn_grants(session)` at the start of **every turn**, so:
+
+- `a` (session approval) persists and survives a resume of that session;
+- `p` (project approval) survives a resume *and* applies to every new session in
+  the same directory, because `turn_grants` reads the user's approvals file;
 - `y` (one-turn approval) does not survive the turn, let alone a resume;
-- one session's grant cannot leak into another.
+- one project's grants cannot leak into another (the file is keyed by the
+  resolved working directory).
 
 The registry is process-wide because tools run inside `spawn_blocking`, where
-the session value is not shared.
+the session value is not shared. A sub-agent running in the same project gets
+the same project grants; its own session grants remain separate.
+
+Only the user's approvals file may grant. A repository that ships `access` in
+`<cwd>/.agents/settings.json` gets a warning, not a bind.
 
 ### What a grant does
 
@@ -530,10 +615,83 @@ The sibling case is the subtle one: `/var/tmp/workshop` starts with
 
 ### Grants are not an allowlist
 
-A new session starts with **none**. They are not read from config, not global,
-and not inherited. `--prompt` and schedules use `DenyApprover`, so they can
-never acquire one. A planned follow-up would let a repository declare its
-needed directories in `.agents/`, instead of the model asking every session.
+A new session starts with **none**, except the user's project-level `access`
+entries for the directory it launches in. They are not read from the
+repository's settings file, not global, and not inherited from a parent
+session's `y`/`a` answers. `--prompt` and schedules use `DenyApprover`, so they
+can never acquire one by asking.
+
+## Project settings — two files, two authors
+
+Re-approving `bun` or `java` in every session is the friction that makes people
+disable the prompt entirely, so approvals can be recorded. The safety of that
+depends on **which file** holds them:
+
+| File | Author | May grant? |
+|---|---|---|
+| `<cwd>/.agents/settings.json` | the repository (arrives with `git clone`) | **no** — `deny` and `ask` only |
+| `~/.agents/projects/<hash>.json` | the user (answering "allow for this project") | **yes** — `allow` and `access` apply |
+
+The split is not tidiness. A single file cannot both persist an approval and
+refuse to grant one, and a repository's file must never grant anything: a
+`.agents/settings.json` in a hostile repo would otherwise be one `git clone` away
+from handing the model whatever it asked for. Making the user's approvals live
+outside the working tree also means `git checkout .` cannot revoke one and a
+colleague cannot inherit one.
+
+The repository's file may narrow, and the user's file may also grant:
+
+```json
+{
+  "deny": [ { "kind": "run_command", "pattern": "gradle" } ],
+  "ask":  [ { "kind": "run_command", "pattern": "bun" } ]
+}
+```
+
+```json
+{
+  "allow":  [ { "kind": "run_command", "pattern": "bun" } ],
+  "access": [ { "path": "/abs/external", "write": true } ]
+}
+```
+
+`kind` is `read_file`, `write_file`, `run_command`, `network`, or `tool` (the
+stored-rule spelling `RunCommand` is also accepted). `access` is a directory
+grant, the same shape as `sessions.sandbox_grants`, because a sandbox bind has no
+`Rule` representation. An `allow` or `access` entry in a **repository** file is
+parsed and **ignored with a warning** — silently dropping it would leave the user
+believing a setting took effect. A malformed file contributes nothing and warns
+once, the same as `mcp.json`.
+
+### Why order decides whether a project rule works at all
+
+The default profile ends in `allow_read("**")` and `ask_command("*")`. Anything
+placed after those is unreachable. So `policy_for_session` builds:
+
+1. the vault denies, then the session's directory grants plus the user's
+   project-level `access` grants (merged into the sandbox registry at the start
+   of every turn),
+2. **the project's narrowing rules** — after the vault (cannot re-grant) but
+   before the profile (must beat its catch-all),
+3. **the user's `allow` rules** — granting, behind the vault, ahead of the
+   profile,
+4. the session's stored rules (the profile itself).
+
+A project `deny` for `gradle` in position 4 would never fire; that bug existed
+briefly and is pinned by `a_project_settings_file_can_deny_and_ask_but_never_grant`.
+
+### The four answers
+
+`Once`, `Session`, `Project`, `Deny` (`permissions::Approval`). For a tool or
+command, `Project` inserts a live `allow` rule for the rest of the turn *and*
+appends it to the user's file, so the next session starts already approved. For
+`request_access`, it appends an `access` entry instead and installs the
+corresponding sandbox bind; the grant is therefore project-scoped too, not only
+session-scoped.
+
+`MY_RUST_HARNESS_APPROVALS` overrides the approvals directory, which is what lets
+a test keep its approvals out of the real `$HOME` (and lets the harness's own
+tests write at all — a sandboxed command cannot write there).
 
 ## Worked examples
 
@@ -580,8 +738,10 @@ An unmentioned tool is allowed (the tool-axis exception). Add an explicit
    `sessions.permissions` for a specific run.
 2. **Mind the order.** First match wins. Denies usually go before allows; a
    session grant goes at the front.
-3. **Match the raw argument.** Patterns see what the model wrote, not a
-   canonicalized path.
+3. **Match the resolved path.** The path tools are checked against
+   `resolve_path`'s canonical, `~`-expanded form — the one `std::fs` will open —
+   and the raw string as well when the two differ. A rule you add is matched
+   against that form, not against the literal argument.
 4. **Use a program rule for "never run X"**, a command rule for "this exact
    line is fine". The distinction is whitespace and shell syntax in the pattern.
 5. **Remember the tool axis.** A path rule does not restrict a tool, and an
@@ -598,11 +758,16 @@ An unmentioned tool is allowed (the tool-axis exception). Add an explicit
 - `crates/permissions/src/rules/` — `Action`/`ActionKind` (`action.rs`),
   `Rule`/`Decision` (`rule.rs`), `Policy`/`BashVerdict`/`allows_bash` (`policy.rs`),
   `parse_programs`/`parse_program_sites` (`command.rs`),
-  `scoped_path_rules`/`default_session_rules(cwd)` (`defaults.rs`),
-  `AccessGrant`/`Approval`/`Approver`/`DenyApprover` (`grant.rs`).
+  `scoped_path_rules`/`default_session_rules(cwd)`/`vault_rules` (`defaults.rs`),
+  `expand_tilde`/`resolve_path` (`paths.rs`),
+  `load_settings`/`load_user_approvals`/`record_allowance`/`record_access_grant`
+  (`settings.rs`), `AccessGrant`/`Approval`/`Approver`/`DenyApprover` (`grant.rs`).
 - `crates/permissions/test/permissions.rs` — the rule and matcher tests.
+- `crates/permissions/test/paths.rs` — tilde expansion and canonicalization.
+- `crates/permissions/test/settings.rs` — the two settings files and the writer.
 - `crates/chat/src/turn/policy.rs` — enforcement: `policy_for_session`,
-  `action_for_tool`, `command_for_tool`, `access_grant_for_args`,
+  `turn_grants` (session + project grants), `action_for_tool` (with `resolve`),
+  `with_resolved_paths`, `command_for_tool`, `access_grant_for_args`,
   `APPROVAL_TIMEOUT`.
 - `crates/tools/src/sandbox.rs` — the grant registry and the bwrap/seatbelt
   confinement that makes grants real.

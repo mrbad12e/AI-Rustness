@@ -68,8 +68,7 @@ impl App {
         self.follow = true;
         self.picker = None;
         self.shells_panel = None;
-        // A new session is ambient again, even if the user hid the pane.
-        self.todos_pane = TodosPane::Auto;
+        // A new session is ambient again.
         self.todos = Todos::default();
         self.agent_form = None;
         self.permission = None;
@@ -88,7 +87,6 @@ impl App {
         self.route_child = None;
         self.focused_child = None;
         self.subagent_hits.clear();
-        self.subagents_pane = SubagentPane::Auto;
         // A new session's panel starts expanded at the top; a collapsed or
         // scrolled list belongs to the session the user was already reading.
         self.todos_section = PanelSectionState::default();

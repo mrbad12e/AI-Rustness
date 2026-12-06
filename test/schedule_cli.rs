@@ -3,22 +3,61 @@
 //! The store's own guarantees are covered in `crates/store`; these pin the flag
 //! layer, especially that the CLI cannot create an unattended job that writes.
 
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use store::Store;
 
 use crate::Cli;
 
-fn temp_store() -> Store {
+/// A scratch directory that deletes itself when the test ends, so a run does not
+/// leave `harness-sched-*` / `harness-rules-*` folders in `/tmp` forever.
+struct Scratch(PathBuf);
+
+impl Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // Never panic while unwinding from a failing assertion.
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A store whose database lives in a [`Scratch`] directory.
+///
+/// It owns both and drops the store first (fields drop in declaration order), so the
+/// directory is never removed out from under an open SQLite handle.
+struct ScratchStore {
+    store: Store,
+    #[allow(dead_code, reason = "held only to delete the directory on drop")]
+    dir: Scratch,
+}
+
+impl Deref for ScratchStore {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        &self.store
+    }
+}
+
+fn temp_store() -> ScratchStore {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = Scratch(std::env::temp_dir().join(format!(
         "harness-sched-{}-{}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    Store::open(PathBuf::from(dir).join("s.db")).unwrap()
+    )));
+    std::fs::create_dir_all(&*dir).unwrap();
+    let store = Store::open(dir.join("s.db")).unwrap();
+    ScratchStore { store, dir }
 }
 
 fn cli() -> Cli {
@@ -76,18 +115,43 @@ fn a_schedule_is_findable_by_exact_name() {
     assert!(error.contains("--schedules"), "{error}");
 }
 
-/// Write a rule file and return its path. The caller keeps the directory alive.
-fn rule_file(name: &str, contents: &str) -> PathBuf {
+/// A rule file that owns its directory, so the file stays readable for as long as
+/// the caller holds it and the directory disappears when the test ends.
+struct RuleFile {
+    path: PathBuf,
+    #[allow(dead_code, reason = "held only to delete the directory on drop")]
+    dir: Scratch,
+}
+
+impl Deref for RuleFile {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl RuleFile {
+    /// The path as the `Option<PathBuf>` field the CLI expects.
+    fn to_path_buf(&self) -> PathBuf {
+        self.path.clone()
+    }
+}
+
+/// Write a rule file and return it. The returned value owns the directory, so the
+/// caller **must bind it to a local** that outlives the read: dropping the temporary
+/// removes the file, and `create_schedule` would then fail with "No such file".
+fn rule_file(name: &str, contents: &str) -> RuleFile {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = Scratch(std::env::temp_dir().join(format!(
         "harness-rules-{}-{}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    )));
+    std::fs::create_dir_all(&*dir).unwrap();
     let path = dir.join(name);
     std::fs::write(&path, contents).unwrap();
-    path
+    RuleFile { path, dir }
 }
 
 const RULES: &str = r#"[
@@ -102,7 +166,8 @@ fn apply_mode_with_a_rule_file_is_allowed() {
     let store = temp_store();
     let mut cli = cli();
     cli.schedule_mode = Some("apply".to_string());
-    cli.schedule_rules = Some(rule_file("rules.json", RULES));
+    let rules_file = rule_file("rules.json", RULES);
+    cli.schedule_rules = Some(rules_file.to_path_buf());
 
     let schedule = crate::create_schedule(&store, &cli, "nightly-fix").unwrap();
     assert_eq!(schedule.mode, store::Mode::Apply);
@@ -147,7 +212,8 @@ fn an_invalid_rule_file_explains_the_expected_shape() {
     let store = temp_store();
     let mut cli = cli();
     cli.schedule_mode = Some("apply".to_string());
-    cli.schedule_rules = Some(rule_file("bad.json", r#"[{"kind":"read","pattern":"**","allow":true}]"#));
+    let rules_file = rule_file("bad.json", r#"[{"kind":"read","pattern":"**","allow":true}]"#);
+    cli.schedule_rules = Some(rules_file.to_path_buf());
     let error = crate::create_schedule(&store, &cli, "typo")
         .unwrap_err()
         .to_string();
@@ -162,10 +228,11 @@ fn a_deny_only_file_is_refused() {
     let store = temp_store();
     let mut cli = cli();
     cli.schedule_mode = Some("apply".to_string());
-    cli.schedule_rules = Some(rule_file(
+    let rules_file = rule_file(
         "deny.json",
         r#"[{"kind":"WriteFile","pattern":"**","allow":false}]"#,
-    ));
+    );
+    cli.schedule_rules = Some(rules_file.to_path_buf());
     let error = crate::create_schedule(&store, &cli, "nothing")
         .unwrap_err()
         .to_string();
@@ -178,7 +245,8 @@ fn propose_mode_ignores_a_supplied_rule_file_without_failing() {
     // and silently ignoring the flag would be worse.
     let store = temp_store();
     let mut cli = cli();
-    cli.schedule_rules = Some(rule_file("unused.json", RULES));
+    let rules_file = rule_file("unused.json", RULES);
+    cli.schedule_rules = Some(rules_file.to_path_buf());
     let schedule = crate::create_schedule(&store, &cli, "proposer").unwrap();
     assert_eq!(schedule.mode, store::Mode::Propose);
     assert_eq!(schedule.rules_json, "[]");
@@ -194,7 +262,8 @@ fn an_apply_job_carries_its_rules_into_the_session_that_runs_it() {
     let store = temp_store();
     let mut cli = cli();
     cli.schedule_mode = Some("apply".to_string());
-    cli.schedule_rules = Some(rule_file("rules.json", RULES));
+    let rules_file = rule_file("rules.json", RULES);
+    cli.schedule_rules = Some(rules_file.to_path_buf());
     let schedule = crate::create_schedule(&store, &cli, "scoped").unwrap();
 
     // This is the exact list the session is created with.
@@ -231,7 +300,8 @@ fn the_deny_rule_inside_an_apply_job_wins_by_order() {
     let store = temp_store();
     let mut cli = cli();
     cli.schedule_mode = Some("apply".to_string());
-    cli.schedule_rules = Some(rule_file("rules.json", RULES));
+    let rules_file = rule_file("rules.json", RULES);
+    cli.schedule_rules = Some(rules_file.to_path_buf());
     let schedule = crate::create_schedule(&store, &cli, "ordered").unwrap();
     let policy = permissions::Policy::new()
         .with_rules(crate::schedule::session_permissions(&schedule).unwrap());

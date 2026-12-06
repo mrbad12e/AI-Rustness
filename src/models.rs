@@ -4,6 +4,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::time::Duration;
 
+use chat::retry::{retry_after_seconds, wait_before_retry, Failure};
+
 #[derive(Deserialize)]
 pub struct ModelItem {
     pub id: String,
@@ -199,16 +201,23 @@ async fn enrich_context_windows(
 }
 
 /// How many times a models request is attempted before giving up.
+///
+/// Lower than the chat turn's budget on purpose: `/models` is an interactive
+/// command the user is waiting on, not work whose loss costs a whole turn, so it
+/// gives up sooner. The backoff and `Retry-After` handling are the chat turn's
+/// (`chat::retry`), so the two cannot drift apart again.
 const MAX_ATTEMPTS: usize = 3;
 /// Per-attempt bound so one hung provider cannot consume every retry.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
-const RETRY_BASE_DELAY_MS: u64 = 250;
-const RETRY_MAX_DELAY_MS: u64 = 2_000;
+/// The longest `Retry-After` a `/models` fetch will honour: shorter than the
+/// chat turn's clamp, because the whole command is bounded by
+/// [`fetch_models_timeout`].
+const RETRY_MAX_WAIT: Duration = Duration::from_secs(10);
 
 /// Fetches the provider's model list, retrying transient failures.
 ///
 /// Connection errors, per-attempt timeouts, `429`, and `5xx` responses are
-/// retried with exponential backoff (250ms, 500ms, … capped at 2s). Other
+/// retried with exponential backoff, honouring a numeric `Retry-After`. Other
 /// client errors and malformed responses are returned immediately: retrying
 /// them would only hide the real problem.
 pub async fn fetch_models(
@@ -218,7 +227,9 @@ pub async fn fetch_models(
 ) -> Result<ModelsResponse, Box<dyn std::error::Error>> {
     let clean_base = base_url.trim_end_matches('/');
     let models_url = format!("{}/models", clean_base);
-    let mut last_error = String::from("models request failed");
+    let mut last_error = Failure::Connection {
+        detail: "models request failed".to_string(),
+    };
 
     for attempt in 0..MAX_ATTEMPTS {
         let mut req = client.get(&models_url);
@@ -229,19 +240,21 @@ pub async fn fetch_models(
         let response = match tokio::time::timeout(ATTEMPT_TIMEOUT, req.send()).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
-                last_error = format!("models request failed: {}", error);
+                last_error = Failure::from_transport(&error, error.to_string());
                 if attempt + 1 < MAX_ATTEMPTS {
-                    tokio::time::sleep(retry_delay(attempt)).await;
+                    tokio::time::sleep(wait_before_retry(None, attempt, Some(RETRY_MAX_WAIT))).await;
                 }
                 continue;
             }
             Err(_) => {
-                last_error = format!(
-                    "models request timed out after {} seconds",
-                    ATTEMPT_TIMEOUT.as_secs()
-                );
+                last_error = Failure::Timeout {
+                    detail: format!(
+                        "models request timed out after {} seconds",
+                        ATTEMPT_TIMEOUT.as_secs()
+                    ),
+                };
                 if attempt + 1 < MAX_ATTEMPTS {
-                    tokio::time::sleep(retry_delay(attempt)).await;
+                    tokio::time::sleep(wait_before_retry(None, attempt, Some(RETRY_MAX_WAIT))).await;
                 }
                 continue;
             }
@@ -249,13 +262,24 @@ pub async fn fetch_models(
 
         let status = response.status();
         if !status.is_success() {
+            let wait = retry_after_seconds(response.headers()).map(Duration::from_secs);
             let body = response.text().await.unwrap_or_default();
-            last_error = format!("HTTP error {}: {}", status, clip_error_body(&body));
-            if is_retryable_status(status) && attempt + 1 < MAX_ATTEMPTS {
-                tokio::time::sleep(retry_delay(attempt)).await;
+            last_error = Failure::from_status(status, body, wait);
+            // Same rule as the chat turn: a provider asking for longer than this
+            // command will wait is not going to answer in it.
+            let too_long = last_error
+                .wait()
+                .zip(Some(RETRY_MAX_WAIT))
+                .is_some_and(|(wait, max)| wait > max);
+            if last_error.is_retryable() && !too_long && attempt + 1 < MAX_ATTEMPTS {
+                let delay = last_error
+                    .wait()
+                    .map(|wait| wait.min(RETRY_MAX_WAIT))
+                    .unwrap_or_else(|| wait_before_retry(None, attempt, Some(RETRY_MAX_WAIT)));
+                tokio::time::sleep(delay).await;
                 continue;
             }
-            return Err(last_error.into());
+            return Err(last_error.message("models request").into());
         }
 
         return match response.json::<ModelsResponse>().await {
@@ -263,36 +287,15 @@ pub async fn fetch_models(
                 enrich_context_windows(client, clean_base, api_key, &mut models).await;
                 Ok(models)
             }
-            Err(error) => Err(format!("failed to parse models response: {}", error).into()),
+            Err(error) => Err(
+                Failure::malformed(format!("failed to parse models response: {}", error))
+                    .message("models request")
+                    .into(),
+            ),
         };
     }
 
-    Err(last_error.into())
-}
-
-/// `429 Too Many Requests` and server errors are worth retrying; other client
-/// errors (bad key, wrong URL, no such route) are not.
-fn is_retryable_status(status: reqwest::StatusCode) -> bool {
-    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
-}
-
-/// Exponential backoff between attempts, capped so a small retry budget cannot
-/// stall an interactive command.
-fn retry_delay(attempt: usize) -> Duration {
-    let factor = 1u64 << attempt.min(4);
-    Duration::from_millis((RETRY_BASE_DELAY_MS * factor).min(RETRY_MAX_DELAY_MS))
-}
-
-/// Keeps a provider's error page from being dumped in full into the transcript.
-fn clip_error_body(body: &str) -> String {
-    const LIMIT: usize = 500;
-    let trimmed = body.trim();
-    if trimmed.chars().count() <= LIMIT {
-        return trimmed.to_string();
-    }
-    let mut clipped: String = trimmed.chars().take(LIMIT).collect();
-    clipped.push('…');
-    clipped
+    Err(last_error.message("models request").into())
 }
 
 /// Same as [`fetch_models`], but with an overall deadline so even a provider

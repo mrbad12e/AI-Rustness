@@ -21,6 +21,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 mod agent_cli;
+mod loop_run;
 mod memory;
 mod project;
 mod provider;
@@ -29,6 +30,7 @@ mod session;
 mod turn;
 
 pub(crate) use agent_cli::*;
+pub(crate) use loop_run::*;
 pub use memory::*;
 pub(crate) use project::*;
 use provider::*;
@@ -90,6 +92,35 @@ pub async fn run_once_with(
     steering: &Steering,
     cancel: &CancelToken,
 ) -> Result<()> {
+    run_once_report(
+        client, session, api_key, options, history, next_seq, store, text, observer, approver,
+        steering, cancel,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Same as [`run_once_with`], but hands back the [`chat::TurnReport`].
+///
+/// A normal interactive turn only needs the transcript; `/loop` also needs to
+/// know whether the turn was cancelled, failed, and how many tool calls it ran,
+/// so it can stop instead of spending its remaining iterations on the same
+/// error.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_once_report(
+    client: &Client,
+    session: &mut Session,
+    api_key: &str,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    text: &str,
+    observer: &mut dyn ChatObserver,
+    approver: &mut dyn Approver,
+    steering: &Steering,
+    cancel: &CancelToken,
+) -> Result<chat::TurnReport> {
     // Resolve `@<name>` against the installed agents, not just the filesystem:
     // this is the path every normal turn takes, so using the plain expander here
     // made `@explorer` warn "no file, directory, or agent" even though the agent
@@ -115,9 +146,6 @@ pub async fn run_once_with(
         cancel,
     )
     .await
-    // An interactive turn has no tool budget, so the report is only informative
-    // here; the callers that care (a delegation) read it themselves.
-    .map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -304,6 +332,19 @@ pub async fn run_chat(
                     )
                     .await?;
                 }
+                Handled::Loop(request) => {
+                    run_loop(
+                        client,
+                        &mut current_session,
+                        api_key.as_str(),
+                        &options,
+                        &mut history,
+                        &mut next_seq,
+                        store,
+                        request,
+                    )
+                    .await?;
+                }
                 Handled::New => {
                     let system_prompt = chat::system_prompt();
                     let new_session = store.create_session(NewSession {
@@ -321,7 +362,7 @@ pub async fn run_chat(
                         ..NewSession::default()
                     })?;
                     let options_json = new_session.options_json.clone();
-                    let options = SessionOptions::from_json(&options_json);
+                    let options = SessionOptions::from_json(&options_json).with_retry_overrides_from_env();
                     let model = new_session.model.clone();
                     let short_id = short_session_id(&new_session.id);
                     println!(

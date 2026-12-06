@@ -44,16 +44,17 @@ pub(super) async fn run_turn_inner<'a>(
         "sub-agent".to_string()
     };
 
-    // Directory grants belong to the session row, not to the process: reset the
-    // sandbox registry at every turn so a one-turn `y` approval from an earlier
-    // turn (or a different session) cannot linger.
+    // Directory grants belong to the session row and the user's project
+    // approvals, not to the process: reset the sandbox registry at every turn so
+    // a one-turn `y` approval from an earlier turn (or a different session)
+    // cannot linger.
     //
     // A nested run does this too, and `run_subagent` saves and restores the
-    // parent's set around it: without the restore, the child's empty grant list
-    // would take away directories the user approved for the parent's remaining
-    // steps, and only a `dyn`-free borrow stops that — the restore has to happen
-    // in the delegation frame, which is where the parent's value is still known.
-    tools::sandbox::set_access_grants(session.sandbox_grants.clone());
+    // parent's set around it: without the restore, the child's grant list would
+    // take away directories the user approved for the parent's remaining steps,
+    // and only a `dyn`-free borrow stops that — the restore has to happen in the
+    // delegation frame, which is where the parent's value is still known.
+    tools::sandbox::set_access_grants(turn_grants(session));
 
     // Built once, at the turn boundary. `api_tools` is never rebuilt between
     // rounds: mutating the tool array mid-turn invalidates the provider's prompt
@@ -141,8 +142,10 @@ pub(super) async fn run_turn_inner<'a>(
         };
 
         // The request is rebuilt per attempt by `send_request`, which owns the
-        // retry (a `429`/`5xx` or a connection failure is retried; a failed
-        // stream is not, because its deltas were already reported).
+        // retry (`Failure::is_retryable` decides: a `429`/`5xx`, a timeout, or a
+        // connection failure is retried; a failed stream is not, because its
+        // deltas were already reported). The wait is interruptible by `cancel`, so
+        // a wide retry budget cannot outlast Esc.
         let (msg, streamed) = match Box::pin(send_request(
             || {
                 let mut request = client.post(&chat_url).json(&payload);
@@ -154,6 +157,8 @@ pub(super) async fn run_turn_inner<'a>(
             options.stream,
             options.thinking,
             observer,
+            options,
+            cancel,
         ))
         .await
         {
@@ -162,8 +167,16 @@ pub(super) async fn run_turn_inner<'a>(
                     // Keep the reason for the caller: `observer.error` is the
                     // only thing the *user* sees, and it writes no message row,
                     // so a delegation would otherwise lose the cause entirely.
-                    failure = Some(error.clone());
-                    observer.error(&error);
+                    //
+                    // A cancellation is not an error to explain — the user did it
+                    // and `cancelled`/`subagent.rs` already say so — so the advice
+                    // line is reserved for a failure the user could act on.
+                    let message = error.message("chat request");
+                    failure = Some(message.clone());
+                    observer.error(&message);
+                    if let Some(advice) = error.advice() {
+                        observer.warning(advice);
+                    }
                     break 'tool_round;
                 }
             };
@@ -286,13 +299,23 @@ pub(super) async fn run_turn_inner<'a>(
             let target_action = if access_request || delegated {
                 None
             } else {
-                action_for_tool(&tool_name, &args)
+                action_for_tool(&tool_name, &args, true)
+            };
+            // The same target as the model spelled it. Resolution may only ever
+            // narrow a permission: `/tmp/link` is allowed where it points and
+            // denied as an absolute path, and honouring the resolved allow alone
+            // would let a symlink be used to reach anything outside the roots.
+            let raw_target_action = if access_request || delegated {
+                None
+            } else {
+                action_for_tool(&tool_name, &args, false)
             };
             let command = command_for_tool(&tool_name, &args);
 
             let policy = policy_for_session(session);
 
             let mut asked: Vec<Action> = Vec::new();
+            let mut denied_programs: Vec<String> = Vec::new();
             let tool_verdict = policy.allows(&tool_action).unwrap_or(Verdict::Denied);
             if tool_verdict == Verdict::Ask {
                 asked.push(tool_action.clone());
@@ -301,6 +324,7 @@ pub(super) async fn run_turn_inner<'a>(
                 Some(command) => match policy.allows_bash(command) {
                     Ok(result) => {
                         asked.extend(result.asks);
+                        denied_programs = result.denied;
                         result.verdict
                     }
                     Err(_) => Verdict::Denied,
@@ -308,6 +332,16 @@ pub(super) async fn run_turn_inner<'a>(
                 None => match &target_action {
                     Some(action) => {
                         let verdict = policy.allows(action).unwrap_or(Verdict::Denied);
+                        // Both forms must pass. The resolved action is the one the
+                        // filesystem will really touch, and the raw one is what the
+                        // model actually asked for; a denial from either is final.
+                        let raw_verdict = match &raw_target_action {
+                            Some(raw) if raw.target != action.target => {
+                                policy.allows(raw).unwrap_or(Verdict::Denied)
+                            }
+                            _ => Verdict::Allowed,
+                        };
+                        let verdict = combine(verdict, raw_verdict);
                         if verdict == Verdict::Ask {
                             asked.push(action.clone());
                         }
@@ -316,7 +350,21 @@ pub(super) async fn run_turn_inner<'a>(
                     None => Verdict::Allowed,
                 },
             };
+            // The two axes are kept apart until here so the message can name the
+            // one that refused: a missing `bash` tool and a denied `ls` program
+            // both arrive as a command-target denial otherwise. `combine` makes
+            // either denial final, so testing `tool_verdict` alone is enough.
             let mut verdict = combine(tool_verdict, target_verdict);
+            let cause = if verdict != Verdict::Denied {
+                DenialCause::Target
+            } else if tool_verdict == Verdict::Denied {
+                DenialCause::Tool
+            } else if denied_programs.is_empty() {
+                // A target that is not a program: a path, a URL, a todo.
+                DenialCause::Target
+            } else {
+                DenialCause::Programs(&denied_programs)
+            };
             // What the approver is shown, and what a session approval grants.
             let display_action = access_grant.as_ref().map(|grant| {
                 if grant.write {
@@ -354,6 +402,9 @@ pub(super) async fn run_turn_inner<'a>(
             };
 
             let mut session_grant = false;
+            // Answered "allow for this project" on a directory request. The
+            // grant goes to the user's approvals file, not the session row.
+            let mut project_grant = false;
             let denial = match verdict {
                 Verdict::Allowed => None,
                 Verdict::Denied => Some(match &target_action {
@@ -418,6 +469,38 @@ pub(super) async fn run_turn_inner<'a>(
                             "permission denied by the user: {}",
                             request.summary()
                         )),
+                        Some(Approval::Project) => {
+                            // Both halves: the live rule lets this turn continue
+                            // without re-asking, and the file makes the next
+                            // session start already approved.
+                            //
+                            // A directory request has no `Rule` representation,
+                            // but the user's approval file has an `access` array,
+                            // so it can be project-scoped too. The grant is
+                            // written after the tool validates the directory.
+                            if access_request {
+                                project_grant = true;
+                            } else {
+                                let rules: Vec<Rule> =
+                                    asked.iter().map(Rule::allow_action).collect();
+                                for rule in &rules {
+                                    if let Err(error) = permissions::record_allowance(
+                                        std::path::Path::new(&session.cwd),
+                                        &rule.kind,
+                                        &rule.pattern,
+                                    ) {
+                                        observer.warning(&format!(
+                                            "could not save the project approval: {error}"
+                                        ));
+                                    }
+                                }
+                                remember_project_approval(&session.cwd, rules.clone());
+                                // The cached settings are stale now; the delta cache
+                                // carries this turn and the file the next one.
+                                forget_project_settings(&session.cwd);
+                            }
+                            None
+                        }
                         None => {
                             let seconds = APPROVAL_TIMEOUT.as_secs();
                             observer.warning(&format!(
@@ -480,7 +563,7 @@ pub(super) async fn run_turn_inner<'a>(
                 let result_str = if repeat {
                     refused_result(&call.function.name, "already refused this turn")
                 } else {
-                    denied_result(&call.function.name, &reason)
+                    denied_result(&call.function.name, &reason, cause)
                 };
                 let is_error = true;
                 observer.tool_result(&call.function.name, &result_str, is_error);
@@ -561,7 +644,10 @@ pub(super) async fn run_turn_inner<'a>(
                 // set inside the blocking task because that is the thread
                 // `execute_tool` actually runs on.
                 let name = tool_name.clone();
-                let args = args.clone();
+                // The tool gets the same resolved path the policy just approved,
+                // so the file checked and the file opened cannot differ. Only a
+                // path argument is rewritten (see `with_resolved_paths`).
+                let args = with_resolved_paths(&tool_name, &args);
                 let run = note_run.clone();
                 let owner = todo_owner.clone();
                 let label = todo_label.clone();
@@ -616,6 +702,25 @@ pub(super) async fn run_turn_inner<'a>(
                         "could not save the session access grant: {error:#}"
                     ));
                 }
+            }
+            // A project grant is not a session row entry: the user's approvals
+            // file is the durable half, and `turn_grants` re-adds it at the
+            // start of every turn (including a resumed session or a sub-agent
+            // sharing this project). The tool already installed it in the
+            // process registry for the rest of this turn.
+            if project_grant
+                && !is_error
+                && let Some(grant) = &access_grant
+            {
+                if let Err(error) = permissions::record_access_grant(
+                    std::path::Path::new(&session.cwd),
+                    grant,
+                ) {
+                    observer.warning(&format!(
+                        "could not save the project access grant: {error}"
+                    ));
+                }
+                forget_project_settings(&session.cwd);
             }
 
             store.append_message(

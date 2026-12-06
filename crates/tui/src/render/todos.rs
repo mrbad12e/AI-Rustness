@@ -1,6 +1,6 @@
 //! Docked TODO pane: the model's plan, shown beside the transcript.
 //!
-//! The pane is ambient while the model has a list (`TodosPane::Auto`), not a
+//! The pane is ambient while the model has a list, not a
 //! modal: it shares the screen with the transcript instead of covering it. One
 //! row per item with a completion box and the handle `todo_list` prints, so the
 //! same ids can be pasted back into `todo_toggle`. A progress bar heads the
@@ -323,7 +323,7 @@ pub(super) fn todos_status(app: &App) -> Option<(String, Style)> {
 #[cfg(test)]
 mod todo_panel_tests {
     use super::*;
-    use crate::app::{App, TodosPane};
+    use crate::app::App;
     use crate::render::wrap::text_width;
 
     fn app_with_todos() -> App {
@@ -370,7 +370,7 @@ mod todo_panel_tests {
         // The transcript is drawn first; a pane that clears from column 0 would
         // erase it, and a pane that clears at all would wipe the separator.
         let app = app_with_todos();
-        assert_eq!(app.todos_pane(), TodosPane::Auto);
+        assert!(app.todos_panel());
         let mut buffer = Vec::new();
         draw_todos_pane(&mut buffer, &app, 50, 30, 2, 10).unwrap();
         let rendered = String::from_utf8_lossy(&buffer);

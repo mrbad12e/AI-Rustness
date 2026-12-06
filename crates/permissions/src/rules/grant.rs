@@ -56,6 +56,17 @@ pub enum Approval {
 	Once,
 	/// Allow this action for the rest of the session.
 	Session,
+	/// Allow this action for every session started in this directory, by
+	/// recording it in the user's approvals file
+	/// (`~/.agents/projects/<key>.json`).
+	///
+	/// Only the writing side lives here; `chat` decides what to record and where,
+	/// because it owns the approvals file. This is the answer a user gives for a
+	/// project that always needs the same program (`bun`, `java`, `gradle`), which
+	/// is otherwise re-approved on every launch. A `request_access` answered this
+	/// way records an `access` entry, so the directory grant is project-scoped
+	/// too rather than only lasting for the session.
+	Project,
 	/// Refuse the call.
 	Deny,
 }
@@ -95,6 +106,42 @@ impl ApprovalRequest<'_> {
 			}
 		}
 		parts.join(", ")
+	}
+
+	/// A warning when answering `y`/`a` runs arbitrary code, empty otherwise.
+	///
+	/// The shell policy reads a command *string*, so an allowed interpreter is a
+	/// launcher: `python3 -c 'subprocess.run(["ls"])'` runs a denied program
+	/// without a prompt. The prompt used to look identical whether the grant was
+	/// `read_file` (one path, no process) or `python3` (anything at all), which
+	/// made the wider answer the easy one to give by reflex. Naming the
+	/// consequence is the only place it can be said, because by the time the
+	/// command runs the choice has already been made.
+	pub fn warning(&self) -> Option<String> {
+		let culprits: Vec<&str> = self
+			.actions
+			.iter()
+			.filter(|action| action.invokes_interpreter())
+			.map(|action| {
+				let first = action.target.split_whitespace().next().unwrap_or("");
+				first.rsplit('/').next().unwrap_or(first)
+			})
+			.collect();
+		if culprits.is_empty() {
+			return None;
+		}
+		let mut names: Vec<&str> = Vec::new();
+		for name in culprits {
+			// `Vec::dedup` only removes *adjacent* duplicates, so
+			// `python3, ls, python3` would keep both interpreters.
+			if !names.contains(&name) {
+				names.push(name);
+			}
+		}
+		Some(format!(
+			"allowing {} runs arbitrary code: it can start any program, including ones this session denies",
+			names.join(", ")
+		))
 	}
 }
 

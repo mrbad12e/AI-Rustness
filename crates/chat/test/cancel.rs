@@ -21,6 +21,19 @@ impl Drop for ScratchDb {
     }
 }
 
+/// Removes a scratch *directory* when the test ends.
+///
+/// Distinct from [`ScratchDb`], which removes files: a directory needs
+/// `remove_dir_all`, and reusing the file guard silently left the tree behind
+/// (AGENTS.md requires every temp directory to be deleted on drop).
+struct ScratchDir(std::path::PathBuf);
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn default_token_is_not_cancelled() {
     let token = CancelToken::default();
@@ -63,7 +76,11 @@ fn a_denial_says_it_cannot_be_retried() {
     // burst tripped the provider's rate limit. The wording must now make it
     // unambiguous that the decision is final, because one retry is one paid
     // request.
-    let text = crate::turn::denied_result("read_file", "permission denied: read /etc/shadow");
+    let text = crate::turn::denied_result(
+        "read_file",
+        "permission denied: read /etc/shadow",
+        crate::turn::DenialCause::Target,
+    );
     assert!(text.starts_with("[tool error: read_file] permission denied"), "{text}");
     assert!(
         text.contains("not a transient failure"),
@@ -77,17 +94,48 @@ fn a_denial_says_it_cannot_be_retried() {
 
 #[test]
 fn a_denied_bash_call_names_the_file_tools_instead() {
-    // `bash` is the commonest denial in this harness (`ls`, `cat`, `grep` are
-    // all refused), and the model has to be told what does work, or it will try
-    // the next shell spelling of the same idea.
-    let text = crate::turn::denied_result("bash", "permission denied: bash ls");
+    // When the `bash` tool itself is what was refused, nothing about the shell
+    // works, and the model has to be told what does.
+    let text = crate::turn::denied_result(
+        "bash",
+        "permission denied: tool bash",
+        crate::turn::DenialCause::Tool,
+    );
     for tool in ["read_file", "read_lines", "grep", "list_dir", "find_files"] {
         assert!(text.contains(tool), "missing {tool}: {text}");
     }
+    assert!(text.contains("Shell commands are denied"), "{text}");
     // Only `bash` gets this note; a denied `write_file` must not be told to use
     // `read_file`.
-    let other = crate::turn::denied_result("write_file", "permission denied: write /x");
+    let other = crate::turn::denied_result(
+        "write_file",
+        "permission denied: write /x",
+        crate::turn::DenialCause::Target,
+    );
     assert!(!other.contains("Shell commands"), "{other}");
+}
+
+#[test]
+fn a_denied_program_does_not_claim_the_whole_shell_is_gone() {
+    // Regression: `bash ls` was answered with "Shell commands are denied in this
+    // session" while `cd`, `echo`, `cargo` and `python3` worked in that very
+    // session. A live agent believed the shell was unavailable and tried to read
+    // files with `list_dir`, which was also denied. Naming the program is the
+    // only wording that lets the model pick a different program instead of
+    // abandoning the shell.
+    let denied = vec!["ls".to_string()];
+    let text = crate::turn::denied_result(
+        "bash",
+        "permission denied: command ls",
+        crate::turn::DenialCause::Programs(&denied),
+    );
+    assert!(text.contains("only these programs are denied"), "{text}");
+    assert!(text.contains("ls"), "{text}");
+    // The false claim that started this.
+    assert!(!text.contains("Shell commands are denied"), "{text}");
+    // Still final, still names a way forward.
+    assert!(text.contains("not a transient failure"), "{text}");
+    assert!(text.contains("read_file"), "{text}");
 }
 
 #[test]
@@ -95,7 +143,12 @@ fn a_repeated_denial_is_worded_differently_from_the_first() {
     // The first refusal explains the policy; a repeat only needs to say "I
     // already told you". Both are final, but the repeat is the one that used to
     // cost a request per loop.
-    let first = crate::turn::denied_result("bash", "permission denied: bash ls");
+    let denied = vec!["ls".to_string()];
+    let first = crate::turn::denied_result(
+        "bash",
+        "permission denied: command ls",
+        crate::turn::DenialCause::Programs(&denied),
+    );
     let repeat = crate::turn::refused_result("bash", "already refused this turn");
     assert!(repeat.contains("already refused this turn"), "{repeat}");
     assert!(repeat.contains("not a transient failure"), "{repeat}");
@@ -423,16 +476,112 @@ async fn a_failed_request_is_an_ok_turn_that_says_why() {
     );
 }
 
+/// A wide retry budget must not defeat Esc.
+///
+/// The turn only checks the cancel token at tool boundaries, which a wait between
+/// attempts never reaches — so without an interruptible wait, a provider's 15s
+/// `Retry-After` (or a deliberately widened budget) would leave the user watching
+/// a frozen screen. The wait is cut short instead of being followed by a check.
+#[tokio::test]
+async fn a_cancel_interrupts_the_wait_between_attempts() {
+    use std::time::{Duration, Instant};
+
+    let base_url = serve_rate_limit();
+
+    let db = std::env::temp_dir().join(format!(
+        "chat-cancel-wait-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut store = store::Store::open(&db).unwrap();
+    let _cleanup = ScratchDb(db);
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let mut session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &[],
+            ..store::NewSession::default()
+        })
+        .unwrap();
+
+    let mut history = vec![ChatMessage {
+        role: "user".to_string(),
+        content: Some("go".to_string()),
+        tool_call_id: None,
+        tool_calls: None,
+    }];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    // Cancel while the first backoff (1s) is in flight.
+    let requester = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        requester.cancel();
+    });
+
+    let mut observer = RecordingObserver::default();
+    let mut approver = permissions::DenyApprover;
+    let started = Instant::now();
+    let report = run_turn(
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await
+    .expect("a stopped turn is not a turn-level error");
+    let elapsed = started.elapsed();
+
+    // The full budget is 5 attempts over ~15s. Anything approaching that would
+    // mean the wait, not the cancel, decided when the turn ended.
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the wait must be interrupted, took {elapsed:?}"
+    );
+    let failure = report
+        .failure
+        .as_deref()
+        .expect("the reason must survive the turn");
+    assert!(
+        failure.contains("cancelled by the user while waiting to retry"),
+        "an interrupted wait must say so rather than looking like a provider error: {failure:?}"
+    );
+}
+
 /// Collects the error strings the turn reports, so the test can also pin that
 /// the user still sees the failure on screen.
 #[derive(Default)]
 struct RecordingObserver {
     errors: Vec<String>,
+    /// The advice lines. A failure the user can act on is worth more than the
+    /// status code alone, so the test asserts the turn actually emitted them.
+    warnings: Vec<String>,
 }
 
 impl chat_protocol::ChatObserver for RecordingObserver {
     fn error(&mut self, text: &str) {
         self.errors.push(text.to_string());
+    }
+
+    fn warning(&mut self, text: &str) {
+        self.warnings.push(text.to_string());
     }
 }
 
@@ -587,6 +736,92 @@ async fn a_throttled_request_is_retried_and_the_turn_recovers() {
         .filter_map(|m| m.content.as_deref())
         .collect();
     assert_eq!(assistant, vec!["recovered"]);
+}
+
+/// A `Retry-After` longer than the session will honour stops the turn instead of
+/// being clamped and hammered.
+///
+/// The clamp alone was a trap: a provider asking for two minutes got five
+/// attempts spread over a window that was still shut, so the turn spent the whole
+/// budget to arrive at the failure it could have reported at once — and the user
+/// saw four "retrying in 15s" lines that could not have helped.
+#[tokio::test]
+async fn a_wait_longer_than_the_budget_stops_instead_of_hammering() {
+    use std::sync::atomic::Ordering;
+
+    let (base_url, hits) = serve_then_succeed(usize::MAX, Some("120"));
+
+    let db = std::env::temp_dir().join(format!(
+        "chat-retry-too-long-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut store = store::Store::open(&db).unwrap();
+    let _cleanup = ScratchDb(db);
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let mut session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &[],
+            ..store::NewSession::default()
+        })
+        .unwrap();
+
+    let mut history = vec![ChatMessage {
+        role: "user".to_string(),
+        content: Some("go".to_string()),
+        tool_call_id: None,
+        tool_calls: None,
+    }];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    let mut observer = RecordingObserver::default();
+    let mut approver = permissions::DenyApprover;
+    let report = run_turn(
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await
+    .expect("a failed request is not a turn-level error");
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "a wait this session cannot honour must not be retried"
+    );
+    let failure = report.failure.as_deref().expect("the reason must survive");
+    assert!(failure.contains("429"), "{failure:?}");
+
+    // The user is told why waiting is what helps even though this turn stopped:
+    // the failure is still a rate limit, and the sub-agent caveat says the same.
+    assert!(
+        observer.warnings.iter().any(|line| line.contains("120")),
+        "the too-long wait must be explained: {:?}",
+        observer.warnings
+    );
+    assert!(
+        report.failure.is_some(),
+        "the failure must be reported, not silently retried into the budget"
+    );
 }
 
 /// A non-retryable status is reported at once instead of being retried.
@@ -969,4 +1204,201 @@ async fn a_user_denial_is_not_remembered_as_a_policy_refusal() {
             "a user denial must not be remembered: {text}"
         );
     }
+}
+
+/// Answers `Project` to every prompt, counting how many were asked.
+struct ProjectApprover {
+    asked: usize,
+}
+
+impl permissions::Approver for ProjectApprover {
+    fn poll(&mut self, _request: &permissions::ApprovalRequest<'_>) -> Option<permissions::Approval> {
+        self.asked += 1;
+        Some(permissions::Approval::Project)
+    }
+}
+
+#[tokio::test]
+async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() {
+    // The flow the feature exists for: a project needs a program the profile only
+    // asks about, the user says "allow for this project", and the *next* session
+    // in that directory starts already approved.
+    let project = std::env::temp_dir().join(format!(
+        "chat-project-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _dir_cleanup = ScratchDir(project.clone());
+    std::fs::create_dir_all(&project).unwrap();
+    // The approvals file lives under `$HOME` by design, so point it inside this
+    // test's scratch directory: writing to the real home is both a side effect
+    // and, under the harness's own sandbox, read-only.
+    let approvals = project.join("approvals");
+    std::fs::create_dir_all(&approvals).unwrap();
+    // SAFETY: `set_var` is unsafe only because it races with concurrent readers.
+    // Nothing else in this process reads this variable, and the test owns it.
+    unsafe { std::env::set_var("MY_RUST_HARNESS_APPROVALS", &approvals) };
+
+    // A directory outside the launch directory, requested through the same
+    // "allow for this project" answer. The grant has no `Rule` representation,
+    // so it exercises the `access` half of the approvals file.
+    let external = project.join("external");
+    std::fs::create_dir_all(&external).unwrap();
+    let external_text = external.to_string_lossy().to_string();
+    tools::sandbox::set_access_grants(Vec::new());
+
+    // `bun` is not in the default profile, so it only "asks"; so does a
+    // `request_access` even though the tool axis allows it.
+    let calls = serde_json::json!([
+        {
+            "id": "c1",
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "arguments": serde_json::json!({"command": "bun --version"}).to_string()
+            }
+        },
+        {
+            "id": "c2",
+            "type": "function",
+            "function": {
+                "name": "request_access",
+                "arguments": serde_json::json!({
+                    "path": external_text,
+                    "access": "write"
+                })
+                .to_string()
+            }
+        }
+    ])
+    .to_string();
+    let base_url = serve_one_tool_round(&calls);
+
+    let db = std::env::temp_dir().join(format!(
+        "chat-projectdb-{}.db",
+        std::process::id()
+    ));
+    let _db_cleanup = ScratchDb(db.clone());
+    let mut store = store::Store::open(&db).unwrap();
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    // Rules the user already has: a denial for `ls` proves the file did not
+    // replace the profile, it was inserted before it.
+    let profile = permissions::default_session_rules(project.to_str().unwrap());
+    let mut session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: project.to_str().unwrap(),
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &profile,
+            ..store::NewSession::default()
+        })
+        .unwrap();
+
+    let mut history = vec![ChatMessage {
+        role: "user".to_string(),
+        content: Some("check bun".to_string()),
+        tool_call_id: None,
+        tool_calls: None,
+    }];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    let mut observer = RecordingObserver::default();
+    let mut approver = ProjectApprover { asked: 0 };
+    let _ = run_turn(
+        &reqwest::Client::new(),
+        &mut session,
+        "key",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await;
+    assert_eq!(
+        approver.asked, 2,
+        "both the program and the directory should have asked"
+    );
+
+    // The approval was recorded in the *user's* file, not in the repository's:
+    // `git checkout .` must not be able to revoke it, and a colleague must not
+    // inherit it.
+    let approval = permissions::user_approval_path(&project);
+    let written = std::fs::read_to_string(&approval)
+        .expect("answering `project` must record the approval");
+    assert!(written.contains("bun"), "the approval names the program: {written}");
+    assert!(
+        written.contains("\"access\"") && written.contains(&external_text),
+        "the directory grant must be in the same user file: {written}"
+    );
+    // A project directory grant is file-backed, not a session row entry.
+    assert!(
+        session.sandbox_grants.is_empty(),
+        "a project grant must not be written to the session row: {:?}",
+        session.sandbox_grants
+    );
+    assert!(
+        !project.join(".agents/settings.json").exists(),
+        "nothing may be written into the repository on the user's behalf"
+    );
+
+    // Next session: no prompt for `bun` any more.
+    crate::turn::forget_project_settings(project.to_str().unwrap());
+    let next = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: project.to_str().unwrap(),
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &profile,
+            ..store::NewSession::default()
+        })
+        .unwrap();
+    let grants = crate::turn::turn_grants(&next);
+    assert!(
+        grants
+            .iter()
+            .any(|grant| grant.path == external_text && grant.write),
+        "the project directory grant must survive a restart: {grants:?}"
+    );
+    // A production turn installs this set before building the policy.
+    tools::sandbox::set_access_grants(grants);
+    let policy = crate::turn::policy_for_session(&next);
+    assert_eq!(
+        policy
+            .allows(&permissions::Action::run_command("bun"))
+            .unwrap(),
+        permissions::Verdict::Allowed,
+        "a recorded project approval must survive a restart"
+    );
+    assert_eq!(
+        policy
+            .allows(&permissions::Action::write_file(external.join("note.txt").to_string_lossy()))
+            .unwrap(),
+        permissions::Verdict::Allowed,
+        "the recorded directory grant must apply to the file tools too"
+    );
+    // The profile is still in force behind the project block.
+    assert_eq!(
+        policy
+            .allows(&permissions::Action::run_command("ls"))
+            .unwrap(),
+        permissions::Verdict::Denied
+    );
+    tools::sandbox::set_access_grants(Vec::new());
+    crate::turn::forget_project_settings(project.to_str().unwrap());
 }

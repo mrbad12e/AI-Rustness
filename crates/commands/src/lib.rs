@@ -50,6 +50,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "toggle response streaming",
     },
     CommandSpec {
+        name: "/thinking",
+        arguments: "[on|off]",
+        description: "toggle extended thinking",
+    },
+    CommandSpec {
         name: "/mouse",
         arguments: "[on|off]",
         description: "toggle terminal mouse capture (off = drag to select and copy)",
@@ -75,9 +80,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "review code in the given path (or the current directory)",
     },
     CommandSpec {
+        name: "/loop",
+        arguments: "[<iterations>] <task>",
+        description: "work autonomously until the task reports done or the cap is reached",
+    },
+    CommandSpec {
         name: "/skill",
         arguments: "<skill-name>|list",
-        description: "load a skill; /skill list, /skill:<name> edit|remove",
+        description: "load a skill; /skill list, /skill:<name> [show|use|load|edit|remove]",
     },
     CommandSpec {
         name: "/agents",
@@ -110,6 +120,20 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "list models from the current provider",
     },
 ];
+
+/// How many turns `/loop` runs when the user does not name a cap.
+pub const DEFAULT_LOOP_ITERATIONS: usize = 5;
+
+/// Hard ceiling for `/loop`, so a typo cannot start an unattended run that
+/// keeps issuing model requests for hours.
+pub const MAX_LOOP_ITERATIONS: usize = 20;
+
+/// The line a model ends its final message with when a `/loop` task is done.
+///
+/// This is a text protocol rather than a tool because `/loop` adds no tool to
+/// the model's palette: a normal turn already answers, and the loop only needs
+/// a way to tell "finished" from "stopped early".
+pub const LOOP_DONE: &str = "LOOP_DONE";
 
 pub fn help_text() -> String {
     let usages: Vec<String> = COMMANDS
@@ -169,6 +193,13 @@ pub enum MemoryAction {
     Path,
 }
 
+/// One `/loop` request: the task plus the number of turns it may take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopRequest {
+    pub task: String,
+    pub max_iterations: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Compact,
@@ -177,7 +208,9 @@ pub enum Command {
     Rewind,
     Init,
     Review(Option<String>),
+    Loop(LoopRequest),
     Stream(ToggleArg),
+    Thinking(ToggleArg),
     /// Release or re-acquire terminal mouse capture. The terminal itself owns
     /// the state, so `commands` only parses the request.
     Mouse(ToggleArg),
@@ -193,19 +226,21 @@ pub enum Command {
 }
 
 /// A subcommand of `/skill`. The canonical form is `/skill:<name>`, with an
-/// optional trailing `edit`/`remove`.
+/// optional trailing `show`/`edit`/`remove`. `show`, `use` and `load` are all
+/// aliases of showing the skill's `SKILL.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkillSubcommand {
     /// `/skill list` — every installed skill.
     List,
-    /// `/skill:<name>` — read a skill's `SKILL.md`.
+    /// `/skill:<name>` (or `show`/`use`/`load`) — read a skill's `SKILL.md`.
     Show(String),
     /// `/skill:<name> edit` — open it in `$EDITOR`.
     Edit(String),
     /// `/skill:<name> remove` — delete it after confirmation.
     Remove(String),
-    /// `/skill:<name> <other>` — an unknown trailing word.
-    Unknown(String),
+    /// `/skill:<name> <other>` — carries the requested skill name and the
+    /// unrecognised trailing word so the error can name the offending verb.
+    Unknown { name: String, verb: String },
 }
 
 /// Commands are parsed and partly executed here, but `/compact` needs a model
@@ -238,6 +273,9 @@ pub enum Handled {
     /// Review code at the given path; the caller owns the HTTP client and reads
     /// the target files, then sends a review request to the model.
     Review(Option<String>),
+    /// Work a task across several turns until it reports done or the cap is hit.
+    /// The caller owns the HTTP client and the turn runner.
+    Loop(LoopRequest),
 }
 
 impl Command {
@@ -265,7 +303,9 @@ impl Command {
             "/rewind" => Command::Rewind,
             "/init" => Command::Init,
             "/review" => Command::Review(parts.next().map(|p| p.to_string())),
+            "/loop" => Command::Loop(parse_loop(input[name.len()..].trim_start())),
             "/stream" => Command::Stream(parse_toggle(parts.next())),
+            "/thinking" => Command::Thinking(parse_toggle(parts.next())),
             "/mouse" => Command::Mouse(parse_toggle(parts.next())),
             "/history" => Command::History,
             "/sessions" => Command::Sessions,
@@ -284,7 +324,9 @@ impl Command {
 }
 
 /// Parses the `/skill` family. The name may be attached (`/skill:name`) or
-/// passed as a separate word (`/skill name`), and `edit`/`remove` may follow it.
+/// passed as a separate word (`/skill name`), and `show`/`use`/`load`/`edit`/
+/// `remove` may follow it. `show`, `use` and `load` are aliases for showing
+/// the skill.
 fn parse_skill(head: &str, mut parts: std::str::SplitWhitespace<'_>) -> SkillSubcommand {
     let first = parts.next();
     // `/skill:name` puts the name in the command word itself, so the first
@@ -298,11 +340,23 @@ fn parse_skill(head: &str, mut parts: std::str::SplitWhitespace<'_>) -> SkillSub
         // Bare `/skill` and `/skill list` both list installed skills.
         None => SkillSubcommand::List,
         Some(name) if name.eq_ignore_ascii_case("list") && verb.is_none() => SkillSubcommand::List,
+        // Verbs are matched case-insensitively, like the `list` name above, so a
+        // shouted `/skill:demo SHOW` is not an error the user has to decode.
         Some(name) => match verb {
             None => SkillSubcommand::Show(name),
-            Some("edit") => SkillSubcommand::Edit(name),
-            Some("remove") => SkillSubcommand::Remove(name),
-            Some(_) => SkillSubcommand::Unknown(name),
+            Some(verb)
+                if verb.eq_ignore_ascii_case("show")
+                    || verb.eq_ignore_ascii_case("use")
+                    || verb.eq_ignore_ascii_case("load") =>
+            {
+                SkillSubcommand::Show(name)
+            }
+            Some(verb) if verb.eq_ignore_ascii_case("edit") => SkillSubcommand::Edit(name),
+            Some(verb) if verb.eq_ignore_ascii_case("remove") => SkillSubcommand::Remove(name),
+            Some(verb) => SkillSubcommand::Unknown {
+                name,
+                verb: verb.to_string(),
+            },
         },
     }
 }
@@ -363,9 +417,8 @@ pub fn skill_report(subcommand: &SkillSubcommand) -> SkillReport {
             Err(message) => SkillReport::Error(message),
             Ok(name) => SkillReport::Remove(name),
         },
-        SkillSubcommand::Unknown(requested) => SkillReport::Error(format!(
-            "Unknown /skill option for '{}'. Usage: /skill:<skill-name> [edit|remove], /skill list",
-            requested
+        SkillSubcommand::Unknown { name, verb } => SkillReport::Error(format!(
+            "Unknown /skill option '{verb}' for skill '{name}'. Usage: /skill:<name> [show|edit|remove], /skill list"
         )),
     }
 }
@@ -418,6 +471,80 @@ fn parse_memory_action(sub: Option<&str>, rest: &str) -> MemoryAction {
         },
         _ => MemoryAction::List,
     }
+}
+
+/// Parses `/loop`'s arguments. The first word is an iteration cap only when it
+/// is a bare number, so a task whose first word merely contains digits ("3x
+/// flaky tests ...") is still a task rather than a truncated prompt.
+fn parse_loop(rest: &str) -> LoopRequest {
+    let rest = rest.trim();
+    let (max_iterations, task) = match rest.split_once(char::is_whitespace) {
+        Some((first, tail)) => match first.parse::<usize>() {
+            Ok(value) => (value, tail.trim()),
+            Err(_) => (DEFAULT_LOOP_ITERATIONS, rest),
+        },
+        None => match rest.parse::<usize>() {
+            Ok(value) => (value, ""),
+            Err(_) => (DEFAULT_LOOP_ITERATIONS, rest),
+        },
+    };
+    LoopRequest {
+        task: task.to_string(),
+        max_iterations: max_iterations.clamp(1, MAX_LOOP_ITERATIONS),
+    }
+}
+
+/// The message for one continuation turn.
+///
+/// The first turn sends the task exactly as typed. This message carries the
+/// whole loop protocol, so a task that finishes in its first turn only costs
+/// one extra request (the model confirms with [`LOOP_DONE`]) and the stored
+/// transcript does not repeat a long instruction block in every session.
+pub fn loop_continuation(iteration: usize, max_iterations: usize) -> String {
+    format!(
+        "[loop {iteration}/{max_iterations}] Continue the task autonomously until it is fully \
+         complete. Do not ask the user questions and do not stop to summarize instead of \
+         acting. If the task is already complete, reply with a line containing only {LOOP_DONE} \
+         and nothing else."
+    )
+}
+
+/// Whether a final assistant message reports the loop complete.
+///
+/// Only the last non-empty line counts. A model that repeats the instruction
+/// ("I will finish with LOOP_DONE") in its plan must not end the loop early,
+/// so a marker anywhere else in the message is deliberately ignored. Light
+/// Markdown decoration around the marker is accepted because models often bold
+/// or backtick it.
+pub fn loop_is_done(answer: &str) -> bool {
+    answer
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| {
+            let trimmed = line.trim().trim_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '*' | '_' | '`' | '#' | '"' | '\'' | '.' | '!' | ':')
+            });
+            trimmed.eq_ignore_ascii_case(LOOP_DONE)
+        })
+}
+
+/// Whether two final answers say the same thing, whitespace and case aside.
+///
+/// The runner only consults this when the turn made no tool calls: two
+/// identical no-op answers mean another turn would just repeat the request.
+pub fn loop_is_stuck(previous: Option<&str>, current: &str) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    normalize_loop_answer(previous) == normalize_loop_answer(current)
+}
+
+fn normalize_loop_answer(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
 }
 
 fn parse_toggle(value: Option<&str>) -> ToggleArg {
@@ -644,6 +771,32 @@ pub fn skills_text(skills: &[SkillInfo]) -> String {
     format!("Skills:\n{}", rows.join("\n"))
 }
 
+/// The installed skills, as one line for a child's prompt.
+///
+/// A read grant nothing knows about is a capability nothing uses: a skill lives
+/// at an absolute path outside the launch directory, so a sub-agent handed one by
+/// name (`/skill:<name>`, or "follow the `review` skill") has no way to guess
+/// where the file is. `None` when there are no skills or the directory cannot be
+/// read, so the block is simply omitted rather than telling a child to look at
+/// nothing.
+///
+/// This only *names* skills; loading one is still `/skill:<name>`, which is a
+/// front-end command (`commands::skill_report`). A child cannot run it.
+pub fn skills_hint() -> Option<String> {
+    let skills = list_skills().ok()?;
+    if skills.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+    let dir = skill_dir().ok()?;
+    Some(format!(
+        "Installed skills live in `{}` as `<name>/SKILL.md`; read one with `read_file` when your \
+         task names it. Installed: {}.",
+        dir.display(),
+        names.join(", ")
+    ))
+}
+
 /// Prints prior turns so a resumed session doesn't start blind. The model always
 /// receives the full transcript; this is only the human-visible summary.
 pub fn print_history(history: &[ChatMessage]) {
@@ -729,6 +882,18 @@ fn set_stream(
     Ok(())
 }
 
+fn set_thinking(
+    desired: bool,
+    options: &mut SessionOptions,
+    store: &mut Store,
+    session: &Session,
+) -> Result<()> {
+    options.thinking = desired;
+    store.update_options(&session.id, &options.to_json())?;
+    println!("Thinking mode {}.", if desired { "ON" } else { "OFF" });
+    Ok(())
+}
+
 /// Handles a slash command in place. `options` is mutated and persisted so the
 /// next request and the next resume both see the change.
 pub fn handle(
@@ -764,6 +929,23 @@ pub fn handle(
             println!("Unknown value '{}'. Usage: /stream [on|off]", value);
             Ok(Handled::Done)
         }
+        Some(Command::Thinking(ToggleArg::Toggle)) => {
+            let desired = !options.thinking;
+            set_thinking(desired, options, store, session)?;
+            Ok(Handled::Done)
+        }
+        Some(Command::Thinking(ToggleArg::On)) => {
+            set_thinking(true, options, store, session)?;
+            Ok(Handled::Done)
+        }
+        Some(Command::Thinking(ToggleArg::Off)) => {
+            set_thinking(false, options, store, session)?;
+            Ok(Handled::Done)
+        }
+        Some(Command::Thinking(ToggleArg::Invalid(value))) => {
+            println!("Unknown value '{}'. Usage: /thinking [on|off]", value);
+            Ok(Handled::Done)
+        }
         // Mouse capture is a terminal-level mode owned by the TUI; the REPL hands
         // the mouse to the terminal for its whole lifetime, so there is nothing
         // to toggle here. Saying so beats silently doing nothing.
@@ -781,7 +963,7 @@ pub fn handle(
         }
         Some(Command::Sessions) => {
             println!(
-                "Session switching is available in the TUI (Ctrl-S or /sessions); use --list and --resume here."
+                "Session switching is available in the TUI via /sessions; use --list and --resume here."
             );
             Ok(Handled::Done)
         }
@@ -819,6 +1001,17 @@ pub fn handle(
         Some(Command::Provider) => Ok(Handled::Provider),
         Some(Command::Models) => Ok(Handled::Models),
         Some(Command::Review(path)) => Ok(Handled::Review(path)),
+        Some(Command::Loop(request)) => {
+            if request.task.trim().is_empty() {
+                println!(
+                    "Usage: /loop [<iterations>] <task> (iterations default {}, max {})",
+                    DEFAULT_LOOP_ITERATIONS, MAX_LOOP_ITERATIONS
+                );
+                Ok(Handled::Done)
+            } else {
+                Ok(Handled::Loop(request))
+            }
+        }
         Some(Command::Unknown(name)) => {
             println!("Unknown command '{}'. Try /help.", name);
             Ok(Handled::Done)

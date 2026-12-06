@@ -12,12 +12,17 @@
 //! is capped by `max_output_tokens`, so a request can never grow past the
 //! budget it is trying to free.
 
+use std::time::Duration;
+
 use anyhow::{anyhow, Result};
+use chat_protocol::SessionOptions;
 use context::SUMMARY_MAX_OUTPUT_TOKENS;
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
 use store::Session;
+
+use crate::retry::{retry_after_seconds, wait_before_retry, Failure};
 
 /// Body of a Responses API request. Only the three fields the endpoint needs
 /// are sent: the model, the single `input` string, and the output cap.
@@ -29,12 +34,26 @@ pub(crate) struct ResponsesRequest<'a> {
 }
 
 /// Sends one Responses API request and returns the assistant text.
+///
+/// Retrying here matters more than it looks: this is the request `/compact`
+/// spends a whole conversation summary on, and a single `429` used to discard
+/// that work outright rather than wait a moment for it. The policy is the chat
+/// turn's ([`crate::retry`]), including the session's attempt budget, and the
+/// body is rebuilt per attempt so a retry cannot re-send a consumed one.
 pub async fn complete_responses(
     client: &Client,
     session: &Session,
     api_key: &str,
     input: &str,
 ) -> Result<String> {
+    let options = SessionOptions::from_json(&session.options_json).with_retry_overrides_from_env();
+    let max_attempts = options.effective_retry_attempts();
+    let max_wait = options
+        .effective_retry_max_wait_secs()
+        .map(Duration::from_secs);
+    let attempt_timeout = options
+        .effective_request_timeout_secs()
+        .map(Duration::from_secs);
     let url = format!("{}/responses", session.base_url.trim_end_matches('/'));
     let payload = ResponsesRequest {
         model: &session.model,
@@ -42,25 +61,98 @@ pub async fn complete_responses(
         max_output_tokens: SUMMARY_MAX_OUTPUT_TOKENS,
     };
 
-    let mut request = client.post(&url).json(&payload);
-    if !api_key.is_empty() {
-        request = request.bearer_auth(api_key);
+    let mut last_error = Failure::Connection {
+        detail: "responses request failed".to_string(),
+    };
+    for attempt in 0..max_attempts {
+        let mut request = client.post(&url).json(&payload);
+        if !api_key.is_empty() {
+            request = request.bearer_auth(api_key);
+        }
+
+        // Compaction is a background job the user is waiting on, so the same
+        // silence bound as a chat attempt applies: a hung summary is a frozen
+        // `/compact`.
+        let sent = match attempt_timeout {
+            Some(limit) => match tokio::time::timeout(limit, request.send()).await {
+                Ok(result) => result,
+                Err(_) => {
+                    last_error = Failure::Timeout {
+                        detail: format!("no response within {}s", limit.as_secs()),
+                    };
+                    if attempt + 1 < max_attempts {
+                        tokio::time::sleep(wait_before_retry(None, attempt, max_wait)).await;
+                    }
+                    continue;
+                }
+            },
+            None => request.send().await,
+        };
+
+        let response = match sent {
+            Ok(response) => response,
+            Err(error) => {
+                last_error = Failure::from_transport(&error, error.to_string());
+                if attempt + 1 < max_attempts {
+                    tokio::time::sleep(wait_before_retry(None, attempt, max_wait)).await;
+                }
+                continue;
+            }
+        };
+
+        let status = response.status();
+        let wait = retry_after_seconds(response.headers()).map(Duration::from_secs);
+        // The body is read under the same bound: a provider that sends headers and
+        // then stalls would otherwise hang here with no retry left to have.
+        let body = match attempt_timeout {
+            Some(limit) => match tokio::time::timeout(limit, response.text()).await {
+                Ok(Ok(body)) => body,
+                Ok(Err(error)) => {
+                    last_error = Failure::interrupted(
+                        format!("Failed to read responses body: {}", error),
+                        false,
+                    );
+                    return Err(anyhow!(last_error.message("responses request")));
+                }
+                Err(_) => {
+                    last_error = Failure::Timeout {
+                        detail: format!("no body within {}s", limit.as_secs()),
+                    };
+                    if attempt + 1 < max_attempts {
+                        tokio::time::sleep(wait_before_retry(None, attempt, max_wait)).await;
+                    }
+                    continue;
+                }
+            },
+            None => response
+                .text()
+                .await
+                .map_err(|error| anyhow!("Failed to read responses body: {}", error))?,
+        };
+        if !status.is_success() {
+            last_error = Failure::from_status(status, body, wait);
+            // Same rule as the chat turn: a wait longer than this session will
+            // honour means the window is shut for longer than the turn lasts.
+            let too_long = last_error
+                .wait()
+                .zip(max_wait)
+                .is_some_and(|(asked, max)| asked > max);
+            if last_error.is_retryable() && !too_long && attempt + 1 < max_attempts {
+                // The provider's own instruction wins; the schedule is the fallback.
+                let delay = last_error
+                    .wait()
+                    .map(|asked| max_wait.map_or(asked, |max| asked.min(max)))
+                    .unwrap_or_else(|| wait_before_retry(None, attempt, max_wait));
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            return Err(anyhow!(last_error.message("responses request")));
+        }
+
+        return extract_text(&body);
     }
 
-    let response = request
-        .send()
-        .await
-        .map_err(|error| anyhow!("Failed to send responses request: {}", error))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|error| anyhow!("Failed to read responses body: {}", error))?;
-    if !status.is_success() {
-        return Err(anyhow!("HTTP error {}: {}", status, body));
-    }
-
-    extract_text(&body)
+    Err(anyhow!(last_error.message("responses request")))
 }
 
 /// Pulls the assistant text out of a Responses API body.

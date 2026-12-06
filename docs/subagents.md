@@ -166,8 +166,8 @@ A delegation carries a `scope` that narrows the child's tool list to one lane:
 
 | `scope` | Keeps | Drops |
 | --- | --- | --- |
-| `repo` | file tools, `bash`/`execute` | `web_fetch`, `web_search` |
-| `web` | `web_fetch`, `web_search` | file tools, `bash`/`execute` |
+| `repo` | file tools, `bash` | `web_fetch`, `web_search` |
+| `web` | `web_fetch`, `web_search` | file tools, `bash` |
 | `all` (default) | everything | — |
 
 `tools::subagent_tools_scoped` applies the filter after `subagent_tools`, so the
@@ -307,13 +307,23 @@ crashed server, and a prompt the child ignored were indistinguishable. The
 `TurnReport::failure`.
 
 Note what is **not** retried: nothing about a *stream*. A `429`, a `5xx`, and a
-connection failure are retried (three attempts, `Retry-After` honoured up to 10s,
-otherwise 250ms → 500ms → 1s), because those can be re-issued safely — but once a
-response has started streaming, a failure is reported instead of retried, since its
-deltas were already forwarded to the observer and a second attempt would duplicate
-them. A child issues one request per tool-loop step, so a quota-constrained provider
-used to fail it mid-run while the parent kept working; the `[stopped: …]` caveat is
-now the *last* resort rather than the first.
+connection failure are retried (five attempts by default over ~15s, `Retry-After`
+honoured and clamped to 15s, otherwise 1s → 2s → 4s → 8s), because those can be
+re-issued safely — but once a response has started streaming, a failure is
+reported instead of retried, since its deltas were already forwarded to the
+observer and a second attempt would duplicate them. The budget is not persisted
+with the session (it describes the network the running binary sees, not the
+conversation), and the wait is interruptible by a cancel, so a wide budget cannot
+leave Esc dead. A child issues one request per tool-loop step, so a
+quota-constrained provider used to fail it mid-run while the parent kept working;
+the `[stopped: …]` caveat is now the *last* resort rather than the first.
+
+When the budget *is* spent, the report does not leave the parent guessing: a stop
+that looks transient (a rate limit, a server error, a dropped connection —
+`chat::retry::is_retryable_failure`) adds a `[retryable: …]` line to
+`to_tool_text` telling the model to re-issue the same `subagent` call with the
+same task. A `401`/`404` gets no such line, and neither does a cancellation —
+a user's Esc is a decision, not a transient failure.
 
 ## Failure modes, on purpose
 
@@ -332,10 +342,11 @@ already done in it:
 
 ## Sandbox grants across the nesting
 
-`tools::sandbox`'s grant registry is process-wide and `run_turn` resets it from the
-session row at the start of every turn. A nested run resets it too, so the child's
-(empty) grant list would wipe the parent's approved directories for the rest of the
-parent's turn. `run_subagent` therefore saves `sandbox::access_grants()` before the
+`tools::sandbox`'s grant registry is process-wide and `run_turn` resets it from
+`turn_grants(session)` (the session row plus the user's project-level `access`
+entries) at the start of every turn. A nested run resets it too, so the child's
+own list would wipe the parent's approved directories for the rest of the parent's
+turn. `run_subagent` therefore saves `sandbox::access_grants()` before the
 nested run and restores it after.
 
 ## Adding to this

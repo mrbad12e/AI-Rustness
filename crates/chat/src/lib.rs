@@ -9,6 +9,9 @@
 //! - `history`: persisted rows <-> API-shaped messages.
 //! - `observer`: plain-stdout output.
 //! - `responses`: one-shot Responses API request (used by compaction).
+//! - `retry`: the one retry policy every provider request shares, including the
+//!   `Failure` classification (429 / 5xx / timeout / connection / context-length /
+//!   auth) that also carries the advice shown to the user.
 //! - `stream`: HTTP send plus JSON/SSE decoding.
 //! - `turn`: the tool-calling loop.
 //! - `wire`: request/response JSON shapes.
@@ -18,6 +21,7 @@ mod complete;
 mod history;
 mod observer;
 mod responses;
+pub mod retry;
 mod stream;
 pub mod subagent;
 mod turn;
@@ -54,16 +58,19 @@ pub fn system_prompt() -> String {
         it exists, and follow its instructions.\n\n\
         PRIORITY: use the built-in tools instead of bash for file work. Use read_file, \
         read_lines, list_dir, find_files, and grep to inspect code, and str_replace or \
-        write_file to change it. Use bash or execute only for commands that a dedicated \
+        write_file to change it. Use bash only for commands that a dedicated \
         tool cannot express (building, testing, git, package managers, pipelines). Never \
         use cat, sed, awk, or python just to read or edit a file when a built-in tool can \
         do it. Put scratch files in /tmp, not in the repository.\n\n\
         The file tools (read_file, read_lines, write_file, str_replace, list_dir, \
         find_files, grep) take paths relative to the launch directory and resolve them \
-        there. Your bash calls do not share state: a `cd`, an exported variable, or a \
-        modified PATH disappears with that call, so `cd sub && cat x` is never a shortcut \
-        for reading a file. Pass a repo-root-relative path such as \
-        crates/todo/src/lib.rs to the tools and to `cargo` alike.\n\n\
+        there. A leading `~` is expanded to the user's home directory, so `~/.agents/` \
+        names the agents directory without you having to know where home is; do not guess \
+        `/home/<user>` or `/root` for a path you were given with a `~`. Your bash calls do \
+        not share state: a `cd`, an exported variable, or a modified PATH disappears with \
+        that call, so `cd sub && cat x` is never a shortcut for reading a file. Pass a \
+        repo-root-relative path such as crates/todo/src/lib.rs to the tools and to \
+        `cargo` alike.\n\n\
         The command sandbox can only write inside the launch directory and /tmp. When a \
         task needs another directory (copying a build result to a sibling project, for \
         example), call request_access with that directory and the access it needs instead \
@@ -84,11 +91,15 @@ pub fn system_prompt() -> String {
         final answer: give the worker a complete, self-contained task, then verify its report \
         against the repository before you act on it. A sub-agent cannot delegate further, so \
         anything that needs another specialist has to come back through you.\n\n\
-        Sub-agents share findings through notes. Before delegating a task that builds on an \
-        earlier report, pass that report in the task, and tell the worker to start with \
-        `note_search` (scope \"run\") and record what it finds with `note_add`. Choose the \
-        `scope` argument to keep lanes apart: \"repo\" for exploration, review, and edits, \
-        \"web\" for external research, and \"all\" only when a task genuinely needs both. The \
+        Sub-agents share findings through notes, but the brief a child sees is cut: \
+        its prompt carries only the newest 8 notes of the run, each truncated to its \
+        subject (40 chars) and first body line (90 chars), and the digest does not \
+        say it was clipped. Before fanning work out to more than one worker, write \
+        one consolidated brief — the decisions, constraints, and corrections — with \
+        `note_add`, then pass its text inline in the task, because the delegation \
+        itself is the only channel you fully control. Choose the `scope` argument \
+        to keep lanes apart: \"repo\" for exploration, review, and edits, \"web\" for \
+        external research, and \"all\" only when a task genuinely needs both. The \
         knowledge tools (`recall`, `note_*`, `memory_*`) and the `todo_*` tools are always \
         available to a child, but a child's TODO list belongs to its own session: it is not your \
         plan and does not appear in your list. You are the curator: promote stable findings with \

@@ -734,6 +734,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // Delegation needs the provider table and the agent directory, neither of
     // which the chat crate owns. Installed before any turn can ask for it.
     subagent::install();
+    // Older versions kept `config.json` and `active.json` directly in
+    // `~/.agents`. Move them into `credential/` before anything reads them, so an
+    // upgrade does not look like "the harness forgot my API key". Best effort:
+    // a failure here must not stop a session that may not need the file.
+    match config::migrate_legacy_credentials() {
+        Ok(moved) if !moved.is_empty() => {
+            for path in moved {
+                eprintln!("moved credentials to {}", path.display());
+            }
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("warning: could not move the old credential files: {error}"),
+    }
     // MCP servers are declared in `<cwd>/.agents/mcp.json` and
     // `~/.agents/mcp.json`. Only the config files are read here: the lazy-connect
     // decision means no server is spawned at startup, so a broken server cannot
@@ -819,7 +832,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 )
             })?;
 
-        let mut options = SessionOptions::from_json(&loaded.session.options_json);
+        let mut options =
+            SessionOptions::from_json(&loaded.session.options_json).with_retry_overrides_from_env();
         let mut options_changed = false;
         if let Some(thinking) = cli.thinking
             && options.thinking != thinking
@@ -1019,6 +1033,10 @@ mod approver_tests;
 #[cfg(test)]
 #[path = "../test/schedule_cli.rs"]
 mod schedule_cli_tests;
+
+#[cfg(test)]
+#[path = "../test/migrate.rs"]
+mod migrate_tests;
 
 #[cfg(test)]
 #[path = "../test/subagent_host.rs"]

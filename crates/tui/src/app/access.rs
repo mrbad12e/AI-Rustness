@@ -98,11 +98,6 @@ impl App {
         &self.todos
     }
 
-    /// The user's pane override: `Auto`, `Shown`, or `Hidden`.
-    pub fn todos_pane(&self) -> TodosPane {
-        self.todos_pane
-    }
-
     /// The sub-agent rows, newest last.
     pub fn subagents(&self) -> &[SubagentRow] {
         &self.subagents
@@ -293,16 +288,13 @@ impl App {
             .any(|row| matches!(row.status, SubagentStatus::Running))
     }
 
-    /// Whether the docked TODO pane should be drawn.
+    /// Whether the docked TODO pane should be drawn: it is ambient, appearing
+    /// exactly while the model has a list.
     ///
     /// This is the ambient state, not the layout: the renderer still hides it
     /// on terminals too narrow for a side-by-side split.
     pub fn todos_panel(&self) -> bool {
-        match self.todos_pane {
-            TodosPane::Shown => true,
-            TodosPane::Hidden => false,
-            TodosPane::Auto => self.todos.total > 0,
-        }
+        self.todos.total > 0
     }
 
     /// Replaces the TODO list. An empty list returns the pane to ambient, so it
@@ -310,7 +302,6 @@ impl App {
     /// appears again without a keypress.
     pub fn set_todos(&mut self, todos: Todos) {
         if todos.total == 0 {
-            self.todos_pane = TodosPane::Auto;
             // An empty list drops the previous collapse/scroll state, so the
             // model's next plan starts visible at its first item.
             self.todos_section = PanelSectionState::default();
@@ -318,57 +309,10 @@ impl App {
         self.todos = todos;
     }
 
-    /// The user's sub-agent pane override: `Auto`, `Shown`, or `Hidden`.
-    pub fn subagents_pane(&self) -> SubagentPane {
-        self.subagents_pane
-    }
-
-    /// Whether the docked sub-agent section should be drawn.
-    ///
-    /// This is the ambient state, not the layout: the renderer still hides it
-    /// on terminals too narrow for a side-by-side split.
+    /// Whether the docked sub-agent section should be drawn: ambient, like the
+    /// TODO pane, and hidden by the renderer on too-narrow terminals.
     pub fn subagents_panel(&self) -> bool {
-        match self.subagents_pane {
-            SubagentPane::Shown => true,
-            SubagentPane::Hidden => false,
-            SubagentPane::Auto => !self.subagents.is_empty(),
-        }
-    }
-
-    /// The collapse key (`Ctrl-K`, also `F4` and ``Ctrl-` ``): hide a visible
-    /// pane, show a hidden one, and explain the empty case instead of doing
-    /// nothing. A silent no-op here was indistinguishable from a dead key.
-    pub(super) fn toggle_todos_pane(&mut self) {
-        if self.todos_panel() {
-            self.todos_pane = TodosPane::Hidden;
-            return;
-        }
-        if self.todos.total > 0 {
-            self.todos_pane = TodosPane::Shown;
-        } else {
-            self.push(
-                Role::Info,
-                "No TODOs yet; the model adds them with todo_add.",
-            );
-        }
-    }
-
-    /// Ctrl-N: toggle the sub-agent section. Like the TODO toggle, an empty
-    /// list explains itself instead of being a silent no-op, and `reset`
-    /// re-arms `Auto` for a new session.
-    pub(super) fn toggle_subagents_pane(&mut self) {
-        if self.subagents_panel() {
-            self.subagents_pane = SubagentPane::Hidden;
-            return;
-        }
-        if !self.subagents.is_empty() {
-            self.subagents_pane = SubagentPane::Shown;
-        } else {
-            self.push(
-                Role::Info,
-                "No sub-agents yet; the model delegates with the subagent tool.",
-            );
-        }
+        !self.subagents.is_empty()
     }
 
     pub fn shell_picker(&self) -> Option<&ShellPicker> {
@@ -464,6 +408,18 @@ impl App {
         summary: impl Into<String>,
         grant: impl Into<String>,
     ) {
+        self.show_permission_wide(tool, summary, grant, "");
+    }
+
+    /// Opens a permission prompt, spelling out a consequence of allowing it that
+    /// the summary cannot express (see `ApprovalRequest::warning`).
+    pub fn show_permission_wide(
+        &mut self,
+        tool: impl Into<String>,
+        summary: impl Into<String>,
+        grant: impl Into<String>,
+        warning: impl Into<String>,
+    ) {
         self.picker = None;
         self.shells_panel = None;
         self.agent_form = None;
@@ -473,6 +429,7 @@ impl App {
             tool: tool.into(),
             summary: summary.into(),
             grant: grant.into(),
+            warning: warning.into(),
         });
     }
 

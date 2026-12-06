@@ -248,12 +248,7 @@ pub(super) fn subagents_status(app: &App) -> Option<(String, Style)> {
 #[cfg(test)]
 mod subagent_pane_tests {
     use super::*;
-    use crate::app::{App, SubagentRow, SubagentPane};
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-    fn ctrl_n() -> KeyEvent {
-        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL)
-    }
+    use crate::app::{App, SubagentRow};
 
     fn app_with_subagents() -> App {
         let mut app = App::new("t");
@@ -420,16 +415,6 @@ mod subagent_pane_tests {
     }
 
     #[test]
-    fn pane_returns_zero_when_hidden() {
-        let mut app = app_with_subagents();
-        app.handle_key(ctrl_n());
-        assert!(!app.subagents_panel());
-        let mut buffer = Vec::new();
-        let hits = draw_subagents_pane(&mut buffer, &app, 0, 40, 0, 10).unwrap();
-        assert!(hits.is_empty());
-    }
-
-    #[test]
     fn status_gauge_shows_running_over_total() {
         let app = app_with_subagents();
         let (text, _style) = subagents_status(&app).expect("gauge must exist");
@@ -456,68 +441,5 @@ mod subagent_pane_tests {
     fn status_gauge_none_when_empty() {
         let app = App::new("t");
         assert!(subagents_status(&app).is_none());
-    }
-
-    #[test]
-    fn toggle_subagents_pane_cycles() {
-        let mut app = App::new("t");
-        assert_eq!(app.subagents_pane(), SubagentPane::Auto);
-        assert!(!app.subagents_panel());
-
-        app.apply(crate::app::Update::SubagentStarted(SubagentRow {
-            id: "child-1".to_string(),
-            agent: "explorer".to_string(),
-            provider: "test".to_string(),
-            model: "model-b".to_string(),
-            task: "t".to_string(),
-            status: SubagentStatus::Running,
-            steps: 0,
-            last: String::new(),
-        }));
-        assert!(app.subagents_panel());
-
-        app.handle_key(ctrl_n());
-        assert_eq!(app.subagents_pane(), SubagentPane::Hidden);
-        assert!(!app.subagents_panel());
-
-        app.handle_key(ctrl_n());
-        assert_eq!(app.subagents_pane(), SubagentPane::Shown);
-        assert!(app.subagents_panel());
-    }
-
-    #[test]
-    fn toggle_on_empty_explains_and_rearms_auto() {
-        let mut app = App::new("t");
-        assert_eq!(app.handle_key(ctrl_n()), None);
-        assert!(
-            app.entries().iter().any(|e| e.text.contains("No sub-agents yet")),
-            "info entry must explain: {:?}",
-            app.entries()
-                .iter()
-                .map(|e| e.text.as_str())
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(app.subagents_pane(), SubagentPane::Auto);
-    }
-
-    #[test]
-    fn reset_rearms_subagents_pane() {
-        let mut app = App::new("t");
-        app.apply(crate::app::Update::SubagentStarted(SubagentRow {
-            id: "child-1".to_string(),
-            agent: "explorer".to_string(),
-            provider: "test".to_string(),
-            model: "model-b".to_string(),
-            task: "t".to_string(),
-            status: SubagentStatus::Running,
-            steps: 0,
-            last: String::new(),
-        }));
-        app.handle_key(ctrl_n());
-        assert_eq!(app.subagents_pane(), SubagentPane::Hidden);
-
-        app.reset("other session");
-        assert_eq!(app.subagents_pane(), SubagentPane::Auto);
-        assert!(app.subagents().is_empty());
     }
 }

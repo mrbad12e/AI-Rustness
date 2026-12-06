@@ -7,10 +7,11 @@
 //! message list (the TUI's agent-system-prompt generation).
 
 use anyhow::{anyhow, Result};
-use chat_protocol::{ChatMessage, ChatObserver, ThinkingKwargs};
+use chat_protocol::{ChatMessage, ChatObserver, SessionOptions, ThinkingKwargs};
 use reqwest::Client;
 use store::Session;
 
+use crate::cancel::CancelToken;
 use crate::stream::send_request;
 use crate::wire::ChatRequest;
 
@@ -18,12 +19,22 @@ struct Silent;
 
 impl ChatObserver for Silent {}
 
+/// One-shot, tool-less request for background work (an agent's system prompt).
+///
+/// It shares the chat turn's retry policy, including the attempt budget stored
+/// on the session, so a `429` does not lose the work to a single attempt.
+///
+/// `cancel` interrupts a wait between attempts. An interactive caller holds a
+/// token (`CancelToken::default()`); a background caller that already owns a
+/// token should pass it rather than invent one.
 pub async fn complete(
     client: &Client,
     session: &Session,
     api_key: &str,
     messages: &[ChatMessage],
+    cancel: &CancelToken,
 ) -> Result<String> {
+    let options = SessionOptions::from_json(&session.options_json).with_retry_overrides_from_env();
     let chat_url = format!(
         "{}/chat/completions",
         session.base_url.trim_end_matches('/')
@@ -48,9 +59,11 @@ pub async fn complete(
         false,
         false,
         &mut Silent,
+        &options,
+        cancel,
     )
     .await
-    .map_err(|error| anyhow!(error))?;
+    .map_err(|failure| anyhow!(failure.message("chat request")))?;
     message
         .content
         .map(|content| content.trim().to_string())

@@ -97,18 +97,6 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 				.ok_or("bash: missing 'command' argument")?;
 			run_command("bash", &["-c", command]).map_err(|e| e.to_string())
 		}
-		"execute" => {
-			let program = args
-				.get("program")
-				.and_then(Value::as_str)
-				.ok_or("execute: missing 'program' argument")?;
-			let tool_args = args
-				.get("args")
-				.and_then(Value::as_array)
-				.ok_or("execute: missing 'args' array argument")?;
-			let args: Vec<&str> = tool_args.iter().filter_map(|v| v.as_str()).collect();
-			run_command(program, &args).map_err(|e| e.to_string())
-		}
 		"request_access" => {
 			let path = args
 				.get("path")
@@ -126,7 +114,7 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 			};
 			let grant = sandbox::grant_directory(path, write)?;
 			let message = format!(
-				"{} access to {} is granted; bash and execute can use it now. A one-turn approval ends with this turn, while a session approval is kept on resume.",
+				"{} access to {} is granted; bash can use it now. A one-turn approval ends with this turn, a session approval is kept on resume, and a project approval is kept for every session in this directory.",
 				grant.mode_label(),
 				grant.path
 			);

@@ -119,7 +119,7 @@ pub(super) fn switch_session(
     let (loaded_history, loaded_seq) = history_from_session(&loaded, &messages, &parts)?;
 
     *api_key = provider.key.clone();
-    *options = SessionOptions::from_json(&loaded.options_json);
+    *options = SessionOptions::from_json(&loaded.options_json).with_retry_overrides_from_env();
     *history = loaded_history;
     *next_seq = loaded_seq;
     *session = loaded;

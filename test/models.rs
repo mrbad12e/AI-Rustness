@@ -1,6 +1,8 @@
 //! Unit tests for provider model metadata parsing.
 
 use super::*;
+use chat::retry::{clip_body, is_retryable_status, retry_delay, ERROR_BODY_LIMIT};
+use std::time::Duration;
 
 fn parse(json: &str) -> ModelsResponse {
     serde_json::from_str(json).unwrap()
@@ -172,24 +174,27 @@ fn retries_only_transient_or_rate_limited_statuses() {
     }
 }
 
+/// The schedule comes from `chat::retry`, so `/models` and the chat turn cannot
+/// disagree about how long to wait again (they did: 250ms here, 1s there).
 #[test]
 fn retry_delay_backs_off_with_a_cap() {
-    use std::time::Duration;
-
-    assert_eq!(retry_delay(0), Duration::from_millis(250));
-    assert_eq!(retry_delay(1), Duration::from_millis(500));
-    assert_eq!(retry_delay(2), Duration::from_millis(1_000));
-    assert_eq!(retry_delay(3), Duration::from_millis(2_000));
-    assert_eq!(retry_delay(99), Duration::from_millis(2_000));
+    assert_eq!(retry_delay(0), Duration::from_millis(1_000));
+    assert_eq!(retry_delay(1), Duration::from_millis(2_000));
+    assert_eq!(retry_delay(2), Duration::from_millis(4_000));
+    assert_eq!(retry_delay(3), Duration::from_millis(8_000));
+    assert_eq!(retry_delay(99), Duration::from_millis(8_000));
 }
 
 #[test]
 fn clips_long_error_bodies() {
+    // The cap moved into `chat::retry`, where every path gets it: `/models` used
+    // to be the only call site that clipped, and a chat failure could dump a whole
+    // provider error page into the transcript.
     let body = "x".repeat(2_000);
-    let clipped = clip_error_body(&body);
-    assert_eq!(clipped.chars().count(), 501);
-    assert!(clipped.ends_with('…'));
-    assert_eq!(clip_error_body("  short  "), "short");
+    let clipped = clip_body(&body);
+    assert_eq!(clipped.chars().count(), ERROR_BODY_LIMIT + "… (body truncated)".chars().count());
+    assert!(clipped.ends_with("… (body truncated)"));
+    assert_eq!(clip_body("  short  "), "short");
 }
 
 #[tokio::test]

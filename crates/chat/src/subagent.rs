@@ -91,6 +91,15 @@ pub struct SubagentTarget {
     pub agent: String,
     /// The instructions the sub-agent runs under.
     pub system_prompt: String,
+    /// Where the installed skills are, and which ones exist, as one line for the
+    /// child's prompt; empty to omit it.
+    ///
+    /// Supplied by the host rather than read here: skills live in `~/.agents`,
+    /// which this crate knows nothing about, and a prompt built from ambient
+    /// state would not be testable. It is separate from `permissions` on purpose
+    /// — a read grant nothing is told about is a capability nothing uses, and a
+    /// child cannot run the `/skill` command that names it.
+    pub skills: String,
     /// The rules that bound what it may do, already combined with the parent's.
     pub permissions: Vec<Rule>,
 }
@@ -212,6 +221,10 @@ pub struct SubagentReport {
     /// What the leader's notes already established for this run, so the parent
     /// model sees earlier findings alongside this child's answer.
     pub run_notes: Vec<NoteDigest>,
+    /// How many notes the run actually has: `run_notes` holds at most
+    /// `RUN_NOTES_SHOWN` (8), fetched with a probe of `RUN_NOTES_PROBE` (9)
+    /// so the report can admit when more exist.
+    pub run_note_total: usize,
 }
 
 impl SubagentReport {
@@ -235,6 +248,18 @@ impl SubagentReport {
             );
         } else if let Some(stopped) = &self.stopped {
             out.push_str(&format!("\n\n[stopped: {stopped}]"));
+            // A rate limit is the common way a delegation stops early, and the
+            // parent model has no other way to know that trying again is
+            // reasonable rather than pointless. Left unsaid, it reads like a
+            // permanent failure and the work is silently dropped.
+            if crate::retry::is_retryable_failure(stopped) {
+                out.push_str(
+                    "\n\n[retryable: this failure is temporary (a rate limit, a server error, or \
+                     a dropped connection). Re-issue the same `subagent` call — with the same task \
+                     — if you still need this result; another attempt will usually get through. \
+                     Do not re-issue it if the answer above is already enough.]",
+                );
+            }
         }
         out.push_str("\n\n");
         if self.answer.is_empty() {
@@ -256,7 +281,7 @@ impl SubagentReport {
         // spending a `note_search` call on it.
         if !self.run_notes.is_empty() {
             out.push_str("\n\n");
-            out.push_str(&render_run_notes(&self.run_notes));
+            out.push_str(&render_run_notes(&self.run_notes, self.run_note_total));
         }
         out
     }
@@ -322,24 +347,22 @@ pub async fn run_subagent(
     } else {
         parent.parent_id.clone()
     };
-    let established: Vec<NoteDigest> = store
-        .notes_in_run(&run_id, 8)
-        .unwrap_or_default()
-        .iter()
-        .map(|hit| NoteDigest {
-            subject: hit.note.subject.clone(),
-            first_line: hit
-                .note
-                .body
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_string(),
-        })
-        .collect();
+    let established_hits = store
+        .notes_in_run(&run_id, RUN_NOTES_PROBE)
+        .unwrap_or_default();
+    // The probe may return one more than the digest renders; that is how the
+    // child is told (in `render_run_notes`) that its brief was clipped.
+    let established_total = established_hits.len();
+    let established: Vec<NoteDigest> = digests(&established_hits);
 
-    let prompt = compose_subagent_prompt(parent, &target, &tool_names, request, &established);
+    let prompt = compose_subagent_prompt(
+        parent,
+        &target,
+        &tool_names,
+        request,
+        &established,
+        established_total,
+    );
     let options = SessionOptions::default();
     let cwd = if parent.cwd.trim().is_empty() {
         crate::launch_dir()
@@ -470,22 +493,11 @@ pub async fn run_subagent(
     // `note_scope` puts on the row), so the run filter is the attribution — no
     // separate session filter is needed or wanted. Adding one would silently drop
     // untagged notes, which `notes_in_run` deliberately keeps in scope.
-    let run_notes: Vec<NoteDigest> = store
-        .notes_in_run(&run_id, 8)
-        .unwrap_or_default()
-        .iter()
-        .map(|hit| NoteDigest {
-            subject: hit.note.subject.clone(),
-            first_line: hit
-                .note
-                .body
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_string(),
-        })
-        .collect();
+    let run_note_hits = store
+        .notes_in_run(&run_id, RUN_NOTES_PROBE)
+        .unwrap_or_default();
+    let run_note_total = run_note_hits.len();
+    let run_notes: Vec<NoteDigest> = digests(&run_note_hits);
     let report = SubagentReport {
         session_id: session.id.clone(),
         agent: target.agent,
@@ -496,6 +508,7 @@ pub async fn run_subagent(
         cancelled,
         stopped,
         run_notes,
+        run_note_total,
     };
     Ok(report)
 }
@@ -569,18 +582,56 @@ pub struct NoteDigest {
     pub first_line: String,
 }
 
+/// How many notes of a run the digest shows, and how many it asks the store for.
+///
+/// The digest caps what it renders at `RUN_NOTES_SHOWN` (8), but `run_subagent`
+/// asks the store for `RUN_NOTES_PROBE` (9) so the 9th hit is a sentinel: if it
+/// comes back, the digest can honestly say more notes exist instead of silently
+/// clipping them. `total` is the store's count (clamped by the probe), and the
+/// rendered text admits the clipping when `total > RUN_NOTES_SHOWN`.
+const RUN_NOTES_SHOWN: usize = 8;
+const RUN_NOTES_PROBE: usize = RUN_NOTES_SHOWN + 1;
+
+/// Projects stored notes onto the digest's two fields.
+///
+/// Both pipelines (the child's inherited brief and the report's contribution
+/// digest) need the hit count *before* the notes become digests, because that
+/// count is what tells `render_run_notes` its input was clipped.
+fn digests(hits: &[store::NoteHit]) -> Vec<NoteDigest> {
+    hits.iter()
+        .map(|hit| NoteDigest {
+            subject: hit.note.subject.clone(),
+            first_line: hit
+                .note
+                .body
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        })
+        .collect()
+}
+
 /// Renders the "already established this run" block from a run's live notes.
 ///
-/// Returns an empty string when there are no notes, so callers can always
-/// append it without worrying about a blank section. Caps (hard): max 8 notes,
-/// subject ≤40 chars, first body line ≤90 chars, truncating with `…`. Only
-/// the first `\n`-delimited line of a note body is used.
-pub(crate) fn render_run_notes(notes: &[NoteDigest]) -> String {
+/// `total` is how many notes the run actually has (the caller fetches
+/// `RUN_NOTES_PROBE` so a 9th hit proves truncation). Returns an empty string
+/// when there are no notes, so callers can always append it without worrying
+/// about a blank section. Caps (hard): max `RUN_NOTES_SHOWN` notes, subject
+/// ≤40 chars, first body line ≤90 chars, truncating with `…`. Only the first
+/// `\n`-delimited line of a note body is used.
+///
+/// When `total > RUN_NOTES_SHOWN` a final line admits the clipping — honestly
+/// as a lower bound, since the probe only ever fetches `RUN_NOTES_PROBE` and the
+/// true count may be higher — and points the reader at `note_search` with
+/// `"scope":"run"`.
+pub(crate) fn render_run_notes(notes: &[NoteDigest], total: usize) -> String {
     if notes.is_empty() {
         return String::new();
     }
     let mut out = String::from("Already established this run:\n");
-    for note in notes.iter().take(8) {
+    for note in notes.iter().take(RUN_NOTES_SHOWN) {
         let subject = if note.subject.trim().is_empty() {
             "->".to_string()
         } else {
@@ -588,6 +639,13 @@ pub(crate) fn render_run_notes(notes: &[NoteDigest]) -> String {
         };
         let first_line = truncate(&note.first_line, 90);
         out.push_str(&format!("  • {subject} — {first_line}\n"));
+    }
+    if total > RUN_NOTES_SHOWN {
+        let more = total - RUN_NOTES_SHOWN;
+        let noun = if more == 1 { "note" } else { "notes" };
+        out.push_str(&format!(
+            "… at least {more} more {noun} in this run, not shown here. Call note_search with \"scope\":\"run\" to read them.\n"
+        ));
     }
     out
 }
@@ -611,6 +669,7 @@ pub(crate) fn compose_subagent_prompt(
     tool_names: &[&str],
     request: &SubagentRequest,
     run_notes: &[NoteDigest],
+    run_note_total: usize,
 ) -> String {
     let mut prompt = target.system_prompt.trim().to_string();
     if prompt.is_empty() {
@@ -649,7 +708,10 @@ pub(crate) fn compose_subagent_prompt(
     // What an earlier sub-agent (or the leader) already established for this run,
     // placed after the task restatement and before the tool list.
     if !run_notes.is_empty() {
-        prompt.push_str(&format!("\n\n{}", render_run_notes(run_notes)));
+        prompt.push_str(&format!(
+            "\n\n{}",
+            render_run_notes(run_notes, run_note_total)
+        ));
     }
     prompt.push_str(&format!(
         "\n\nYour lane: {}. {}",
@@ -673,6 +735,15 @@ pub(crate) fn compose_subagent_prompt(
          sub-session: it is separate from the leader's plan and from a sibling's, so do not assume \
          your items are visible to them (use `note_add` for shared findings).\n",
     );
+    // A skill lives at an absolute path outside the launch directory, so a child
+    // told to follow one by name cannot find it by guessing. The permission rule
+    // that lets it read the file is only half the feature; the host supplies this
+    // line because `~/.agents` is the binary's business, not this crate's.
+    // Omitted entirely when no skills are installed.
+    let skills = target.skills.trim();
+    if !skills.is_empty() {
+        prompt.push_str(&format!("\n\n{skills}"));
+    }
     prompt.push_str(&format!(
         "\n\nTools available to you: {}.",
         tool_names.join(", ")
@@ -851,9 +922,8 @@ impl ChatObserver for DelegationObserver<'_> {
 fn tool_call_detail(name: &str, arguments: &str) -> String {
     let value: Option<serde_json::Value> = serde_json::from_str(arguments).ok();
     let detail = match (name, value.as_ref()) {
-        ("bash" | "execute", Some(value)) => value
+        ("bash", Some(value)) => value
             .get("command")
-            .or_else(|| value.get("program"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),

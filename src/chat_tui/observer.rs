@@ -203,6 +203,7 @@ impl permissions::Approver for TuiApprover {
                 tool: question.0,
                 summary: question.1,
                 grant: request.grant_summary(),
+                warning: request.warning().unwrap_or_default(),
             });
         }
         None
@@ -319,9 +320,31 @@ pub(super) async fn auto_compact_on_threshold(
     )
     .await?;
     if !quit {
-        // Recompute after compaction; this also re-arms the alert when usage
-        // fell back below the warning threshold.
-        refresh_context_usage(app, history, alert, window);
+        // Re-gauge and re-arm the alert. `observe` returns Some only on an
+        // upward crossing, so staying at the same level cannot re-fire a
+        // compaction here; dropping back to Normal re-arms later crossings.
+        let usage = update_context_gauge(app, history, window);
+        alert.observe(usage.level());
+        // A compaction that ran but did not relieve the pressure would
+        // otherwise go unmentioned: the alert is now latched at this level and
+        // will not warn again, so the status-line gauge would be the only hint.
+        if usage.level() != context::ContextLevel::Normal
+            && context::split_index(history, context::DEFAULT_KEEP_RECENT).is_some()
+        {
+            let headline = match usage.level() {
+                context::ContextLevel::Critical => "Context is still almost full",
+                _ => "Context is still getting full",
+            };
+            // Phrased as an outcome, not an action: `compact_history` swallows a
+            // failed summarization into an `observer.error` and returns `Ok`, so
+            // this same line runs whether the compaction under-delivered or never
+            // happened. "After compacting" would claim work that may not have run.
+            app.apply(Update::Warning(format!(
+                "{} ({}) — compaction did not free enough context. Start a new session with /new or trim this one with /rewind.",
+                headline,
+                usage.label()
+            )));
+        }
     }
     Ok(quit)
 }

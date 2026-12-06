@@ -8,6 +8,14 @@ pub struct BashVerdict {
 	/// The individual actions that asked for confirmation, used to build a
 	/// session grant when the user approves.
 	pub asks: Vec<Action>,
+	/// The programs inside the command that were denied outright, in the order
+	/// they appear.
+	///
+	/// Carried out of `allows_bash` so a refusal can name the program that
+	/// caused it: "the `ls` program is denied" is actionable, while "shell
+	/// commands are denied in this session" is false when `cd` and `echo` in the
+	/// same session work fine.
+	pub denied: Vec<String>,
 }
 
 /// Combines two verdicts, with deny winning over ask and ask over allow.
@@ -101,6 +109,7 @@ impl Policy {
 	pub fn allows_bash(&self, command: &str) -> anyhow::Result<BashVerdict> {
 		let mut verdict: Option<Verdict> = None;
 		let mut asks = Vec::new();
+		let mut denied: Vec<String> = Vec::new();
 
 		for rule in &self.rules {
 			if rule.kind != ActionKind::RunCommand || !is_command_pattern(&rule.pattern) {
@@ -111,6 +120,8 @@ impl Policy {
 				if decision == Verdict::Ask {
 					asks.push(Action::run_command(command));
 				}
+				// A whole-command rule refuses the line, not one program in it,
+				// so there is no program name to report.
 				verdict = Some(decision);
 				break;
 			}
@@ -142,6 +153,9 @@ impl Policy {
 			if decision == Verdict::Ask {
 				asks.push(Action::run_command(&program));
 			}
+			if decision == Verdict::Denied && !denied.contains(&program) {
+				denied.push(program.clone());
+			}
 			verdict = Some(match verdict {
 				Some(current) => combine(current, decision),
 				None => decision,
@@ -151,6 +165,7 @@ impl Policy {
 		Ok(BashVerdict {
 			verdict: verdict.unwrap_or(self.default),
 			asks,
+			denied,
 		})
 	}
 

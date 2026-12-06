@@ -532,9 +532,9 @@ pub fn heading_style(level: u8) -> Style {
 }
 
 fn inline_code_style() -> Style {
+    // Highlighted by colour only: no background block.
     Style {
         fg: Some(Color::Yellow),
-        bg: Some(Color::DarkGrey),
         ..Style::default()
     }
 }
