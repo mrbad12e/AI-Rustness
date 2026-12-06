@@ -1206,19 +1206,15 @@ async fn a_user_denial_is_not_remembered_as_a_policy_refusal() {
     }
 }
 
-/// Answers `Project` the first time it is asked, then denies.
-struct ProjectOnceApprover {
+/// Answers `Project` to every prompt, counting how many were asked.
+struct ProjectApprover {
     asked: usize,
 }
 
-impl permissions::Approver for ProjectOnceApprover {
+impl permissions::Approver for ProjectApprover {
     fn poll(&mut self, _request: &permissions::ApprovalRequest<'_>) -> Option<permissions::Approval> {
         self.asked += 1;
-        Some(if self.asked == 1 {
-            permissions::Approval::Project
-        } else {
-            permissions::Approval::Deny
-        })
+        Some(permissions::Approval::Project)
     }
 }
 
@@ -1246,9 +1242,40 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     // Nothing else in this process reads this variable, and the test owns it.
     unsafe { std::env::set_var("MY_RUST_HARNESS_APPROVALS", &approvals) };
 
-    // `bun` is not in the default profile, so it only "asks".
-    let calls = r#"[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"bun --version\"}"}}]"#;
-    let base_url = serve_one_tool_round(calls);
+    // A directory outside the launch directory, requested through the same
+    // "allow for this project" answer. The grant has no `Rule` representation,
+    // so it exercises the `access` half of the approvals file.
+    let external = project.join("external");
+    std::fs::create_dir_all(&external).unwrap();
+    let external_text = external.to_string_lossy().to_string();
+    tools::sandbox::set_access_grants(Vec::new());
+
+    // `bun` is not in the default profile, so it only "asks"; so does a
+    // `request_access` even though the tool axis allows it.
+    let calls = serde_json::json!([
+        {
+            "id": "c1",
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "arguments": serde_json::json!({"command": "bun --version"}).to_string()
+            }
+        },
+        {
+            "id": "c2",
+            "type": "function",
+            "function": {
+                "name": "request_access",
+                "arguments": serde_json::json!({
+                    "path": external_text,
+                    "access": "write"
+                })
+                .to_string()
+            }
+        }
+    ])
+    .to_string();
+    let base_url = serve_one_tool_round(&calls);
 
     let db = std::env::temp_dir().join(format!(
         "chat-projectdb-{}.db",
@@ -1284,7 +1311,7 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     let mut next_seq = 1;
     let cancel = CancelToken::default();
     let mut observer = RecordingObserver::default();
-    let mut approver = ProjectOnceApprover { asked: 0 };
+    let mut approver = ProjectApprover { asked: 0 };
     let _ = run_turn(
         &reqwest::Client::new(),
         &mut session,
@@ -1299,7 +1326,10 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
         &cancel,
     )
     .await;
-    assert_eq!(approver.asked, 1, "the call should have asked exactly once");
+    assert_eq!(
+        approver.asked, 2,
+        "both the program and the directory should have asked"
+    );
 
     // The approval was recorded in the *user's* file, not in the repository's:
     // `git checkout .` must not be able to revoke it, and a colleague must not
@@ -1308,6 +1338,16 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     let written = std::fs::read_to_string(&approval)
         .expect("answering `project` must record the approval");
     assert!(written.contains("bun"), "the approval names the program: {written}");
+    assert!(
+        written.contains("\"access\"") && written.contains(&external_text),
+        "the directory grant must be in the same user file: {written}"
+    );
+    // A project directory grant is file-backed, not a session row entry.
+    assert!(
+        session.sandbox_grants.is_empty(),
+        "a project grant must not be written to the session row: {:?}",
+        session.sandbox_grants
+    );
     assert!(
         !project.join(".agents/settings.json").exists(),
         "nothing may be written into the repository on the user's behalf"
@@ -1328,6 +1368,15 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
             ..store::NewSession::default()
         })
         .unwrap();
+    let grants = crate::turn::turn_grants(&next);
+    assert!(
+        grants
+            .iter()
+            .any(|grant| grant.path == external_text && grant.write),
+        "the project directory grant must survive a restart: {grants:?}"
+    );
+    // A production turn installs this set before building the policy.
+    tools::sandbox::set_access_grants(grants);
     let policy = crate::turn::policy_for_session(&next);
     assert_eq!(
         policy
@@ -1336,6 +1385,13 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
         permissions::Verdict::Allowed,
         "a recorded project approval must survive a restart"
     );
+    assert_eq!(
+        policy
+            .allows(&permissions::Action::write_file(external.join("note.txt").to_string_lossy()))
+            .unwrap(),
+        permissions::Verdict::Allowed,
+        "the recorded directory grant must apply to the file tools too"
+    );
     // The profile is still in force behind the project block.
     assert_eq!(
         policy
@@ -1343,5 +1399,6 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
             .unwrap(),
         permissions::Verdict::Denied
     );
+    tools::sandbox::set_access_grants(Vec::new());
     crate::turn::forget_project_settings(project.to_str().unwrap());
 }

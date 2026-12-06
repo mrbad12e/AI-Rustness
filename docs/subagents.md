@@ -342,10 +342,11 @@ already done in it:
 
 ## Sandbox grants across the nesting
 
-`tools::sandbox`'s grant registry is process-wide and `run_turn` resets it from the
-session row at the start of every turn. A nested run resets it too, so the child's
-(empty) grant list would wipe the parent's approved directories for the rest of the
-parent's turn. `run_subagent` therefore saves `sandbox::access_grants()` before the
+`tools::sandbox`'s grant registry is process-wide and `run_turn` resets it from
+`turn_grants(session)` (the session row plus the user's project-level `access`
+entries) at the start of every turn. A nested run resets it too, so the child's
+own list would wipe the parent's approved directories for the rest of the parent's
+turn. `run_subagent` therefore saves `sandbox::access_grants()` before the
 nested run and restores it after.
 
 ## Adding to this

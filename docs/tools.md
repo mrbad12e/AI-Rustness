@@ -232,13 +232,14 @@ On success the grant is installed in the process-wide registry
 duplicating) and the tool returns:
 
 > `read+write access to <path> is granted; bash can use it now. A one-turn
-> approval ends with this turn, while a session approval is kept on
-> resume.`
+> approval ends with this turn, a session approval is kept on resume, and a
+> project approval is kept for every session in this directory.`
 
 The full lifecycle — where grants are stored, how they are bound, `covers()` —
 is in [`permissions.md`](permissions.md#directory-grants). The short version is
-that `chat::run_turn` resets the registry from the session row at the start of
-every turn, and `sandbox::ordered_grants` binds them deepest-last so a narrow
+that `chat::run_turn` resets the registry from `turn_grants(session)` at the
+start of every turn (session row plus the user's project-level `access`
+entries), and `sandbox::ordered_grants` binds them deepest-last so a narrow
 read-only hole inside a writable parent wins.
 
 ### Network

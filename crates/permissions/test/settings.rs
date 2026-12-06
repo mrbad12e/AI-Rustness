@@ -212,3 +212,59 @@ fn record_allowance_refuses_to_clobber_a_malformed_file() {
         "{ broken"
     );
 }
+
+#[test]
+fn a_settings_file_cannot_grant_a_directory() {
+    // A sandbox bind is a grant just as much as a rule is, so the repository's
+    // file must not be able to add one either.
+    let _env = env_guard();
+    let dir = project("access-grant");
+    let _scratch = Scratch(dir.clone());
+    std::fs::write(
+        path_for(&dir),
+        r#"{"access":[{"path":"/tmp","write":true}]}"#,
+    )
+    .unwrap();
+    let loaded = load_settings(&dir);
+    assert!(loaded.is_empty(), "an access entry must not produce a grant");
+    assert!(loaded.access.is_empty());
+    assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
+    assert!(
+        loaded.warnings[0].contains("access") && loaded.warnings[0].contains("ignored"),
+        "{:?}",
+        loaded.warnings
+    );
+}
+
+#[test]
+fn record_access_grant_round_trips_and_widens_by_path() {
+    let _env = env_guard();
+    let dir = project("access-record");
+    let _scratch = Scratch(dir.clone());
+
+    let path = record_access_grant(&dir, &AccessGrant::read("/tmp/shared")).unwrap();
+    assert_eq!(path, user_approval_path(&dir));
+    assert_ne!(path, path_for(&dir));
+
+    // A later write answer widens the same entry; a repeat does not duplicate it.
+    record_access_grant(&dir, &AccessGrant::write("/tmp/shared")).unwrap();
+    record_access_grant(&dir, &AccessGrant::write("/tmp/shared")).unwrap();
+
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.contains("\"access\""), "{written}");
+    assert_eq!(
+        written.matches("/tmp/shared").count(),
+        1,
+        "a repeated answer must not duplicate the entry: {written}"
+    );
+
+    let loaded = load_user_approvals(&dir);
+    assert_eq!(loaded.access.len(), 1);
+    assert_eq!(loaded.access[0].path, "/tmp/shared");
+    assert!(loaded.access[0].write, "the write answer must widen the read grant");
+
+    assert!(
+        !path_for(&dir).exists(),
+        "no repository file should be created"
+    );
+}

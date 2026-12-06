@@ -5,10 +5,12 @@ use super::*;
 /// The built-in tools are the preferred way to work. Reads and the TODO list are
 /// allowed, whole-file writes and edits ask first, and shell commands are gated
 /// per program so the shell replacements for the built-ins (`sed`, `cat`,
-/// `grep`, `find`, `ls`, ...) are denied while builds, tests, git, and python
-/// remain usable. Network access is allowed for the `web_fetch`/`web_search`
-/// tools; the shell itself stays network-isolated, so `bash` cannot reach the
-/// internet.
+/// `grep`, `find`, `ls`, ...) are denied while `git` and the basic shell
+/// commands (`cd`, `pwd`, `echo`, `printf`, `test`, ...) remain usable. Builds
+/// and language runtimes (`cargo`, `rustc`, `python3`, `python`) are deliberately
+/// not allowlisted; they ask first, like any other unlisted program. Network
+/// access is allowed for the `web_fetch`/`web_search` tools; the shell itself
+/// stays network-isolated, so `bash` cannot reach the internet.
 ///
 /// `cwd` is the launch directory. Its absolute form and `/tmp` are part of the
 /// read/write grant, because the sandbox already makes both writable: the old
@@ -117,7 +119,7 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		Rule::deny_command("more"),
 		Rule::deny_command("less"),
 		Rule::deny_command("nl"),
-		// ---- bash programs the builder needs ----
+		// ---- basic shell programs ----
 		// Bounded output filters. `read_lines` still serves a file better, but
 		// `| tail -5` on build output is ordinary pipeline trimming, and asking
 		// for it was a prompt per command.
@@ -128,11 +130,8 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		Rule::allow_command("uniq"),
 		Rule::allow_command("cut"),
 		Rule::allow_command("tr"),
-		Rule::allow_command("cargo"),
-		Rule::allow_command("rustc"),
+		// Version control stays usable; builds and language runtimes do not.
 		Rule::allow_command("git"),
-		Rule::allow_command("python3"),
-		Rule::allow_command("python"),
 		Rule::allow_command("cd"),
 		Rule::allow_command("pwd"),
 		Rule::allow_command("echo"),
@@ -141,13 +140,9 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		Rule::allow_command("true"),
 		Rule::allow_command("false"),
 		Rule::allow_command("["),
-		// Command-level rules must precede the wildcard program rule.
-		Rule::allow_command("cargo test"),
-		Rule::allow_command("cargo build"),
-		Rule::allow_command("cargo check"),
-		Rule::allow_command("cargo clippy"),
-		Rule::allow_command("cargo fmt"),
-		// Everything else asks; the user can approve it for the session.
+		// Everything else asks; the user can approve it for the session. This
+		// includes `cargo`, `rustc`, `python3`, and `python` — a language runtime
+		// can execute arbitrary code, so it is not part of the basic profile.
 		Rule::ask_command("*"),
 	]);
 	rules

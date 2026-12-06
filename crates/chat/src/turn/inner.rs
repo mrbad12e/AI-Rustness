@@ -44,16 +44,17 @@ pub(super) async fn run_turn_inner<'a>(
         "sub-agent".to_string()
     };
 
-    // Directory grants belong to the session row, not to the process: reset the
-    // sandbox registry at every turn so a one-turn `y` approval from an earlier
-    // turn (or a different session) cannot linger.
+    // Directory grants belong to the session row and the user's project
+    // approvals, not to the process: reset the sandbox registry at every turn so
+    // a one-turn `y` approval from an earlier turn (or a different session)
+    // cannot linger.
     //
     // A nested run does this too, and `run_subagent` saves and restores the
-    // parent's set around it: without the restore, the child's empty grant list
-    // would take away directories the user approved for the parent's remaining
-    // steps, and only a `dyn`-free borrow stops that — the restore has to happen
-    // in the delegation frame, which is where the parent's value is still known.
-    tools::sandbox::set_access_grants(session.sandbox_grants.clone());
+    // parent's set around it: without the restore, the child's grant list would
+    // take away directories the user approved for the parent's remaining steps,
+    // and only a `dyn`-free borrow stops that — the restore has to happen in the
+    // delegation frame, which is where the parent's value is still known.
+    tools::sandbox::set_access_grants(turn_grants(session));
 
     // Built once, at the turn boundary. `api_tools` is never rebuilt between
     // rounds: mutating the tool array mid-turn invalidates the provider's prompt
@@ -401,6 +402,9 @@ pub(super) async fn run_turn_inner<'a>(
             };
 
             let mut session_grant = false;
+            // Answered "allow for this project" on a directory request. The
+            // grant goes to the user's approvals file, not the session row.
+            let mut project_grant = false;
             let denial = match verdict {
                 Verdict::Allowed => None,
                 Verdict::Denied => Some(match &target_action {
@@ -470,12 +474,12 @@ pub(super) async fn run_turn_inner<'a>(
                             // without re-asking, and the file makes the next
                             // session start already approved.
                             //
-                            // A directory request has no rule to record — its
-                            // grant lives on the session row — so it is treated as
-                            // a session answer rather than written to a file that
-                            // has no representation for a sandbox bind.
+                            // A directory request has no `Rule` representation,
+                            // but the user's approval file has an `access` array,
+                            // so it can be project-scoped too. The grant is
+                            // written after the tool validates the directory.
                             if access_request {
-                                session_grant = true;
+                                project_grant = true;
                             } else {
                                 let rules: Vec<Rule> =
                                     asked.iter().map(Rule::allow_action).collect();
@@ -698,6 +702,25 @@ pub(super) async fn run_turn_inner<'a>(
                         "could not save the session access grant: {error:#}"
                     ));
                 }
+            }
+            // A project grant is not a session row entry: the user's approvals
+            // file is the durable half, and `turn_grants` re-adds it at the
+            // start of every turn (including a resumed session or a sub-agent
+            // sharing this project). The tool already installed it in the
+            // process registry for the rest of this turn.
+            if project_grant
+                && !is_error
+                && let Some(grant) = &access_grant
+            {
+                if let Err(error) = permissions::record_access_grant(
+                    std::path::Path::new(&session.cwd),
+                    grant,
+                ) {
+                    observer.warning(&format!(
+                        "could not save the project access grant: {error}"
+                    ));
+                }
+                forget_project_settings(&session.cwd);
             }
 
             store.append_message(

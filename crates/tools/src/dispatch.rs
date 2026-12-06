@@ -114,7 +114,7 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 			};
 			let grant = sandbox::grant_directory(path, write)?;
 			let message = format!(
-				"{} access to {} is granted; bash can use it now. A one-turn approval ends with this turn, while a session approval is kept on resume.",
+				"{} access to {} is granted; bash can use it now. A one-turn approval ends with this turn, a session approval is kept on resume, and a project approval is kept for every session in this directory.",
 				grant.mode_label(),
 				grant.path
 			);

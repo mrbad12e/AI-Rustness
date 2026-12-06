@@ -265,11 +265,22 @@ fn default_shell_policy_denies_builtin_replacements() {
 	let pipeline = policy.allows_bash("cat Cargo.toml | grep name").unwrap();
 	assert_eq!(pipeline.verdict, Verdict::Denied);
 
+	// Builds and language runtimes are not in the basic profile: they can run
+	// arbitrary code, so they ask like any other unlisted program.
 	let build = policy.allows_bash("cd crates/tools && cargo test").unwrap();
-	assert_eq!(build.verdict, Verdict::Allowed);
+	assert_eq!(build.verdict, Verdict::Ask);
+	assert_eq!(build.asks, vec![Action::run_command("cargo")]);
 
 	let python = policy.allows_bash("python3 -c 'print(1)'").unwrap();
-	assert_eq!(python.verdict, Verdict::Allowed);
+	assert_eq!(python.verdict, Verdict::Ask);
+	assert_eq!(python.asks, vec![Action::run_command("python3")]);
+
+	let rustc = policy.allows_bash("rustc --version").unwrap();
+	assert_eq!(rustc.verdict, Verdict::Ask);
+
+	// Basic shell tooling is still allowed without a prompt.
+	let git = policy.allows_bash("git status --short").unwrap();
+	assert_eq!(git.verdict, Verdict::Allowed);
 
 	// A program with no rule asks and reports what to grant.
 	let unknown = policy.allows_bash("rm -rf target").unwrap();
@@ -299,7 +310,7 @@ fn a_denied_bash_call_reports_which_program_was_denied() {
 
 	// An allowed command reports nothing: the shell is fine, so the message must
 	// not imply a program was refused.
-	let ok = policy.allows_bash("cd crates/tools && cargo test").unwrap();
+	let ok = policy.allows_bash("cd crates/tools && git status").unwrap();
 	assert_eq!(ok.verdict, Verdict::Allowed);
 	assert!(ok.denied.is_empty(), "{:?}", ok.denied);
 
@@ -358,11 +369,11 @@ fn an_allowed_pipeline_is_not_vetoed_by_its_downstream_filter() {
 	// The producer is allowed; the filter only trims its output. Before this,
 	// one denied `tail`/`head`/`grep` turned the whole line into a denial.
 	for command in [
-		"cargo build 2>&1 | tail -5",
+		"git diff 2>&1 | tail -5",
 		"git diff src/main.rs | head -50",
-		"cargo test 2>&1 | grep -c warning",
-		"cargo metadata -q | head -c 100",
-		"cd crates/tools && cargo test | tail -20",
+		"git status 2>&1 | grep -c warning",
+		"git diff --stat | head -c 100",
+		"cd crates/tools && git status | tail -20",
 	] {
 		assert_eq!(
 			policy.allows_bash(command).unwrap().verdict,
@@ -400,9 +411,11 @@ fn a_heredoc_body_is_not_parsed_as_programs() {
 	let policy = Policy::new().with_rules(default_session_rules("/repo"));
 
 	// The script starts lines with `tail` and `head`, which used to be read as
-	// programs and veto the whole `python3 - <<'PY'` command.
+	// programs and veto the whole `python3 - <<'PY'` command. `python3` is not in
+	// the basic profile any more, so the verdict is Ask — but the body must still
+	// contribute no programs, or the ask would name `tail`/`head` instead.
 	let script = "python3 - <<'PY'\ntail = \"\"\"\nhead = 1\nPY\n";
-	assert_eq!(policy.allows_bash(script).unwrap().verdict, Verdict::Allowed);
+	assert_eq!(policy.allows_bash(script).unwrap().verdict, Verdict::Ask);
 	assert_eq!(parse_programs(script), vec!["python3"]);
 
 	// The line that opens the heredoc is still checked.

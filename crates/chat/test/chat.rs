@@ -302,13 +302,26 @@ fn default_session_policy_permits_builtins_and_gates_shell() {
         );
     }
 
-    // Builds, tests, git, and python still run.
-    for command in ["cargo test", "cargo build", "python3 script.py"] {
+    // Basic shell tooling still runs; builds and language runtimes ask first.
+    for command in ["git status", "echo hi"] {
         let command = command_for_tool("bash", &json!({"command": command})).unwrap();
         assert_eq!(
             policy.allows_bash(&command).unwrap().verdict,
             Verdict::Allowed,
             "{command} should be allowed"
+        );
+    }
+    for command in [
+        "cargo test",
+        "cargo build",
+        "rustc --version",
+        "python3 script.py",
+    ] {
+        let command = command_for_tool("bash", &json!({"command": command})).unwrap();
+        assert_eq!(
+            policy.allows_bash(&command).unwrap().verdict,
+            Verdict::Ask,
+            "{command} should ask"
         );
     }
 
@@ -696,6 +709,29 @@ fn a_directory_grant_lets_the_builtin_tools_use_it() {
 }
 
 #[test]
+fn turn_grants_merge_session_and_project_access_by_path() {
+    use permissions::AccessGrant;
+
+    let session = vec![
+        AccessGrant::read("/var/tmp/shared"),
+        AccessGrant::read("/var/tmp/session"),
+    ];
+    let project = vec![
+        AccessGrant::write("/var/tmp/shared"),
+        AccessGrant::read("/var/tmp/project"),
+    ];
+
+    let merged = crate::turn::merge_grants(&session, &project);
+    assert_eq!(merged.len(), 3, "{merged:?}");
+    // The project's write answer widens the session's read grant in place.
+    assert_eq!(merged[0].path, "/var/tmp/shared");
+    assert!(merged[0].write, "write must win over a read for the same path");
+    assert_eq!(merged[1].path, "/var/tmp/session");
+    assert!(!merged[1].write);
+    assert_eq!(merged[2].path, "/var/tmp/project");
+}
+
+#[test]
 fn an_unrestricted_session_still_asks_for_directory_access() {
     // A session with no rules uses `Policy::allow_all`, which must not turn the
     // consent request into an automatic grant. The turn forces the ask; this
@@ -947,10 +983,15 @@ fn a_project_settings_file_can_deny_and_ask_but_never_grant() {
         policy.allows(&Action::run_command("bun")).unwrap(),
         Verdict::Ask
     );
-    // And the profile still works: cargo test stays allowed.
+    // And the profile still works: `git` stays allowed, while `cargo` falls
+    // through to the profile's `ask_command("*")` catch-all.
     assert_eq!(
-        policy.allows(&Action::run_command("cargo test")).unwrap(),
+        policy.allows(&Action::run_command("git")).unwrap(),
         Verdict::Allowed
+    );
+    assert_eq!(
+        policy.allows(&Action::run_command("cargo")).unwrap(),
+        Verdict::Ask
     );
     // A project file cannot re-open the credentials.
     let vault = format!("{}/.agents/credential/config.json", permissions::home_dir());

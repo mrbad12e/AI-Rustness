@@ -57,12 +57,15 @@ pub enum Approval {
 	/// Allow this action for the rest of the session.
 	Session,
 	/// Allow this action for every session started in this directory, by
-	/// recording it in `<cwd>/.agents/settings.json`.
+	/// recording it in the user's approvals file
+	/// (`~/.agents/projects/<key>.json`).
 	///
 	/// Only the writing side lives here; `chat` decides what to record and where,
-	/// because it owns the settings file. This is the answer a user gives for a
+	/// because it owns the approvals file. This is the answer a user gives for a
 	/// project that always needs the same program (`bun`, `java`, `gradle`), which
-	/// is otherwise re-approved on every launch.
+	/// is otherwise re-approved on every launch. A `request_access` answered this
+	/// way records an `access` entry, so the directory grant is project-scoped
+	/// too rather than only lasting for the session.
 	Project,
 	/// Refuse the call.
 	Deny,

@@ -1876,6 +1876,33 @@ fn agent_form_back_navigation_keeps_the_prompt_editable() {
 }
 
 #[test]
+fn agent_form_default_permissions_are_basic_commands_with_an_ask_catch_all() {
+    let mut app = App::new("test");
+    app.start_agent_form();
+    let form = app.agent_form().unwrap();
+
+    // The agent-creation allowlist follows the session profile: version control
+    // stays allowed, and builds/language runtimes are not pre-approved.
+    assert!(
+        form.permissions
+            .iter()
+            .any(|rule| rule.pattern == "git" && rule.is_allow())
+    );
+    assert!(
+        form.permissions.iter().any(|rule| {
+            rule.pattern == "*" && rule.decision == permissions::Decision::Ask
+        })
+    );
+    assert!(
+        !form
+            .permissions
+            .iter()
+            .any(|rule| rule.pattern.starts_with("cargo")),
+        "cargo must not be pre-approved for a new agent"
+    );
+}
+
+#[test]
 fn agent_form_permissions_toggle_and_save() {
     let mut app = App::new("test");
     app.start_agent_form();

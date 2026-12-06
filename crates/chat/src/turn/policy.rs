@@ -203,6 +203,36 @@ pub(crate) fn user_approvals(session: &Session) -> permissions::LoadedSettings {
     settings_for(&session.cwd).1
 }
 
+/// The directory grants that apply to one turn: the session's own, plus the
+/// user's project-level grants from `~/.agents/projects/<key>.json`.
+///
+/// `run_turn_inner` installs this in the sandbox registry at the start of every
+/// turn, which is also what makes `policy_for_session` add the matching path
+/// rules. Keeping the merge here (rather than only in the registry) means a
+/// resumed session and a fresh one agree, and a sub-agent running in the same
+/// project sees the same directories the user approved.
+///
+/// `write` wins when the same path appears twice: a read answer must never
+/// downgrade an earlier write grant.
+pub(crate) fn turn_grants(session: &Session) -> Vec<AccessGrant> {
+    merge_grants(&session.sandbox_grants, &user_approvals(session).access)
+}
+
+/// Merges two grant lists by path, widening `write` and preserving order.
+pub(crate) fn merge_grants(
+    session: &[AccessGrant],
+    project: &[AccessGrant],
+) -> Vec<AccessGrant> {
+    let mut grants = session.to_vec();
+    for grant in project {
+        match grants.iter_mut().find(|existing| existing.path == grant.path) {
+            Some(existing) => existing.write |= grant.write,
+            None => grants.push(grant.clone()),
+        }
+    }
+    grants
+}
+
 /// `<cwd>/.agents/settings.json` for this session's working directory.
 pub(crate) fn project_settings(session: &Session) -> permissions::LoadedSettings {
     settings_for(&session.cwd).0
