@@ -95,7 +95,12 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 				.get("command")
 				.and_then(Value::as_str)
 				.ok_or("bash: missing 'command' argument")?;
-			run_command("bash", &["-c", command]).map_err(|e| e.to_string())
+			// A long build or test run is the common case for wanting more than
+			// the default; the model decides per call, and `command_timeout`
+			// keeps the value bounded so a typo cannot stall a turn for hours.
+			let timeout = sandbox::command_timeout(positive_usize(&args["timeout_secs"]));
+			sandbox::run_command_with_timeout("bash", &["-c", command], timeout)
+				.map_err(|e| e.to_string())
 		}
 		"request_access" => {
 			let path = args

@@ -8,6 +8,17 @@ pub(super) const MAX_TOOL_OUTPUT_CHARS: usize = 40_000;
 pub(super) const TOOL_OUTPUT_HEAD_CHARS: usize = 32_000;
 pub(super) const TOOL_OUTPUT_TAIL_CHARS: usize = 8_000;
 
+/// A read result is capped just below the global tool-output envelope so its
+/// footer always survives: past `MAX_TOOL_OUTPUT_CHARS` the clip keeps the head
+/// and tail and silently drops the middle, which leaves the model unable to
+/// tell what it missed or where to resume. A file that fits comes back whole
+/// with no pagination at all; only a genuinely larger file is paged.
+pub(super) const READ_MAX_CHARS: usize = 39_000;
+
+/// One very long matching line (generated code, embedded data) can crowd out
+/// every other `grep` hit, so each match line is clipped individually.
+pub(super) const GREP_LINE_MAX_CHARS: usize = 400;
+
 /// Description of a tool that can be registered with a dispatcher.
 ///
 /// `name` and `description` are `Cow<'static, str>` so MCP-sourced tool specs
@@ -53,12 +64,12 @@ pub fn tools() -> &'static [ToolSpec] {
 		vec![
 			ToolSpec::new(
 				"read_file",
-				"Read a UTF-8 text file.",
+				"Read a UTF-8 text file. Returns the whole file when it fits in one tool result (about 39k characters); a larger file comes back as the first page plus a footer naming the total line count and the `read_lines` start that continues it.",
 				json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to read. A leading `~` is expanded to the home directory."}},"required":["path"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"read_lines",
-				"Read a range of lines from a UTF-8 text file. Line numbers are 1-based and inclusive, so this replaces `sed -n 'START,ENDp'` and `head`/`tail`. Prefer it over bash for reading a slice of a file.",
+				"Read a range of lines from a UTF-8 text file. Line numbers are 1-based and inclusive, so this replaces `sed -n 'START,ENDp'` and `head`/`tail`. Prefer it over bash for reading a slice of a file. A result is capped at about 39k characters and its footer names the next start when it stopped early.",
 				json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to read. A leading `~` is expanded to the home directory."},"start":{"type":"integer","description":"First line to return (1-based). Defaults to 1."},"end":{"type":"integer","description":"Last line to return (inclusive). Defaults to end of file."}},"required":["path"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
@@ -83,13 +94,13 @@ pub fn tools() -> &'static [ToolSpec] {
 			),
 			ToolSpec::new(
 				"grep",
-				"Search file contents with ripgrep (rg), falling back to grep. Returns matching lines with file and line number.",
+				"Search file contents with ripgrep (rg), falling back to grep. Returns matching lines with file and line number. Each match line is clipped to 400 characters, and max_results caps the number of matches; the footer names the total when it truncated.",
 				json!({"type":"object","properties":{"pattern":{"type":"string","description":"Regex to search for (literal text when fixed_strings is true)."},"path":{"type":"string","description":"File or directory to search. Defaults to \".\"."},"glob":{"type":"string","description":"Only search files matching this glob, e.g. \"*.rs\"."},"ignore_case":{"type":"boolean","description":"Case-insensitive search. Defaults to false."},"fixed_strings":{"type":"boolean","description":"Treat pattern as literal text instead of a regex. Defaults to false."},"max_results":{"type":"integer","description":"Maximum matching lines to return. Defaults to 100."}},"required":["pattern"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"bash",
-				"Run a shell command in the launch working directory. Each call starts a fresh shell, so a `cd` does not persist to the next bash call and the file tools never see it; change directory inside the same command (`cd sub && cargo test`) instead of relying on state. Use the dedicated file tools for reading and editing. Write access is limited to the launch directory and /tmp; call request_access first for any other directory. Commands are killed after 5 minutes and stdin is closed. If you start a background process, redirect both streams (`nohup cmd >/tmp/cmd.log 2>&1 &`); a child that keeps stdout open delays the result until it exits.",
-				json!({"type":"object","properties":{"command":{"type":"string","description":"Command line passed to bash -c."}},"required":["command"],"additionalProperties":false}),
+				"Run a shell command in the launch working directory. Each call starts a fresh shell, so a `cd` does not persist to the next bash call and the file tools never see it; change directory inside the same command (`cd sub && cargo test`) instead of relying on state. Use the dedicated file tools for reading and editing. Write access is limited to the launch directory and /tmp; call request_access first for any other directory. Commands are killed after 5 minutes by default; pass timeout_secs (1-3600) for a long build or test run, and the timeout applies only to this call. stdin is closed. If you start a background process, redirect both streams (`nohup cmd >/tmp/cmd.log 2>&1 &`); a child that keeps stdout open delays the result until it exits.",
+				json!({"type":"object","properties":{"command":{"type":"string","description":"Command line passed to bash -c."},"timeout_secs":{"type":"integer","description":"Seconds this command may run before it is killed. Defaults to 300; clamped to 1..=3600."}},"required":["command"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"request_access",

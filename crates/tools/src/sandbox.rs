@@ -106,9 +106,27 @@ pub(crate) fn ordered_grants(grants: &[AccessGrant]) -> Vec<AccessGrant> {
     ordered
 }
 
-/// Hard cap on a model-authored command. A command that outlives this is killed
-/// and reported as timed out instead of blocking the turn forever.
+/// Default cap on a model-authored command. A command that outlives this is
+/// killed and reported as timed out instead of blocking the turn forever. The
+/// model may override it per call through the `bash` tool's `timeout_secs`
+/// argument, up to [`MAX_COMMAND_TIMEOUT`].
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Ceiling for a model-chosen timeout. `timeout_secs` is untrusted input, and a
+/// runaway value would block the turn (and a sub-agent) for that long.
+pub const MAX_COMMAND_TIMEOUT: Duration = Duration::from_secs(3_600);
+
+/// Resolves the `bash` tool's `timeout_secs` argument.
+///
+/// `None` keeps the historical 300 s default, and anything outside
+/// 1..=3600 s is clamped rather than rejected: a model that asks for 0 still
+/// meant "run quickly", and the command loop treats zero as an immediate
+/// timeout.
+pub fn command_timeout(requested: Option<usize>) -> Duration {
+	let default = COMMAND_TIMEOUT.as_secs() as usize;
+	let ceiling = MAX_COMMAND_TIMEOUT.as_secs() as usize;
+	Duration::from_secs(requested.map_or(default, |secs| secs.clamp(1, ceiling)) as u64)
+}
 
 /// How long to keep reading after the command itself exits. A background child
 /// that inherited stdout can hold the pipe open, so this wait must be bounded
@@ -461,8 +479,18 @@ fn kill_process_group(child: &mut Child) {
 
 /// Convenience: build and run a sandboxed command, capturing its stdout.
 pub fn run_command(command: impl AsRef<str>, args: &[impl AsRef<str>]) -> io::Result<String> {
-    let mut cmd = SandboxedCommand::new(command, args)?;
-    cmd.run()
+    run_command_with_timeout(command, args, COMMAND_TIMEOUT)
+}
+
+/// Like [`run_command`], with an explicit cap. The `bash` tool uses this for a
+/// model-chosen timeout; everything else stays on the 300 s default.
+pub fn run_command_with_timeout(
+    command: impl AsRef<str>,
+    args: &[impl AsRef<str>],
+    timeout: Duration,
+) -> io::Result<String> {
+    let cmd = SandboxedCommand::new(command, args)?;
+    cmd.with_timeout(timeout).run()
 }
 
 #[cfg(target_os = "macos")]

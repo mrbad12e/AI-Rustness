@@ -2,7 +2,7 @@
 
 pub mod sandbox;
 
-use crate::sandbox::{run_command, SandboxedCommand};
+use crate::sandbox::SandboxedCommand;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs;

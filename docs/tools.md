@@ -115,12 +115,24 @@ goes back to the model as tool output, so it should read as an explanation.
 
 | Tool | Arguments | Notes |
 | --- | --- | --- |
-| `read_file` | `path` | UTF-8 only; whole file (then clipped at 40k chars) |
+| `read_file` | `path` | UTF-8 only; the whole file, paged only above ~39k chars |
 | `read_lines` | `path`, `start`, `end` | 1-based, inclusive; prefers over `sed -n`/`head`/`tail` |
 
-`read_lines` clamps rather than failing: `start` is forced into
-`1..=total`, then `end` into `start..=total`. Output is `N: line` per line. An
+Both reads share one budget, `READ_MAX_CHARS` (39k) — just under the global
+clip, because hitting that clip drops the middle of the result without saying
+what was missed. `read_file` assembles the whole file and returns it **with no
+page or footer** when it fits, so a normal file takes one call; only a file
+larger than the envelope is paged, and then the footer names the range shown,
+the total line count, and the `start` that continues it. A single line larger
+than the entire envelope is shown clipped with a `grep` pointer, since no
+`start` can make it fit. `read_lines` returns complete numbered lines and names
+the next `start` when the range did not fit. `read_file`'s body is unnumbered so
+it can be copied into `str_replace`; `read_lines` prints `N: line` per line. An
 empty file returns `"<path>: (empty)"`.
+
+`read_lines` clamps `end` into `start..=total`, but a `start` past the end is
+reported (`start N is past the end of the file (M lines)`) rather than silently
+clamped to the last line, which used to return the wrong part of the file.
 
 ### Writing
 
@@ -184,7 +196,9 @@ out: `rg --line-number --no-heading --color never --with-filename -- <pattern>
 <path>`, and falls back to `grep -r -n -I` when `rg` is missing *or* exits 127.
 Exit code 1 means "no matches" and is reported as `No matches found.` rather
 than an error — which is why it uses `run_output()` and interprets the status
-itself.
+itself. Each match line is clipped to `GREP_LINE_MAX_CHARS` (400) so one
+generated or minified line cannot crowd out the others, and when `max_results`
+truncates the list the footer says `showing N of M matching lines`.
 
 ### Shell
 
@@ -192,10 +206,12 @@ itself.
 | --- | --- | --- |
 | `bash` | `command` | `bash -c <command>`, fresh shell per call |
 
-It goes through `sandbox::run_command` and therefore through the sandbox
-described below:
+It goes through `sandbox::run_command_with_timeout` and therefore through the
+sandbox described below:
 
-- **300 s** cap (`COMMAND_TIMEOUT`), enforced on the process group;
+- **300 s** default cap (`COMMAND_TIMEOUT`), enforced on the process group. The
+  model can override it per call with `timeout_secs`, clamped to 1–3600 s
+  (`command_timeout`), so a long build does not need a harness change;
 - **stdin closed**, so a tool can never consume the harness's terminal input;
 - output clipped at 40k chars.
 
@@ -438,9 +454,10 @@ for correctness should check `is_sandboxed()` (the tests do) or skip.
   exited. Here the reader threads get `DRAIN_GRACE` (250 ms) after the child
   exits and then whatever arrived is returned.
 - the child is polled every 10 ms (`POLL_INTERVAL`);
-- at `COMMAND_TIMEOUT` (300 s) the **process group** is killed
-  (`kill -KILL -<pid>`, then `child.kill()`), and the call returns a
-  `TimedOut` error carrying the last 2,000 characters of stderr;
+- at the command's timeout (default `COMMAND_TIMEOUT`, 300 s; `bash` may set
+  1–3600 s per call) the **process group** is killed (`kill -KILL -<pid>`, then
+  `child.kill()`), and the call returns a `TimedOut` error carrying the last
+  2,000 characters of stderr;
 - `stdin` is always `Stdio::null()`.
 
 Two entry points, different exit-code semantics:
@@ -451,7 +468,8 @@ Two entry points, different exit-code semantics:
 | `run_output()` | returned as-is in `Output.status` |
 
 `grep` needs the second: exit 1 means "no matches", which is a normal result.
-`with_timeout` overrides the cap — it exists so tests do not wait 300 s.
+`with_timeout` overrides the cap: `bash` uses it for the model's `timeout_secs`,
+and tests use it so they do not wait 300 s.
 
 ## The three process-wide knobs
 
