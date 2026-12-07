@@ -153,8 +153,8 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     // is ever open). It takes precedence over them while it is open, so the
     // status line and transcript shrink by `prompt_rows` instead of the prompt
     // drawing over them. Row budget: question + optional context + one row per
-    // option + the extra "(N+1) type my own answer" row + a hint row, capped
-    // by `menu_capacity`.
+    // option + a hint row, plus the extra "(N+1) type my own answer" row that
+    // only a single-select prompt has.
     let prompt_rows = app
         .decision_prompt()
         .map(|prompt| {
@@ -163,7 +163,9 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
                 rows += 1;
             }
             rows += prompt.options.len(); // one row per option
-            rows += 1; // the extra "type my own answer" row
+            if !prompt.multiple {
+                rows += 1; // the extra "type my own answer" row
+            }
             rows += 1; // hint row
             rows.min(menu_capacity)
         })
@@ -453,7 +455,17 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     // panel. It docks directly above the input line, sharing the composer rows
     // with the command and mention menus (only one is ever open).
     if let Some((prompt, cursor)) = decision_modal(app) {
-        draw_decision_prompt(out, app, prompt, cursor, width, menu_start_y, prompt_rows)?;
+        let ticks = app.decision_ticks();
+        draw_decision_prompt(
+            out,
+            app,
+            prompt,
+            cursor,
+            &ticks,
+            width,
+            menu_start_y,
+            prompt_rows,
+        )?;
     }
 
     if let Some(picker) = app.picker() {

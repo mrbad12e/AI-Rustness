@@ -75,11 +75,21 @@ pub struct Decision {
 	pub question: String,
 	pub options: Vec<String>,
 	pub context: String,
+	/// True when the user may choose several options (`multiple_ask`). The
+	/// answer then lands in `answers` rather than `answer`.
+	#[serde(default)]
+	pub multiple: bool,
 	/// Seconds since the epoch, so the 25 ms poll loop can compare against a
 	/// deadline without pulling in a datetime crate.
 	pub created_at: i64,
-	/// The chosen option index, when the answer was one of the numbered options.
+	/// The chosen option index, when the answer was one of the numbered options
+	/// on a single-select decision.
 	pub answer: Option<usize>,
+	/// The chosen option indices on a multiple-select decision. Stays empty for
+	/// a single-select decision, and for a multiple one that is still pending or
+	/// was answered with free text instead.
+	#[serde(default)]
+	pub answers: Vec<usize>,
 	/// Free-text answer supplied outside the numbered options (the "answer with
 	/// your own words" escape hatch). Kept alongside `answer` so both forms
 	/// coexist on the same decision.
@@ -105,10 +115,45 @@ impl Decision {
 			question,
 			options,
 			context,
+			multiple: false,
 			created_at: now_secs(),
 			answer: None,
+			answers: Vec::new(),
 			answer_text: None,
 		}
+	}
+
+	/// Mark this decision multiple-select, so the store accepts a set answer.
+	pub fn with_multiple(mut self, multiple: bool) -> Self {
+		self.multiple = multiple;
+		self
+	}
+
+	/// True once any answer form is recorded.
+	///
+	/// One predicate for the whole crate: pending/answered is decided here, not
+	/// by repeating `answer.is_some() || answer_text.is_some()` at each call
+	/// site, which is how a new answer form (`answers`) could be silently left
+	/// out of one of them and make an answered decision look pending.
+	pub fn is_answered(&self) -> bool {
+		self.answer.is_some() || !self.answers.is_empty() || self.answer_text.is_some()
+	}
+
+	/// How the answer should be displayed: the chosen option(s) or the typed
+	/// text. `None` while pending.
+	pub fn answer_label(&self) -> Option<String> {
+		if let Some(index) = self.answer {
+			return self.options.get(index).cloned();
+		}
+		if !self.answers.is_empty() {
+			let labels: Vec<String> = self
+				.answers
+				.iter()
+				.filter_map(|index| self.options.get(*index).cloned())
+				.collect();
+			return Some(labels.join(", "));
+		}
+		self.answer_text.clone()
 	}
 }
 
@@ -122,6 +167,10 @@ pub struct NewDecision {
 	pub owner: String,
 	#[serde(default)]
 	pub owner_label: String,
+	/// True when several options may be chosen; the store then accepts
+	/// `answer_many` and rejects a single-index `answer`.
+	#[serde(default)]
+	pub multiple: bool,
 }
 
 impl NewDecision {
@@ -142,7 +191,14 @@ impl NewDecision {
 			context,
 			owner: owner.into(),
 			owner_label: owner_label.into(),
+			multiple: false,
 		}
+	}
+
+	/// Mark this request multiple-select.
+	pub fn multiple(mut self) -> Self {
+		self.multiple = true;
+		self
 	}
 }
 
@@ -161,8 +217,15 @@ pub trait DecisionStore: Send + Sync {
 	fn ask(&self, new: NewDecision) -> Result<Decision>;
 
 	/// Record an answer for a decision. `index` is 0-based. Errors if the id
-	/// does not exist, is already answered, or the index is out of range.
+	/// does not exist, is already answered, the index is out of range, or the
+	/// decision is multiple-select (which needs [`DecisionStore::answer_many`]).
 	fn answer(&self, id: DecisionId, index: usize) -> Result<Decision>;
+
+	/// Record several answers for a multiple-select decision. `indices` are
+	/// 0-based, must be non-empty, in range, and free of duplicates. Errors if
+	/// the id does not exist, is already answered, or the decision is
+	/// single-select (which needs [`DecisionStore::answer`]).
+	fn answer_many(&self, id: DecisionId, indices: Vec<usize>) -> Result<Decision>;
 
 	/// Record a free-text answer for a decision. Errors if the id does not
 	/// exist or is already answered; `answer` (the option index) stays `None`.
@@ -204,12 +267,10 @@ fn now_secs() -> i64 {
 
 impl fmt::Display for Decision {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		let state = match self.answer {
-			Some(index) => format!("answered: {}", self.options[index]),
-			None => match &self.answer_text {
-				Some(text) => format!("answered: \"{text}\""),
-				None => "pending".to_string(),
-			},
+		let state = match self.answer_label() {
+			Some(label) if self.answer.is_some() => format!("answered: {label}"),
+			Some(label) => format!("answered: \"{label}\""),
+			None => "pending".to_string(),
 		};
 		write!(f, "{} [{}] {}", self.id.short(), state, self.question)
 	}

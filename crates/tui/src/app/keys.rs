@@ -173,7 +173,7 @@ impl App {
         }
         if self.decision_prompt.is_some() {
             // The turn is blocked on this prompt: it owns the keyboard until the
-            // model gets an answer. Up/Down/j/k move the selection over
+            // model gets an answer. Up/Down move the selection over
             // `0..=options.len()` — the last row is the extra "type my own
             // answer" row — Enter submits the highlighted row, and Esc is
             // deliberately ignored (dismissing strands the tool until its
@@ -184,20 +184,65 @@ impl App {
             // Typed text alone never submits — only Enter on the extra row does
             // (see below). Unhandled keys fall through to the normal input path
             // below instead of returning.
+            //
+            // Up/Down only, deliberately: the vim aliases `j`/`k` used to move
+            // the selection, which made it impossible to type a free answer
+            // containing those letters ("keyword" typed as "eyword"). The input
+            // line wins every printable key while a prompt is open.
             let Some(prompt) = self.decision_prompt.as_ref() else { unreachable!() };
-            let last = prompt.options.len(); // the extra row sits at index `options.len()`
+            let multiple = prompt.multiple;
+            // Multiple-select has no extra row: Enter submits the ticks (or the
+            // typed text), so the last selectable row is the final option.
+            let last = if multiple {
+                prompt.options.len().saturating_sub(1)
+            } else {
+                prompt.options.len() // the extra row sits at index `options.len()`
+            };
             match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up => {
                     if self.decision_cursor > 0 {
                         self.decision_cursor -= 1;
                     }
                     return None;
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
+                KeyCode::Down => {
                     if self.decision_cursor < last {
                         self.decision_cursor += 1;
                     }
                     return None;
+                }
+                KeyCode::Char(' ') if multiple && self.input.is_empty() => {
+                    // The checkbox key, live only while the input line is
+                    // empty. Consumed so the space does not land in the input
+                    // line, which would otherwise count as "typed something"
+                    // and clear the tick it just set.
+                    //
+                    // Once anything is typed this arm must not fire: a space is
+                    // part of the free-text answer then. Gating on `multiple`
+                    // alone made a typed answer impossible to finish — every
+                    // space toggled the row under the cursor and was swallowed
+                    // ("no solution" became "nosolution" plus a tick), and the
+                    // tick it just set made Enter take the ticks branch and
+                    // throw the typed text away. `Ctrl-U` clears the line and
+                    // brings ticking back.
+                    self.toggle_decision_tick();
+                    return None;
+                }
+                KeyCode::Enter if multiple => {
+                    let ticks = self.decision_ticks();
+                    if !ticks.is_empty() {
+                        self.clear_input();
+                        return Some(Action::DecideMulti(ticks));
+                    }
+                    // Nothing ticked: a typed answer is the other way to submit.
+                    // Ticks and text are mutually exclusive, so this cannot
+                    // submit both.
+                    let text = self.input.trim().to_string();
+                    if text.is_empty() {
+                        return None;
+                    }
+                    self.clear_input();
+                    return Some(Action::DecideFree(text));
                 }
                 KeyCode::Enter => {
                     let is_extra = self.decision_cursor == last;
@@ -213,6 +258,17 @@ impl App {
                         self.clear_input();
                         return Some(Action::DecideFree(text));
                     }
+                    // Typed text is never discarded: Enter with something on the
+                    // input line submits it as the answer. Before this, Enter
+                    // over an option row submitted that row and silently dropped
+                    // what the user had typed (a typed option number vanished
+                    // instead of answering), because the old `[1-9] pick`
+                    // hotkey — which did use the number — no longer exists.
+                    let text = self.input.trim().to_string();
+                    if !text.is_empty() {
+                        self.clear_input();
+                        return Some(Action::DecideFree(text));
+                    }
                     self.clear_input();
                     return Some(Action::Decide(self.decision_cursor));
                 }
@@ -220,7 +276,15 @@ impl App {
                     // Blocked: ignoring keeps the modal on screen until answered.
                     return None;
                 }
-                _ => {} // fall through: ordinary text reaches the input line
+                _ => {
+                    // A printable key in a multiple prompt is the start of a
+                    // typed answer, which by the exclusive rule discards the
+                    // ticks. Do it before the key reaches the input line so the
+                    // two can never be submitted together.
+                    if multiple && matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace) {
+                        self.decision_ticks.clear();
+                    }
+                } // fall through: ordinary text reaches the input line
             }
         }
         if self.permission.is_some() {

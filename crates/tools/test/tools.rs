@@ -1431,7 +1431,8 @@ fn a_scope_narrows_a_subagents_tools_and_keeps_the_shared_ones() {
 	assert!(!repo.contains(&"subagent"));
 	assert!(!repo.contains(&"request_access"));
 	assert!(!repo.contains(&"decision_ask"));
-	// decision_list stays available to sub-agents.
+	// Both ask tools are for a human; decision_list stays available.
+	assert!(!repo.contains(&"multiple_ask"));
 	assert!(repo.contains(&"decision_list"));
 
 	// A web child gets the network and no local file/shell tools.
@@ -1556,6 +1557,100 @@ fn decision_list_totals_line() {
 	assert!(listed.contains("[pending] first"), "{listed}");
 	assert!(listed.contains("list totals"), "{listed}");
 
+	decision_api_handle().clear();
+}
+
+#[test]
+fn multiple_ask_validates_with_its_own_name_and_fails_open() {
+	let _guard = grant_guard();
+	let _decisions = decision_guard();
+	let owner = decision_owner_name();
+
+	// Errors name `multiple_ask`, not `decision_ask`: a model that mixed the
+	// two tools needs to know which one refused.
+	let error = with_decision_owner(Some(&owner), Some("leader"), || {
+		execute_tool(
+			"multiple_ask",
+			&serde_json::json!({"question": "", "options": ["a", "b"]}),
+		)
+	})
+	.expect_err("empty question must be refused");
+	assert!(error.starts_with("multiple_ask:"), "{error}");
+
+	let error = with_decision_owner(Some(&owner), Some("leader"), || {
+		execute_tool(
+			"multiple_ask",
+			&serde_json::json!({"question": "q", "options": ["a"]}),
+		)
+	})
+	.expect_err("one option must be refused");
+	assert!(error.contains("between 2 and 8"), "{error}");
+
+	// No responder: fail open immediately, and the stored decision is multiple.
+	let text = with_decision_owner(Some(&owner), Some("leader"), || {
+		execute_tool(
+			"multiple_ask",
+			&serde_json::json!({"question": "which extras?", "options": ["docs", "tests"]}),
+		)
+	})
+	.expect("multiple_ask should return Ok (fail-open)");
+	assert!(text.contains("no human is available in this run"), "{text}");
+
+	let stored = with_decision_owner(Some(&owner), Some("leader"), || {
+		decision_api_handle().list_for(Some(&owner))
+	});
+	assert_eq!(stored.len(), 1, "{stored:?}");
+	assert!(stored[0].multiple);
+
+	decision_api_handle().clear();
+}
+
+/// The end-to-end multi path: the tool blocks, the user ticks two options from
+/// another thread (which is the real arrangement — the tool runs in
+/// `spawn_blocking`), and the tool reports *both*, not just the first.
+#[test]
+fn multiple_ask_reports_every_ticked_option() {
+	let _decisions = decision_guard();
+	decision_api_handle().set_listener(Some(std::sync::Arc::new(|_| {})));
+	let owner = decision_owner_name();
+	decision_api_handle().set_ui_owner(Some(owner.clone()));
+
+	let waiter = std::thread::spawn({
+		let owner = owner.clone();
+		move || {
+			with_decision_owner(Some(&owner), Some("leader"), || {
+				execute_tool(
+					"multiple_ask",
+					&serde_json::json!({
+						"question": "which extras?",
+						"options": ["docs", "tests", "changelog"],
+						"timeout_secs": 30
+					}),
+				)
+			})
+		}
+	});
+
+	assert!(wait_for_pending(&owner), "multiple_ask never stored a decision");
+	let id = decision_api_handle()
+		.list_for(Some(&owner))
+		.into_iter()
+		.find(|d| d.question == "which extras?")
+		.expect("stored decision")
+		.id;
+	// Out of order, as a user clicking row 3 then row 1 would send.
+	decision_api_handle()
+		.answer_many(id, vec![2, 0])
+		.expect("a set answer must be accepted");
+
+	let text = waiter
+		.join()
+		.expect("the blocked tool thread must not panic")
+		.expect("multiple_ask returns Ok once answered");
+	assert_eq!(text, "the user chose: \"docs\", \"changelog\" (2 of 3)");
+
+	decision_api_handle().set_listener(None);
+	decision_api_handle().set_ui_owner(None);
 	decision_api_handle().clear();
 }
 

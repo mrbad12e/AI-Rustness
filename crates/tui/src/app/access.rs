@@ -125,17 +125,38 @@ impl App {
         self.mention_dismissed = true;
         self.decision_prompt = Some(prompt);
         self.decision_cursor = 0;
+        self.decision_ticks.clear();
     }
 
     /// Clears the decision modal once the turn's answer has landed.
     pub fn clear_decision_prompt(&mut self) {
         self.decision_prompt = None;
         self.decision_cursor = 0;
+        self.decision_ticks.clear();
     }
 
     /// The cursor index into the decision modal's numbered options.
     pub fn decision_cursor(&self) -> usize {
         self.decision_cursor
+    }
+
+    /// The option indices ticked in a `multiple_ask` prompt, in option order.
+    pub fn decision_ticks(&self) -> Vec<usize> {
+        self.decision_ticks.iter().copied().collect()
+    }
+
+    /// Ticks or unticks the option under the cursor. No-op unless the open
+    /// prompt is multiple-select, so Space stays free on other screens.
+    pub(super) fn toggle_decision_tick(&mut self) {
+        let Some(prompt) = self.decision_prompt.as_ref() else {
+            return;
+        };
+        if !prompt.multiple || self.decision_cursor >= prompt.options.len() {
+            return;
+        }
+        if !self.decision_ticks.insert(self.decision_cursor) {
+            self.decision_ticks.remove(&self.decision_cursor);
+        }
     }
 
     /// The sub-agent rows, newest last.

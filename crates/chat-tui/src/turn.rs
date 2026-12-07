@@ -79,7 +79,7 @@ pub(super) fn poll_ui(
                     Some(Action::Permission(_)) => {}
                     // A decision modal only exists while a turn is running; if it
                     // is somehow open now, ignore it until a turn picks it up.
-                    Some(Action::Decide(_)) | Some(Action::DecideFree(_)) => {}
+                    Some(Action::Decide(_)) | Some(Action::DecideFree(_)) | Some(Action::DecideMulti(_)) => {}
                     None => {}
                 }
             }
@@ -346,6 +346,11 @@ pub(super) async fn run_ui_turn(
                                 }
                                 Some(Action::DecideFree(text)) => {
                                     decision_responder.0.set_free_text(text);
+                                    app.clear_decision_prompt();
+                                    dirty = true;
+                                }
+                                Some(Action::DecideMulti(indices)) => {
+                                    decision_responder.0.set_multi(indices);
                                     app.clear_decision_prompt();
                                     dirty = true;
                                 }
@@ -738,6 +743,10 @@ pub(super) async fn run_ui_review(
                                 }
                                 Some(Action::DecideFree(text)) => {
                                     decision_responder.0.set_free_text(text);
+                                    app.clear_decision_prompt();
+                                }
+                                Some(Action::DecideMulti(indices)) => {
+                                    decision_responder.0.set_multi(indices);
                                     app.clear_decision_prompt();
                                 }
                                 _other => {}

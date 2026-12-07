@@ -211,6 +211,7 @@ pub(super) fn draw_decision_prompt(
     _app: &App,
     prompt: &DecisionPrompt,
     cursor: usize,
+    ticks: &[usize],
     width: usize,
     menu_start_y: usize,
     prompt_rows: usize,
@@ -233,14 +234,25 @@ pub(super) fn draw_decision_prompt(
     }
     for (index, option) in prompt.options.iter().enumerate() {
         let is_cursor = index == cursor;
-        body.push((is_cursor, format!("{}. {}", index + 1, option)));
+        if prompt.multiple {
+            // Checkbox instead of a bare number: the tick state is what Enter
+            // submits, so it has to be visible at a glance.
+            let mark = if ticks.contains(&index) { "[x]" } else { "[ ]" };
+            body.push((is_cursor, format!("{mark} {}. {}", index + 1, option)));
+        } else {
+            body.push((is_cursor, format!("{}. {}", index + 1, option)));
+        }
     }
-    let extra_index = prompt.options.len();
-    let on_extra = cursor == extra_index;
-    body.push((
-        on_extra,
-        format!("{}. type my own answer", extra_index + 1),
-    ));
+    // Only a single-select prompt has the extra "type my own answer" row: on a
+    // multiple prompt Enter submits the ticks and a typed answer needs no row.
+    if !prompt.multiple {
+        let extra_index = prompt.options.len();
+        let on_extra = cursor == extra_index;
+        body.push((
+            on_extra,
+            format!("{}. type my own answer", extra_index + 1),
+        ));
+    }
 
     let mut row = menu_start_y;
     let mut drawn = 0usize;
@@ -270,8 +282,14 @@ pub(super) fn draw_decision_prompt(
         drawn += 1;
     }
 
-    // Hint row: how to answer, and what the extra row means.
-    let hint = "[↑/↓] move  [Enter] select  ·  ↑/↓ to \"type my own answer\" then type";
+    // Hint row: how to answer, and what `Space` means. The tick key is live
+    // only while the input line is empty (see `handle_key`), so the hint says
+    // so instead of promising a key that is text as soon as you type.
+    let hint = if prompt.multiple {
+        "[↑/↓] move  [Space] tick (empty line)  [Enter] submit  ·  or type your own answer (replaces the ticks)"
+    } else {
+        "[↑/↓] move  [Enter] select  ·  ↑/↓ to \"type my own answer\" then type"
+    };
     let hint = clip_to_width(hint, width);
     let hint_row = menu_start_y + body_budget;
     if hint_row < menu_start_y + prompt_rows {

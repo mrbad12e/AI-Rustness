@@ -13,7 +13,7 @@ use crate::decisions::{
 	Decision, DecisionId, DecisionStats, DecisionStore, NewDecision,
 };
 use crate::memory::MemoryDecisionStore;
-use crate::{DecisionItem, DecisionRequest, DecisionResponder, DecisionSnapshot, Waited};
+use crate::{DecisionItem, DecisionReply, DecisionRequest, DecisionResponder, DecisionSnapshot, Waited};
 
 /// Shared handle over an in-memory decision store.
 ///
@@ -111,13 +111,29 @@ impl DecisionApi {
 		owner: impl Into<String>,
 		label: impl Into<String>,
 	) -> Result<Decision> {
-		let decision = self.store.ask(NewDecision::owned(
+		self.ask_owned_multi(question, options, context, owner, label, false)
+	}
+
+	/// Like [`DecisionApi::ask_owned`], but `multiple` allows a set answer so a
+	/// front end draws checkboxes and `answer_many` is accepted.
+	pub fn ask_owned_multi(
+		&self,
+		question: String,
+		options: Vec<String>,
+		context: String,
+		owner: impl Into<String>,
+		label: impl Into<String>,
+		multiple: bool,
+	) -> Result<Decision> {
+		let new = NewDecision::owned(
 			question,
 			options,
 			context,
 			owner.into(),
 			label.into(),
-		))?;
+		);
+		let new = if multiple { new.multiple() } else { new };
+		let decision = self.store.ask(new)?;
 		self.emit();
 		Ok(decision)
 	}
@@ -128,7 +144,15 @@ impl DecisionApi {
 
 	/// Record an answer for `id` at the 0-based `index`.
 	pub fn answer(&self, id: DecisionId, index: usize) -> Result<Decision> {
-		let decision = self.store.answer(id, index)?;
+		self.answer_many(id, vec![index])
+	}
+
+	/// Record a multiple-select answer for `id`: the 0-based `indices` chosen.
+	///
+	/// Errors if the decision is single-select, the list is empty or has a
+	/// duplicate, or an index is out of range.
+	pub fn answer_many(&self, id: DecisionId, indices: Vec<usize>) -> Result<Decision> {
+		let decision = self.store.answer_many(id, indices)?;
 		self.emit();
 		Ok(decision)
 	}
@@ -220,8 +244,8 @@ impl DecisionApi {
 		self.store.list()
 	}
 
-	/// Aggregate counts, optionally restricted to one owner. A free-text
-	/// answer counts as answered.
+	/// Aggregate counts, optionally restricted to one owner. Any answer form
+	/// (option, set, or free text) counts as answered.
 	pub fn stats_for(&self, owner: Option<&str>) -> DecisionStats {
 		if owner.is_none() {
 			return self.store.stats();
@@ -229,7 +253,7 @@ impl DecisionApi {
 		let mut stats = DecisionStats::default();
 		for decision in self.list_for(owner) {
 			stats.total += 1;
-			if decision.answer.is_some() || decision.answer_text.is_some() {
+			if decision.is_answered() {
 				stats.answered += 1;
 			} else {
 				stats.pending += 1;
@@ -359,16 +383,34 @@ impl DecisionApi {
 		label: impl Into<String>,
 		timeout: Duration,
 	) -> Waited {
+		self.ask_and_wait_multi(question, options, context, owner, label, timeout, false)
+	}
+
+	/// [`DecisionApi::ask_and_wait`] with `multiple` selecting the answer form:
+	/// checkboxes (a set) instead of one option. Free text still works and, per
+	/// the chosen rule, either the ticks or the text is submitted — never both.
+	#[allow(clippy::too_many_arguments)]
+	pub fn ask_and_wait_multi(
+		&self,
+		question: String,
+		options: Vec<String>,
+		context: String,
+		owner: impl Into<String>,
+		label: impl Into<String>,
+		timeout: Duration,
+		multiple: bool,
+	) -> Waited {
 		// 1. Store the decision so a panel can render it. `ask_owned` already
 		//    emitted the snapshot to any listener, so this must not emit again:
 		//    a panel would repaint twice and a test counting notifications would
 		//    see two events for one ask.
-		let decision = match self.ask_owned(
+		let decision = match self.ask_owned_multi(
 			question.clone(),
 			options.clone(),
 			context.clone(),
 			owner.into(),
 			label.into(),
+			multiple,
 		) {
 			Ok(decision) => decision,
 			Err(_) => return Waited::Unavailable,
@@ -385,19 +427,20 @@ impl DecisionApi {
 			question: &question,
 			options: &options,
 			context: &context,
+			multiple,
 		};
 		loop {
 			// 3. An answer already recorded — by `/decide`, by the TUI's
 			//    responder calling `answer_with_text`, or by anything else that
-			//    holds the API — wins over asking again. A free-text answer
-			//    (`answer_text`) counts as answered too: `decision_ask` reads
-			//    it when `answer` is None.
+			//    holds the API — wins over asking again. `is_answered` covers
+			//    every form (option, set, free text); a text-only answer on a
+			//    multiple decision is a legitimate outcome, not a missing one.
 			if let Ok(current) = self.store.get(decision.id)
-				&& let Some(index) = current.answer.or(current.answer_text.as_ref().map(|_| 0))
+				&& current.is_answered()
 			{
 				return Waited::Answered {
 					decision: current,
-					index,
+					index: 0,
 				};
 			}
 
@@ -410,18 +453,28 @@ impl DecisionApi {
 				.unwrap_or_else(|e| e.into_inner())
 				.clone();
 			if let Some(responder) = responder
-				&& let Some(index) = responder.respond(&request)
+				&& let Some(reply) = responder.respond(&request)
 			{
 				// A responder that answers out of range is a bug, not a choice:
 				// say so rather than recording an option that does not exist.
-				if index >= options.len() {
+				let indices: Vec<usize> = match &reply {
+					DecisionReply::One(index) => vec![*index],
+					DecisionReply::Many(indices) => indices.clone(),
+					DecisionReply::Text(_) => Vec::new(),
+				};
+				if indices.iter().any(|index| *index >= options.len()) {
 					return Waited::Unavailable;
 				}
-				match self.answer(decision.id, index) {
+				let recorded = match reply {
+					DecisionReply::One(index) => self.answer(decision.id, index),
+					DecisionReply::Many(indices) => self.answer_many(decision.id, indices),
+					DecisionReply::Text(text) => self.answer_with_text(decision.id, text),
+				};
+				match recorded {
 					Ok(decided) => {
 						return Waited::Answered {
 							decision: decided,
-							index,
+							index: 0,
 						};
 					}
 					// Lost a race with another answer: report what was recorded.

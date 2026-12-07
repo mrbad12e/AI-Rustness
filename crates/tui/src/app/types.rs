@@ -674,6 +674,11 @@ pub struct DecisionPrompt {
     pub question: String,
     pub options: Vec<String>,
     pub context: String,
+    /// True for `multiple_ask`: options render as checkboxes, Space toggles the
+    /// row under the cursor, and Enter submits the ticked set. Typing clears the
+    /// ticks (the exclusive rule), because the tool takes either the set or the
+    /// text, never both.
+    pub multiple: bool,
 }
 
 impl Decisions {
@@ -846,6 +851,8 @@ pub enum Action {
     Decide(usize),
     /// Answer the open decision modal with free text typed on the input line.
     DecideFree(String),
+    /// Answer a `multiple_ask` modal with the 0-based option indices ticked.
+    DecideMulti(Vec<usize>),
 }
 
 /// Keep memory bounded for very long sessions; the scrollback is best-effort.

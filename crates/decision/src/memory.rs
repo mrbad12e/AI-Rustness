@@ -69,29 +69,64 @@ impl DecisionStore for MemoryDecisionStore {
 			new.context,
 			new.owner,
 			new.owner_label,
-		);
+		)
+		.with_multiple(new.multiple);
 		let id = decision.id;
 		self.inner.write().unwrap().insert(id, decision.clone());
 		Ok(decision)
 	}
 
 	fn answer(&self, id: DecisionId, index: usize) -> Result<Decision> {
+		// Two indices would be a set answer on a single-select decision, which
+		// `answer_many` refuses; one index lands in `answer`, not `answers`.
+		self.answer_many(id, vec![index])
+	}
+
+	fn answer_many(&self, id: DecisionId, indices: Vec<usize>) -> Result<Decision> {
 		let mut map = self.inner.write().unwrap();
 		let decision = map.get_mut(&id).ok_or_else(|| {
 			anyhow::anyhow!("decision {} not found", id.short())
 		})?;
-		if decision.answer.is_some() || decision.answer_text.is_some() {
+		if decision.is_answered() {
 			bail!("decision {} already answered", id.short());
 		}
-		if index >= decision.options.len() {
+		if indices.is_empty() {
 			bail!(
-				"option {} is out of range (decision {} has {} options)",
-				index,
-				id.short(),
-				decision.options.len()
+				"decision {} needs at least one choice; tick an option or type an answer",
+				id.short()
 			);
 		}
-		decision.answer = Some(index);
+		for index in &indices {
+			if *index >= decision.options.len() {
+				bail!(
+					"option {} is out of range (decision {} has {} options)",
+					index,
+					id.short(),
+					decision.options.len()
+				);
+			}
+		}
+		// A duplicate would read as "chose it twice" in the answer label; the
+		// front ends toggle a set, so a repeat is a caller bug worth refusing.
+		let mut seen = indices.clone();
+		seen.sort_unstable();
+		seen.dedup();
+		if seen.len() != indices.len() {
+			bail!("decision {} got the same option twice", id.short());
+		}
+		if decision.multiple {
+			let mut sorted = seen;
+			sorted.sort_unstable();
+			decision.answers = sorted;
+		} else {
+			if indices.len() > 1 {
+				bail!(
+					"decision {} is single-select; choose exactly one option or ask with multiple_ask",
+					id.short()
+				);
+			}
+			decision.answer = Some(indices[0]);
+		}
 		Ok(decision.clone())
 	}
 
@@ -111,7 +146,7 @@ impl DecisionStore for MemoryDecisionStore {
 		let decision = map.get_mut(&id).ok_or_else(|| {
 			anyhow::anyhow!("decision {} not found", id.short())
 		})?;
-		if decision.answer.is_some() || decision.answer_text.is_some() {
+		if decision.is_answered() {
 			bail!("decision {} already answered", id.short());
 		}
 		decision.answer_text = Some(text.trim().to_string());
@@ -136,7 +171,7 @@ impl DecisionStore for MemoryDecisionStore {
 		let map = self.inner.read().unwrap();
 		let mut decisions: Vec<_> = map
 			.values()
-			.filter(|decision| decision.answer.is_none() && decision.answer_text.is_none())
+			.filter(|decision| !decision.is_answered())
 			.cloned()
 			.collect();
 		decisions.reverse();
@@ -148,7 +183,7 @@ impl DecisionStore for MemoryDecisionStore {
 		let mut stats = DecisionStats::default();
 		for decision in map.values() {
 			stats.total += 1;
-			if decision.answer.is_some() || decision.answer_text.is_some() {
+			if decision.is_answered() {
 				stats.answered += 1;
 			} else {
 				stats.pending += 1;

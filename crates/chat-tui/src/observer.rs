@@ -243,6 +243,9 @@ pub struct TuiDecisionResponder {
     /// Free-text answer waiting to be delivered to `ask_and_wait`. `None`
     /// until the user typed `DecideFree` on the input line.
     free_text: std::sync::Mutex<Option<String>>,
+    /// Indices ticked for a `multiple_ask` prompt, waiting to be delivered.
+    /// `None` until the user submitted with `DecideMulti`.
+    multi: std::sync::Mutex<Option<Vec<usize>>>,
 }
 
 impl TuiDecisionResponder {
@@ -254,6 +257,7 @@ impl TuiDecisionResponder {
                 answers: std::sync::Mutex::new(answer_rx),
                 asked: std::sync::Mutex::new(None),
                 free_text: std::sync::Mutex::new(None),
+                multi: std::sync::Mutex::new(None),
             }),
             answer_tx,
         )
@@ -265,10 +269,20 @@ impl TuiDecisionResponder {
     pub fn set_free_text(&self, text: String) {
         let _ = self.free_text.lock().unwrap().replace(text);
     }
+
+    /// Stores the set ticked in a `multiple_ask` prompt, so the next `respond`
+    /// call can persist it. An empty set is ignored: the modal refuses to
+    /// submit nothing, so an empty set here is not a choice.
+    pub fn set_multi(&self, indices: Vec<usize>) {
+        if indices.is_empty() {
+            return;
+        }
+        let _ = self.multi.lock().unwrap().replace(indices);
+    }
 }
 
 impl decision::DecisionResponder for TuiDecisionResponder {
-    fn respond(&self, request: &decision::DecisionRequest<'_>) -> Option<usize> {
+    fn respond(&self, request: &decision::DecisionRequest<'_>) -> Option<decision::DecisionReply> {
         // Raise the modal once per decision id: `poll`/`respond` re-enters
         // every 25 ms while `ask_and_wait` waits, and without this guard the
         // same prompt would flood the channel.
@@ -284,24 +298,27 @@ impl decision::DecisionResponder for TuiDecisionResponder {
                 question: request.question.to_string(),
                 options: request.options.to_vec(),
                 context: request.context.to_string(),
+                multiple: request.multiple,
             }));
+        }
+
+        // A set ticked in a multiple prompt.
+        if let Some(indices) = self.multi.lock().unwrap().take() {
+            return Some(decision::DecisionReply::Many(indices));
         }
 
         // A numbered option arrived first.
         if let Ok(answer) = self.answers.lock().unwrap().try_recv() {
-            return Some(answer);
+            return Some(decision::DecisionReply::One(answer));
         }
 
-        // Free text typed on the input line while the modal was open.
+        // Free text typed on the input line while the modal was open. Returned
+        // as a reply now that the trait carries one: the previous version
+        // persisted the text and returned `None`, relying on the wait loop to
+        // notice it on the next poll.
         if let Some(text) = self.free_text.lock().unwrap().take() {
             if !text.is_empty() {
-                // Store free text on the pending decision; `ask_and_wait`'s poll
-                // loop will see it on the next stored read and return it.
-                let api = decision::decision_api();
-                if let Ok(id) = decision::DecisionId::parse(request.id) {
-                    let _ = api.answer_with_text(id, text);
-                }
-                return None; // `ask_and_wait` will see the stored answer next poll
+                return Some(decision::DecisionReply::Text(text));
             }
         }
 

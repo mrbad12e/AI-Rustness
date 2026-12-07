@@ -64,6 +64,7 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		// Asking a question touches no file, so the tool axis is the whole
 		// decision; both decision tools are allowed outright.
 		Rule::allow_tool("decision_ask"),
+		Rule::allow_tool("multiple_ask"),
 		Rule::allow_tool("decision_list"),
 		Rule::allow_tool("recall"),
 		Rule::allow_tool("note_add"),

@@ -80,26 +80,35 @@ pub(super) fn decision_api_handle() -> &'static DecisionApi {
 /// Default wait for a human answer: five minutes, matching `APPROVAL_TIMEOUT`.
 const DEFAULT_WAIT_SECS: u64 = 300;
 
-/// `decision_ask { question, options, context?, timeout_secs? }`.
+/// The arguments both ask tools share, already validated.
+struct AskArgs {
+	question: String,
+	options: Vec<String>,
+	context: String,
+	timeout_secs: u64,
+}
+
+/// Parses and validates the `{ question, options, context?, timeout_secs? }`
+/// arguments. `tool` names the caller in every error so a model that mixed up
+/// the two tools gets told which one refused.
 ///
-/// Builds and stores a decision (so a panel can render it), then waits up to
-/// `timeout_secs` (default 300 s) for a human to answer. When nothing
-/// interactive is installed it returns a fail-open line immediately so
-/// `--prompt`/schedules/sub-agents never hang.
-pub(super) fn decision_ask(args: &Value) -> Result<String, String> {
+/// One parser for both tools: `multiple_ask` differing on limits or on what
+/// counts as an empty option would be a bug the user finds in the UI, not the
+/// tool call.
+fn parse_ask_args(args: &Value, tool: &str) -> Result<AskArgs, String> {
 	let question = args
 		.get("question")
 		.and_then(Value::as_str)
-		.ok_or("decision_ask: missing 'question' argument")?;
+		.ok_or_else(|| format!("{tool}: missing 'question' argument"))?;
 	if question.trim().is_empty() {
-		return Err("decision_ask: 'question' must not be empty".to_string());
+		return Err(format!("{tool}: 'question' must not be empty"));
 	}
 	let options = args
 		.get("options")
 		.and_then(Value::as_array)
-		.ok_or("decision_ask: missing 'options' argument")?;
+		.ok_or_else(|| format!("{tool}: missing 'options' argument"))?;
 	if options.is_empty() {
-		return Err("decision_ask: 'options' must not be empty".to_string());
+		return Err(format!("{tool}: 'options' must not be empty"));
 	}
 	let context = args
 		.get("context")
@@ -125,55 +134,121 @@ pub(super) fn decision_ask(args: &Value) -> Result<String, String> {
 	let option_count = option_strings.len();
 	if option_count < 2 || option_count > 8 {
 		return Err(format!(
-			"decision_ask: 'options' needs between 2 and 8 entries, got {option_count}"
+			"{tool}: 'options' needs between 2 and 8 entries, got {option_count}"
 		));
 	}
 	for (index, option) in option_strings.iter().enumerate() {
 		if option.trim().is_empty() {
-			return Err(format!(
-				"decision_ask: option {index} must not be empty"
-			));
+			return Err(format!("{tool}: option {index} must not be empty"));
 		}
 	}
 
+	Ok(AskArgs {
+		question: question.to_string(),
+		options: option_strings,
+		context,
+		timeout_secs,
+	})
+}
+
+/// Runs the ask-and-wait flow and renders the result as the tool's text.
+///
+/// Shared so both tools report an answer the same way: a set answer must read
+/// as "the user chose: \"a\", \"b\"", not as whichever option happened to be
+/// first.
+fn wait_for_ask(parsed: AskArgs, multiple: bool) -> String {
 	let owner = decision_owner();
 	let api = decision_api_handle();
 
-	// `ask_and_wait` stores the decision and emits it (so a panel can render
-	// it), then waits for an answer.
-	let waited = api.ask_and_wait(
-		question.to_string(),
-		option_strings,
-		context,
+	// `ask_and_wait_multi` stores the decision and emits it (so a panel can
+	// render it), then waits for an answer.
+	let waited = api.ask_and_wait_multi(
+		parsed.question,
+		parsed.options,
+		parsed.context.clone(),
 		owner.id,
 		owner.label,
-		Duration::from_secs(timeout_secs),
+		Duration::from_secs(parsed.timeout_secs),
+		multiple,
 	);
 
+	let context_line = if parsed.context.is_empty() {
+		String::new()
+	} else {
+		format!(" ({})", parsed.context)
+	};
 	match waited {
-		Waited::Answered { decision, index: _ } => {
-			let label = match decision.answer {
-				Some(i) => decision.options[i].clone(),
-				None => decision
-					.answer_text
-					.clone()
-					.unwrap_or_else(|| "<no answer>".to_string()),
-			};
-			let context_line = if !decision.context.is_empty() {
-				format!(" ({})", decision.context)
+		Waited::Answered { decision, .. } => {
+			// Read the decision, never the `index` field: a set answer carries its
+			// indices in `answers` and a typed answer in `answer_text`, and only
+			// these three branches cover every form.
+			let mut choices: Vec<String> = Vec::new();
+			if let Some(index) = decision.answer {
+				if let Some(option) = decision.options.get(index) {
+					choices.push(format!("\"{option}\""));
+				}
+			}
+			for index in &decision.answers {
+				if let Some(option) = decision.options.get(*index) {
+					choices.push(format!("\"{option}\""));
+				}
+			}
+			if let Some(text) = &decision.answer_text {
+				choices.push(format!("\"{text}\""));
+			}
+			if choices.is_empty() {
+				choices.push("<no answer>".to_string());
+			}
+			// Name the count only when it is a real subset: "2 of 5" tells the
+			// model the rest were left unticked, which "2" alone does not.
+			let count = if decision.answers.len() > 1 {
+				format!(
+					" ({} of {})",
+					decision.answers.len(),
+					decision.options.len()
+				)
 			} else {
 				String::new()
 			};
-			Ok(format!("the user chose: \"{label}\"{context_line}"))
+			format!(
+				"the user chose: {}{count}{context_line}",
+				choices.join(", ")
+			)
 		}
-		Waited::Unavailable => Ok(
-			"no human is available in this run\npick the most reasonable option yourself, say which one and why in your next message, and continue with the work"
-				.to_string(),
-		),
-		Waited::TimedOut { secs } => Ok(format!(
+		Waited::Unavailable => "no human is available in this run\npick the most reasonable option yourself, say which one and why in your next message, and continue with the work"
+			.to_string(),
+		Waited::TimedOut { secs } => format!(
 			"no answer within {secs} seconds: pick the most reasonable option yourself, say which one and why, and continue with the work"
-		)),
+		),
 	}
+}
+
+/// `decision_ask { question, options, context?, timeout_secs? }`.
+///
+/// Builds and stores a decision (so a panel can render it), then waits up to
+/// `timeout_secs` (default 300 s) for a human to answer. When nothing
+/// interactive is installed it returns a fail-open line immediately so
+/// `--prompt`/schedules/sub-agents never hang.
+pub(super) fn decision_ask(args: &Value) -> Result<String, String> {
+	let parsed = parse_ask_args(args, "decision_ask")?;
+	Ok(wait_for_ask(parsed, false))
+}
+
+/// `multiple_ask { question, options, context?, timeout_secs? }`.
+///
+/// The checkpoint form of `decision_ask`: the user ticks any number of the
+/// options with Space and submits the set with Enter. A separate tool rather
+/// than a flag on `decision_ask` because the interaction differs — checkboxes
+/// need Space, and Enter cannot mean "pick this row" and "submit the ticks" at
+/// the same time.
+///
+/// A typed answer is exclusive: typing anything clears the ticks, and Enter
+/// then submits either the ticks or the text, never both. A partially ticked
+/// question plus a paragraph of free text has no unambiguous meaning for the
+/// model reading it back.
+pub(super) fn multiple_ask(args: &Value) -> Result<String, String> {
+	let parsed = parse_ask_args(args, "multiple_ask")?;
+	Ok(wait_for_ask(parsed, true))
 }
 
 /// `decision_list { filter?: "pending" | "answered" | "all" }`.
@@ -196,12 +271,12 @@ pub(super) fn decision_list(args: &Value) -> Result<String, String> {
 	let decisions = match filter {
 		"pending" => all
 			.iter()
-			.filter(|d| d.answer.is_none() && d.answer_text.is_none())
+			.filter(|d| !d.is_answered())
 			.cloned()
 			.collect(),
 		"answered" => all
 			.iter()
-			.filter(|d| d.answer.is_some() || d.answer_text.is_some())
+			.filter(|d| d.is_answered())
 			.cloned()
 			.collect(),
 		_ => all,
@@ -219,12 +294,10 @@ pub(super) fn decision_list(args: &Value) -> Result<String, String> {
 		});
 	} else {
 		for decision in &decisions {
-			let state = match decision.answer {
-				Some(index) => format!("answered: {}", decision.options[index]),
-				None => match &decision.answer_text {
-					Some(text) => format!("answered: \"{text}\""),
-					None => "pending".to_string(),
-				},
+			let state = match decision.answer_label() {
+				Some(label) if decision.answer.is_some() => format!("answered: {label}"),
+				Some(label) => format!("answered: \"{label}\""),
+				None => "pending".to_string(),
 			};
 			output.push_str(&format!(
 				"{} [{}] {}\n",

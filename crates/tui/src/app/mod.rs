@@ -66,6 +66,9 @@ pub struct App {
     decision_prompt: Option<DecisionPrompt>,
     /// Cursor into the modal's numbered options; reset to 0 when a prompt opens.
     decision_cursor: usize,
+    /// Ticked option indices for a `multiple_ask` prompt, kept sorted so the
+    /// answer reads in option order however the user clicked.
+    decision_ticks: std::collections::BTreeSet<usize>,
     tick: u64,
     picker: Option<Picker>,
     /// Commands available to the input autocomplete, set by the binary.
@@ -143,6 +146,7 @@ impl App {
             permission: None,
             decision_prompt: None,
             decision_cursor: 0,
+            decision_ticks: std::collections::BTreeSet::new(),
             tick: 0,
             picker: None,
             commands: Vec::new(),

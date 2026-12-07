@@ -30,8 +30,16 @@ pub struct DecisionItem {
     pub options: Vec<String>,
     pub context: String,
     pub answer: Option<usize>,
+    /// Chosen 0-based option indices when the decision is multiple-select.
+    /// Empty for a single-select decision, and for a multiple one still pending.
+    #[serde(default)]
+    pub answers: Vec<usize>,
     /// Free-text answer supplied outside the numbered options, if any.
     pub answer_text: Option<String>,
+    /// True when several options may be chosen (`multiple_ask`). The UI draws
+    /// checkboxes instead of a plain list for these.
+    #[serde(default)]
+    pub multiple: bool,
     /// The session id that owns the decision; what `decision_list`/`answer_by_number` scope on.
     pub owner: String,
     /// Display name for the owner, e.g. `leader` or `explorer`.
@@ -46,7 +54,9 @@ impl DecisionItem {
             options: decision.options.clone(),
             context: decision.context.clone(),
             answer: decision.answer,
+            answers: decision.answers.clone(),
             answer_text: decision.answer_text.clone(),
+            multiple: decision.multiple,
             owner: decision.owner.clone(),
             owner_label: decision.owner_label.clone(),
         }
@@ -78,7 +88,10 @@ impl DecisionSnapshot {
 /// interactive was installed, or the deadline passed.
 #[derive(Debug)]
 pub enum Waited {
-    /// The decision was answered with the given 0-based option index.
+    /// The decision was answered. `index` is the chosen 0-based option index —
+    /// the single pick, or the first of a set — and 0 for a text-only answer.
+    /// Read `decision` for the full answer: `answer` (one), `answers` (a set), or
+    /// `answer_text` (typed).
     Answered { decision: Decision, index: usize },
     /// No responder and no listener were installed: fail open immediately.
     Unavailable,
@@ -92,12 +105,33 @@ pub struct DecisionRequest<'a> {
     pub question: &'a str,
     pub options: &'a [String],
     pub context: &'a str,
+    /// True when several options may be chosen, so a front end draws checkboxes
+    /// and submits a set instead of one index.
+    pub multiple: bool,
 }
 
-/// A front end that can answer a decision on the calling thread. Returns a
-/// **0-based option index**, or `None` for "cannot answer here".
+/// A front end's answer to a [`DecisionRequest`].
+///
+/// One type instead of `Option<usize>`: `multiple_ask` needs several indices,
+/// and a typed answer has to travel the same channel as a picked option. A
+/// single `usize` could not express either, which is what kept free text and
+/// multi-select out of the responder path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecisionReply {
+    /// The 0-based index of the single chosen option.
+    One(usize),
+    /// Several chosen options, 0-based. Empty is rejected by the store, so a
+    /// responder that returns it gets `Waited::Unavailable` rather than an
+    /// "answered" decision with nothing chosen.
+    Many(Vec<usize>),
+    /// An answer typed in the user's own words instead of picking options.
+    Text(String),
+}
+
+/// A front end that can answer a decision on the calling thread. Returns the
+/// answer, or `None` for "cannot answer here (yet)".
 pub trait DecisionResponder: Send + Sync {
-    fn respond(&self, request: &DecisionRequest<'_>) -> Option<usize>;
+    fn respond(&self, request: &DecisionRequest<'_>) -> Option<DecisionReply>;
 }
 
 pub use api::DecisionApi;

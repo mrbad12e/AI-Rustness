@@ -58,7 +58,7 @@ pub(crate) fn action_for_tool(tool_name: &str, args: &Value, resolve: bool) -> O
         "recall" | "note_add" | "note_search" | "memory_add" | "memory_search" => None,
         // A decision is answered in-process, not against a file or command: the
         // tool axis governs it.
-        "decision_ask" | "decision_list" => None,
+        "decision_ask" | "multiple_ask" | "decision_list" => None,
         // A delegation names an agent, not a path or a command: the tool axis
         // governs it, and the sub-agent's own calls carry the real targets.
         "subagent" => None,

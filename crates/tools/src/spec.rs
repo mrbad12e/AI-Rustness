@@ -167,6 +167,11 @@ pub fn tools() -> &'static [ToolSpec] {
 				json!({"type":"object","properties":{"question":{"type":"string","description":"The question the user should answer, naming the fork."},"options":{"type":"array","items":{"type":"string"},"description":"2 to 8 options to choose between, numbered 1-N."},"context":{"type":"string","description":"Optional extra detail the user should know before choosing."},"timeout_secs":{"type":"integer","description":"Seconds to wait for an answer. Defaults to 300, clamped to 1..=3600."}},"required":["question","options"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
+				"multiple_ask",
+				"Ask the user to tick any number of options mid-turn and wait for the answer. Like `decision_ask` but the user may choose several: Space toggles a checkbox, Up/Down moves, Enter submits the ticked set, and at least one must be ticked. Typing an answer instead is exclusive — typing clears the ticks, and Enter then submits either the ticks or the text, never both. Use it for checklists (\"which of these should I include?\"), not for a fork with one right answer. `options` needs 2 to 8 non-empty strings; `timeout_secs` overrides the 300 s default (clamped to 1..=3600). Returns the chosen options as a quoted list. In a non-interactive run (`--prompt`, a schedule, a sub-agent) it returns a fail-open line telling you to pick the most reasonable options yourself and continue.",
+				json!({"type":"object","properties":{"question":{"type":"string","description":"The question the user should answer, naming what to tick."},"options":{"type":"array","items":{"type":"string"},"description":"2 to 8 options that can be ticked, numbered 1-N."},"context":{"type":"string","description":"Optional extra detail the user should know before choosing."},"timeout_secs":{"type":"integer","description":"Seconds to wait for an answer. Defaults to 300, clamped to 1..=3600."}},"required":["question","options"],"additionalProperties":false}),
+			),
+			ToolSpec::new(
 				"decision_list",
 				"List this session's decisions with short ids, the chosen option when answered, and a totals line. Use `filter` to show pending, answered, or all decisions.",
 				json!({"type":"object","properties":{"filter":{"type":"string","enum":["pending","answered","all"],"description":"Which decisions to list. Defaults to pending."}},"additionalProperties":false}),
@@ -181,9 +186,10 @@ pub fn tools() -> &'static [ToolSpec] {
 /// already costs one stack frame, and a model that could delegate from a
 /// delegated run could nest without bound. `request_access` is removed because
 /// its approval prompt belongs to a human watching the interactive session, and
-/// nobody is watching this one. `decision_ask` is removed because a sub-agent
-/// has no human to wait on.
-pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &["subagent", "request_access", "decision_ask"];
+/// nobody is watching this one. `decision_ask` and `multiple_ask` are removed
+/// because a sub-agent has no human to wait on.
+pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] =
+	&["subagent", "request_access", "decision_ask", "multiple_ask"];
 
 /// The tool set a sub-agent run may use, derived from the tools the parent had.
 ///
