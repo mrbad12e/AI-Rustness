@@ -921,6 +921,62 @@ fn transcript_draws_a_scrollbar_only_when_it_overflows() {
 }
 
 #[test]
+fn the_scrollbar_leaves_nothing_to_copy() {
+    // A terminal selection copies every character it drags over, so a
+    // full-height `│` track put a box glyph on every row of a copied command or
+    // URL. Only the thumb is painted now.
+    let mut app = App::new("t");
+    for index in 0..40 {
+        app.push(Role::Info, format!("row {index}"));
+    }
+    let screen = draw_screen(&mut app, 60, 12);
+    assert!(screen.contains('┃'), "a long transcript must show a thumb: {screen}");
+    assert!(
+        !screen.contains('│'),
+        "the track must not be drawn into the copied text: {screen}"
+    );
+
+    // Releasing capture (Ctrl-G, `/mouse off`) is the documented copy path: a
+    // scrollbar nothing can click must not be in the selection either.
+    app.set_mouse_capture(false);
+    let screen = draw_screen(&mut app, 60, 12);
+    assert!(
+        !screen.contains('┃'),
+        "no thumb while the mouse is released: {screen}"
+    );
+}
+
+#[test]
+fn a_repeated_info_block_replaces_the_previous_one() {
+    // `/mcp search a`, `/mcp search b`: the second report takes the first one's
+    // place instead of stacking an equally tall copy below it.
+    let mut app = App::new("t");
+    app.apply(Update::InfoBlock(
+        "Active MCP servers matching 'a':\n  one".to_string(),
+    ));
+    app.apply(Update::InfoBlock(
+        "Active MCP servers matching 'b':\n  two".to_string(),
+    ));
+    let transcript = rendered(&app);
+    assert!(transcript.contains("matching 'b'"), "{transcript}");
+    assert!(transcript.contains("two"), "{transcript}");
+    assert!(
+        !transcript.contains("matching 'a'"),
+        "the previous report must be gone: {transcript}"
+    );
+    assert_eq!(app.entries().len(), 1, "one block, not two: {transcript}");
+
+    // Once something else was written after the block it is part of the
+    // conversation, so a later report is appended instead of deleting it.
+    app.apply(Update::Info("unrelated".to_string()));
+    app.apply(Update::InfoBlock("Active MCP servers matching 'c':".to_string()));
+    let transcript = rendered(&app);
+    assert!(transcript.contains("matching 'b'"), "{transcript}");
+    assert!(transcript.contains("matching 'c'"), "{transcript}");
+    assert_eq!(app.entries().len(), 3, "{transcript}");
+}
+
+#[test]
 fn mouse_wheel_scrolls_the_transcript() {
     let mut app = App::new("test");
     app.handle_event(mouse(MouseEventKind::ScrollUp, 5));
@@ -2397,7 +2453,7 @@ fn removed_control_keys_are_inert_and_do_not_swallow_input() {
 }
 
 #[test]
-fn todo_pane_draws_items_ids_and_progress_beside_the_transcript() {
+fn todo_pane_draws_items_titles_and_progress_beside_the_transcript() {
     let mut app = App::new("t");
     app.apply(Update::Todos(todos(&[
         ("aaaa1111", "done task", true),
@@ -2412,8 +2468,11 @@ fn todo_pane_draws_items_ids_and_progress_beside_the_transcript() {
     // Pane content is 31 columns, so the bar shrinks to 19 while the count and
     // percentage still fit (the old fixed 20-column bar was clipped mid-count).
     assert!(rendered.contains("[##########---------] 1/2 (50%)"), "{rendered}");
-    assert!(rendered.contains("☑ aaaa1111  done task"), "{rendered}");
-    assert!(rendered.contains("☐ bbbb2222  open task"), "{rendered}");
+    assert!(rendered.contains("☑ done task"), "{rendered}");
+    assert!(rendered.contains("☐ open task"), "{rendered}");
+    // The short handle is model-facing (`todo_toggle` takes it), not something
+    // a human reads in the pane.
+    assert!(!rendered.contains("aaaa1111"), "no id column: {rendered}");
 
     // 100 columns: pane 33, body 66, so the separator sits at column 66 and the
     // pane starts at 68. `MoveTo` is 1-based, hence 67/69.
@@ -2438,7 +2497,7 @@ fn todo_gauge_leads_the_status_line_and_survives_narrow_terminals() {
     let gauge = rendered.find("todos 1/2").expect("gauge must be visible");
     let modes = rendered.find("thinking:ON").expect("mode flags");
     assert!(gauge < modes, "{rendered}");
-    assert!(!rendered.contains("aaaa1111"), "pane must be skipped: {rendered}");
+    assert!(!rendered.contains("done task"), "pane must be skipped: {rendered}");
 
     // The gauge stays visible regardless of pane state: progress is reported
     // whenever the model has a list. At 120 columns the pane itself is drawn,
@@ -2447,7 +2506,7 @@ fn todo_gauge_leads_the_status_line_and_survives_narrow_terminals() {
     draw(&mut buffer, &mut app, 120, 24).unwrap();
     let rendered = String::from_utf8_lossy(&buffer);
     assert!(rendered.contains("todos 1/2"), "{rendered}");
-    assert!(rendered.contains("aaaa1111"), "pane drawn at 120 columns: {rendered}");
+    assert!(rendered.contains("done task"), "pane drawn at 120 columns: {rendered}");
 }
 
 #[test]
@@ -2512,9 +2571,10 @@ fn todo_pane_has_no_selection_marker() {
     draw(&mut buffer, &mut app, 100, 24).unwrap();
     let rendered = String::from_utf8_lossy(&buffer);
     assert!(
-        !rendered.contains("▸ ☐ bbbb2222"),
+        !rendered.contains("▸ ☐ second"),
         "the TODO pane is read-only: {rendered}"
     );
+    assert!(rendered.contains("☐ second"), "{rendered}");
 }
 
 fn decisions(items: &[(&str, &str, &str, bool)]) -> Decisions {
@@ -4003,6 +4063,35 @@ fn todos_and_subagents_share_the_column_without_overlap() {
         screen.contains("├─"),
         "divider rule must separate the sections: {screen}"
     );
+}
+
+#[test]
+fn a_grouped_todo_list_is_not_clipped_while_the_column_has_rows_to_spare() {
+    // A grouped list spends one row per owner header on top of its items, and a
+    // wrapped title spends more. The height estimate counts neither, so the
+    // leftover rows of the column must go to the plan instead of being left
+    // blank while the items sit behind "… N more".
+    let mut app = App::new("t");
+    app.apply(Update::Todos(
+        Todos::from_json(
+            r#"{"items":[
+                {"id":"aaaa1111","title":"leader step","completed":false,"owner":"s1","owner_label":"leader"},
+                {"id":"bbbb2222","title":"explorer step","completed":false,"owner":"s2","owner_label":"explorer"}
+            ],"total":2,"active":2,"completed":0,"main_owner":"s1"}"#,
+        )
+        .unwrap(),
+    ));
+    app.apply(Update::SubagentStarted(subagent_row(
+        "child-1",
+        "explorer",
+        SubagentStatus::Running,
+        1,
+        "read_file: src/main.rs",
+    )));
+
+    let screen = draw_screen(&mut app, 100, 32);
+    assert!(screen.contains("leader step"), "{screen}");
+    assert!(screen.contains("explorer step"), "{screen}");
 }
 
 #[test]

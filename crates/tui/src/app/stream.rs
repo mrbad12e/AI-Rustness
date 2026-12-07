@@ -33,6 +33,29 @@ impl App {
         }
     }
 
+    /// Pushes an info block, replacing the previous one this method pushed.
+    ///
+    /// The replacement only happens while the old block is still the last
+    /// transcript row: once anything else was written (a message, a tool
+    /// result, another command's output) the old block is part of what the user
+    /// was reading, so a repeat appends a fresh one below it.
+    pub(super) fn push_info_block(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        let supersedes_previous = self
+            .entries
+            .last()
+            .is_some_and(|last| {
+                last.role == Role::Info
+                    && self.last_info_block.as_deref() == Some(last.text.as_str())
+            });
+        if supersedes_previous {
+            self.entries.pop();
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.last_info_block = Some(text.clone());
+        self.push(Role::Info, text);
+    }
+
     pub(super) fn append_stream(&mut self, role: Role, text: &str) {
         let appended = {
             let last = self.target_entries().last_mut();
@@ -168,6 +191,7 @@ impl App {
                 let text = self.routed_text(&text);
                 self.push(Role::Info, text);
             }
+            Update::InfoBlock(text) => self.push_info_block(text),
             Update::Attribution(text) => {
                 self.current_owner = Some(text);
                 self.revision = self.revision.wrapping_add(1);

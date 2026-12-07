@@ -565,6 +565,14 @@ pub enum Update {
     Error(String),
     Warning(String),
     Info(String),
+    /// An info block that supersedes the previous block from the same source.
+    ///
+    /// Used for command output that is meant to be *read now* rather than kept
+    /// in the conversation: repeating `/mcp search` updates the report in place
+    /// instead of stacking a second, equally tall copy under the first, which
+    /// buried the transcript after a few tries. The block is one entry so it can
+    /// be replaced whole.
+    InfoBlock(String),
     /// A one-time attribution header for a streamed sub-agent block (e.g.
     /// `[subagent:explorer]`), so the label cannot be mistaken for the parent's
     /// own output or repeated before every streaming delta. Stamps subsequent
@@ -924,6 +932,11 @@ pub(crate) struct PanelLayout {
 pub(crate) struct PanelSectionState {
     pub(crate) collapsed: bool,
     pub(crate) scroll: usize,
+    /// The furthest scroll the last frame could actually use, recorded by the
+    /// renderer. A section whose rows wrap is longer than its item count, so a
+    /// guess at the limit would make the bottom of the list unreachable; zero
+    /// means the section has not been drawn yet.
+    pub(crate) max_scroll: usize,
 }
 
 /// One row in the sub-agent pane, newest last.

@@ -2,10 +2,15 @@
 //!
 //! The pane is ambient while the model has a list, not a
 //! modal: it shares the screen with the transcript instead of covering it. One
-//! row per item with a completion box and the handle `todo_list` prints, so the
-//! same ids can be pasted back into `todo_toggle`. A progress bar heads the
-//! list: watching a long task advance is the point, and a "3/8" count answers
-//! "how much is left" faster than counting boxes.
+//! entry per item with a completion box and its title; the short handle is left
+//! off because the pane is read by a human (the model already has the handles
+//! from `todo_list`). A progress bar heads the list: watching a long task
+//! advance is the point, and a "3/8" count answers "how much is left" faster
+//! than counting boxes.
+//!
+//! A title wraps onto continuation rows indented under the box, because a step
+//! the model describes in a sentence is wider than the pane and a clipped line
+//! hides the half that says what remains to be done.
 //!
 //! Below the width breakpoint the pane is skipped and the status-line gauge is
 //! the fallback.
@@ -15,10 +20,12 @@ use std::io::{self, Write};
 use crossterm::style::Color;
 
 use crate::app::{App, PanelSection, TodoRow};
-use crate::markdown::Style;
+use crate::markdown::{Span, Style};
 
+use super::draw_spans_at;
 use super::draw_text_at;
-use super::wrap::text_width;
+use super::wrap::{text_width, wrap_spans};
+use super::RenderedLine;
 
 /// Width of the progress bar drawn beside the count.
 const BAR_WIDTH: usize = 20;
@@ -88,18 +95,17 @@ fn group_label(group: &Group<'_>) -> String {
 /// title and status line span the full terminal).
 pub(super) fn draw_todos_pane(
     out: &mut impl Write,
-    app: &App,
+    app: &mut App,
     x: usize,
     width: usize,
     top_row: usize,
     bottom_row: usize,
 ) -> io::Result<()> {
-    let todos = app.todos();
     // `total == 0` means there is nothing to describe. A skewed snapshot with
     // items but a zero total must not draw a bare title and a blank progress
     // row; treating it as empty is the same choice `/memory`'s test pins for the
     // modal's old empty state.
-    if todos.total == 0 || width < 8 || bottom_row < top_row {
+    if width < 8 || bottom_row < top_row {
         return Ok(());
     }
 
@@ -107,9 +113,22 @@ pub(super) fn draw_todos_pane(
     // alongside it has its own group and must not move the leader's count.
     // The marker is also the click target: `▾` expanded, `▸` collapsed.
     let collapsed = app.todos_pane_collapsed();
+    let (counts, lines) = {
+        let todos = app.todos();
+        if todos.total == 0 {
+            return Ok(());
+        }
+        (
+            todos.main_done_of(),
+            if collapsed {
+                Vec::new()
+            } else {
+                content_lines(todos, width)
+            },
+        )
+    };
     let marker = if collapsed { '▸' } else { '▾' };
-    let progress = todos.main_done_of();
-    let title = match progress {
+    let title = match counts {
         Some((completed, total)) => format!("{marker} TODOs {completed}/{total}"),
         None => format!("{marker} TODOs"),
     };
@@ -133,7 +152,7 @@ pub(super) fn draw_todos_pane(
     }
 
     let mut row = top_row + 1;
-    if let Some((completed, total)) = progress
+    if let Some((completed, total)) = counts
         && row <= bottom_row
     {
         // The full 20-column bar where it fits; shrink it only for the narrow
@@ -157,50 +176,32 @@ pub(super) fn draw_todos_pane(
 
     let item_rows = bottom_row.saturating_sub(row).saturating_add(1);
     if item_rows == 0 {
+        app.set_panel_max_scroll(PanelSection::Todos, 0);
         return Ok(());
     }
 
-    let grouped = groups(todos);
-    let multi = grouped.len() > 1;
-
-    // A flat list lets the wheel scroll the same rows that are drawn, so a
-    // grouped list scrolls over its owner headers too instead of skipping them.
-    enum Line<'a> {
-        Header(&'a Group<'a>),
-        Item(&'a TodoRow),
-    }
-    let mut lines: Vec<Line<'_>> = Vec::new();
-    for group in &grouped {
-        if multi {
-            lines.push(Line::Header(group));
-        }
-        for item in &group.items {
-            lines.push(Line::Item(item));
-        }
-    }
+    // Wrapped titles make the content taller than the item count, so the wheel's
+    // limit is the row count the renderer actually produced, not a guess at it.
+    let max_start = lines.len().saturating_sub(item_rows);
+    app.set_panel_max_scroll(PanelSection::Todos, max_start);
     if lines.is_empty() {
         return Ok(());
     }
 
-    let stored = app.panel_scroll(PanelSection::Todos);
-    let max_start = lines.len().saturating_sub(item_rows);
-    let start = stored.min(max_start);
+    // A flat list lets the wheel scroll the same rows that are drawn, so a
+    // grouped, wrapped list scrolls over its owner headers and continuation
+    // rows too instead of skipping them.
+    let start = app.panel_scroll(PanelSection::Todos).min(max_start);
     let has_above = start > 0;
 
+    let hint_style = Style {
+        fg: Some(Color::DarkGrey),
+        italic: true,
+        ..Style::default()
+    };
     let mut budget = item_rows;
     if has_above {
-        draw_text_at(
-            out,
-            x,
-            row,
-            width,
-            Style {
-                fg: Some(Color::DarkGrey),
-                italic: true,
-                ..Style::default()
-            },
-            &format!("↑ {start} more"),
-        )?;
+        draw_text_at(out, x, row, width, hint_style, &format!("↑ {start} more"))?;
         row += 1;
         budget = budget.saturating_sub(1);
     }
@@ -213,39 +214,7 @@ pub(super) fn draw_todos_pane(
     };
     let end = (start + content_rows).min(lines.len());
     for line in &lines[start..end] {
-        match line {
-            Line::Header(group) => {
-                let header = format!(
-                    "▸ {} {}/{}",
-                    group_label(group),
-                    group.completed,
-                    group.total
-                );
-                draw_text_at(
-                    out,
-                    x,
-                    row,
-                    width,
-                    Style {
-                        fg: Some(Color::DarkGrey),
-                        bold: true,
-                        ..Style::default()
-                    },
-                    &header,
-                )?;
-            }
-            Line::Item(item) => {
-                let box_char = if item.completed { '☑' } else { '☐' };
-                draw_text_at(
-                    out,
-                    x,
-                    row,
-                    width,
-                    Style::default(),
-                    &format!("{} {}  {}", box_char, item.id, item.title),
-                )?;
-            }
-        }
+        draw_spans_at(out, x, row, width, &line.spans)?;
         row += 1;
     }
     if below && content_rows < budget {
@@ -254,15 +223,50 @@ pub(super) fn draw_todos_pane(
             x,
             row,
             width,
-            Style {
-                fg: Some(Color::DarkGrey),
-                italic: true,
-                ..Style::default()
-            },
+            hint_style,
             &format!("… {} more", lines.len() - end),
         )?;
     }
     Ok(())
+}
+
+/// Every row the pane draws for the list, in display order.
+///
+/// Owner headers come first for a grouped list, then each item's title wrapped
+/// over as many rows as it needs. Continuation rows are indented under the box
+/// so a wrapped step still reads as part of the item above it.
+fn content_lines(todos: &crate::app::Todos, width: usize) -> Vec<RenderedLine> {
+    let grouped = groups(todos);
+    let multi = grouped.len() > 1;
+    let mut lines = Vec::new();
+    for group in &grouped {
+        if multi {
+            let header = format!(
+                "▸ {} {}/{}",
+                group_label(group),
+                group.completed,
+                group.total
+            );
+            lines.push(RenderedLine {
+                spans: vec![Span::new(
+                    header,
+                    Style {
+                        fg: Some(Color::DarkGrey),
+                        bold: true,
+                        ..Style::default()
+                    },
+                )],
+            });
+        }
+        for item in &group.items {
+            let marker = if item.completed { "☑ " } else { "☐ " };
+            let first = vec![Span::new(marker, Style::default())];
+            let rest = vec![Span::new("  ", Style::default())];
+            let title = vec![Span::new(item.title.as_str(), Style::default())];
+            wrap_spans(&title, width, &first, &rest, Style::default(), &mut lines);
+        }
+    }
+    lines
 }
 
 /// `[#####-----] 5/10 (50%)`, sized to fit a pane row.
@@ -369,10 +373,10 @@ mod todo_panel_tests {
     fn pane_draws_at_a_column_without_clearing_the_row() {
         // The transcript is drawn first; a pane that clears from column 0 would
         // erase it, and a pane that clears at all would wipe the separator.
-        let app = app_with_todos();
+        let mut app = app_with_todos();
         assert!(app.todos_panel());
         let mut buffer = Vec::new();
-        draw_todos_pane(&mut buffer, &app, 50, 30, 2, 10).unwrap();
+        draw_todos_pane(&mut buffer, &mut app, 50, 30, 2, 10).unwrap();
         let rendered = String::from_utf8_lossy(&buffer);
         assert!(rendered.contains("\x1b[3;51H"), "pane must start at x=50: {rendered:?}");
         assert!(
@@ -380,7 +384,10 @@ mod todo_panel_tests {
             "pane must not clear to end of line: {rendered:?}"
         );
         assert!(rendered.contains("TODOs 1/2"), "{rendered:?}");
-        assert!(rendered.contains("☑ aaaa1111  first"), "{rendered:?}");
+        // The id is not the reader's business: it is the handle the model gets
+        // from `todo_list`, and it used to eat 11 of the pane's columns.
+        assert!(rendered.contains("☑ first"), "{rendered:?}");
+        assert!(!rendered.contains("aaaa1111"), "no id column: {rendered:?}");
     }
 
     #[test]
@@ -397,7 +404,7 @@ mod todo_panel_tests {
         ));
 
         let mut buffer = Vec::new();
-        draw_todos_pane(&mut buffer, &app, 50, 30, 2, 12).unwrap();
+        draw_todos_pane(&mut buffer, &mut app, 50, 30, 2, 12).unwrap();
         let rendered = String::from_utf8_lossy(&buffer);
         assert!(rendered.contains("TODOs 0/1"), "{rendered:?}");
         assert!(rendered.contains("leader 0/1"), "{rendered:?}");
@@ -424,7 +431,7 @@ mod todo_panel_tests {
         ));
 
         let mut buffer = Vec::new();
-        draw_todos_pane(&mut buffer, &app, 50, 30, 2, 8).unwrap();
+        draw_todos_pane(&mut buffer, &mut app, 50, 30, 2, 8).unwrap();
         let rendered = String::from_utf8_lossy(&buffer);
         assert!(rendered.contains("more"), "{rendered:?}");
     }
@@ -447,7 +454,56 @@ mod todo_panel_tests {
             ..Default::default()
         }));
         let mut buffer = Vec::new();
-        draw_todos_pane(&mut buffer, &app, 50, 30, 2, 10).unwrap();
+        draw_todos_pane(&mut buffer, &mut app, 50, 30, 2, 10).unwrap();
         assert!(buffer.is_empty(), "{:?}", String::from_utf8_lossy(&buffer));
+    }
+
+    #[test]
+    fn a_long_title_wraps_instead_of_being_clipped() {
+        // A step described in a sentence is wider than a 22-column pane. It
+        // must wrap (indented under the box) rather than lose its second half.
+        let mut app = App::new("t");
+        app.apply(crate::app::Update::Todos(crate::app::Todos::from_json(
+            r#"{"items":[{"id":"aaaa1111","title":"wire the todo pane so long titles wrap under the box","completed":false}],"total":1,"active":1,"completed":0}"#,
+        ).unwrap()));
+
+        let mut buffer = Vec::new();
+        draw_todos_pane(&mut buffer, &mut app, 0, 22, 0, 12).unwrap();
+        let rendered = String::from_utf8_lossy(&buffer);
+        assert!(rendered.contains("☐ wire the todo"), "{rendered:?}");
+        assert!(rendered.contains("so long titles wrap"), "{rendered:?}");
+        assert!(rendered.contains("under the box"), "{rendered:?}");
+    }
+
+    #[test]
+    fn a_wrapped_list_reports_the_row_limit_for_the_wheel() {
+        // The wheel clamps against what the frame drew, so a list that wraps to
+        // more rows than it has items can still be scrolled to its end.
+        let mut app = App::new("t");
+        let items = (0..6)
+            .map(|index| {
+                format!(
+                    r#"{{"id":"id{index:08}","title":"step {index} with a title long enough to need two rows","completed":false}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        app.apply(crate::app::Update::Todos(
+            crate::app::Todos::from_json(&format!(
+                r#"{{"items":[{items}],"total":6,"active":6,"completed":0}}"#
+            ))
+            .expect("snapshot"),
+        ));
+
+        let mut buffer = Vec::new();
+        draw_todos_pane(&mut buffer, &mut app, 0, 22, 0, 6).unwrap();
+        // 6 items over 2 rows each + a progress row + a title, in 7 rows: the
+        // limit is the rows that do not fit, not `items.len() - 1`.
+        assert!(
+            app.panel_scroll(crate::app::PanelSection::Todos) == 0,
+            "nothing is scrolled before the wheel moves"
+        );
+        app.scroll_panel_section(crate::app::PanelSection::Todos, 100);
+        assert!(app.panel_scroll(crate::app::PanelSection::Todos) > 6);
     }
 }

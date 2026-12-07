@@ -92,6 +92,8 @@ impl App {
         self.todos_section = PanelSectionState::default();
         self.subagents_section = PanelSectionState::default();
         self.panel_layout = PanelLayout::default();
+        // The transcript was wiped, so there is no block left to replace.
+        self.last_info_block = None;
     }
 
     /// A sub-agent run started. Replaces any row with the same id, otherwise

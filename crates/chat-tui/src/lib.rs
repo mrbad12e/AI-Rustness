@@ -793,10 +793,12 @@ pub async fn run_chat(
                                     _ => unreachable!(),
                                 };
                                 match result {
+                                    // One block that supersedes the previous one:
+                                    // running `/mcp search foo` a few times used
+                                    // to stack an equally tall report each time
+                                    // and push the conversation off screen.
                                     Ok(text) => {
-                                        for line in text.lines() {
-                                            app.apply(Update::Info(line.to_string()));
-                                        }
+                                        app.apply(Update::InfoBlock(text.trim_end().to_string()))
                                     }
                                     Err(error) => {
                                         app.apply(Update::Error(format!("mcp error: {error}")));

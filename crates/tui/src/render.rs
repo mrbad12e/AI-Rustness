@@ -222,7 +222,7 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     // enough) instead of being painted over the text or only reserving space
     // once overflow appears. Reserving up front means the wrap cache is keyed
     // by a steady width and the text does not reflow the first time a long
-    // session starts scrolling.
+    // session starts scrolling, or when mouse capture lets go for a copy.
     let scrollbar_width = usize::from(body_width >= SCROLLBAR_MIN_WIDTH);
     let text_width = body_width.saturating_sub(scrollbar_width).max(1);
 
@@ -263,6 +263,10 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
             end - start,
             lines.len(),
             scroll,
+            // The column stays reserved either way, so releasing the mouse does
+            // not reflow the transcript; it only stops being painted. See
+            // `draw_scrollbar` for why that is what copy needs.
+            app.mouse_capture(),
         )?;
     }
 
@@ -356,6 +360,14 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
             }
             if decisions_wants && remaining >= decisions_min {
                 decisions_rows = decisions_natural.min(remaining);
+            }
+            // Rows nobody else claimed belong to the plan. `todo_natural` counts
+            // one row per item, but a grouped list adds an owner header per
+            // group and a wrapped title adds a row per line — so without this
+            // the pane clipped its items behind "… N more" while a dozen rows
+            // of the column sat empty.
+            if todo_rows > 0 {
+                todo_rows += remaining.saturating_sub(decisions_rows);
             }
         }
 
@@ -521,6 +533,17 @@ pub(crate) fn scrollbar_thumb(
 }
 
 /// Draws the transcript's scrollbar in its reserved column.
+///
+/// Only the thumb is painted, never a full-height track. A terminal's selection
+/// copies every *character* in the dragged rectangle, so the old track put a
+/// `│` on every row of a copied command or URL and a multi-line paste came out
+/// broken. Blank cells copy as nothing, so one `┃` on the rows the thumb covers
+/// is the most that can leak into a paste.
+///
+/// Nothing at all is painted while mouse capture is released: `/mouse off` (or
+/// Ctrl-G) is the documented copy path, and a scrollbar nothing can click is
+/// only something to copy by accident. The column stays reserved so the text
+/// does not reflow when capture is toggled.
 fn draw_scrollbar(
     out: &mut impl Write,
     x: usize,
@@ -528,23 +551,19 @@ fn draw_scrollbar(
     rows: usize,
     total: usize,
     scroll: usize,
+    visible: bool,
 ) -> io::Result<()> {
+    if !visible {
+        return Ok(());
+    }
     let Some((thumb_start, thumb_height)) = scrollbar_thumb(total, rows, scroll) else {
         return Ok(());
     };
-    let track = Style {
-        fg: Some(Color::DarkGrey),
-        dim: true,
-        ..Style::default()
-    };
     let thumb = Style::fg(Color::Cyan);
     for row in 0..rows {
-        let (glyph, style) = if row >= thumb_start && row < thumb_start + thumb_height {
-            ("┃", thumb)
-        } else {
-            ("│", track)
-        };
-        draw_text_at(out, x, top + row, 1, style, glyph)?;
+        if row >= thumb_start && row < thumb_start + thumb_height {
+            draw_text_at(out, x, top + row, 1, thumb, "┃")?;
+        }
     }
     Ok(())
 }
