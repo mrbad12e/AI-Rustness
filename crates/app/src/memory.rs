@@ -1,19 +1,4 @@
-use super::*;
-
-/// Replaces older turns with a model-written summary so the next request fits
-/// the context window. The store keeps the raw rows; only the compaction point
-/// and summary are persisted, and the summary is replayed on resume.
-#[allow(clippy::too_many_arguments)]
-/// Outcome of one `/dream` curation pass, for either front end to report.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct DreamReport {
-    pub considered: usize,
-    pub promoted: usize,
-    pub merged: usize,
-    pub discarded: usize,
-    /// Verdicts that could not be applied, with the reason.
-    pub failed: Vec<String>,
-}
+use anyhow::Result;
 
 /// Render the curated-memory list plus its budget usage.
 ///

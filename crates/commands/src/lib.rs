@@ -25,6 +25,11 @@ pub struct CommandSpec {
 /// TUI picker.
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
+        name: "/decide",
+        arguments: "<n>",
+        description: "answer the pending decision by its number (see decision_list)",
+    },
+    CommandSpec {
         name: "/compact",
         arguments: "",
         description: "summarize older messages to free context",
@@ -86,13 +91,18 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/skill",
-        arguments: "<skill-name>|list",
-        description: "load a skill; /skill list, /skill:<name> [show|use|load|edit|remove]",
+        arguments: "<skill-name> [<task>|show|edit|remove]",
+        description: "run a task under an installed skill; /skill list, /skill:<name> shows one",
     },
     CommandSpec {
         name: "/agents",
         arguments: "[<name>|add|remove|show|edit]",
         description: "manage and switch assistant agents",
+    },
+    CommandSpec {
+        name: "/mcp",
+        arguments: "<search|inspect|add|list|remove> <name>",
+        description: "discover and install MCP servers from the Official MCP Registry",
     },
     CommandSpec {
         name: "/new",
@@ -120,6 +130,60 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "list models from the current provider",
     },
 ];
+
+/// One word the palette offers after a command name, with the usage hint for
+/// whatever follows it.
+///
+/// Commands whose argument is a fixed set of verbs are unusable from memory
+/// (nobody remembers whether `/mcp` takes `find` or `search`), so the palette
+/// completes the verbs instead of only the command name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubcommandSpec {
+    pub name: &'static str,
+    /// Inline usage hint for this subcommand, e.g. `<name>`; empty when none.
+    pub arguments: &'static str,
+    pub description: &'static str,
+}
+
+/// The `/mcp` verbs, in the order the command's own usage message names them.
+pub const MCP_SUBCOMMANDS: &[SubcommandSpec] = &[
+    SubcommandSpec {
+        name: "search",
+        arguments: "<term>",
+        description: "find servers in the Official MCP Registry",
+    },
+    SubcommandSpec {
+        name: "inspect",
+        arguments: "<name>",
+        description: "show a server's packages, env vars, and whether it can run here",
+    },
+    SubcommandSpec {
+        name: "add",
+        arguments: "<name> [--global]",
+        description: "install a server into .agents/mcp (or --global for ~/.agents/mcp), then health-check it",
+    },
+    SubcommandSpec {
+        name: "list",
+        arguments: "",
+        description: "show the servers configured in both trees",
+    },
+    SubcommandSpec {
+        name: "remove",
+        arguments: "<name>",
+        description: "delete a server's manifest",
+    },
+];
+
+/// The subcommands the input palette offers after `command`.
+///
+/// A command without a fixed verb set returns an empty slice, so the palette
+/// keeps its existing name-only behaviour.
+pub fn subcommands(command: &str) -> &'static [SubcommandSpec] {
+    match command {
+        "/mcp" => MCP_SUBCOMMANDS,
+        _ => &[],
+    }
+}
 
 /// How many turns `/loop` runs when the user does not name a cap.
 pub const DEFAULT_LOOP_ITERATIONS: usize = 5;
@@ -193,6 +257,20 @@ pub enum MemoryAction {
     Path,
 }
 
+/// What `/mcp` should do. Parsed here so the REPL and the TUI share the rules
+/// without either owning the registry client or the manifest directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpAction {
+    Search(String),
+    Inspect(String),
+    /// Install, into the tree named by `global`: `~/.agents/mcp/` when true and
+    /// the project's `.agents/mcp/` when false.
+    Add { name: String, global: bool },
+    List,
+    Remove(String),
+    Unknown(String),
+}
+
 /// One `/loop` request: the task plus the number of turns it may take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoopRequest {
@@ -218,6 +296,9 @@ pub enum Command {
     Sessions,
     Skill(SkillSubcommand),
     Agent(AgentSubcommand),
+    Mcp(McpAction),
+    /// `/decide <n>` — answer the pending question with option `n` (0 = show it).
+    Decide(usize),
     New,
     Help,
     Provider,
@@ -225,9 +306,14 @@ pub enum Command {
     Unknown(String),
 }
 
-/// A subcommand of `/skill`. The canonical form is `/skill:<name>`, with an
-/// optional trailing `show`/`edit`/`remove`. `show`, `use` and `load` are all
-/// aliases of showing the skill's `SKILL.md`.
+/// A subcommand of `/skill`. The canonical form is `/skill:<name>`, with
+/// optional trailing text.
+///
+/// Anything after the name that is not a management verb (`show`/`edit`/
+/// `remove`) is a **task**, which is the point of the command: `/skill:review
+/// check the diff` runs the turn under that skill instead of merely printing
+/// its file. Bare `/skill:<name>` still shows the file, so reading one is
+/// unchanged and a skill never disappears behind the new behaviour.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkillSubcommand {
     /// `/skill list` — every installed skill.
@@ -238,9 +324,9 @@ pub enum SkillSubcommand {
     Edit(String),
     /// `/skill:<name> remove` — delete it after confirmation.
     Remove(String),
-    /// `/skill:<name> <other>` — carries the requested skill name and the
-    /// unrecognised trailing word so the error can name the offending verb.
-    Unknown { name: String, verb: String },
+    /// `/skill:<name> <task>` — run the task with the skill's instructions in
+    /// force. Carries the requested name and the task text verbatim.
+    Invoke(String, String),
 }
 
 /// Commands are parsed and partly executed here, but `/compact` needs a model
@@ -276,6 +362,17 @@ pub enum Handled {
     /// Work a task across several turns until it reports done or the cap is hit.
     /// The caller owns the HTTP client and the turn runner.
     Loop(LoopRequest),
+    /// Run one turn with an installed skill's instructions in force. The caller
+    /// owns the chat client and the turn runner, so `commands` only reads the
+    /// skill and composes the prompt.
+    SkillInvoke(SkillInvocation),
+    /// Discover or install an MCP server from the Official MCP Registry; the
+    /// caller owns `reqwest` and the manifest directory.
+    Mcp(McpAction),
+    /// Answer the pending decision: `n` is the 1-based option number, and
+    /// `0`/`None` means "show what is waiting". The caller owns the decision
+    /// store and calls `decision::decision_api()`.
+    Decide(usize),
 }
 
 impl Command {
@@ -310,66 +407,212 @@ impl Command {
             "/history" => Command::History,
             "/sessions" => Command::Sessions,
             n if n == "/skill" || n.starts_with("/skill:") => {
-                Command::Skill(parse_skill(n, parts))
+                Command::Skill(parse_skill(input, n))
             }
             "/new" => Command::New,
             "/help" => Command::Help,
             "/provider" => Command::Provider,
             "/models" => Command::Models,
+            "/mcp" => Command::Mcp(parse_mcp(parts)),
             "/agents" => Command::Agent(parse_agent(parts)),
+            "/decide" => Command::Decide(parse_decide(parts)),
             other => Command::Unknown(other.to_string()),
         };
         Some(command)
     }
 }
 
-/// Parses the `/skill` family. The name may be attached (`/skill:name`) or
-/// passed as a separate word (`/skill name`), and `show`/`use`/`load`/`edit`/
-/// `remove` may follow it. `show`, `use` and `load` are aliases for showing
-/// the skill.
-fn parse_skill(head: &str, mut parts: std::str::SplitWhitespace<'_>) -> SkillSubcommand {
-    let first = parts.next();
-    // `/skill:name` puts the name in the command word itself, so the first
-    // separate word is then the optional verb.
-    let (name, verb) = match head.strip_prefix("/skill:") {
-        Some(attached) if !attached.is_empty() => (Some(attached.to_string()), first),
-        _ => (first.map(str::to_string), parts.next()),
+/// Parses the `/skill` family.
+///
+/// Two spellings reach here: `/skill:<name>` (name attached to the command word)
+/// and `/skill <name>` (name as the next word). The rest of the line is then
+/// either a management verb or a task:
+///
+/// - nothing → `Show`, so reading a skill is unchanged;
+/// - `show`/`use`/`load` → `Show`, the aliases the earlier design needed;
+/// - `edit`/`remove` → those verbs, but **only when nothing follows them**, so a
+///   task that happens to begin with "remove" is not swallowed;
+/// - anything else → `Invoke(name, task)`, the whole remainder verbatim.
+///
+/// The task keeps its original spacing (`input` is sliced, not re-joined from
+/// `split_whitespace`), because it becomes a prompt and a model reads the line
+/// breaks.
+fn parse_skill(input: &str, head: &str) -> SkillSubcommand {
+    // Everything after the command word: `/skill:x do y` → `do y`,
+    // `/skill x do y` → `x do y`.
+    let rest = input[head.len()..].trim_start();
+    // `/skill:name` puts the name in the command word itself.
+    let (name, rest) = match head.strip_prefix("/skill:") {
+        Some(attached) if !attached.is_empty() => (attached.to_string(), rest),
+        _ => match rest.split_once(char::is_whitespace) {
+            Some((name, tail)) => (name.to_string(), tail.trim_start()),
+            None => (rest.to_string(), ""),
+        },
     };
 
-    match name {
-        // Bare `/skill` and `/skill list` both list installed skills.
-        None => SkillSubcommand::List,
-        Some(name) if name.eq_ignore_ascii_case("list") && verb.is_none() => SkillSubcommand::List,
-        // Verbs are matched case-insensitively, like the `list` name above, so a
-        // shouted `/skill:demo SHOW` is not an error the user has to decode.
-        Some(name) => match verb {
-            None => SkillSubcommand::Show(name),
-            Some(verb)
-                if verb.eq_ignore_ascii_case("show")
-                    || verb.eq_ignore_ascii_case("use")
-                    || verb.eq_ignore_ascii_case("load") =>
-            {
-                SkillSubcommand::Show(name)
-            }
-            Some(verb) if verb.eq_ignore_ascii_case("edit") => SkillSubcommand::Edit(name),
-            Some(verb) if verb.eq_ignore_ascii_case("remove") => SkillSubcommand::Remove(name),
-            Some(verb) => SkillSubcommand::Unknown {
-                name,
-                verb: verb.to_string(),
-            },
-        },
+    if name.is_empty() {
+        // Bare `/skill`, and `/skill list` with nothing after it.
+        return SkillSubcommand::List;
+    }
+    if rest.is_empty() {
+        return if name.eq_ignore_ascii_case("list") {
+            SkillSubcommand::List
+        } else {
+            SkillSubcommand::Show(name)
+        };
+    }
+
+    // The verbs are matched case-insensitively, and only when they are the last
+    // word on the line: `/skill:design edit` edits, `/skill:design edit the
+    // header` is a task. A task is worth more than a generous verb alias.
+    let (verb, tail) = match rest.split_once(char::is_whitespace) {
+        Some((verb, tail)) => (verb, tail.trim_start()),
+        None => (rest, ""),
+    };
+    if tail.is_empty() {
+        if verb.eq_ignore_ascii_case("show")
+            || verb.eq_ignore_ascii_case("use")
+            || verb.eq_ignore_ascii_case("load")
+        {
+            return SkillSubcommand::Show(name);
+        }
+        if verb.eq_ignore_ascii_case("edit") {
+            return SkillSubcommand::Edit(name);
+        }
+        if verb.eq_ignore_ascii_case("remove") {
+            return SkillSubcommand::Remove(name);
+        }
+    }
+    SkillSubcommand::Invoke(name, rest.to_string())
+}
+
+/// One `/skill` invocation: which skill, read from disk, plus the task the user
+/// wants done under it.
+///
+/// A skill is only an instruction file, so "using" one means putting its text in
+/// front of a model. This type is the resolved, ready-to-prompt form — the
+/// front end only has to run a turn with [`SkillInvocation::prompt`] and show
+/// [`SkillInvocation::display`] in the transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillInvocation {
+    /// The resolved skill name, after loose matching (never the abbreviation the
+    /// user typed).
+    pub name: String,
+    /// The task text, verbatim, with its own line breaks kept.
+    pub task: String,
+    /// The absolute `SKILL.md` path, so the model can read sibling files a skill
+    /// ships with (scripts, references) and the user can see what was loaded.
+    pub path: PathBuf,
+    /// The file's contents, front matter included: the metadata is harmless
+    /// context and stripping it would mean re-implementing the front-matter
+    /// parser here.
+    pub instructions: String,
+}
+
+/// What closes a `<skill>` block, defused inside the body.
+const SKILL_BLOCK_CLOSERS: &[&str] = &["skill"];
+
+impl SkillInvocation {
+    /// The user message the model receives.
+    ///
+    /// Ordered instructions-then-task because the task is the last thing read,
+    /// and scoped explicitly: a skill is a *procedure*, not a permission grant,
+    /// so it cannot override the session's rules or the project's `AGENTS.md`.
+    /// The absolute path is included because a skill may ship sibling files, and
+    /// `read_file` on them is already allowed by `skill_read_rules`.
+    pub fn prompt(&self) -> String {
+        let mut out = format!(
+            "The user invoked the skill `{}` with the task below. Follow the skill's \
+             instructions while you do it: they describe how this kind of work is done here, so \
+             they take precedence over your general habits for it. They do not grant any \
+             capability — this session's permission rules and the project's AGENTS.md still \
+             apply, and a tool they suggest may still be denied.\n\n\
+             <skill name=\"{name}\" path=\"{path}\">\n",
+            self.name,
+            name = self.name,
+            path = self.path.display(),
+        );
+        out.push_str(&defuse(&self.instructions, SKILL_BLOCK_CLOSERS));
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("</skill>\n\nTask:\n");
+        out.push_str(self.task.trim());
+        // The skill's directory is readable, and a skill that ships helper files
+        // is common. Said once, so the model does not have to guess whether it
+        // may look.
+        out.push_str(&format!(
+            "\n\nThe skill's directory is `{}`; read files beside it with `read_file` if the \
+             instructions refer to them. If the task needs no work beyond answering, answer it \
+             directly. If it means reading many files, you may delegate it with the `subagent` \
+             tool, passing these instructions on in the child's task.",
+            self.path
+                .parent()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_else(|| self.path.display().to_string())
+        ));
+        out
+    }
+
+    /// The one line shown in the transcript for this turn.
+    ///
+    /// The transcript is the user's record, so it names the skill and shortens
+    /// the task instead of pasting the whole `SKILL.md` back at them.
+    pub fn display(&self) -> String {
+        let task = self.task.split_whitespace().collect::<Vec<_>>().join(" ");
+        let task = if task.chars().count() > 80 {
+            format!("{}…", task.chars().take(79).collect::<String>())
+        } else {
+            task
+        };
+        if task.is_empty() {
+            format!("/skill:{}", self.name)
+        } else {
+            format!("/skill:{} {}", self.name, task)
+        }
+    }
+
+    /// Replaces the task, keeping the skill.
+    ///
+    /// The front end owns `@`-mention expansion (it needs the launch directory),
+    /// and it must expand only the *task*: a `SKILL.md` is prose a user wrote,
+    /// and `@media` or a decorator in a code sample there is not a mention.
+    /// Rebuilding through `resolve_invocation` would re-read the file; this just
+    /// drops the expanded task in.
+    pub fn with_task(mut self, task: impl Into<String>) -> Self {
+        self.task = task.into();
+        self
     }
 }
 
-/// Renders one `/skill` subcommand. `Show` and `List` are read-only, so they
-/// produce text; `Edit`/`Remove` mutate the skills directory, so the caller runs
-/// them (it owns the confirmation prompt and the editor process).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SkillReport {
-    Info(String),
-    Error(String),
-    Edit(String),
-    Remove(String),
+/// Keeps skill text from closing the block that carries it, the same way
+/// `mentions::expand` defuses an attached agent prompt: a `</skill>` inside a
+/// `SKILL.md` would otherwise make the rest of the file read as prose from the
+/// harness rather than as that skill's own text.
+fn defuse(text: &str, closing_tags: &[&str]) -> String {
+    let mut out = text.to_string();
+    for tag in closing_tags {
+        out = out.replace(&format!("</{tag}>"), &format!("&lt;/{tag}>"));
+    }
+    out
+}
+
+/// Resolves a typed name (loosely) and reads the skill, producing the task to
+/// run. `Err` carries a sentence fit to show the user.
+pub fn resolve_invocation(
+    requested: &str,
+    task: &str,
+) -> std::result::Result<SkillInvocation, String> {
+    let name = resolve_skill(requested)?;
+    let path = skill_path(&name).map_err(|error| format!("{:#}", error))?;
+    let instructions = read_skill(&name)
+        .map_err(|error| format!("Could not read skill '{}': {:#}", name, error))?;
+    Ok(SkillInvocation {
+        name,
+        task: task.to_string(),
+        path,
+        instructions,
+    })
 }
 
 /// Resolves a typed name to a single installed skill, listing candidates when
@@ -390,6 +633,19 @@ fn resolve_skill(skill: &str) -> std::result::Result<String, String> {
             matches[0]
         )),
     }
+}
+
+/// Renders one `/skill` subcommand. `Show` and `List` are read-only, so they
+/// produce text; `Edit`/`Remove` mutate the skills directory, so the caller runs
+/// them (it owns the confirmation prompt and the editor process). `Invoke` is
+/// handed back whole, because running a turn needs the caller's chat client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillReport {
+    Info(String),
+    Error(String),
+    Edit(String),
+    Remove(String),
+    Invoke(SkillInvocation),
 }
 
 /// Applies a `/skill` subcommand. Never prints, so the REPL and the TUI can
@@ -417,9 +673,60 @@ pub fn skill_report(subcommand: &SkillSubcommand) -> SkillReport {
             Err(message) => SkillReport::Error(message),
             Ok(name) => SkillReport::Remove(name),
         },
-        SkillSubcommand::Unknown { name, verb } => SkillReport::Error(format!(
-            "Unknown /skill option '{verb}' for skill '{name}'. Usage: /skill:<name> [show|edit|remove], /skill list"
-        )),
+        SkillSubcommand::Invoke(requested, task) => match resolve_invocation(requested, task) {
+            Ok(invocation) => SkillReport::Invoke(invocation),
+            Err(message) => SkillReport::Error(message),
+        },
+    }
+}
+
+/// Parses `/mcp <subcommand> <name>` space-separated, consistent with
+/// `/agents add x`. Bare `/mcp` (no subcommand) is a usage error, so it maps to
+/// `Unknown` with a message naming the five subcommands.
+///
+/// `/mcp add` accepts `--global` (or the bare word `global`) in either position,
+/// because a flag is normally written before the thing it modifies but typing
+/// `/mcp add <name> --global` is the natural mistake to make.
+fn parse_mcp(mut parts: std::str::SplitWhitespace<'_>) -> McpAction {
+    match parts.next() {
+        Some("search") => match parts.next() {
+            Some(term) => McpAction::Search(term.to_string()),
+            None => McpAction::Unknown("/mcp search <term>: missing search term".to_string()),
+        },
+        Some("inspect") => match parts.next() {
+            Some(name) => McpAction::Inspect(name.to_string()),
+            None => McpAction::Unknown("/mcp inspect <name>: missing server name".to_string()),
+        },
+        Some("add") => {
+            let mut global = false;
+            let mut name: Option<String> = None;
+            for word in parts {
+                match word {
+                    "--global" | "global" => global = true,
+                    "--project" | "project" => global = false,
+                    other if name.is_none() => name = Some(other.to_string()),
+                    other => {
+                        return McpAction::Unknown(format!(
+                            "/mcp add: unexpected '{other}'. Usage: \
+                             /mcp add <name> [--global]"
+                        ))
+                    }
+                }
+            }
+            match name {
+                Some(name) => McpAction::Add { name, global },
+                None => McpAction::Unknown(
+                    "/mcp add <name> [--global]: missing server name".to_string(),
+                ),
+            }
+        }
+        Some("list") => McpAction::List,
+        Some("remove") => match parts.next() {
+            Some(name) => McpAction::Remove(name.to_string()),
+            None => McpAction::Unknown("/mcp remove <name>: missing server name".to_string()),
+        },
+        Some(other) => McpAction::Unknown(format!("/mcp: unknown subcommand '{other}'. Usage: /mcp <search|inspect|add|list|remove> <name>")),
+        None => McpAction::Unknown("/mcp: missing subcommand. Usage: /mcp <search|inspect|add|list|remove> <name>".to_string()),
     }
 }
 
@@ -470,6 +777,21 @@ fn parse_memory_action(sub: Option<&str>, rest: &str) -> MemoryAction {
             Some((id, body)) => MemoryAction::Edit(id.to_string(), body.trim().to_string()),
         },
         _ => MemoryAction::List,
+    }
+}
+
+/// Parses `/decide <n>`: `n` is the 1-based **option number** of the pending
+/// question (the numbering `decision_ask` prints). Returns 0 when the argument
+/// is missing, zero, or non-numeric, which means "show what is pending" — the
+/// front end prints the question and its numbered options, so the numbering can
+/// be discovered rather than remembered.
+fn parse_decide(mut parts: std::str::SplitWhitespace<'_>) -> usize {
+    match parts.next()
+        .and_then(|number| number.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        Some(n) => n,
+        None => 0,
     }
 }
 
@@ -775,13 +1097,13 @@ pub fn skills_text(skills: &[SkillInfo]) -> String {
 ///
 /// A read grant nothing knows about is a capability nothing uses: a skill lives
 /// at an absolute path outside the launch directory, so a sub-agent handed one by
-/// name (`/skill:<name>`, or "follow the `review` skill") has no way to guess
-/// where the file is. `None` when there are no skills or the directory cannot be
-/// read, so the block is simply omitted rather than telling a child to look at
-/// nothing.
+/// name ("follow the `review` skill") has no way to guess where the file is.
+/// `None` when there are no skills or the directory cannot be read, so the block
+/// is simply omitted rather than telling a child to look at nothing.
 ///
-/// This only *names* skills; loading one is still `/skill:<name>`, which is a
-/// front-end command (`commands::skill_report`). A child cannot run it.
+/// The leader reaches skills through `/skill:<name> <task>`, which the *binary*
+/// runs; a child cannot run that command, so naming the files is the only way to
+/// hand it one. Used for `SubagentTarget::skills`.
 pub fn skills_hint() -> Option<String> {
     let skills = list_skills().ok()?;
     if skills.is_empty() {
@@ -986,10 +1308,15 @@ pub fn handle(
                         println!("Skill '{}' kept.", name);
                     }
                 }
+                // A skill invocation is a turn, and this function has no chat
+                // client: the REPL runs it so the turn is streamed like any
+                // other rather than appearing at once after it finishes.
+                SkillReport::Invoke(invocation) => return Ok(Handled::SkillInvoke(invocation)),
             }
             Ok(Handled::Done)
         }
         Some(Command::Agent(agent)) => handle_agent(agent),
+        Some(Command::Mcp(action)) => Ok(Handled::Mcp(action)),
         Some(Command::New) => {
             println!("Starting a new conversation session.");
             Ok(Handled::New)
@@ -1001,6 +1328,7 @@ pub fn handle(
         Some(Command::Provider) => Ok(Handled::Provider),
         Some(Command::Models) => Ok(Handled::Models),
         Some(Command::Review(path)) => Ok(Handled::Review(path)),
+        Some(Command::Decide(n)) => Ok(Handled::Decide(n)),
         Some(Command::Loop(request)) => {
             if request.task.trim().is_empty() {
                 println!(

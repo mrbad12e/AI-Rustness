@@ -1,0 +1,89 @@
+//! Shared application support for the interactive front ends.
+//!
+//! Both `repl` and `chat-tui` are thin front ends over the same binary-level
+//! plumbing: provider credentials, model metadata, `@`-mention expansion, MCP
+//! registry commands, prompt input, and curated memory. That plumbing used to
+//! live in the binary crate next to the two front ends; keeping it here gives the
+//! front ends a real dependency rather than reaching into `main`'s private
+//! modules, and keeps `main` itself as only CLI wiring.
+
+pub mod config;
+pub mod dream;
+pub mod mcp_cmd;
+pub mod memory;
+pub mod mentions;
+pub mod models;
+pub mod prompt;
+
+use store::Store;
+
+/// Build the generated part of the system prompt for this run: the launch
+/// directory the tools resolve against, and the memory that applies to it.
+///
+/// Memory is re-read from `<launch>/.agents/memory/` and `~/.agents/memory/` each
+/// time a history is built, so `memory_add` during a session is visible to the next
+/// one without a restart, an edit made in an editor is picked up by the next turn,
+/// and a `--resume` elsewhere picks up that project's entries. A directory that
+/// cannot be read degrades to "no memory" rather than failing the session: recall
+/// is an enhancement, not a prerequisite.
+pub fn prompt_parts(_store: &Store) -> (String, String) {
+    prompt_parts_for(_store, &chat::launch_dir())
+}
+
+/// [`prompt_parts`] with an explicit directory, so a test can point it at a temp
+/// project instead of the real launch directory.
+pub fn prompt_parts_for(_store: &Store, launch_dir: &str) -> (String, String) {
+    let memory = store::MemoryStore::new(launch_dir);
+    (
+        launch_dir.to_string(),
+        store::render_memory_block(&memory.all()),
+    )
+}
+
+/// UUIDv7's first 8 hex chars only cover ~65 seconds, so show enough of the
+/// timestamp plus version/random bits to keep ids distinct in `--list`.
+pub fn short_session_id(id: &str) -> &str {
+    id.get(..16).unwrap_or(id)
+}
+
+/// Clips a display string to `max` characters, marking the cut.
+pub fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(max.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// Records the model for the next new session without failing the current one.
+pub fn remember_active(provider: &str, base_url: &str, model: &str) {
+    let active = config::ActiveModel {
+        provider: provider.to_string(),
+        base_url: base_url.to_string(),
+        model: model.to_string(),
+    };
+    if let Err(error) = config::save_active(&active) {
+        eprintln!("warning: could not save ~/.agents/active.json: {}", error);
+    }
+}
+
+#[cfg(test)]
+#[path = "../test/active.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../test/mention_adapter.rs"]
+mod mention_adapter_tests;
+
+#[cfg(test)]
+#[path = "../test/memory.rs"]
+mod memory_tests;
+
+#[cfg(test)]
+#[path = "../test/migrate.rs"]
+mod migrate_tests;
+
+#[cfg(test)]
+#[path = "../test/mcp_cmd.rs"]
+mod mcp_cmd_tests;

@@ -1,10 +1,3 @@
-mod chat_tui;
-mod config;
-mod dream;
-mod mentions;
-mod models;
-mod prompt;
-mod repl;
 mod schedule;
 mod subagent;
 
@@ -14,13 +7,12 @@ use std::path::PathBuf;
 use std::process;
 use std::time::Duration;
 
-use crate::config::{
-    ActiveModel, AgentsConfig, load_active, load_config, save_active, save_provider_config,
-};
-use crate::models::fetch_models;
-use crate::prompt::prompt;
-use crate::repl::{run_chat, run_once};
+use app::config::{self, AgentsConfig, load_active, load_config, save_provider_config};
+use app::models::fetch_models;
+use app::prompt::prompt;
+use app::{clip, prompt_parts, remember_active, short_session_id};
 use chat::{SessionOptions, history_from_session, initial_history, system_prompt};
+use repl::{run_chat, run_once};
 use reqwest::Client;
 use store::{NewSession, Store};
 
@@ -270,12 +262,12 @@ fn home_dir() -> Result<PathBuf, Box<dyn Error>> {
 
 /// Loads the MCP server declarations and installs the process-wide hub.
 ///
-/// Deliberately does **not** connect: the lazy-connect decision says the first
-/// `tools/call` to a server is also its connection attempt, so startup only
-/// parses JSON. A config problem is reported once and yields zero servers —
-/// never a partial load, because `command`+`args` is arbitrary code execution at
-/// connect time and a half-read config would imply servers are available when
-/// they are not.
+/// Deliberately does **not** connect: a mention (`@mcp:<name>`) is the connection
+/// attempt, and the background discovery pass handles the rest, so startup only
+/// parses JSON. A config problem is reported once and yields zero servers for that
+/// file — never a partial load, because `command`+`args` is arbitrary code
+/// execution at connect time and a half-read manifest would imply a server is
+/// available when it is not.
 fn install_mcp() {
     let project = PathBuf::from(chat::launch_dir());
     let home = home_dir().ok();
@@ -290,26 +282,15 @@ fn install_mcp() {
         // therefore zero.
         return;
     }
+    // The manifest paths are the part a user needs to see: one server per file,
+    // and the project tree outranks the global one.
+    let names: Vec<&str> = servers.iter().map(|server| server.name.as_str()).collect();
     eprintln!(
-        "mcp: {} server(s) configured, connecting on first use",
-        servers.len()
+        "mcp: {} server(s) configured ({}), connecting on first use",
+        servers.len(),
+        names.join(", ")
     );
     mcp::install(mcp::McpHub::from_configs(servers, loaded.warnings));
-}
-
-fn clip(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut clipped: String = text.chars().take(max.saturating_sub(1)).collect();
-    clipped.push('…');
-    clipped
-}
-
-/// UUIDv7's first 8 hex chars only cover ~65 seconds, so show enough of the
-/// timestamp plus version/random bits to keep ids distinct in `--list`.
-fn short_session_id(id: &str) -> &str {
-    id.get(..16).unwrap_or(id)
 }
 
 /// Resolve a schedule by exact name (names are unique), for the management flags.
@@ -472,30 +453,6 @@ async fn run_due_schedules(
     }
     Ok(())
 }
-
-/// Build the generated part of the system prompt for this run: the launch
-/// directory the tools resolve against, and the memory that applies to it.
-///
-/// Memory is re-read from `<launch>/.agents/memory/` and `~/.agents/memory/` each
-/// time a history is built, so `memory_add` during a session is visible to the next
-/// one without a restart, an edit made in an editor is picked up by the next turn,
-/// and a `--resume` elsewhere picks up that project's entries. A directory that
-/// cannot be read degrades to "no memory" rather than failing the session: recall
-/// is an enhancement, not a prerequisite.
-pub(crate) fn prompt_parts(_store: &Store) -> (String, String) {
-    prompt_parts_for(_store, &chat::launch_dir())
-}
-
-/// [`prompt_parts`] with an explicit directory, so a test can point it at a temp
-/// project instead of the real launch directory.
-pub(crate) fn prompt_parts_for(_store: &Store, launch_dir: &str) -> (String, String) {
-    let memory = store::MemoryStore::new(launch_dir);
-    (
-        launch_dir.to_string(),
-        store::render_memory_block(&memory.all()),
-    )
-}
-
 fn print_sessions(store: &Store) -> Result<(), Box<dyn Error>> {
     // Sub-agent child sessions are deliberately not listed: they are evidence a
     // human can resume by id, not sessions the user started.
@@ -696,18 +653,6 @@ async fn choose_new_target(
         model,
         context_window,
     })
-}
-
-/// Records the model for the next new session without failing the current one.
-fn remember_active(provider: &str, base_url: &str, model: &str) {
-    let active = ActiveModel {
-        provider: provider.to_string(),
-        base_url: base_url.to_string(),
-        model: model.to_string(),
-    };
-    if let Err(error) = save_active(&active) {
-        eprintln!("warning: could not save ~/.agents/active.json: {}", error);
-    }
 }
 
 #[tokio::main]
@@ -1015,28 +960,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(test)]
-#[path = "../test/active.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../test/mention_adapter.rs"]
-mod mention_adapter_tests;
-
-#[cfg(test)]
-#[path = "../test/memory.rs"]
-mod memory_tests;
-
-#[cfg(test)]
-#[path = "../test/approver.rs"]
-mod approver_tests;
-
-#[cfg(test)]
 #[path = "../test/schedule_cli.rs"]
 mod schedule_cli_tests;
-
-#[cfg(test)]
-#[path = "../test/migrate.rs"]
-mod migrate_tests;
 
 #[cfg(test)]
 #[path = "../test/subagent_host.rs"]

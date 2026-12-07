@@ -13,7 +13,7 @@ use chat::{
     CancelToken, ChatMessage, ChatObserver, SessionOptions, Steering, SubagentEvent, SubagentInfo,
     complete, history_from_session, initial_history, system_prompt,
 };
-use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit};
+use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit, subcommands};
 use reqwest::Client;
 use store::{LoadedSession, NewMessage, Session, Store};
 use tokio::sync::oneshot;
@@ -22,23 +22,34 @@ use tui::{
     Terminal, Todos, Update,
 };
 
-use crate::config::AgentsConfig;
-use crate::models::fetch_models_timeout;
-use crate::repl::{activate_agent, compact_history, run_once_report, window_suffix};
+use app::config::{self, AgentsConfig};
+use app::dream;
+use app::mcp_cmd::{AddFlow, AddStep, mcp_inspect, mcp_list, mcp_remove, mcp_search};
+use app::memory::{edit_memory_by_prefix, memory_report, remove_memory_by_prefix, short_id};
+use app::mentions;
+use app::models::fetch_models_timeout;
+use app::{clip, prompt_parts, remember_active, short_session_id};
+use repl::{activate_agent, compact_history, run_once_report, window_suffix};
 
 mod slash;
 mod observer;
 mod provider;
 mod session;
 mod turn;
+mod mcp_flow;
 
 use slash::*;
 use observer::*;
 use provider::*;
 use session::*;
 use turn::*;
+use mcp_flow::*;
 
-pub(crate) use observer::TuiApprover;
+pub use observer::TuiApprover;
+
+#[cfg(test)]
+#[path = "../test/approver.rs"]
+mod approver_tests;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_chat(
@@ -71,10 +82,29 @@ pub async fn run_chat(
             })
             .collect(),
     );
+    app.set_subcommands(
+        COMMANDS
+            .iter()
+            .filter_map(|spec| {
+                let verbs: Vec<CommandEntry> = subcommands(spec.name)
+                    .iter()
+                    .map(|verb| CommandEntry {
+                        name: verb.name.to_string(),
+                        arguments: verb.arguments.to_string(),
+                        description: verb.description.to_string(),
+                    })
+                    .collect();
+                (!verbs.is_empty()).then(|| (spec.name.to_string(), verbs))
+            })
+            .collect(),
+    );
     set_skill_entries(&mut app);
     set_mention_entries(&mut app);
     // Watch the model's TODO list so a plan is visible while it is worked on.
     publish_todos(updates_tx.clone());
+    // Watch the model's decision list so pending questions are visible while
+    // the turn waits on `decision_ask`.
+    publish_decisions(updates_tx.clone());
     // The pane groups items by owner and marks this session's list as the main
     // one; a child's list appears as its own group instead of merging in.
     adopt_todos_for(&session, &mut app);
@@ -103,6 +133,9 @@ pub async fn run_chat(
     let mut dirty = true;
     let mut generation: Option<AgentGeneration> = None;
     let mut provider_flow: Option<ProviderFlow> = None;
+    // `/mcp add` asks for env values and then a confirmation, using the chat
+    // input; `None` means no add is in progress.
+    let mut mcp_flow: Option<McpFlow> = None;
     let mut pending_skill_remove: Option<String> = None;
     let mut pending_skill_edit: Option<String> = None;
     // Steering messages typed while a turn is running. They are delivered into
@@ -334,6 +367,8 @@ pub async fn run_chat(
                 } else {
                     app.apply(Update::Info(format!("Skill '{}' kept.", name)));
                 }
+            } else if let Some(flow) = mcp_flow.take() {
+                mcp_flow = advance_mcp_add_input(flow, &text, &mut app).await;
             } else if let Some(flow) = provider_flow.take() {
                 let previous_session_id = session.id.clone();
                 provider_flow = advance_provider_flow(
@@ -398,7 +433,7 @@ pub async fn run_chat(
                         let memory = store::MemoryStore::new(chat::launch_dir());
                         match action {
                             commands::MemoryAction::List => {
-                                match crate::repl::memory_report(&memory) {
+                                match memory_report(&memory) {
                                     Ok(lines) => {
                                         for line in lines {
                                             app.apply(Update::Info(line));
@@ -426,10 +461,10 @@ pub async fn run_chat(
                                 }
                             }
                             commands::MemoryAction::Edit(id, body) => {
-                                match crate::repl::edit_memory_by_prefix(&memory, &id, &body) {
+                                match edit_memory_by_prefix(&memory, &id, &body) {
                                     Ok(edited) => app.apply(Update::Info(format!(
                                         "Edited memory {}. It applies on the next history build.",
-                                        crate::repl::short_id(&edited)
+                                        short_id(&edited)
                                     ))),
                                     Err(error) => app.apply(Update::Error(format!(
                                         "Could not edit memory: {:#}",
@@ -443,7 +478,7 @@ pub async fn run_chat(
                                 match memory.find(&id) {
                                     Ok(Some(memory)) => app.apply(Update::Info(format!(
                                         "Edit {} in your editor, then it applies on the next turn.\n  {}",
-                                        crate::repl::short_id(&memory.id),
+                                        short_id(&memory.id),
                                         memory.path
                                     ))),
                                     Ok(None) => app.apply(Update::Error(format!(
@@ -457,10 +492,10 @@ pub async fn run_chat(
                                 }
                             }
                             commands::MemoryAction::Remove(id) => {
-                                match crate::repl::remove_memory_by_prefix(&memory, &id) {
+                                match remove_memory_by_prefix(&memory, &id) {
                                     Ok(removed) => app.apply(Update::Info(format!(
                                         "Removed memory {}. It will not be injected into the next session.",
-                                        crate::repl::short_id(&removed)
+                                        short_id(&removed)
                                     ))),
                                     Err(error) => app.apply(Update::Error(format!(
                                         "Could not remove memory: {:#}",
@@ -661,7 +696,177 @@ pub async fn run_chat(
                     CommandOutcome::SkillEdit(name) => {
                         pending_skill_edit = Some(name);
                     }
+                    CommandOutcome::SkillInvoke(invocation) => {
+                        // A skill invocation is an ordinary turn with a composed
+                        // prompt, so it goes through the same live loop as a
+                        // typed message: streaming, Esc, and the permission
+                        // panel all behave identically. The task's `@`-mentions
+                        // are expanded here, the skill file is not.
+                        //
+                        // `expand_and_activate` rather than the plain expander:
+                        // a skill task may name `@mcp:<name>`, and that has to
+                        // reach the session's rules before the turn starts or the
+                        // server's tools would ask one call at a time.
+                        let cwd = std::env::current_dir().unwrap_or_default();
+                        let expanded = crate::mentions::expand_and_activate(
+                            &invocation.task,
+                            &cwd,
+                            &mut session,
+                            store,
+                        )
+                        .await;
+                        for warning in &expanded.warnings {
+                            app.apply(Update::Warning(warning.clone()));
+                        }
+                        let invocation = invocation.with_task(expanded.text);
+                        app.apply(Update::Info(format!(
+                            "Running skill '{}' from {}.",
+                            invocation.name,
+                            invocation.path.display()
+                        )));
+                        // The prompt is built before the borrow of `invocation`
+                        // the loop does not need to outlive it.
+                        let prompt = invocation.prompt();
+                        cancel.reset();
+                        let quit = run_ui_turn(
+                            client,
+                            &mut session,
+                            &api_key,
+                            &options,
+                            &mut history,
+                            &mut next_seq,
+                            store,
+                            Submission::Composed {
+                                prompt: &prompt,
+                                display: &invocation.display(),
+                            },
+                            &steering,
+                            &cancel,
+                            &updates_tx,
+                            &events,
+                            &updates,
+                            &mut app,
+                            &mut terminal,
+                        )
+                        .await?;
+                        if matches!(quit, TurnOutcome::Quit) {
+                            break;
+                        }
+                        if auto_compact_on_threshold(
+                            client,
+                            &session,
+                            &api_key,
+                            store,
+                            &mut history,
+                            next_seq,
+                            &updates_tx,
+                            &events,
+                            &updates,
+                            &mut app,
+                            &mut terminal,
+                            &mut context_alert,
+                        )
+                        .await?
+                        {
+                            break;
+                        }
+                        dirty = true;
+                    }
                     CommandOutcome::None => {}
+                    CommandOutcome::Mcp(action) => {
+                        // The TUI runs read-only MCP commands inline and reports
+                        // results as info; `add` needs interactive env prompts,
+                        // so it instructs the user to run it from the REPL.
+                        use commands::McpAction;
+                        match action {
+                            McpAction::Search(_)
+                            | McpAction::Inspect(_)
+                            | McpAction::List => {
+                                // The app loop is already async, so awaiting is
+                                // the only correct option: a nested runtime's
+                                // `block_on` panics ("Cannot start a runtime from
+                                // within a runtime") and left `/mcp` doing nothing.
+                                let result = match action {
+                                    McpAction::Search(term) => mcp_search(&term).await,
+                                    McpAction::Inspect(name) => mcp_inspect(&name).await,
+                                    McpAction::List => mcp_list(),
+                                    _ => unreachable!(),
+                                };
+                                match result {
+                                    Ok(text) => {
+                                        for line in text.lines() {
+                                            app.apply(Update::Info(line.to_string()));
+                                        }
+                                    }
+                                    Err(error) => {
+                                        app.apply(Update::Error(format!("mcp error: {error}")));
+                                    }
+                                }
+                            }
+                            McpAction::Add { name, global } => {
+                                // The env questions and the confirmation run
+                                // through the chat input; the turn loop
+                                // consumes the submitted lines.
+                                let scope = if global {
+                                    app::mcp_cmd::Scope::Global
+                                } else {
+                                    app::mcp_cmd::Scope::Project
+                                };
+                                mcp_flow = start_mcp_add(&name, scope, &mut app).await;
+                            }
+                            McpAction::Remove(name) => match mcp_remove(&name) {
+                                Ok(text) => app.apply(Update::Info(text)),
+                                Err(error) => {
+                                    app.apply(Update::Error(format!("mcp error: {error}")))
+                                }
+                            },
+                            McpAction::Unknown(message) => app.apply(Update::Info(message)),
+                        }
+                    }
+                    CommandOutcome::Decide(n) => {
+                        // Phase 2 answers through the same path the panel uses:
+                        // `answer_by_number` stores the answer and `ask_and_wait`
+                        // delivers it to the waiting tool. Bare `/decide` (n == 0)
+                        // shows the pending question in the transcript.
+                        let api = decision::decision_api();
+                        match (api.newest_pending(), n) {
+                            (Ok(Some(pending)), 0) => {
+                                // One line per option: joined on a single line, a
+                                // long question wrapped the labels out of sight and
+                                // the numbers a user must type were unreadable.
+                                let mut lines = format!("Pending: {}", pending.question);
+                                if !pending.context.is_empty() {
+                                    lines.push_str(&format!("\n  {}", pending.context));
+                                }
+                                for label in decision::DecisionApi::option_labels(&pending) {
+                                    lines.push_str(&format!("\n  {label}"));
+                                }
+                                lines.push_str("\nAnswer it with /decide <n>.");
+                                app.apply(Update::Info(lines));
+                            }
+                            (Ok(None), 0) => app.apply(Update::Info("No pending decision.".to_string())),
+                            (Ok(Some(pending)), n) => match api.answer_by_number(n) {
+                                Ok(decision) => app.apply(Update::Info(format!(
+                                    "Decided: {}",
+                                    decision
+                                        .answer
+                                        .and_then(|i| decision.options.get(i))
+                                        .cloned()
+                                        .unwrap_or_default()
+                                ))),
+                                Err(error) => app.apply(Update::Error(format!(
+                                    "Could not decide {}: {error:#}",
+                                    pending.id.short()
+                                ))),
+                            },
+                            (Ok(None), _) => {
+                                app.apply(Update::Info("No pending decision.".to_string()))
+                            }
+                            (Err(error), _) => app.apply(Update::Error(format!(
+                                "Could not read decisions: {error:#}"
+                            ))),
+                        }
+                    }
                 }
             } else {
                 // Text queued after this submission was collected (for example
@@ -681,8 +886,10 @@ pub async fn run_chat(
                     &mut history,
                     &mut next_seq,
                     store,
-                    &prompt,
-                    None,
+                    Submission::Typed {
+                        text: &prompt,
+                        display: None,
+                    },
                     &steering,
                     &cancel,
                     &updates_tx,

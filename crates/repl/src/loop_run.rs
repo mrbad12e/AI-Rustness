@@ -10,7 +10,7 @@ use commands::{
 /// on a tool call that never got a result (cancellation or a provider failure).
 /// Those assistant rows have no content, so the search skips them rather than
 /// treating the turn as an empty answer.
-pub(crate) fn last_assistant_answer(history: &[ChatMessage]) -> Option<String> {
+pub fn last_assistant_answer(history: &[ChatMessage]) -> Option<String> {
     history
         .iter()
         .rev()
@@ -29,7 +29,7 @@ pub(crate) fn last_assistant_answer(history: &[ChatMessage]) -> Option<String> {
 /// The loop diffs this around a turn to know whether the turn did any work.
 /// `TurnReport::steps` cannot answer that for an interactive turn: it is only
 /// populated for a delegated run, whose `StepCounter` the runner supplies.
-pub(crate) fn tool_result_count(history: &[ChatMessage]) -> usize {
+pub fn tool_result_count(history: &[ChatMessage]) -> usize {
     history
         .iter()
         .filter(|message| message.role == "tool")
@@ -79,6 +79,7 @@ pub(super) async fn run_loop(
         // handler only has to call `cancel()`.
         let cancel = CancelToken::default();
         let mut approver = StdinApprover;
+        decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
         let mut observer = PrintObserver::default();
         let tools_before = tool_result_count(history);
         let report = run_once_report(

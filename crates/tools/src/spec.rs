@@ -161,6 +161,21 @@ pub fn tools() -> &'static [ToolSpec] {
 				"Delegate one self-contained task to a sub-agent and get its report back. The sub-agent runs its own session with its own tool loop (so it can read, edit, and run commands itself) and returns only its final answer, keeping its exploration out of this conversation's context. Use it when the task means reading many files or producing a focused summary; do the work yourself when it is a single edit. Every sub-agent edit or command is checked against the rules of the agent it runs as, and a rule this session denies stays denied. `agent` names a persona from `/agents` (a read-only explorer is a good fit); omit it, or use `general`, to give the sub-agent your own tools. `scope` keeps lanes apart: 'repo' for code exploration, review, and edits (no web), 'web' for external research (no local files or shell), 'all' when a task genuinely needs both. Every child keeps the knowledge tools (`recall`, `note_*`, `memory_*`) and `todo_*`; notes are tagged with this delegation run, so the leader and sibling sub-agents can share findings with `note_search` scope 'run'. Sub-agents cannot delegate further, and this call waits for the report.",
 				json!({"type":"object","properties":{"task":{"type":"string","description":"The whole task as a self-contained prompt: what to find, change, or report, and what the answer should look like. The sub-agent sees none of this conversation."},"agent":{"type":"string","description":"Installed agent to run as, e.g. 'explorer'. Its system prompt is the sub-agent's instructions and its permission rules bound what it may do. Omit for the current tool set."},"scope":{"type":"string","enum":["all","repo","web"],"description":"Lane the child may work in. 'repo' keeps local file and shell tools and drops web; 'web' keeps web_fetch/web_search and drops local file and shell tools; 'all' (default) keeps everything. Knowledge and TODO tools are always kept."},"model":{"type":"string","description":"Optional model override, so cheap exploration can go to a smaller model. Defaults to the agent's preferred model, then this session's model."},"provider":{"type":"string","description":"Optional saved provider to run the sub-agent on. Defaults to the agent's preferred provider, then this session's provider."}},"required":["task"],"additionalProperties":false}),
 			),
+			ToolSpec::new(
+				"decision_ask",
+				"Ask the user to choose between options mid-turn and wait for the answer. Use it for a genuine fork where the user's preference decides — not for questions you can answer yourself. `options` needs 2 to 8 non-empty strings, `question` names the fork, `context` is optional extra detail, and `timeout_secs` overrides the 300 s default (clamped to 1..=3600). In a non-interactive run (`--prompt`, a schedule, a sub-agent) no human is waiting, so it returns a fail-open line telling you to pick the most reasonable option yourself and continue.",
+				json!({"type":"object","properties":{"question":{"type":"string","description":"The question the user should answer, naming the fork."},"options":{"type":"array","items":{"type":"string"},"description":"2 to 8 options to choose between, numbered 1-N."},"context":{"type":"string","description":"Optional extra detail the user should know before choosing."},"timeout_secs":{"type":"integer","description":"Seconds to wait for an answer. Defaults to 300, clamped to 1..=3600."}},"required":["question","options"],"additionalProperties":false}),
+			),
+			ToolSpec::new(
+				"multiple_ask",
+				"Ask the user to tick any number of options mid-turn and wait for the answer. Like `decision_ask` but the user may choose several: Space toggles a checkbox, Up/Down moves, Enter submits the ticked set, and at least one must be ticked. Typing an answer instead is exclusive — typing clears the ticks, and Enter then submits either the ticks or the text, never both. Use it for checklists (\"which of these should I include?\"), not for a fork with one right answer. `options` needs 2 to 8 non-empty strings; `timeout_secs` overrides the 300 s default (clamped to 1..=3600). Returns the chosen options as a quoted list. In a non-interactive run (`--prompt`, a schedule, a sub-agent) it returns a fail-open line telling you to pick the most reasonable options yourself and continue.",
+				json!({"type":"object","properties":{"question":{"type":"string","description":"The question the user should answer, naming what to tick."},"options":{"type":"array","items":{"type":"string"},"description":"2 to 8 options that can be ticked, numbered 1-N."},"context":{"type":"string","description":"Optional extra detail the user should know before choosing."},"timeout_secs":{"type":"integer","description":"Seconds to wait for an answer. Defaults to 300, clamped to 1..=3600."}},"required":["question","options"],"additionalProperties":false}),
+			),
+			ToolSpec::new(
+				"decision_list",
+				"List this session's decisions with short ids, the chosen option when answered, and a totals line. Use `filter` to show pending, answered, or all decisions.",
+				json!({"type":"object","properties":{"filter":{"type":"string","enum":["pending","answered","all"],"description":"Which decisions to list. Defaults to pending."}},"additionalProperties":false}),
+			),
 		]
 	})
 }
@@ -171,8 +186,10 @@ pub fn tools() -> &'static [ToolSpec] {
 /// already costs one stack frame, and a model that could delegate from a
 /// delegated run could nest without bound. `request_access` is removed because
 /// its approval prompt belongs to a human watching the interactive session, and
-/// nobody is watching this one.
-pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &["subagent", "request_access"];
+/// nobody is watching this one. `decision_ask` and `multiple_ask` are removed
+/// because a sub-agent has no human to wait on.
+pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] =
+	&["subagent", "request_access", "decision_ask", "multiple_ask"];
 
 /// The tool set a sub-agent run may use, derived from the tools the parent had.
 ///
@@ -220,6 +237,7 @@ pub const SHARED_TOOLS: &[&str] = &[
 	"todo_toggle",
 	"todo_rename",
 	"todo_remove",
+	"decision_list",
 ];
 
 /// Which lane a sub-agent may work in.

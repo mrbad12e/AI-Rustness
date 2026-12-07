@@ -174,6 +174,9 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 				.ok_or("todo_remove: missing 'id' argument")?;
 			todo_remove(id)
 		}
+		"decision_ask" => decision_ask(args),
+		"multiple_ask" => multiple_ask(args),
+		"decision_list" => decision_list(args),
 		"recall" => {
 			let query = args
 				.get("query")

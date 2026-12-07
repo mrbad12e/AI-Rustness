@@ -21,8 +21,8 @@ mod token;
 mod walk;
 
 pub use expand::{
-    AgentInfo, Expanded, expand_mentions, expand_mentions_in, expand_mentions_with,
-    is_mention_start,
+    AgentInfo, Expanded, McpInfo, ToolInfo, expand_mentions, expand_mentions_full,
+    expand_mentions_in, expand_mentions_with, is_mention_start,
 };
 pub use suggest::{MentionEntry, MentionKind, SUGGESTION_LIMIT, score, suggest};
 pub use token::{Mention, MentionQuery, mention_at, parse_mentions};

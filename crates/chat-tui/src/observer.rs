@@ -15,6 +15,20 @@ pub(super) fn publish_todos(updates_tx: Sender<Update>) {
     })));
 }
 
+/// Bridge the `decision` crate's mutation listener to the TUI's update channel.
+///
+/// Mirrors `publish_todos`: the snapshot is opaque JSON, so `chat-tui` stays
+/// free of a `decision` model dependency.
+pub(super) fn publish_decisions(updates_tx: Sender<Update>) {
+    let tx = updates_tx;
+    decision::decision_api().set_listener(Some(std::sync::Arc::new(move |snapshot| {
+        let raw = snapshot.to_json();
+        if let Some(decisions) = tui::Decisions::from_json(&raw) {
+            let _ = tx.send(tui::Update::Decisions(decisions));
+        }
+    })));
+}
+
 /// How long a cancelled turn gets to reach its next tool boundary and write
 /// its cancellation rows before the future is dropped.
 pub(super) const GRACE_PERIOD: std::time::Duration = std::time::Duration::from_secs(5);
@@ -162,7 +176,7 @@ impl ChatObserver for TuiObserver {
 /// a plain "already asked" flag raised the panel for the first `ask` of a turn
 /// and then swallowed every later one, leaving the next tool to wait out the
 /// 300 s approval timeout with nothing on screen.
-pub(crate) struct TuiApprover {
+pub struct TuiApprover {
     pub(super) tx: Sender<Update>,
     answers: std::sync::mpsc::Receiver<permissions::Approval>,
     /// `(tool, summary)` of the prompt currently displayed, if any.
@@ -170,7 +184,7 @@ pub(crate) struct TuiApprover {
 }
 
 impl TuiApprover {
-    pub(crate) fn new(tx: Sender<Update>) -> (Self, std::sync::mpsc::Sender<permissions::Approval>) {
+    pub fn new(tx: Sender<Update>) -> (Self, std::sync::mpsc::Sender<permissions::Approval>) {
         let (answer_tx, answer_rx) = std::sync::mpsc::channel();
         (
             Self {
@@ -206,6 +220,108 @@ impl permissions::Approver for TuiApprover {
                 warning: request.warning().unwrap_or_default(),
             });
         }
+        None
+    }
+}
+
+/// Asks the TUI for an answer to a pending decision.
+///
+/// The turn future polls this every 20 ms, so the UI event loop stays live and
+/// the user can pick an option from the modal or type free text. `asked`
+/// remembers the decision id currently on screen so the modal appears once per
+/// *decision* instead of on every poll — the responder is re-entered every 25
+/// ms while `ask_and_wait` waits, and without this guard the channel would be
+/// flooded with the same prompt.
+///
+/// `DecisionResponder::respond` takes `&self`, not `&mut self`, so the asked
+/// guard and the answer channel live behind interior mutability.
+pub struct TuiDecisionResponder {
+    tx: Sender<Update>,
+    answers: std::sync::Mutex<std::sync::mpsc::Receiver<usize>>,
+    /// The id of the decision whose prompt is currently displayed, if any.
+    asked: std::sync::Mutex<Option<String>>,
+    /// Free-text answer waiting to be delivered to `ask_and_wait`. `None`
+    /// until the user typed `DecideFree` on the input line.
+    free_text: std::sync::Mutex<Option<String>>,
+    /// Indices ticked for a `multiple_ask` prompt, waiting to be delivered.
+    /// `None` until the user submitted with `DecideMulti`.
+    multi: std::sync::Mutex<Option<Vec<usize>>>,
+}
+
+impl TuiDecisionResponder {
+    pub fn new(tx: Sender<Update>) -> (std::sync::Arc<Self>, std::sync::mpsc::Sender<usize>) {
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+        (
+            std::sync::Arc::new(Self {
+                tx,
+                answers: std::sync::Mutex::new(answer_rx),
+                asked: std::sync::Mutex::new(None),
+                free_text: std::sync::Mutex::new(None),
+                multi: std::sync::Mutex::new(None),
+            }),
+            answer_tx,
+        )
+    }
+
+    /// Stores free text typed on the input line while the decision modal is
+    /// open, so the next `respond` call can persist it as the decision's
+    /// answer.
+    pub fn set_free_text(&self, text: String) {
+        let _ = self.free_text.lock().unwrap().replace(text);
+    }
+
+    /// Stores the set ticked in a `multiple_ask` prompt, so the next `respond`
+    /// call can persist it. An empty set is ignored: the modal refuses to
+    /// submit nothing, so an empty set here is not a choice.
+    pub fn set_multi(&self, indices: Vec<usize>) {
+        if indices.is_empty() {
+            return;
+        }
+        let _ = self.multi.lock().unwrap().replace(indices);
+    }
+}
+
+impl decision::DecisionResponder for TuiDecisionResponder {
+    fn respond(&self, request: &decision::DecisionRequest<'_>) -> Option<decision::DecisionReply> {
+        // Raise the modal once per decision id: `poll`/`respond` re-enters
+        // every 25 ms while `ask_and_wait` waits, and without this guard the
+        // same prompt would flood the channel.
+        let mut asked = self.asked.lock().unwrap();
+        let already = asked.as_deref() == Some(request.id);
+        if !already {
+            *asked = Some(request.id.to_string());
+        }
+        drop(asked);
+        if !already {
+            let _ = self.tx.send(tui::Update::DecisionPrompt(tui::DecisionPrompt {
+                id: request.id.to_string(),
+                question: request.question.to_string(),
+                options: request.options.to_vec(),
+                context: request.context.to_string(),
+                multiple: request.multiple,
+            }));
+        }
+
+        // A set ticked in a multiple prompt.
+        if let Some(indices) = self.multi.lock().unwrap().take() {
+            return Some(decision::DecisionReply::Many(indices));
+        }
+
+        // A numbered option arrived first.
+        if let Ok(answer) = self.answers.lock().unwrap().try_recv() {
+            return Some(decision::DecisionReply::One(answer));
+        }
+
+        // Free text typed on the input line while the modal was open. Returned
+        // as a reply now that the trait carries one: the previous version
+        // persisted the text and returned `None`, relying on the wait loop to
+        // notice it on the next poll.
+        if let Some(text) = self.free_text.lock().unwrap().take() {
+            if !text.is_empty() {
+                return Some(decision::DecisionReply::Text(text));
+            }
+        }
+
         None
     }
 }

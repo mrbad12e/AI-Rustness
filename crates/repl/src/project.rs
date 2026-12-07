@@ -3,7 +3,7 @@ use super::*;
 /// Initializes project instructions by writing an  file in the
 /// current working directory with a template for coding agents. instructions by writing an `AGENTS.md` file in the
 /// current working directory with a template for coding agents.
-pub(crate) fn init_project() -> Result<PathBuf> {
+pub fn init_project() -> Result<PathBuf> {
     let cwd = std::env::current_dir()?;
     let path = cwd.join("AGENTS.md");
 
@@ -29,6 +29,10 @@ the tools when they help answer the user's request.
 
 For multi-step tasks, create a TODO list with `todo_add`, review it with
 `todo_list`, and mark items completed with `todo_toggle` as you finish them.
+
+When a task reaches a genuine fork where the user's preference decides — not a
+question you can answer yourself — ask with `decision_ask` and wait for the
+answer. Do not use it for questions you can answer on your own.
 
 ## Guidelines
 

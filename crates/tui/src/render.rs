@@ -20,6 +20,7 @@ use crate::app::{
 use crate::markdown::{Span, Style};
 
 mod commands;
+mod decision;
 mod input;
 mod mentions;
 mod panel;
@@ -34,6 +35,9 @@ mod wrap;
 mod agent_form;
 
 use commands::draw_commands;
+use decision::{
+    decision_modal, draw_decision_prompt, draw_decisions_pane, decisions_status,
+};
 use input::draw_input;
 use permission::draw_permission;
 use picker::draw_picker;
@@ -143,20 +147,38 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
         0
     };
     let menu_rows = command_rows.max(mention_rows);
-    let status_y = height.saturating_sub(input_rows + 1 + menu_rows);
-    let menu_start_y = status_y + 1;
-    let input_start_y = height.saturating_sub(input_rows);
 
-    // The right column is docked beside the transcript, not floated over it, so
-    // it is not an overlay: clicks and the other overlay-gated behaviours keep
-    // working while the model has a plan. The column holds two stacked sections
-    // — TODOs on top, sub-agents below — and is shown when either wants to be.
-    // The split is a step function of the terminal width (never animated):
-    // `EntryLayout` is keyed by width, so an eased pane width would invalidate
-    // every entry's wrap cache each frame.
-    let todo_wants = app.todos_panel() && width >= TODO_PANE_MIN_WIDTH;
-    let subagent_wants = app.subagents_panel() && width >= TODO_PANE_MIN_WIDTH;
-    let pane_visible = todo_wants || subagent_wants;
+    // The decision prompt docks directly above the input line, sharing the
+    // composer rows with the command and mention menus (only one of the three
+    // is ever open). It takes precedence over them while it is open, so the
+    // status line and transcript shrink by `prompt_rows` instead of the prompt
+    // drawing over them. Row budget: question + optional context + one row per
+    // option + a hint row, plus the extra "(N+1) type my own answer" row that
+    // only a single-select prompt has.
+    let prompt_rows = app
+        .decision_prompt()
+        .map(|prompt| {
+            let mut rows = 1usize; // question
+            if !prompt.context.is_empty() {
+                rows += 1;
+            }
+            rows += prompt.options.len(); // one row per option
+            if !prompt.multiple {
+                rows += 1; // the extra "type my own answer" row
+            }
+            rows += 1; // hint row
+            rows.min(menu_capacity)
+        })
+        .unwrap_or(0);
+
+    // While a decision is pending the whole right column is hidden: the
+    // todos/sub-agents/decisions pane must not take space away from the
+    // question. The ambient pane still has its job when no turn is blocked.
+    let prompt_open = app.decision_prompt().is_some();
+    let todo_wants = !prompt_open && app.todos_panel() && width >= TODO_PANE_MIN_WIDTH;
+    let subagent_wants = !prompt_open && app.subagents_panel() && width >= TODO_PANE_MIN_WIDTH;
+    let decisions_wants = !prompt_open && app.decisions_panel() && width >= TODO_PANE_MIN_WIDTH;
+    let pane_visible = todo_wants || subagent_wants || decisions_wants;
     let pane_width = if pane_visible {
         (width / 3)
             .clamp(TODO_PANE_MIN_COLS, TODO_PANE_MAX_COLS)
@@ -165,6 +187,11 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
         0
     };
     let body_width = width.saturating_sub(pane_width + usize::from(pane_visible));
+
+    let menu_rows = menu_rows.max(prompt_rows);
+    let status_y = height.saturating_sub(input_rows + 1 + menu_rows);
+    let menu_start_y = status_y + 1;
+    let input_start_y = height.saturating_sub(input_rows);
 
     // A focused sub-agent takes over the transcript body, so its breadcrumb in
     // the title is the only thing that says which view is on screen.
@@ -241,7 +268,6 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
 
     // Layout constants for the shared right column.
     const SECTION_TITLE: usize = 1;
-    const DIVIDER_ROW: usize = 1;
     const SUBAGENT_MIN_ROWS: usize = 3;
 
     // Drawn after the transcript, and without clearing: `draw_spans` wipes to
@@ -271,52 +297,103 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
         // collapsed section is just its title.
         let todo_collapsed = app.todos_pane_collapsed();
         let subagent_collapsed = app.subagents_pane_collapsed();
+        let decisions_collapsed = app.decisions_pane_collapsed();
         let todo_item_count = app.todos().items.len();
+        let decisions_item_count = app.decisions().items.iter().filter(|i| i.answer.is_none()).count();
         let todo_natural = if todo_collapsed {
             SECTION_TITLE
         } else {
             SECTION_TITLE + 1 + todo_item_count
         };
+        let decisions_natural = if decisions_collapsed {
+            SECTION_TITLE
+        } else {
+            SECTION_TITLE + 1 + decisions_item_count
+        };
         let todo_min = if todo_collapsed { SECTION_TITLE } else { 2 };
+        let decisions_min = if decisions_collapsed { SECTION_TITLE } else { 2 };
         let subagent_min = if subagent_collapsed {
             SECTION_TITLE
         } else {
             SUBAGENT_MIN_ROWS
         };
 
-        // Split the column between the two sections. A section that cannot get
-        // at least its minimum is treated as not wanting the column at all, so
-        // the other one is not squeezed by a sliver it cannot draw.
+        // Split the column between the sections, in priority order: sub-agents
+        // win over TODOs win over decisions, since a live delegation is live
+        // state and pending decisions are ambient state.
         let todo_wants = todo_wants && pane_rows >= todo_min;
+        let decisions_wants = decisions_wants && pane_rows >= decisions_min;
         let subagent_wants = subagent_wants && pane_rows >= subagent_min;
-        let (todo_rows, subagent_rows) = match (todo_wants, subagent_wants) {
-            (true, true) => {
-                let needed = todo_natural + DIVIDER_ROW + subagent_min;
-                if needed <= pane_rows {
-                    (todo_natural, pane_rows - todo_natural - DIVIDER_ROW)
-                } else if todo_min + DIVIDER_ROW + subagent_min <= pane_rows {
-                    // Both fit at their minimum: TODOs keep their natural
-                    // height up to the space the sub-agents need.
-                    let todo_rows = todo_natural.min(pane_rows - DIVIDER_ROW - subagent_min);
-                    (todo_rows, pane_rows - DIVIDER_ROW - todo_rows)
-                } else {
-                    // Sub-agents win: a live delegation is live state, a TODO
-                    // list is a plan. Shrink or drop TODOs.
-                    let subagent_rows = subagent_min.min(pane_rows);
-                    let todo_rows = pane_rows
-                        .saturating_sub(subagent_rows)
-                        .saturating_sub(DIVIDER_ROW);
-                    (todo_rows, subagent_rows)
-                }
+
+        let mut remaining = pane_rows;
+        let mut todo_rows = 0;
+        let mut decisions_rows = 0;
+        let mut subagent_rows = 0;
+
+        let want_count = [todo_wants, subagent_wants, decisions_wants]
+            .iter()
+            .filter(|&&w| w)
+            .count();
+
+        if want_count <= 1 {
+            // A lone section takes the whole column (historical behaviour).
+            if subagent_wants {
+                subagent_rows = remaining;
+            } else if todo_wants {
+                todo_rows = remaining;
+            } else if decisions_wants {
+                decisions_rows = remaining;
             }
-            (true, false) => (pane_rows, 0),
-            (false, true) => (0, pane_rows),
-            (false, false) => (0, 0),
-        };
+        } else {
+            // Sub-agents first, then TODOs, then decisions if anything remains.
+            if subagent_wants {
+                subagent_rows = subagent_min.min(remaining);
+                remaining = remaining.saturating_sub(subagent_rows);
+            }
+            if todo_wants {
+                todo_rows = todo_natural.min(remaining);
+                remaining = remaining.saturating_sub(todo_rows);
+            }
+            if decisions_wants && remaining >= decisions_min {
+                decisions_rows = decisions_natural.min(remaining);
+            }
+        }
 
         let mut row = pane_top;
 
-        // TODO section on top.
+        // Decisions section on top.
+        if decisions_rows > 0 {
+            let decisions_bottom = row.saturating_add(decisions_rows).saturating_sub(1);
+            draw_decisions_pane(
+                out,
+                app,
+                body_width + 2,
+                pane_width.saturating_sub(2),
+                row,
+                decisions_bottom,
+            )?;
+            panel_layout.sections.push(PanelSectionLayout {
+                section: PanelSection::Decisions,
+                top: row,
+                bottom: decisions_bottom,
+            });
+            row = decisions_bottom.saturating_add(1);
+        }
+
+        // Divider rule between sections when both are visible.
+        if decisions_rows > 0 && (todo_rows > 0 || subagent_rows > 0) {
+            draw_text_at(
+                out,
+                body_width + 2,
+                row,
+                pane_width.saturating_sub(2),
+                separator,
+                "├─",
+            )?;
+            row = row.saturating_add(1);
+        }
+
+        // TODO section below decisions.
         if todo_rows > 0 {
             let todo_bottom = row.saturating_add(todo_rows).saturating_sub(1);
             draw_todos_pane(
@@ -371,6 +448,24 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
 
     if height >= 2 {
         draw_spans(out, status_y, width, &status_line(app, width))?;
+    }
+
+    // The decision prompt interrupts the screen: it is drawn after everything
+    // else so it cannot be hidden behind other overlays, like the permission
+    // panel. It docks directly above the input line, sharing the composer rows
+    // with the command and mention menus (only one is ever open).
+    if let Some((prompt, cursor)) = decision_modal(app) {
+        let ticks = app.decision_ticks();
+        draw_decision_prompt(
+            out,
+            app,
+            prompt,
+            cursor,
+            &ticks,
+            width,
+            menu_start_y,
+            prompt_rows,
+        )?;
     }
 
     if let Some(picker) = app.picker() {
@@ -473,7 +568,7 @@ fn draw_spans(out: &mut impl Write, row: usize, width: usize, spans: &[Span]) ->
 }
 
 /// Draws spans from column `x` without clearing the rest of the row.
-fn draw_spans_at(
+pub(super) fn draw_spans_at(
     out: &mut impl Write,
     x: usize,
     row: usize,
@@ -610,6 +705,11 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
     }
 
     if let Some((text, style)) = todos_status(app) {
+        spans.push(Span::new(text, style));
+        spans.push(Span::new("  ", base));
+    }
+
+    if let Some((text, style)) = decisions_status(app) {
         spans.push(Span::new(text, style));
         spans.push(Span::new("  ", base));
     }

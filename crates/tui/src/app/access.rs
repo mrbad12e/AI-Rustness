@@ -98,6 +98,67 @@ impl App {
         &self.todos
     }
 
+    /// The model's decision list as last pushed by the binary.
+    pub fn decisions(&self) -> &Decisions {
+        &self.decisions
+    }
+
+    /// Replaces the decision list. An empty list returns the pane to ambient.
+    pub fn set_decisions(&mut self, decisions: Decisions) {
+        self.decisions = decisions;
+    }
+
+    /// The open decision modal, if a turn is blocked on `decision_ask`.
+    pub fn decision_prompt(&self) -> Option<&DecisionPrompt> {
+        self.decision_prompt.as_ref()
+    }
+
+    /// Opens a decision modal and resets the cursor to the first option.
+    /// It takes over the screen from other overlays so the answer cannot be
+    /// typed into something else by accident.
+    pub fn show_decision_prompt(&mut self, prompt: DecisionPrompt) {
+        self.picker = None;
+        self.shells_panel = None;
+        self.agent_form = None;
+        self.permission = None;
+        self.command_dismissed = true;
+        self.mention_dismissed = true;
+        self.decision_prompt = Some(prompt);
+        self.decision_cursor = 0;
+        self.decision_ticks.clear();
+    }
+
+    /// Clears the decision modal once the turn's answer has landed.
+    pub fn clear_decision_prompt(&mut self) {
+        self.decision_prompt = None;
+        self.decision_cursor = 0;
+        self.decision_ticks.clear();
+    }
+
+    /// The cursor index into the decision modal's numbered options.
+    pub fn decision_cursor(&self) -> usize {
+        self.decision_cursor
+    }
+
+    /// The option indices ticked in a `multiple_ask` prompt, in option order.
+    pub fn decision_ticks(&self) -> Vec<usize> {
+        self.decision_ticks.iter().copied().collect()
+    }
+
+    /// Ticks or unticks the option under the cursor. No-op unless the open
+    /// prompt is multiple-select, so Space stays free on other screens.
+    pub(super) fn toggle_decision_tick(&mut self) {
+        let Some(prompt) = self.decision_prompt.as_ref() else {
+            return;
+        };
+        if !prompt.multiple || self.decision_cursor >= prompt.options.len() {
+            return;
+        }
+        if !self.decision_ticks.insert(self.decision_cursor) {
+            self.decision_ticks.remove(&self.decision_cursor);
+        }
+    }
+
     /// The sub-agent rows, newest last.
     pub fn subagents(&self) -> &[SubagentRow] {
         &self.subagents
@@ -234,6 +295,7 @@ impl App {
         match section {
             PanelSection::Todos => self.todos_section.scroll,
             PanelSection::Subagents => self.subagents_section.scroll,
+            PanelSection::Decisions => self.decisions_section.scroll,
         }
     }
 
@@ -241,6 +303,7 @@ impl App {
         match section {
             PanelSection::Todos => &mut self.todos_section,
             PanelSection::Subagents => &mut self.subagents_section,
+            PanelSection::Decisions => &mut self.decisions_section,
         }
     }
 
@@ -272,6 +335,15 @@ impl App {
                 self.todos.items.len() + headers
             }
             PanelSection::Subagents => self.subagents.len().saturating_mul(2),
+            PanelSection::Decisions => {
+                let count = self
+                    .decisions
+                    .items
+                    .iter()
+                    .filter(|item| item.answer.is_none())
+                    .count();
+                count
+            }
         };
         let state = self.panel_section_state(section);
         if state.collapsed {
@@ -313,6 +385,17 @@ impl App {
     /// TODO pane, and hidden by the renderer on too-narrow terminals.
     pub fn subagents_panel(&self) -> bool {
         !self.subagents.is_empty()
+    }
+
+    /// Whether the docked decisions section should be drawn: ambient while the
+    /// model has pending decisions, hidden on too-narrow terminals.
+    pub fn decisions_panel(&self) -> bool {
+        self.decisions.pending > 0
+    }
+
+    /// Whether the docked decisions section is collapsed to its title.
+    pub fn decisions_pane_collapsed(&self) -> bool {
+        self.decisions_section.collapsed
     }
 
     pub fn shell_picker(&self) -> Option<&ShellPicker> {
@@ -385,6 +468,7 @@ impl App {
     /// model has a plan.
     pub fn has_overlay(&self) -> bool {
         self.permission.is_some()
+            || self.decision_prompt.is_some()
             || self.agent_form.is_some()
             || self.picker.is_some()
             || self.shells_panel.is_some()
@@ -462,6 +546,14 @@ impl App {
         self.command_dismissed = false;
     }
 
+    /// Supplies the verbs a command accepts, so `/mcp ` can complete `search`,
+    /// `add`, and the rest instead of leaving the user to remember them. Keys
+    /// are the command names (`/mcp`); commands with no entry keep their old
+    /// name-only behaviour.
+    pub fn set_subcommands(&mut self, subcommands: Vec<(String, Vec<CommandEntry>)>) {
+        self.subcommands = subcommands;
+    }
+
     /// Supplies the installed skill names offered while typing `/skill:<name>`.
     pub fn set_skills(&mut self, skills: Vec<CommandEntry>) {
         self.skills = skills;
@@ -483,6 +575,25 @@ impl App {
         Some(rest)
     }
 
+    /// The verb being typed after a command that has subcommands, with the
+    /// index of that command's entry in `self.subcommands`.
+    ///
+    /// Only a command word followed by one partial word counts, so the menu
+    /// disappears as soon as the argument after the verb starts (`/mcp add io`),
+    /// which is what keeps Enter working as "submit" there.
+    pub(super) fn subcommand_query(&self) -> Option<(usize, &str)> {
+        let rest = self.input.trim_start().strip_prefix('/')?;
+        let (command, partial) = rest.split_once(char::is_whitespace)?;
+        if command.is_empty() || partial.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let index = self
+            .subcommands
+            .iter()
+            .position(|(name, _)| name.strip_prefix('/') == Some(command))?;
+        Some((index, partial))
+    }
+
     /// The partial skill name while the user types `/skill:<name>` or
     /// `/skill <name>`, so installed skills can be picked from the palette
     /// instead of typed from memory.
@@ -502,13 +613,17 @@ impl App {
     /// Filters the command list for the current input. `None` hides the menu
     /// when the input is not a command, no command matches, or Esc dismissed it.
     /// While a `/skill:` argument is being typed, the list switches to the
-    /// installed skill names so the user can pick instead of typing them.
+    /// installed skill names so the user can pick instead of typing them; after
+    /// `/mcp ` it switches to that command's verbs for the same reason.
     pub fn command_menu(&self) -> Option<CommandMenu<'_>> {
         if self.command_dismissed || self.picker.is_some() || self.shells_panel.is_some() || self.agent_form.is_some() {
             return None;
         }
         if let Some(query) = self.skill_query() {
             return self.skill_menu(query);
+        }
+        if let Some((index, partial)) = self.subcommand_query() {
+            return self.subcommand_menu(index, partial);
         }
         let query = self.command_query()?.to_ascii_lowercase();
         // Rank exact/prefix matches above looser subsequence matches, keeping
@@ -520,6 +635,29 @@ impl App {
             .filter_map(|(index, entry)| {
                 let name = entry.name.strip_prefix('/').unwrap_or(&entry.name);
                 fuzzy_score(name, &query).map(|score| (score, index, entry))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let items: Vec<&CommandEntry> = scored
+            .into_iter()
+            .map(|(_, _, entry)| entry)
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        let selected = self.command_selected.min(items.len() - 1);
+        Some(CommandMenu { items, selected })
+    }
+
+    /// The rows for one command's verbs, ranked the same way as command names.
+    fn subcommand_menu(&self, index: usize, partial: &str) -> Option<CommandMenu<'_>> {
+        let (_, entries) = self.subcommands.get(index)?;
+        let query = partial.to_ascii_lowercase();
+        let mut scored: Vec<(i32, usize, &CommandEntry)> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                fuzzy_score(&entry.name, &query).map(|score| (score, index, entry))
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -635,19 +773,55 @@ impl App {
         };
         self.set_input(text);
         // A completed command keeps its own list open (so `/skill ` immediately
-        // shows the installed skills), but a completed command name must not
-        // keep matching itself: the query is reset instead of dismissing.
+        // shows the installed skills and `/mcp ` its verbs), but a completed
+        // command name must not keep matching itself: the query is reset instead
+        // of dismissing.
         self.command_selected = 0;
-        if !self.input.trim_start().starts_with("/skill") {
+        let keeps_menu = self.input.trim_start().starts_with("/skill")
+            || self
+                .subcommands
+                .iter()
+                .any(|(command, subs)| command == name.trim() && !subs.is_empty());
+        if !keeps_menu {
             self.command_dismissed = true;
         }
     }
 
+    /// The command line that completes `name` after the command at `index`,
+    /// without the trailing space this palette adds when completing.
+    pub(super) fn subcommand_completion(&self, index: usize, name: &str) -> Option<String> {
+        let (command, _) = self.subcommands.get(index)?;
+        Some(format!("{command} {name}"))
+    }
+
+    /// Replaces the partial verb after `index`'s command with the selected one.
+    ///
+    /// The trailing space always follows, even for a verb that takes no
+    /// argument: it ends the verb token, so the palette closes and the next
+    /// Enter runs the command instead of re-selecting the same word.
+    pub(super) fn complete_subcommand(&mut self, index: usize, name: &str) {
+        let Some(text) = self.subcommand_completion(index, name) else {
+            return;
+        };
+        self.set_input(format!("{text} "));
+        self.command_selected = 0;
+    }
+
     /// Replaces the partial skill name with the selected one, keeping the
-    /// `/skill:` form and closing the palette.
+    /// `/skill:` form.
+    ///
+    /// The trailing space is deliberate: `/skill:<name>` alone shows the skill,
+    /// and the useful form is `/skill:<name> <task>`. Completing without the
+    /// space would leave the palette matching the name itself, so the next
+    /// keystroke would be read as more of the name; with the space the user can
+    /// type the task straight away.
     pub(super) fn complete_skill(&mut self, name: &str) {
-        self.set_input(format!("/skill:{}", name));
-        self.command_dismissed = true;
+        self.set_input(format!("/skill:{} ", name));
+        self.command_selected = 0;
+        // Keep the skill list open: the next keystrokes are the task, which
+        // dismisses it on the first character anyway (`skill_query` returns
+        // `None` once the line contains a space after the name).
+        self.command_dismissed = false;
     }
 
     /// Editing the input re-arms the menus and selects the top match again.

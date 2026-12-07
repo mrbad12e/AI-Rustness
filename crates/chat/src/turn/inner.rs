@@ -652,8 +652,10 @@ pub(super) async fn run_turn_inner<'a>(
                 let owner = todo_owner.clone();
                 let label = todo_label.clone();
                 match tokio::task::spawn_blocking(move || {
-                    tools::with_todo_owner(Some(&owner), Some(&label), || {
-                        tools::with_note_scope(Some(&run), || execute_tool(&name, &args))
+                    tools::with_decision_owner(Some(&owner), Some(&label), || {
+                        tools::with_todo_owner(Some(&owner), Some(&label), || {
+                            tools::with_note_scope(Some(&run), || execute_tool(&name, &args))
+                        })
                     })
                 })
                 .await

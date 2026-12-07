@@ -171,6 +171,122 @@ impl App {
             self.mouse_capture = !self.mouse_capture;
             return Some(Action::ToggleMouseCapture);
         }
+        if self.decision_prompt.is_some() {
+            // The turn is blocked on this prompt: it owns the keyboard until the
+            // model gets an answer. Up/Down move the selection over
+            // `0..=options.len()` — the last row is the extra "type my own
+            // answer" row — Enter submits the highlighted row, and Esc is
+            // deliberately ignored (dismissing strands the tool until its
+            // 300 s decision_ask timeout).
+            //
+            // Ordinary typed text is NOT swallowed: the input line stays usable
+            // so the user can type free text before moving to the extra row.
+            // Typed text alone never submits — only Enter on the extra row does
+            // (see below). Unhandled keys fall through to the normal input path
+            // below instead of returning.
+            //
+            // Up/Down only, deliberately: the vim aliases `j`/`k` used to move
+            // the selection, which made it impossible to type a free answer
+            // containing those letters ("keyword" typed as "eyword"). The input
+            // line wins every printable key while a prompt is open.
+            let Some(prompt) = self.decision_prompt.as_ref() else { unreachable!() };
+            let multiple = prompt.multiple;
+            // Multiple-select has no extra row: Enter submits the ticks (or the
+            // typed text), so the last selectable row is the final option.
+            let last = if multiple {
+                prompt.options.len().saturating_sub(1)
+            } else {
+                prompt.options.len() // the extra row sits at index `options.len()`
+            };
+            match key.code {
+                KeyCode::Up => {
+                    if self.decision_cursor > 0 {
+                        self.decision_cursor -= 1;
+                    }
+                    return None;
+                }
+                KeyCode::Down => {
+                    if self.decision_cursor < last {
+                        self.decision_cursor += 1;
+                    }
+                    return None;
+                }
+                KeyCode::Char(' ') if multiple && self.input.is_empty() => {
+                    // The checkbox key, live only while the input line is
+                    // empty. Consumed so the space does not land in the input
+                    // line, which would otherwise count as "typed something"
+                    // and clear the tick it just set.
+                    //
+                    // Once anything is typed this arm must not fire: a space is
+                    // part of the free-text answer then. Gating on `multiple`
+                    // alone made a typed answer impossible to finish — every
+                    // space toggled the row under the cursor and was swallowed
+                    // ("no solution" became "nosolution" plus a tick), and the
+                    // tick it just set made Enter take the ticks branch and
+                    // throw the typed text away. `Ctrl-U` clears the line and
+                    // brings ticking back.
+                    self.toggle_decision_tick();
+                    return None;
+                }
+                KeyCode::Enter if multiple => {
+                    let ticks = self.decision_ticks();
+                    if !ticks.is_empty() {
+                        self.clear_input();
+                        return Some(Action::DecideMulti(ticks));
+                    }
+                    // Nothing ticked: a typed answer is the other way to submit.
+                    // Ticks and text are mutually exclusive, so this cannot
+                    // submit both.
+                    let text = self.input.trim().to_string();
+                    if text.is_empty() {
+                        return None;
+                    }
+                    self.clear_input();
+                    return Some(Action::DecideFree(text));
+                }
+                KeyCode::Enter => {
+                    let is_extra = self.decision_cursor == last;
+                    if is_extra {
+                        // The extra row submits only what the user typed. An
+                        // empty input line means "I haven't typed anything yet":
+                        // keep the prompt open and let the hint row nudge the
+                        // user.
+                        let text = self.input.trim().to_string();
+                        if text.is_empty() {
+                            return None;
+                        }
+                        self.clear_input();
+                        return Some(Action::DecideFree(text));
+                    }
+                    // Typed text is never discarded: Enter with something on the
+                    // input line submits it as the answer. Before this, Enter
+                    // over an option row submitted that row and silently dropped
+                    // what the user had typed (a typed option number vanished
+                    // instead of answering), because the old `[1-9] pick`
+                    // hotkey — which did use the number — no longer exists.
+                    let text = self.input.trim().to_string();
+                    if !text.is_empty() {
+                        self.clear_input();
+                        return Some(Action::DecideFree(text));
+                    }
+                    self.clear_input();
+                    return Some(Action::Decide(self.decision_cursor));
+                }
+                KeyCode::Esc => {
+                    // Blocked: ignoring keeps the modal on screen until answered.
+                    return None;
+                }
+                _ => {
+                    // A printable key in a multiple prompt is the start of a
+                    // typed answer, which by the exclusive rule discards the
+                    // ticks. Do it before the key reaches the input line so the
+                    // two can never be submitted together.
+                    if multiple && matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace) {
+                        self.decision_ticks.clear();
+                    }
+                } // fall through: ordinary text reaches the input line
+            }
+        }
         if self.permission.is_some() {
             let answer = match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => Approval::Once,
@@ -250,6 +366,10 @@ impl App {
 
         // Copy what the menu needs before mutating the app, since the menu
         // borrows the command list.
+        //
+        // A verb list takes precedence over the command names: when it is
+        // showing, the highlighted row is a word such as `add`, not `/mcp`.
+        let subcommand = self.subcommand_query().map(|(index, _)| index);
         let menu = self.command_menu().map(|menu| {
             (
                 menu.items.len(),
@@ -271,7 +391,9 @@ impl App {
                 }
                 KeyCode::Tab => {
                     if let Some((name, arguments)) = chosen {
-                        if self.skill_query().is_some() {
+                        if let Some(index) = subcommand {
+                            self.complete_subcommand(index, &name);
+                        } else if self.skill_query().is_some() {
                             self.complete_skill(&name);
                         } else {
                             self.complete_command(&name, &arguments);
@@ -291,6 +413,26 @@ impl App {
                     // `/skill:find-...`), so a partial skill name is not
                     // silently replaced by the bare command.
                     if let Some((name, arguments)) = chosen {
+                        // In the verb list, Enter finishes the word rather than
+                        // running a half-typed one (`/mcp ad` must not become
+                        // `/mcp`), but a verb the user has typed in full and
+                        // that takes no argument is submitted: `/mcp list`
+                        // re-completing itself forever made it look stuck.
+                        if let Some(index) = subcommand {
+                            let typed = self.input.trim().to_string();
+                            let completed = self
+                                .subcommand_completion(index, &name)
+                                .unwrap_or_default();
+                            if !requires_argument(&arguments) && completed == typed {
+                                if self.busy {
+                                    return None;
+                                }
+                                self.clear_input();
+                                return Some(Action::Submit(typed));
+                            }
+                            self.complete_subcommand(index, &name);
+                            return None;
+                        }
                         if self.skill_query().is_some() {
                             self.complete_skill(&name);
                             return None;

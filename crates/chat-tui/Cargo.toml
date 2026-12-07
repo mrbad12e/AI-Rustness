@@ -1,0 +1,20 @@
+[package]
+name = "chat-tui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+agents = { path = "../agents" }
+anyhow.workspace = true
+app = { path = "../app" }
+chat = { path = "../chat" }
+commands = { path = "../commands" }
+context = { path = "../context" }
+permissions = { path = "../permissions" }
+repl = { path = "../repl" }
+reqwest.workspace = true
+store = { path = "../store" }
+todo = { path = "../todo" }
+decision = { path = "../decision" }
+tokio.workspace = true
+tui = { path = "../tui" }

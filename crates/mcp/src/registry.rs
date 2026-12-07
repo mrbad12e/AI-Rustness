@@ -11,7 +11,8 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use super::{
-	config::McpServerConfig, convert, McpServer,
+	config::{McpServerConfig, Origin},
+	convert, McpServer,
 };
 use tools::ToolSpec;
 
@@ -226,17 +227,53 @@ impl McpHub {
 	}
 
 	/// Look an alias up in the registry and dispatch with the REAL tool name.
-	/// If the server is not connected, connect FIRST; distinguish that failure
-	/// with the `mcp: connecting to <server> failed:` prefix vs a call failure
-	/// `mcp <server>: <code> <message>`.
+	///
+	/// An alias that is not in the registry yet is **discovered on demand** rather
+	/// than refused. The routes table is filled by the background pass, which a
+	/// turn deliberately does not wait for, so a model that calls an `mcp__` tool
+	/// on its very first turn (every fast, local model does) used to get
+	/// `mcp: unknown tool` for a tool the harness had just granted. The grant on
+	/// the session row is the user's decision that this alias exists, so the alias
+	/// is enough to resolve it: `mcp__<server>__…` names the server, and one
+	/// `refresh` pass registers every alias it lists.
+	///
+	/// A server that is not configured at all still fails, and fails *before* any
+	/// spawn: the alias's server prefix is checked against the config list first.
 	pub async fn call(&self, alias: &str, args: &Value) -> Result<String, String> {
-		let route = {
+		let mut route = {
 			let routes = self.routes.read().unwrap();
 			routes.get(alias).cloned()
 		};
+
+		if route.is_none() {
+			let server = alias
+				.strip_prefix("mcp__")
+				.and_then(|rest| rest.split("__").next())
+				.ok_or_else(|| format!("mcp: unknown tool {alias}"))?
+				.to_string();
+			// Accept the sanitized spelling the alias carries, which is not
+			// necessarily the manifest's own name (`ki-cad` -> `ki_cad`).
+			let known = self
+				.server_names()
+				.into_iter()
+				.find(|name| convert::sanitized(name) == server)
+				.ok_or_else(|| format!("mcp: unknown tool {alias}"))?;
+			self.refresh()
+				.await
+				.map_err(|error| format!("mcp: discovering {known} failed: {error}"))?;
+			route = {
+				let routes = self.routes.read().unwrap();
+				routes.get(alias).cloned()
+			};
+		}
+
 		let route = match route {
-			Some(r) => r,
-			None => return Err(format!("mcp: unknown tool {alias}")),
+			Some(route) => route,
+			None => {
+				return Err(format!(
+					"mcp: unknown tool {alias} (the server did not list a tool with that name)"
+				))
+			}
 		};
 
 		// Connect first if needed. Distinguish connection failures with the
@@ -262,5 +299,80 @@ impl McpHub {
 			serde_json::from_value(result).map_err(|e| format!("mcp {}: bad result: {e}", route.server))?;
 		convert::call_result_text(&call_result)
 			.map_err(|e| format!("mcp {}: {e}", route.server))
+	}
+
+	/// The manifest for one server, if it is configured.
+	pub fn server_config(&self, server: &str) -> Option<&McpServerConfig> {
+		self.config.iter().find(|config| config.name == server)
+	}
+
+	/// Every configured server name, sorted, for a palette or a `/mcp` listing.
+	pub fn server_names(&self) -> Vec<String> {
+		self.config.iter().map(|config| config.name.clone()).collect()
+	}
+
+	/// The rules a mention of `server` should add to a session: one allow per tool
+	/// it lists, plus the manifest's narrowings.
+	///
+	/// Eager on purpose — this is the one place connection is *not* deferred. A
+	/// mention says "use this server now", so waiting a turn for the lazy
+	/// discovery pass would mean the model is told to use tools it was never
+	/// offered. A failure comes back with the `connecting to <server> failed`
+	/// prefix so the caller can tell it apart from a tool that ran and failed.
+	pub async fn activate(
+		&self,
+		server: &str,
+	) -> Result<(super::activate::Activation, Origin), String> {
+		let config = self
+			.server_config(server)
+			.ok_or_else(|| format!("mcp: no such server '{server}'"))?;
+		let origin = config.origin;
+		let narrowings = super::activate::tool_narrowings(&config.narrowings());
+
+		let tools = self
+			.discover_server(server)
+			.await
+			.map_err(|error| format!("mcp: connecting to {server} failed: {error}"))?;
+
+		// Register the fresh specs so the very next turn offers them, without
+		// waiting for the background pass. Replacing this server's entries first
+		// keeps a re-activation from duplicating aliases.
+		self.install_routes(server, &tools);
+
+		let activation = super::activate::session_rules(server, &tools, &narrowings);
+		Ok((activation, origin))
+	}
+
+	/// Replace one server's routes and specs with a freshly listed set.
+	fn install_routes(&self, name: &str, tools: &[convert::McpTool]) {
+		let previous: Vec<String> = self
+			.discovered
+			.read()
+			.unwrap()
+			.get(name)
+			.cloned()
+			.unwrap_or_default();
+
+		let mut specs = self.specs.write().unwrap();
+		let mut routes = self.routes.write().unwrap();
+		let mut discovered = self.discovered.write().unwrap();
+
+		specs.retain(|spec| !previous.iter().any(|alias| spec.name == alias.as_str()));
+		let mut aliases = Vec::with_capacity(tools.len());
+		for tool in tools {
+			let spec = convert::tool_spec(name, tool);
+			let alias = spec.name.to_string();
+			routes.insert(
+				alias.clone(),
+				Route {
+					server: name.to_string(),
+					real_name: tool.name.clone(),
+					spec: spec.clone(),
+				},
+			);
+			specs.push(spec);
+			aliases.push(alias);
+		}
+		discovered.insert(name.to_string(), aliases);
 	}
 }

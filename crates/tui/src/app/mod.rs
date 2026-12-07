@@ -56,14 +56,26 @@ pub struct App {
     shells_panel: Option<ShellPicker>,
     /// The model's TODO list, pushed by the binary after every change.
     todos: Todos,
+    /// The model's decision list, pushed by the binary after every change.
+    decisions: Decisions,
     /// The interactive agent creation form, when `/agents add` is active.
     agent_form: Option<AgentForm>,
     /// A model tool call waiting on an `ask` permission rule.
     permission: Option<PermissionPrompt>,
+    /// The decision the turn is blocked on, while `decision_ask` waits.
+    decision_prompt: Option<DecisionPrompt>,
+    /// Cursor into the modal's numbered options; reset to 0 when a prompt opens.
+    decision_cursor: usize,
+    /// Ticked option indices for a `multiple_ask` prompt, kept sorted so the
+    /// answer reads in option order however the user clicked.
+    decision_ticks: std::collections::BTreeSet<usize>,
     tick: u64,
     picker: Option<Picker>,
     /// Commands available to the input autocomplete, set by the binary.
     commands: Vec<CommandEntry>,
+    /// Verbs each command accepts (`/mcp` → `search`, `inspect`, …), so the
+    /// palette can complete past the command name. Keyed by the command name.
+    subcommands: Vec<(String, Vec<CommandEntry>)>,
     /// Installed skills offered after `/skill:` in the autocomplete.
     skills: Vec<CommandEntry>,
     /// Agents, files, and directories offered after `@` in the autocomplete.
@@ -102,6 +114,8 @@ pub struct App {
     todos_section: PanelSectionState,
     /// Collapse/scroll state of the docked sub-agent section.
     subagents_section: PanelSectionState,
+    /// Collapse/scroll state of the docked decisions section.
+    decisions_section: PanelSectionState,
     /// Row geometry of the docked column, recorded by the renderer each frame.
     panel_layout: PanelLayout,
     /// Maps each visible transcript row (0 = the first row under the title) to
@@ -128,12 +142,15 @@ impl App {
             show_tool_output: false,
             shells: Shells::new(),
             shells_panel: None,
-            todos: Todos::default(),
             agent_form: None,
             permission: None,
+            decision_prompt: None,
+            decision_cursor: 0,
+            decision_ticks: std::collections::BTreeSet::new(),
             tick: 0,
             picker: None,
             commands: Vec::new(),
+            subcommands: Vec::new(),
             skills: Vec::new(),
             mentions: Vec::new(),
             mention_selected: 0,
@@ -152,7 +169,10 @@ impl App {
             subagent_hits: Vec::new(),
             todos_section: PanelSectionState::default(),
             subagents_section: PanelSectionState::default(),
+            decisions_section: PanelSectionState::default(),
             panel_layout: PanelLayout::default(),
+            todos: Todos::default(),
+            decisions: Decisions::default(),
         }
     }
 

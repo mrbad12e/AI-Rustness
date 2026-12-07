@@ -57,6 +57,14 @@ pub fn alias(server: &str, tool: &str) -> String {
 
 /// Map every byte to [a-z0-9_]: ascii lowercase, anything else (including `.`
 /// and `-`) -> `_`.
+///
+/// Public because dispatch has to compare the sanitized spelling a manifest's
+/// name takes in an alias (`ki-cad` becomes `ki_cad`) with the prefix the model
+/// calls, and duplicating the mapping is how the two would drift apart.
+pub fn sanitized(s: &str) -> String {
+	sanitize(s)
+}
+
 fn sanitize(s: &str) -> String {
 	s.bytes()
 		.map(|b| match b {

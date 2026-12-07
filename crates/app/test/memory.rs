@@ -8,8 +8,9 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::repl::{
-    DreamReport, edit_memory_by_prefix, memory_report, remove_memory_by_prefix, short_id,
+use crate::dream::DreamReport;
+use crate::memory::{
+    edit_memory_by_prefix, memory_report, remove_memory_by_prefix, short_id,
 };
 
 /// A scene directory that deletes itself when the test ends. Memory is per-project

@@ -192,6 +192,8 @@ impl App {
                 grant,
                 warning,
             } => self.show_permission_wide(tool, summary, grant, warning),
+            Update::Decisions(decisions) => self.set_decisions(decisions),
+            Update::DecisionPrompt(prompt) => self.show_decision_prompt(prompt),
             Update::Steered { text } => {
                 self.push(Role::User, format!("(steering)\n{}", text));
             }

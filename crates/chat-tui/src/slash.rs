@@ -104,7 +104,7 @@ pub(super) fn handle_command(
         Command::Memory(action) => return Ok(CommandOutcome::Memory(action)),
         Command::Rewind => open_rewind(store, &session.id, app),
         Command::Init => {
-            match crate::repl::init_project() {
+            match repl::init_project() {
                 Ok(path) => app.apply(Update::Info(format!(
                     "Project instructions initialized at {}. Edit that file to describe the project for coding agents.",
                     path.display()
@@ -146,6 +146,11 @@ pub(super) fn handle_command(
                     name
                 )));
                 return Ok(CommandOutcome::SkillRemove(name));
+            }
+            // The skill file is already read and the prompt composed; the caller
+            // runs the turn, because it owns the client and the live event loop.
+            commands::SkillReport::Invoke(invocation) => {
+                return Ok(CommandOutcome::SkillInvoke(invocation));
             }
         },
         Command::Agent(subcommand) => match subcommand {
@@ -250,6 +255,8 @@ pub(super) fn handle_command(
         Command::Mouse(request) => set_mouse_capture(request, app, terminal),
         Command::Provider => return Ok(CommandOutcome::Provider),
         Command::Models => return Ok(CommandOutcome::Models),
+        Command::Mcp(action) => return Ok(CommandOutcome::Mcp(action)),
+        Command::Decide(n) => return Ok(CommandOutcome::Decide(n)),
         Command::Unknown(name) => {
             app.apply(Update::Error(format!(
                 "Unknown command '{}'. Try /help.",
@@ -285,5 +292,13 @@ pub(super) enum CommandOutcome {
     SkillRemove(String),
     /// Open a skill's `SKILL.md` in `$EDITOR`; the caller owns the terminal.
     SkillEdit(String),
+    /// Run a turn under an installed skill; the caller owns the turn runner.
+    SkillInvoke(commands::SkillInvocation),
+    /// Discover or install an MCP server from the Official MCP Registry; the
+    /// caller owns the registry client and manifest directory.
+    Mcp(commands::McpAction),
+    /// Answer the pending decision by its number; the caller calls
+    /// `decision::decision_api().answer_by_number(n)`.
+    Decide(usize),
 }
 

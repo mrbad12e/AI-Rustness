@@ -1,0 +1,17 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+agents = { path = "../agents" }
+anyhow.workspace = true
+chat = { path = "../chat" }
+mcp = { path = "../mcp" }
+mentions = { path = "../mentions" }
+permissions = { path = "../permissions" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+store = { path = "../store" }
+tokio.workspace = true

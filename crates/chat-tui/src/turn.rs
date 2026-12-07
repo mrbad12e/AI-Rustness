@@ -77,6 +77,9 @@ pub(super) fn poll_ui(
                     }
                     // No turn is running here, so there is nothing to answer.
                     Some(Action::Permission(_)) => {}
+                    // A decision modal only exists while a turn is running; if it
+                    // is somehow open now, ignore it until a turn picks it up.
+                    Some(Action::Decide(_)) | Some(Action::DecideFree(_)) | Some(Action::DecideMulti(_)) => {}
                     None => {}
                 }
             }
@@ -160,6 +163,35 @@ pub(super) enum TurnOutcome {
     Quit,
 }
 
+/// What the turn loop should send for one submission.
+///
+/// Two kinds, because they differ in one thing that matters: who expands
+/// `@`-mentions. A typed line is expanded by the turn, since the user may have
+/// written `@src/main.rs` into it. A composed prompt (a `/skill` invocation) is
+/// already assembled — the caller expanded the *task* and deliberately left the
+/// skill file alone — so running the expander over it again would treat text
+/// inside a `SKILL.md` as mentions.
+pub(super) enum Submission<'a> {
+    /// Text the user typed. `display` overrides the transcript line, which
+    /// `/loop` uses to show the user's task while sending a longer protocol.
+    Typed {
+        text: &'a str,
+        display: Option<&'a str>,
+    },
+    /// A prompt the caller composed, sent verbatim.
+    Composed { prompt: &'a str, display: &'a str },
+}
+
+impl Submission<'_> {
+    /// The line the transcript shows for this submission.
+    fn display(&self) -> &str {
+        match self {
+            Submission::Typed { text, display } => display.unwrap_or(text),
+            Submission::Composed { display, .. } => display,
+        }
+    }
+}
+
 /// Runs one turn while the UI keeps repainting and handling keys.
 ///
 /// A single [`CancelToken`] lives for the whole app loop: it is reset before
@@ -169,6 +201,7 @@ pub(super) enum TurnOutcome {
 /// this tool ran` for the calls it did not run, and finish cleanly. If it does
 /// not stop in time, the future is dropped as before and the user is told a
 /// tool did not stop.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_ui_turn(
     client: &Client,
     session: &mut Session,
@@ -177,10 +210,7 @@ pub(super) async fn run_ui_turn(
     history: &mut Vec<ChatMessage>,
     next_seq: &mut i64,
     store: &mut Store,
-    text: &str,
-    // What the transcript shows for this turn. `None` shows the sent text;
-    // `/loop` shows the user's task while sending the longer protocol.
-    display: Option<&str>,
+    submission: Submission<'_>,
     steering: &Steering,
     cancel: &CancelToken,
     updates_tx: &Sender<Update>,
@@ -189,7 +219,7 @@ pub(super) async fn run_ui_turn(
     app: &mut App,
     terminal: &mut Terminal,
 ) -> Result<TurnOutcome> {
-    app.apply(Update::User(display.unwrap_or(text).to_string()));
+    app.apply(Update::User(submission.display().to_string()));
     app.apply(Update::Busy(true));
     app.tick();
     terminal.draw(app)?;
@@ -199,20 +229,50 @@ pub(super) async fn run_ui_turn(
         current_child: None,
     };
     let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
-    let turn = run_once_report(
-        client,
-        session,
-        api_key,
-        options,
-        history,
-        next_seq,
-        store,
-        text,
-        &mut observer,
-        &mut approver,
-        steering,
-        cancel,
-    );
+    // A decision responder answers `decision_ask` on this turn's thread. It is
+    // cleared when the turn ends so a later non-interactive run does not
+    // inherit it.
+    let decision_responder = TuiDecisionResponder::new(updates_tx.clone());
+    let decision_tx = decision_responder.1.clone();
+    decision::decision_api().set_responder(Some(decision_responder.0.clone()));
+    let turn = async {
+        match submission {
+            Submission::Typed { text, .. } => {
+                run_once_report(
+                    client,
+                    session,
+                    api_key,
+                    options,
+                    history,
+                    next_seq,
+                    store,
+                    text,
+                    &mut observer,
+                    &mut approver,
+                    steering,
+                    cancel,
+                )
+                .await
+            }
+            Submission::Composed { prompt, .. } => {
+                repl::submit_turn(
+                    client,
+                    session,
+                    api_key,
+                    options,
+                    history,
+                    next_seq,
+                    store,
+                    prompt,
+                    &mut observer,
+                    &mut approver,
+                    steering,
+                    cancel,
+                )
+                .await
+            }
+        }
+    };
     tokio::pin!(turn);
 
     let mut dirty = false;
@@ -275,6 +335,25 @@ pub(super) async fn run_ui_turn(
                                 Some(Action::Permission(answer)) => {
                                     let _ = permission_tx.send(answer);
                                 }
+                                Some(Action::Decide(n)) => {
+                                    let _ = decision_tx.send(n);
+                                    // Drop the modal as soon as the answer is on
+                                    // its way: otherwise it stays on screen while
+                                    // the tool thread wakes and the model reads the
+                                    // answer, which looks like nothing happened.
+                                    app.clear_decision_prompt();
+                                    dirty = true;
+                                }
+                                Some(Action::DecideFree(text)) => {
+                                    decision_responder.0.set_free_text(text);
+                                    app.clear_decision_prompt();
+                                    dirty = true;
+                                }
+                                Some(Action::DecideMulti(indices)) => {
+                                    decision_responder.0.set_multi(indices);
+                                    app.clear_decision_prompt();
+                                    dirty = true;
+                                }
                                 _other => {}
                             }
                         }
@@ -308,6 +387,10 @@ pub(super) async fn run_ui_turn(
     };
 
     app.apply(Update::Busy(false));
+    // Clear the responder so a later non-interactive run does not inherit it,
+    // including on cancel/error.
+    decision::decision_api().set_responder(None);
+    app.clear_decision_prompt();
     let report = match outcome {
         Ok(report) => Some(report),
         Err(error) => {
@@ -368,12 +451,15 @@ pub(super) async fn run_ui_loop(
         // The task is shown once, even though the first turn sends the same
         // text; continuation turns show their protocol message, which is short
         // and explains what the model was asked to do.
-        let display = (iteration == 1).then_some(request.task.as_str());
+        let submission = Submission::Typed {
+            text: &text,
+            display: (iteration == 1).then_some(request.task.as_str()),
+        };
 
         // A fresh token per iteration: Esc only cancels the turn it is pressed
         // during, and a completed iteration must not poison the next one.
         cancel.reset();
-        let tools_before = crate::repl::tool_result_count(history);
+        let tools_before = repl::tool_result_count(history);
         let outcome = run_ui_turn(
             client,
             session,
@@ -382,8 +468,7 @@ pub(super) async fn run_ui_loop(
             history,
             next_seq,
             store,
-            &text,
-            display,
+            submission,
             steering,
             cancel,
             updates_tx,
@@ -399,7 +484,7 @@ pub(super) async fn run_ui_loop(
         };
         let cancelled = cancel.is_cancelled();
         let failure = report.as_ref().and_then(|report| report.failure.clone());
-        let tools_ran = crate::repl::tool_result_count(history) > tools_before;
+        let tools_ran = repl::tool_result_count(history) > tools_before;
         last_report = report;
 
         if cancelled {
@@ -416,7 +501,7 @@ pub(super) async fn run_ui_loop(
             return Ok(TurnOutcome::Ended(last_report));
         }
 
-        let answer = crate::repl::last_assistant_answer(history).unwrap_or_default();
+        let answer = repl::last_assistant_answer(history).unwrap_or_default();
         if commands::loop_is_done(&answer) {
             app.apply(Update::Info(format!(
                 "Loop complete after {} iteration(s).",
@@ -600,10 +685,16 @@ pub(super) async fn run_ui_review(
         current_child: None,
     };
     let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
+    // A decision responder answers `decision_ask` on this turn's thread. It is
+    // cleared when the turn ends so a later non-interactive run does not
+    // inherit it.
+    let decision_responder = TuiDecisionResponder::new(updates_tx.clone());
+    let decision_tx = decision_responder.1.clone();
+    decision::decision_api().set_responder(Some(decision_responder.0.clone()));
     // `/review` owns its input prompt, so nothing steers it mid-review.
     let steering = Steering::default();
     let cancel = CancelToken::default();
-    let turn = crate::repl::run_once_with(
+    let turn = repl::run_once_with(
         client,
         session,
         api_key,
@@ -646,6 +737,18 @@ pub(super) async fn run_ui_review(
                                 Some(Action::Permission(answer)) => {
                                     let _ = permission_tx.send(answer);
                                 }
+                                Some(Action::Decide(n)) => {
+                                    let _ = decision_tx.send(n);
+                                    app.clear_decision_prompt();
+                                }
+                                Some(Action::DecideFree(text)) => {
+                                    decision_responder.0.set_free_text(text);
+                                    app.clear_decision_prompt();
+                                }
+                                Some(Action::DecideMulti(indices)) => {
+                                    decision_responder.0.set_multi(indices);
+                                    app.clear_decision_prompt();
+                                }
                                 _other => {}
                             }
                         }
@@ -666,6 +769,12 @@ pub(super) async fn run_ui_review(
     };
 
     drain_updates(updates, app);
+    // Clear the responder here too, not just in `run_ui_turn`: leaving it
+    // installed keeps the process "interactive" for every later turn, and a
+    // later `decision_ask` would raise its modal into a channel whose UI loop
+    // has ended — waiting out the full default timeout instead of failing open.
+    decision::decision_api().set_responder(None);
+    app.clear_decision_prompt();
     app.apply(Update::Busy(false));
     app.tick();
     terminal.draw(app)?;

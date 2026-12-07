@@ -11,7 +11,16 @@ use anyhow::{Context, Result};
 use chat::ChatObserver;
 use store::Store;
 
-use crate::repl::DreamReport;
+/// Outcome of one `/dream` curation pass, for either front end to report.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DreamReport {
+    pub considered: usize,
+    pub promoted: usize,
+    pub merged: usize,
+    pub discarded: usize,
+    /// Verdicts that could not be applied, with the reason.
+    pub failed: Vec<String>,
+}
 
 /// Run one curation pass.
 ///

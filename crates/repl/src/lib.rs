@@ -12,38 +12,91 @@ use permissions::{Approval, ApprovalRequest, Approver, DenyApprover};
 use reqwest::Client;
 use store::{NewMessage, NewSession, Session, Store};
 
-use crate::config::{AgentsConfig, load_config, save_provider_config};
-use crate::mentions::expand_with_installed_agents;
-use crate::models::fetch_models_timeout;
-use crate::prompt::{prompt, prompt_or_eof};
+use app::config::{self, AgentsConfig, load_config, save_provider_config};
+use app::dream;
+use app::mcp_cmd::{mcp_add, mcp_inspect, mcp_list, mcp_remove, mcp_search};
+use app::memory::{edit_memory_by_prefix, memory_report, remove_memory_by_prefix, short_id};
+use app::mentions::{self, expand_with_installed_agents};
+use app::models::fetch_models_timeout;
+use app::prompt::{prompt, prompt_or_eof};
+use app::{prompt_parts, remember_active, short_session_id};
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 mod agent_cli;
 mod loop_run;
-mod memory;
 mod project;
 mod provider;
 mod review;
 mod session;
+mod skill;
 mod turn;
 
-pub(crate) use agent_cli::*;
-pub(crate) use loop_run::*;
-pub use memory::*;
-pub(crate) use project::*;
+pub use agent_cli::*;
+pub use loop_run::*;
+pub use project::*;
 use provider::*;
 use review::*;
 pub use session::*;
-use turn::StdinApprover;
+use skill::*;
+use turn::{StdinApprover, StdinDecisionResponder};
 
-fn short_session_id(id: &str) -> &str {
-    id.get(..16).unwrap_or(id)
+async fn handle_mcp(action: commands::McpAction) -> Result<String, String> {
+    match action {
+        commands::McpAction::Search(term) => mcp_search(&term).await,
+        commands::McpAction::Inspect(name) => mcp_inspect(&name).await,
+        commands::McpAction::Add { name, global } => {
+            let scope = if global {
+                app::mcp_cmd::Scope::Global
+            } else {
+                app::mcp_cmd::Scope::Project
+            };
+            mcp_add(&name, scope).await
+        }
+        commands::McpAction::List => mcp_list(),
+        commands::McpAction::Remove(name) => mcp_remove(&name),
+        commands::McpAction::Unknown(message) => Err(message),
+    }
+}
+
+/// The skill invocation in a one-line prompt, or `None` when the prompt is
+/// ordinary text.
+///
+/// Only `/skill` reaches this: every other `/`-command keeps its existing
+/// meaning in `--prompt` (a literal message), and widening that here would make
+/// `--prompt "/help"` a different program from today's.
+fn skill_invocation_from_line(text: &str) -> Option<commands::SkillInvocation> {
+    match commands::Command::parse(text) {
+        Some(commands::Command::Skill(subcommand)) => match commands::skill_report(&subcommand) {
+            commands::SkillReport::Invoke(invocation) => Some(invocation),
+            commands::SkillReport::Error(message) => {
+                eprintln!("{}", message);
+                None
+            }
+            // `list`, `show`, `edit`, `remove`: management, not a turn. Leaving
+            // them as text would send `/skill list` to the model as prose.
+            _ => {
+                eprintln!(
+                    "--prompt: only /skill:<name> <task> runs a skill; use the interactive \
+                     session for /skill list, show, edit, and remove."
+                );
+                None
+            }
+        },
+        _ => None,
+    }
 }
 
 /// Appends one user message and runs the tool loop with plain stdout output.
 /// Shared by the REPL and the `--prompt` one-shot mode.
+///
+/// A `--prompt` naming a single `/skill:<name> <task>` line is run as that skill
+/// invocation, so a skill is usable from a script or a schedule and not only
+/// from the interactive loop. The spelling is strict on purpose: one command
+/// line only, because `--prompt` sends everything else as ordinary text and
+/// quietly changing that for some inputs would be worse than not supporting it.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_once(
     client: &Client,
@@ -55,9 +108,33 @@ pub async fn run_once(
     store: &mut Store,
     text: &str,
 ) -> Result<()> {
-    // `--prompt` never reads stdin, so an `ask` verdict fails closed here.
+    // `--prompt` never reads stdin, so an `ask` verdict fails closed here, and
+    // `decision_ask` must fail *open*: with no responder and no listener
+    // installed the process is not interactive, so the tool returns its
+    // "no human is available" line instead of blocking for the default timeout.
+    // Clearing both is what guarantees that for every one-shot caller
+    // (`--prompt`, a schedule, `--tui --prompt`), even after an earlier turn in
+    // the same process installed a responder.
+    decision::decision_api().set_responder(None);
+    decision::decision_api().set_listener(None);
     let mut approver = DenyApprover;
     let cancel = CancelToken::default();
+    if let Some(invocation) = skill_invocation_from_line(text) {
+        return run_skill(
+            client,
+            session,
+            api_key,
+            options,
+            history,
+            next_seq,
+            store,
+            invocation,
+            &mut PrintObserver::default(),
+            &mut approver,
+            &cancel,
+        )
+        .await;
+    }
     run_once_with(
         client,
         session,
@@ -125,20 +202,52 @@ pub async fn run_once_report(
     // this is the path every normal turn takes, so using the plain expander here
     // made `@explorer` warn "no file, directory, or agent" even though the agent
     // existed and the `@` palette offered it.
+    //
+    // `@mcp:<name>` goes through the same call: it connects the server, attaches
+    // what it listed, and adds the per-tool allow rules to the session (see
+    // `mentions::expand_and_activate`). Session-scoped, so nothing is restored.
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let expanded = expand_with_installed_agents(text, &cwd);
+    let expanded = crate::mentions::expand_and_activate(text, &cwd, session, store).await;
     for warning in &expanded.warnings {
         observer.warning(warning);
     }
     let text = expanded.text;
 
+    submit_turn(
+        client, session, api_key, options, history, next_seq, store, &text, observer, approver,
+        steering, cancel,
+    )
+    .await
+}
+
+/// Appends an already-composed user message and runs the turn over it.
+///
+/// Split out of [`run_once_report`] because a `/skill` invocation hands over a
+/// finished prompt: the skill's `SKILL.md`, the task, and the expanded
+/// attachments are assembled by the caller, and running the `@` expander over
+/// the result would treat text inside the skill file as mentions.
+#[allow(clippy::too_many_arguments)]
+pub async fn submit_turn(
+    client: &Client,
+    session: &mut Session,
+    api_key: &str,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    text: &str,
+    observer: &mut dyn ChatObserver,
+    approver: &mut dyn Approver,
+    steering: &Steering,
+    cancel: &CancelToken,
+) -> Result<chat::TurnReport> {
     history.push(ChatMessage {
         role: "user".to_string(),
-        content: Some(text.clone()),
+        content: Some(text.to_string()),
         tool_call_id: None,
         tool_calls: None,
     });
-    store.append_message(&session.id, *next_seq, &NewMessage::user(&text))?;
+    store.append_message(&session.id, *next_seq, &NewMessage::user(text))?;
     *next_seq += 1;
 
     run_turn(
@@ -316,6 +425,7 @@ pub async fn run_chat(
                 }
                 Handled::Review(path) => {
                     let mut approver = StdinApprover;
+                    decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
                     let cancel = CancelToken::default();
                     review_code(
                         client,
@@ -333,6 +443,7 @@ pub async fn run_chat(
                     .await?;
                 }
                 Handled::Loop(request) => {
+                    decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
                     run_loop(
                         client,
                         &mut current_session,
@@ -345,6 +456,54 @@ pub async fn run_chat(
                     )
                     .await?;
                 }
+                Handled::SkillInvoke(invocation) => {
+                    let mut approver = StdinApprover;
+                    decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
+                    let cancel = CancelToken::default();
+                    run_skill(
+                        client,
+                        &mut current_session,
+                        api_key.as_str(),
+                        &options,
+                        &mut history,
+                        &mut next_seq,
+                        store,
+                        invocation,
+                        &mut PrintObserver::default(),
+                        &mut approver,
+                        &cancel,
+                    )
+                    .await?;
+                }
+                Handled::Decide(n) => {
+                    let api = decision::decision_api();
+                    match (api.newest_pending(), n) {
+                        // Bare `/decide` (and a non-numeric argument) shows what
+                        // is waiting, with the numbering `/decide <n>` accepts.
+                        (Ok(Some(pending)), 0) => {
+                            println!("Pending: {}", pending.question);
+                            for label in decision::DecisionApi::option_labels(&pending) {
+                                println!("  {label}");
+                            }
+                            println!("Answer it with /decide <n>.");
+                        }
+                        (Ok(Some(pending)), n) => match api.answer_by_number(n) {
+                            Ok(decision) => {
+                                let chosen = decision
+                                    .answer
+                                    .and_then(|i| decision.options.get(i))
+                                    .cloned()
+                                    .unwrap_or_default();
+                                println!("Decided: {chosen}");
+                            }
+                            Err(error) => {
+                                println!("Could not decide {}: {error:#}", pending.id.short());
+                            }
+                        },
+                        (Ok(None), _) => println!("No pending decision."),
+                        (Err(error), _) => println!("Could not read decisions: {error:#}"),
+                    }
+                },
                 Handled::New => {
                     let system_prompt = chat::system_prompt();
                     let new_session = store.create_session(NewSession {
@@ -397,11 +556,22 @@ pub async fn run_chat(
                         Err(error) => println!("Could not initialize project: {}", error),
                     }
                 }
+                Handled::Mcp(action) => {
+                    // `run_chat` is already async, so this must be awaited: a
+                    // nested `Runtime::new().block_on` panicked with "Cannot
+                    // start a runtime from within a runtime" for every `/mcp`
+                    // subcommand, which is how `/mcp` came to look broken.
+                    match handle_mcp(action).await {
+                        Ok(text) => println!("{text}"),
+                        Err(error) => eprintln!("mcp error: {error}"),
+                    }
+                }
             }
             continue;
         }
 
         let mut approver = StdinApprover;
+        decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
         let cancel = CancelToken::default();
         run_once_with(
             client,

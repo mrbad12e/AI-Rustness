@@ -608,6 +608,12 @@ pub enum Update {
         /// policy reads a command string and never the child it starts.
         warning: String,
     },
+    /// The model's full decision list, pushed after each change. Carries the
+    /// JSON snapshot as opaque text so the UI crate needs no `decision` dep.
+    Decisions(Decisions),
+    /// The decision the turn is blocked on: rendered as a modal until it is
+    /// answered. The caller answers with [`Action::Decide`] or [`Action::DecideFree`].
+    DecisionPrompt(DecisionPrompt),
 }
 
 /// An `ask` permission prompt waiting for a key.
@@ -629,6 +635,106 @@ pub struct Todos {
     /// The session the UI is presenting. Its group is drawn first and the
     /// status line reports its progress; other owners are separate groups.
     pub main_owner: Option<String>,
+}
+
+/// One decision as the panel renders it: the question, its numbered options,
+/// and the answer when one was given. Kept as plain strings so the UI crate
+/// stays free of a `decision` or `serde` model dependency; the snapshot is
+/// opaque JSON.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Decisions {
+    pub items: Vec<DecisionRow>,
+    pub pending: usize,
+    pub answered: usize,
+    /// The session the UI is presenting. The pane draws that list first and the
+    /// status line reports its progress; other owners (sub-agent runs) are
+    /// shown as separate groups.
+    pub main_owner: Option<String>,
+}
+
+/// One row of the decisions pane: a numbered list with a cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionRow {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<String>,
+    pub context: String,
+    pub answer: Option<usize>,
+    /// Free-text answer supplied outside the numbered options, if any.
+    pub answer_text: Option<String>,
+    pub owner: String,
+    pub owner_label: String,
+}
+
+/// The decision the turn is blocked on: rendered as a modal while the model
+/// waits for `decision_ask`'s answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionPrompt {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<String>,
+    pub context: String,
+    /// True for `multiple_ask`: options render as checkboxes, Space toggles the
+    /// row under the cursor, and Enter submits the ticked set. Typing clears the
+    /// ticks (the exclusive rule), because the tool takes either the set or the
+    /// text, never both.
+    pub multiple: bool,
+}
+
+impl Decisions {
+    /// Parse the JSON snapshot the `decision` crate emits.
+    ///
+    /// Returns `None` for anything unparseable so a version skew shows a stale
+    /// panel instead of a panic or an empty list that looks like real data.
+    pub fn from_json(raw: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let items = value
+            .get("items")?
+            .as_array()?
+            .iter()
+            .map(|item| {
+                Some(DecisionRow {
+                    id: item.get("id")?.as_str()?.to_string(),
+                    question: item.get("question")?.as_str()?.to_string(),
+                    options: item
+                        .get("options")?
+                        .as_array()?
+                        .iter()
+                        .map(|option| option.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()?,
+                    context: item.get("context")?.as_str()?.to_string(),
+                    answer: item
+                        .get("answer")
+                        .and_then(|a| a.as_u64())
+                        .map(|n| n as usize),
+                    answer_text: item
+                        .get("answer_text")
+                        .and_then(|t| t.as_str())
+                        .map(str::to_string),
+                    owner: item
+                        .get("owner")
+                        .and_then(|owner| owner.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    owner_label: item
+                        .get("owner_label")
+                        .and_then(|label| label.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let count = |key: &str| value.get(key).and_then(|n| n.as_u64()).unwrap_or(0) as usize;
+        Some(Self {
+            pending: count("pending"),
+            answered: count("answered"),
+            main_owner: value
+                .get("main_owner")
+                .and_then(|owner| owner.as_str())
+                .map(str::to_string),
+            items,
+        })
+    }
 }
 
 /// One TODO row: the handle `todo_list` prints, its title, and its state.
@@ -741,6 +847,12 @@ pub enum Action {
     ToggleMouseCapture,
     /// Answer an open permission prompt.
     Permission(Approval),
+    /// Answer the open decision modal with the 0-based option index.
+    Decide(usize),
+    /// Answer the open decision modal with free text typed on the input line.
+    DecideFree(String),
+    /// Answer a `multiple_ask` modal with the 0-based option indices ticked.
+    DecideMulti(Vec<usize>),
 }
 
 /// Keep memory bounded for very long sessions; the scrollback is best-effort.
@@ -783,6 +895,7 @@ pub(crate) struct SubagentHit {
 pub enum PanelSection {
     Todos,
     Subagents,
+    Decisions,
 }
 
 /// The rows one section of the docked column occupied in the last frame.

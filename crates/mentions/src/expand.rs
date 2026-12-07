@@ -44,6 +44,56 @@ impl AgentInfo {
     }
 }
 
+/// One tool of an MCP server, as the model should see it in an attachment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolInfo {
+    /// The alias the model calls (`mcp__<server>__<tool>`), not the server's own
+    /// name: the alias is what appears in the tool list, so quoting anything else
+    /// would name a tool the model cannot call.
+    pub name: String,
+    pub description: String,
+    /// The tool's input schema, already rendered as JSON.
+    pub schema: Option<String>,
+}
+
+impl ToolInfo {
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        schema: Option<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            schema,
+        }
+    }
+}
+
+/// An MCP server the caller has already connected and listed.
+///
+/// The crate deliberately does not read `mcp.json` or spawn anything: connecting
+/// is the caller's job (it owns the async runtime and the config directory), and
+/// keeping it out of here is what lets these blocks be tested without a child
+/// process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpInfo {
+    pub name: String,
+    /// One line about where the server came from and what it runs.
+    pub detail: String,
+    pub tools: Vec<ToolInfo>,
+}
+
+impl McpInfo {
+    pub fn new(name: impl Into<String>, detail: impl Into<String>, tools: Vec<ToolInfo>) -> Self {
+        Self {
+            name: name.into(),
+            detail: detail.into(),
+            tools,
+        }
+    }
+}
+
 /// The result of expanding every mention in one user message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expanded {
@@ -52,6 +102,13 @@ pub struct Expanded {
     /// Problems worth telling the user about. The raw token is never dropped, so
     /// the model still sees what was typed.
     pub warnings: Vec<String>,
+    /// MCP servers this message named, in the order they were mentioned.
+    ///
+    /// Reported rather than acted on: this crate cannot touch a session, so the
+    /// caller is what turns a name into a permission grant. That keeps the crate
+    /// dependent on `agents` alone and makes the grant happen in one place, next
+    /// to the session row it writes.
+    pub mcp_servers: Vec<String>,
 }
 
 /// Expands mentions relative to the current working directory, without agents.
@@ -73,12 +130,51 @@ pub fn expand_mentions_in(text: &str, base: &Path) -> Expanded {
 /// When both exist the file is still reachable as `@./reviewer`, and a warning
 /// says so.
 pub fn expand_mentions_with(text: &str, base: &Path, agents: &[AgentInfo]) -> Expanded {
+    expand_mentions_full(text, base, agents, &[])
+}
+
+/// Expands mentions with both an agent list and the configured MCP servers.
+///
+/// `@mcp:<name>` is deliberately **not** resolved here: this function can only
+/// attach what it is given, so an unknown server warns and attaches nothing. The
+/// caller connects the server and adds its tools to the session; what the model
+/// reads from this block is the server's identity and the tools the caller just
+/// listed for it.
+pub fn expand_mentions_full(
+    text: &str,
+    base: &Path,
+    agents: &[AgentInfo],
+    servers: &[McpInfo],
+) -> Expanded {
     let mut expanded = text.to_string();
     let mut warnings = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut remaining = MAX_TOTAL_BYTES;
+    let mut mcp_servers: Vec<String> = Vec::new();
 
     for mention in parse_mentions(text) {
+        // `mcp:<name>` is a namespace, never a path: handled before anything
+        // touches the filesystem so `@mcp:x` cannot be mistaken for a file named
+        // `mcp:x` and cannot depend on what the cwd happens to contain.
+        if let Some(name) = mcp_target(&mention.target) {
+            if seen.insert(format!("mcp:{name}")) {
+                match servers.iter().find(|server| server.name == name) {
+                    Some(server) => {
+                        if let Some(block) = attach_mcp(server, &mut remaining, &mut warnings) {
+                            expanded.push_str("\n\n");
+                            expanded.push_str(&block);
+                        }
+                        mcp_servers.push(server.name.clone());
+                    }
+                    None => warnings.push(format!(
+                        "no MCP server named '{name}' (from {}); see ~/.agents/mcp/ or .agents/mcp/",
+                        mention.raw
+                    )),
+                }
+            }
+            continue;
+        }
+
         if let Some(block) =
             resolve_mention(&mention, base, agents, &mut seen, &mut remaining, &mut warnings)
         {
@@ -90,7 +186,63 @@ pub fn expand_mentions_with(text: &str, base: &Path, agents: &[AgentInfo]) -> Ex
     Expanded {
         text: expanded,
         warnings,
+        mcp_servers,
     }
+}
+
+/// The server name in an `mcp:<name>` target, or `None` when the target is
+/// something else. A trailing `/` would make it a path, so it is rejected
+/// explicitly.
+fn mcp_target(target: &str) -> Option<&str> {
+    let name = target.strip_prefix("mcp:")?.trim_end_matches(':');
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some(name)
+}
+
+/// Renders `<mcp name="…">` for an activated server: enough for the model to know
+/// which tools it now has, and where they came from.
+///
+/// The tool descriptions are the server's own text and are therefore untrusted —
+/// they are passed through `defuse_block_close` like every other attachment body
+/// so a description cannot end the block and speak as the harness.
+fn attach_mcp(server: &McpInfo, remaining: &mut usize, warnings: &mut Vec<String>) -> Option<String> {
+    if *remaining == 0 {
+        warnings.push(format!(
+            "attachment budget exhausted; skipped MCP server '{}'",
+            server.name
+        ));
+        return None;
+    }
+
+    let mut body = String::new();
+    if !server.detail.is_empty() {
+        body.push_str(&server.detail);
+        body.push('\n');
+    }
+    for tool in &server.tools {
+        body.push_str(&format!("- {} — {}", tool.name, tool.description));
+        if let Some(schema) = &tool.schema {
+            body.push_str(&format!("\n  input: {schema}"));
+        }
+        body.push('\n');
+    }
+    if server.tools.is_empty() {
+        body.push_str("(this server listed no tools)\n");
+    }
+
+    let limit = MAX_FILE_BYTES.min(*remaining);
+    let truncated = body.len() > limit;
+    *remaining -= body.len().min(limit);
+
+    let mut block = format!("<mcp name=\"{}\">\n", escape_attribute(&server.name));
+    block.push_str(&defuse_block_close(&body[..body.len().min(limit)], BLOCK_CLOSERS));
+    if truncated {
+        block.push_str(&format!("[truncated after {} bytes]\n", limit));
+    }
+    block.push_str("</mcp>");
+    Some(block)
 }
 
 /// Resolves one mention to an attachment block.
@@ -338,7 +490,7 @@ fn defuse_block_close(text: &str, closing_tags: &[&str]) -> String {
 
 /// Every `</…>` that could end a block early, closed in one place so a new block
 /// kind cannot forget one.
-const BLOCK_CLOSERS: &[&str] = &["agent", "instructions", "file", "directory"];
+const BLOCK_CLOSERS: &[&str] = &["agent", "instructions", "file", "directory", "mcp"];
 
 /// Whether `text` may start a mention at `index`. Exposed so callers highlight
 /// exactly what the tokenizer would expand.
