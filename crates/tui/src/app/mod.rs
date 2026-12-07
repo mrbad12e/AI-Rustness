@@ -64,6 +64,9 @@ pub struct App {
     picker: Option<Picker>,
     /// Commands available to the input autocomplete, set by the binary.
     commands: Vec<CommandEntry>,
+    /// Verbs each command accepts (`/mcp` → `search`, `inspect`, …), so the
+    /// palette can complete past the command name. Keyed by the command name.
+    subcommands: Vec<(String, Vec<CommandEntry>)>,
     /// Installed skills offered after `/skill:` in the autocomplete.
     skills: Vec<CommandEntry>,
     /// Agents, files, and directories offered after `@` in the autocomplete.
@@ -134,6 +137,7 @@ impl App {
             tick: 0,
             picker: None,
             commands: Vec::new(),
+            subcommands: Vec::new(),
             skills: Vec::new(),
             mentions: Vec::new(),
             mention_selected: 0,

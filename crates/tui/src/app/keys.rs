@@ -250,6 +250,10 @@ impl App {
 
         // Copy what the menu needs before mutating the app, since the menu
         // borrows the command list.
+        //
+        // A verb list takes precedence over the command names: when it is
+        // showing, the highlighted row is a word such as `add`, not `/mcp`.
+        let subcommand = self.subcommand_query().map(|(index, _)| index);
         let menu = self.command_menu().map(|menu| {
             (
                 menu.items.len(),
@@ -271,7 +275,9 @@ impl App {
                 }
                 KeyCode::Tab => {
                     if let Some((name, arguments)) = chosen {
-                        if self.skill_query().is_some() {
+                        if let Some(index) = subcommand {
+                            self.complete_subcommand(index, &name);
+                        } else if self.skill_query().is_some() {
                             self.complete_skill(&name);
                         } else {
                             self.complete_command(&name, &arguments);
@@ -291,6 +297,26 @@ impl App {
                     // `/skill:find-...`), so a partial skill name is not
                     // silently replaced by the bare command.
                     if let Some((name, arguments)) = chosen {
+                        // In the verb list, Enter finishes the word rather than
+                        // running a half-typed one (`/mcp ad` must not become
+                        // `/mcp`), but a verb the user has typed in full and
+                        // that takes no argument is submitted: `/mcp list`
+                        // re-completing itself forever made it look stuck.
+                        if let Some(index) = subcommand {
+                            let typed = self.input.trim().to_string();
+                            let completed = self
+                                .subcommand_completion(index, &name)
+                                .unwrap_or_default();
+                            if !requires_argument(&arguments) && completed == typed {
+                                if self.busy {
+                                    return None;
+                                }
+                                self.clear_input();
+                                return Some(Action::Submit(typed));
+                            }
+                            self.complete_subcommand(index, &name);
+                            return None;
+                        }
                         if self.skill_query().is_some() {
                             self.complete_skill(&name);
                             return None;

@@ -126,6 +126,60 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
 ];
 
+/// One word the palette offers after a command name, with the usage hint for
+/// whatever follows it.
+///
+/// Commands whose argument is a fixed set of verbs are unusable from memory
+/// (nobody remembers whether `/mcp` takes `find` or `search`), so the palette
+/// completes the verbs instead of only the command name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubcommandSpec {
+    pub name: &'static str,
+    /// Inline usage hint for this subcommand, e.g. `<name>`; empty when none.
+    pub arguments: &'static str,
+    pub description: &'static str,
+}
+
+/// The `/mcp` verbs, in the order the command's own usage message names them.
+pub const MCP_SUBCOMMANDS: &[SubcommandSpec] = &[
+    SubcommandSpec {
+        name: "search",
+        arguments: "<term>",
+        description: "find servers in the Official MCP Registry",
+    },
+    SubcommandSpec {
+        name: "inspect",
+        arguments: "<name>",
+        description: "show a server's packages, env vars, and whether it can run here",
+    },
+    SubcommandSpec {
+        name: "add",
+        arguments: "<name>",
+        description: "install a server into .agents/mcp, then health-check it",
+    },
+    SubcommandSpec {
+        name: "list",
+        arguments: "",
+        description: "show the servers configured in both trees",
+    },
+    SubcommandSpec {
+        name: "remove",
+        arguments: "<name>",
+        description: "delete a server's manifest",
+    },
+];
+
+/// The subcommands the input palette offers after `command`.
+///
+/// A command without a fixed verb set returns an empty slice, so the palette
+/// keeps its existing name-only behaviour.
+pub fn subcommands(command: &str) -> &'static [SubcommandSpec] {
+    match command {
+        "/mcp" => MCP_SUBCOMMANDS,
+        _ => &[],
+    }
+}
+
 /// How many turns `/loop` runs when the user does not name a cap.
 pub const DEFAULT_LOOP_ITERATIONS: usize = 5;
 

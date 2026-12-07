@@ -462,6 +462,14 @@ impl App {
         self.command_dismissed = false;
     }
 
+    /// Supplies the verbs a command accepts, so `/mcp ` can complete `search`,
+    /// `add`, and the rest instead of leaving the user to remember them. Keys
+    /// are the command names (`/mcp`); commands with no entry keep their old
+    /// name-only behaviour.
+    pub fn set_subcommands(&mut self, subcommands: Vec<(String, Vec<CommandEntry>)>) {
+        self.subcommands = subcommands;
+    }
+
     /// Supplies the installed skill names offered while typing `/skill:<name>`.
     pub fn set_skills(&mut self, skills: Vec<CommandEntry>) {
         self.skills = skills;
@@ -483,6 +491,25 @@ impl App {
         Some(rest)
     }
 
+    /// The verb being typed after a command that has subcommands, with the
+    /// index of that command's entry in `self.subcommands`.
+    ///
+    /// Only a command word followed by one partial word counts, so the menu
+    /// disappears as soon as the argument after the verb starts (`/mcp add io`),
+    /// which is what keeps Enter working as "submit" there.
+    pub(super) fn subcommand_query(&self) -> Option<(usize, &str)> {
+        let rest = self.input.trim_start().strip_prefix('/')?;
+        let (command, partial) = rest.split_once(char::is_whitespace)?;
+        if command.is_empty() || partial.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let index = self
+            .subcommands
+            .iter()
+            .position(|(name, _)| name.strip_prefix('/') == Some(command))?;
+        Some((index, partial))
+    }
+
     /// The partial skill name while the user types `/skill:<name>` or
     /// `/skill <name>`, so installed skills can be picked from the palette
     /// instead of typed from memory.
@@ -502,13 +529,17 @@ impl App {
     /// Filters the command list for the current input. `None` hides the menu
     /// when the input is not a command, no command matches, or Esc dismissed it.
     /// While a `/skill:` argument is being typed, the list switches to the
-    /// installed skill names so the user can pick instead of typing them.
+    /// installed skill names so the user can pick instead of typing them; after
+    /// `/mcp ` it switches to that command's verbs for the same reason.
     pub fn command_menu(&self) -> Option<CommandMenu<'_>> {
         if self.command_dismissed || self.picker.is_some() || self.shells_panel.is_some() || self.agent_form.is_some() {
             return None;
         }
         if let Some(query) = self.skill_query() {
             return self.skill_menu(query);
+        }
+        if let Some((index, partial)) = self.subcommand_query() {
+            return self.subcommand_menu(index, partial);
         }
         let query = self.command_query()?.to_ascii_lowercase();
         // Rank exact/prefix matches above looser subsequence matches, keeping
@@ -520,6 +551,29 @@ impl App {
             .filter_map(|(index, entry)| {
                 let name = entry.name.strip_prefix('/').unwrap_or(&entry.name);
                 fuzzy_score(name, &query).map(|score| (score, index, entry))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let items: Vec<&CommandEntry> = scored
+            .into_iter()
+            .map(|(_, _, entry)| entry)
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        let selected = self.command_selected.min(items.len() - 1);
+        Some(CommandMenu { items, selected })
+    }
+
+    /// The rows for one command's verbs, ranked the same way as command names.
+    fn subcommand_menu(&self, index: usize, partial: &str) -> Option<CommandMenu<'_>> {
+        let (_, entries) = self.subcommands.get(index)?;
+        let query = partial.to_ascii_lowercase();
+        let mut scored: Vec<(i32, usize, &CommandEntry)> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                fuzzy_score(&entry.name, &query).map(|score| (score, index, entry))
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -635,12 +689,38 @@ impl App {
         };
         self.set_input(text);
         // A completed command keeps its own list open (so `/skill ` immediately
-        // shows the installed skills), but a completed command name must not
-        // keep matching itself: the query is reset instead of dismissing.
+        // shows the installed skills and `/mcp ` its verbs), but a completed
+        // command name must not keep matching itself: the query is reset instead
+        // of dismissing.
         self.command_selected = 0;
-        if !self.input.trim_start().starts_with("/skill") {
+        let keeps_menu = self.input.trim_start().starts_with("/skill")
+            || self
+                .subcommands
+                .iter()
+                .any(|(command, subs)| command == name.trim() && !subs.is_empty());
+        if !keeps_menu {
             self.command_dismissed = true;
         }
+    }
+
+    /// The command line that completes `name` after the command at `index`,
+    /// without the trailing space this palette adds when completing.
+    pub(super) fn subcommand_completion(&self, index: usize, name: &str) -> Option<String> {
+        let (command, _) = self.subcommands.get(index)?;
+        Some(format!("{command} {name}"))
+    }
+
+    /// Replaces the partial verb after `index`'s command with the selected one.
+    ///
+    /// The trailing space always follows, even for a verb that takes no
+    /// argument: it ends the verb token, so the palette closes and the next
+    /// Enter runs the command instead of re-selecting the same word.
+    pub(super) fn complete_subcommand(&mut self, index: usize, name: &str) {
+        let Some(text) = self.subcommand_completion(index, name) else {
+            return;
+        };
+        self.set_input(format!("{text} "));
+        self.command_selected = 0;
     }
 
     /// Replaces the partial skill name with the selected one, keeping the

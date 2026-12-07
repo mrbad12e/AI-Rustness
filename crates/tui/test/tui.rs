@@ -457,6 +457,143 @@ fn completing_the_skill_command_reveals_installed_skills() {
     assert_eq!(menu.items[0].name, "find-skills");
 }
 
+/// An app with `/mcp` and its five verbs, the shape the binary supplies.
+fn mcp_app() -> App {
+    let mut app = App::new("test");
+    app.set_commands(vec![CommandEntry {
+        name: "/mcp".to_string(),
+        arguments: "<search|inspect|add|list|remove> <name>".to_string(),
+        description: "discover and install MCP servers".to_string(),
+    }]);
+    let verb = |name: &str, arguments: &str, description: &str| CommandEntry {
+        name: name.to_string(),
+        arguments: arguments.to_string(),
+        description: description.to_string(),
+    };
+    app.set_subcommands(vec![(
+        "/mcp".to_string(),
+        vec![
+            verb("search", "<term>", "find servers in the registry"),
+            verb("inspect", "<name>", "show a server's details"),
+            verb("add", "<name>", "install a server"),
+            verb("list", "", "show configured servers"),
+            verb("remove", "<name>", "delete a manifest"),
+        ],
+    )]);
+    app
+}
+
+#[test]
+fn completing_the_mcp_command_reveals_its_verbs() {
+    // `/mcp` alone used to complete to `/mcp ` and then show nothing, which made
+    // the five verbs something the user had to remember.
+    let mut app = mcp_app();
+    app.set_input("/mc");
+    assert_eq!(app.command_menu().unwrap().items[0].name, "/mcp");
+
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), None);
+    assert_eq!(app.input(), "/mcp ");
+    let names: Vec<&str> = app
+        .command_menu()
+        .expect("the verb list should stay open")
+        .items
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["search", "inspect", "add", "list", "remove"]);
+}
+
+#[test]
+fn mcp_verbs_filter_and_complete_with_a_trailing_space() {
+    let mut app = mcp_app();
+    app.set_input("/mcp ad");
+    let menu = app.command_menu().unwrap();
+    assert_eq!(menu.items.len(), 1);
+    assert_eq!(menu.items[0].name, "add");
+
+    // A verb is completed, never submitted: just listing five words leaves the
+    // user typing the name the verb needs.
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    assert_eq!(app.input(), "/mcp add ");
+    assert!(
+        app.command_menu().is_none(),
+        "the trailing space ends the verb query"
+    );
+
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/mcp add".to_string()))
+    );
+}
+
+#[test]
+fn a_fully_typed_mcp_verb_runs_on_enter() {
+    // `/mcp list` takes no argument, so Enter must run it. Completing it again
+    // (to `/mcp list `) left the user pressing Enter with nothing happening.
+    let mut app = mcp_app();
+    for ch in "/mcp list".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    assert_eq!(
+        app.command_menu().unwrap().items[0].name,
+        "list",
+        "the verb list should be filtered to the typed word"
+    );
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/mcp list".to_string()))
+    );
+    assert_eq!(app.input(), "");
+}
+
+#[test]
+fn an_unknown_mcp_verb_is_submitted_for_the_parser_to_reject() {
+    let mut app = mcp_app();
+    for ch in "/mcp bogus".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    assert!(app.command_menu().is_none());
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/mcp bogus".to_string()))
+    );
+}
+
+#[test]
+fn an_mcp_argument_closes_the_verb_list() {
+    let mut app = mcp_app();
+    app.set_input("/mcp add io.github.User/filesystem");
+    assert!(
+        app.command_menu().is_none(),
+        "a server name is not a verb query"
+    );
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit(
+            "/mcp add io.github.User/filesystem".to_string()
+        ))
+    );
+}
+
+#[test]
+fn a_command_without_verbs_keeps_the_name_only_palette() {
+    // `/agents` was not given a verb list, so its argument must stay free-form
+    // and its palette must not appear out of nowhere.
+    let mut app = commands_app();
+    app.set_subcommands(vec![(
+        "/agents".to_string(),
+        Vec::new(),
+    )]);
+    app.set_input("/agents ");
+    assert!(app.command_menu().is_none());
+    app.set_input("/agents ad");
+    assert!(app.command_menu().is_none());
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Submit("/agents ad".to_string()))
+    );
+}
+
 #[test]
 fn command_with_optional_arguments_runs_on_enter() {
     let mut app = commands_app();

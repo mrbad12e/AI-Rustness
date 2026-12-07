@@ -31,6 +31,28 @@ fn parse_list_filters_inactive_entries() {
 }
 
 #[test]
+fn parse_list_accepts_the_servers_envelope_the_live_registry_returns() {
+	// The endpoint answers `{"metadata": …, "servers": […]}`; a bare-array-only
+	// parser made `/mcp search` fail against the real registry (found by running
+	// it against registry.modelcontextprotocol.io, not by reading the fixture).
+	let array = list_fixture();
+	let wrapped = format!(
+		"{{\"metadata\":{{\"count\":2,\"nextCursor\":\"abc\"}},\"servers\":{array}}}"
+	);
+	let servers = parse_list(&wrapped).unwrap();
+	assert_eq!(servers.len(), 1);
+	assert_eq!(servers[0].name, "io.github.User/mcp-filesystem");
+}
+
+#[test]
+fn parse_list_error_names_the_shape_without_pasting_the_body() {
+	let big = format!("{{\"unexpected\": \"{}\"}}", "x".repeat(4000));
+	let error = parse_list(&big).unwrap_err();
+	assert!(error.contains("no 'servers' array"), "{error}");
+	assert!(!error.contains("xxxx"), "the body leaked into the error");
+}
+
+#[test]
 fn parse_detail_round_trips_one_server() {
 	let detail = r#"{
   "server": {

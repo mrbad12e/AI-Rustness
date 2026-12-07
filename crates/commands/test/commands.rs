@@ -697,6 +697,27 @@ fn mcp_subcommands_parse_to_the_right_actions() {
 }
 
 #[test]
+fn the_mcp_palette_offers_exactly_the_verbs_the_parser_accepts() {
+    let names: Vec<&str> = subcommands("/mcp").iter().map(|verb| verb.name).collect();
+    assert_eq!(names, vec!["search", "inspect", "add", "list", "remove"]);
+    // Every completed verb must parse to a real action: a palette that offers a
+    // word the command rejects is worse than no palette at all.
+    for verb in subcommands("/mcp") {
+        let line = if verb.arguments.is_empty() {
+            format!("/mcp {}", verb.name)
+        } else {
+            format!("/mcp {} placeholder", verb.name)
+        };
+        assert!(
+            !matches!(Command::parse(&line), Some(Command::Mcp(McpAction::Unknown(_)))),
+            "{line} is offered by the palette but rejected by the parser"
+        );
+    }
+    // A command whose arguments are free-form has no verb list to complete.
+    assert!(subcommands("/agents").is_empty());
+}
+
+#[test]
 fn bare_mcp_is_a_usage_error_not_a_prompt() {
     // Bare `/mcp` must not be treated as a normal prompt: it names the five
     // subcommands.

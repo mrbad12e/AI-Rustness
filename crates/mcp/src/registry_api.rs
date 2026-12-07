@@ -64,13 +64,33 @@ pub enum Class {
 
 /// Parse a registry list response body into typed entries, filtering out
 /// anything whose `status` is not `"active"`.
+///
+/// The live `/v0/servers` endpoint answers `{"metadata": …, "servers": […]}`;
+/// older captures (and the `limit`-only form) are a bare array. Both are
+/// accepted because a parser that insists on the old shape made `/mcp search`
+/// fail outright against the current registry.
 pub fn parse_list(json: &str) -> Result<Vec<RegistryServer>, String> {
 	let value: serde_json::Value = serde_json::from_str(json)
 		.map_err(|error| format!("registry list is not valid JSON: {error}"))?;
 
 	let items = match &value {
 		serde_json::Value::Array(items) => items,
-		other => return Err(format!("registry list expected a JSON array, got {other}")),
+		serde_json::Value::Object(obj) => match obj.get("servers") {
+			Some(serde_json::Value::Array(items)) => items,
+			Some(other) => {
+				return Err(format!(
+					"registry list 'servers' is expected to be an array, found {}",
+					json_kind(other)
+				))
+			}
+			None => return Err("registry list response has no 'servers' array".to_string()),
+		},
+		other => {
+			return Err(format!(
+				"registry list expected an array or a 'servers' object, found {}",
+				json_kind(other)
+			))
+		}
 	};
 
 	let mut servers = Vec::new();
@@ -104,9 +124,27 @@ pub fn parse_detail(json: &str) -> Result<RegistryServer, String> {
 		serde_json::Value::Object(obj) => obj.get("server").ok_or_else(|| {
 			"registry detail response has no 'server' field".to_string()
 		})?,
-		other => return Err(format!("registry detail expected a JSON object, got {other}")),
+		other => {
+			return Err(format!(
+				"registry detail expected a JSON object, found {}",
+				json_kind(other)
+			))
+		}
 	};
 	parse_server(server)
+}
+
+/// The JSON type of a value, so an error names the shape without pasting a
+/// multi-kilobyte response body into the transcript.
+fn json_kind(value: &serde_json::Value) -> &'static str {
+	match value {
+		serde_json::Value::Null => "null",
+		serde_json::Value::Bool(_) => "a boolean",
+		serde_json::Value::Number(_) => "a number",
+		serde_json::Value::String(_) => "a string",
+		serde_json::Value::Array(_) => "an array",
+		serde_json::Value::Object(_) => "an object",
+	}
 }
 
 fn parse_server(value: &serde_json::Value) -> Result<RegistryServer, String> {

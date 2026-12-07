@@ -512,9 +512,11 @@ pub async fn run_chat(
                     }
                 }
                 Handled::Mcp(action) => {
-                    let rt = tokio::runtime::Runtime::new().map_err(|e| anyhow::anyhow!(e))?;
-                    let result = rt.block_on(handle_mcp(action));
-                    match result {
+                    // `run_chat` is already async, so this must be awaited: a
+                    // nested `Runtime::new().block_on` panicked with "Cannot
+                    // start a runtime from within a runtime" for every `/mcp`
+                    // subcommand, which is how `/mcp` came to look broken.
+                    match handle_mcp(action).await {
                         Ok(text) => println!("{text}"),
                         Err(error) => eprintln!("mcp error: {error}"),
                     }

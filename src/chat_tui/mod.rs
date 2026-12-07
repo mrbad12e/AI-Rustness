@@ -13,7 +13,7 @@ use chat::{
     CancelToken, ChatMessage, ChatObserver, SessionOptions, Steering, SubagentEvent, SubagentInfo,
     complete, history_from_session, initial_history, system_prompt,
 };
-use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit};
+use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit, subcommands};
 use reqwest::Client;
 use store::{LoadedSession, NewMessage, Session, Store};
 use tokio::sync::oneshot;
@@ -69,6 +69,22 @@ pub async fn run_chat(
                 name: spec.name.to_string(),
                 arguments: spec.arguments.to_string(),
                 description: spec.description.to_string(),
+            })
+            .collect(),
+    );
+    app.set_subcommands(
+        COMMANDS
+            .iter()
+            .filter_map(|spec| {
+                let verbs: Vec<CommandEntry> = subcommands(spec.name)
+                    .iter()
+                    .map(|verb| CommandEntry {
+                        name: verb.name.to_string(),
+                        arguments: verb.arguments.to_string(),
+                        description: verb.description.to_string(),
+                    })
+                    .collect();
+                (!verbs.is_empty()).then(|| (spec.name.to_string(), verbs))
             })
             .collect(),
     );
@@ -748,23 +764,16 @@ pub async fn run_chat(
                             McpAction::Search(_)
                             | McpAction::Inspect(_)
                             | McpAction::List => {
-                                let rt = match tokio::runtime::Runtime::new() {
-                                    Ok(rt) => rt,
-                                    Err(error) => {
-                                        app.apply(Update::Error(format!(
-                                            "could not start async runtime: {error}"
-                                        )));
-                                        continue;
-                                    }
+                                // The app loop is already async, so awaiting is
+                                // the only correct option: a nested runtime's
+                                // `block_on` panics ("Cannot start a runtime from
+                                // within a runtime") and left `/mcp` doing nothing.
+                                let result = match action {
+                                    McpAction::Search(term) => mcp_search(&term).await,
+                                    McpAction::Inspect(name) => mcp_inspect(&name).await,
+                                    McpAction::List => mcp_list(),
+                                    _ => unreachable!(),
                                 };
-                                let result = rt.block_on(async {
-                                    match action {
-                                        McpAction::Search(term) => mcp_search(&term).await,
-                                        McpAction::Inspect(name) => mcp_inspect(&name).await,
-                                        McpAction::List => mcp_list(),
-                                        _ => unreachable!(),
-                                    }
-                                });
                                 match result {
                                     Ok(text) => {
                                         for line in text.lines() {
