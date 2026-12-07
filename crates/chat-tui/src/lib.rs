@@ -102,6 +102,9 @@ pub async fn run_chat(
     set_mention_entries(&mut app);
     // Watch the model's TODO list so a plan is visible while it is worked on.
     publish_todos(updates_tx.clone());
+    // Watch the model's decision list so pending questions are visible while
+    // the turn waits on `decision_ask`.
+    publish_decisions(updates_tx.clone());
     // The pane groups items by owner and marks this session's list as the main
     // one; a child's list appears as its own group instead of merging in.
     adopt_todos_for(&session, &mut app);
@@ -813,6 +816,50 @@ pub async fn run_chat(
                                 }
                             },
                             McpAction::Unknown(message) => app.apply(Update::Info(message)),
+                        }
+                    }
+                    CommandOutcome::Decide(n) => {
+                        // Phase 2 answers through the same path the panel uses:
+                        // `answer_by_number` stores the answer and `ask_and_wait`
+                        // delivers it to the waiting tool. Bare `/decide` (n == 0)
+                        // shows the pending question in the transcript.
+                        let api = decision::decision_api();
+                        match (api.newest_pending(), n) {
+                            (Ok(Some(pending)), 0) => {
+                                // One line per option: joined on a single line, a
+                                // long question wrapped the labels out of sight and
+                                // the numbers a user must type were unreadable.
+                                let mut lines = format!("Pending: {}", pending.question);
+                                if !pending.context.is_empty() {
+                                    lines.push_str(&format!("\n  {}", pending.context));
+                                }
+                                for label in decision::DecisionApi::option_labels(&pending) {
+                                    lines.push_str(&format!("\n  {label}"));
+                                }
+                                lines.push_str("\nAnswer it with /decide <n>.");
+                                app.apply(Update::Info(lines));
+                            }
+                            (Ok(None), 0) => app.apply(Update::Info("No pending decision.".to_string())),
+                            (Ok(Some(pending)), n) => match api.answer_by_number(n) {
+                                Ok(decision) => app.apply(Update::Info(format!(
+                                    "Decided: {}",
+                                    decision
+                                        .answer
+                                        .and_then(|i| decision.options.get(i))
+                                        .cloned()
+                                        .unwrap_or_default()
+                                ))),
+                                Err(error) => app.apply(Update::Error(format!(
+                                    "Could not decide {}: {error:#}",
+                                    pending.id.short()
+                                ))),
+                            },
+                            (Ok(None), _) => {
+                                app.apply(Update::Info("No pending decision.".to_string()))
+                            }
+                            (Err(error), _) => app.apply(Update::Error(format!(
+                                "Could not read decisions: {error:#}"
+                            ))),
                         }
                     }
                 }

@@ -171,6 +171,55 @@ impl App {
             self.mouse_capture = !self.mouse_capture;
             return Some(Action::ToggleMouseCapture);
         }
+        if self.decision_prompt.is_some() {
+            // The turn is blocked on this modal: it owns the keyboard until the
+            // model gets an answer. Cursor keys move the selection, a digit
+            // picks that option directly, and Enter submits the cursor. Esc is
+            // deliberately ignored — dismissing it strands the tool until the
+            // 300 s decision_ask timeout.
+            //
+            // Ordinary typed text is NOT swallowed: the input line stays usable
+            // so Action::DecideFree can carry an answer the numbered list
+            // cannot express. Unhandled keys fall through to the normal input
+            // path below instead of returning.
+            let Some(prompt) = self.decision_prompt.as_ref() else { unreachable!() };
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if self.decision_cursor > 0 {
+                        self.decision_cursor -= 1;
+                    }
+                    return None;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let last = prompt.options.len().saturating_sub(1);
+                    if self.decision_cursor < last {
+                        self.decision_cursor += 1;
+                    }
+                    return None;
+                }
+                KeyCode::Char(ch) if ch.is_ascii_digit() && ch != '0' => {
+                    let index = ch.to_digit(10).unwrap() as usize - 1;
+                    if index < prompt.options.len() {
+                        self.decision_cursor = index;
+                        return Some(Action::Decide(index));
+                    }
+                    return None;
+                }
+                KeyCode::Enter => {
+                    let text = self.input.trim().to_string();
+                    if !text.is_empty() {
+                        self.clear_input();
+                        return Some(Action::DecideFree(text));
+                    }
+                    return Some(Action::Decide(self.decision_cursor));
+                }
+                KeyCode::Esc => {
+                    // Blocked: ignoring keeps the modal on screen until answered.
+                    return None;
+                }
+                _ => {} // fall through: ordinary text reaches the input line
+            }
+        }
         if self.permission.is_some() {
             let answer = match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => Approval::Once,

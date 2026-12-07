@@ -15,5 +15,6 @@ repl = { path = "../repl" }
 reqwest.workspace = true
 store = { path = "../store" }
 todo = { path = "../todo" }
+decision = { path = "../decision" }
 tokio.workspace = true
 tui = { path = "../tui" }

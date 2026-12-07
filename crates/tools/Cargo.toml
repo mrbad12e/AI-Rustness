@@ -11,3 +11,4 @@ serde.workspace = true
 serde_json.workspace = true
 store = { path = "../store" }
 todo = { path = "../todo" }
+decision = { path = "../decision" }

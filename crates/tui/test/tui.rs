@@ -2517,6 +2517,282 @@ fn todo_pane_has_no_selection_marker() {
     );
 }
 
+fn decisions(items: &[(&str, &str, &str, bool)]) -> Decisions {
+    let rows: Vec<DecisionRow> = items
+        .iter()
+        .map(|(id, question, context, answered)| DecisionRow {
+            id: id.to_string(),
+            question: question.to_string(),
+            options: vec!["yes".to_string(), "no".to_string()],
+            context: context.to_string(),
+            answer: if *answered { Some(0) } else { None },
+            answer_text: None,
+            owner: String::new(),
+            owner_label: String::new(),
+        })
+        .collect();
+    Decisions {
+        items: rows,
+        pending: items.iter().filter(|(_, _, _, answered)| !*answered).count(),
+        answered: items.iter().filter(|(_, _, _, answered)| *answered).count(),
+        main_owner: None,
+    }
+}
+
+#[test]
+fn decisions_from_json_parses_the_snapshot() {
+    let raw = r#"{"items":[
+        {"id":"aaaa1111","question":"red or blue?","options":["red","blue"],"context":"the banner","answer":null,"owner":"s1","owner_label":"leader"}
+    ],"pending":1,"answered":0,"main_owner":"s1"}"#;
+    let parsed = Decisions::from_json(raw).expect("snapshot parses");
+    assert_eq!(parsed.pending, 1);
+    assert_eq!(parsed.items[0].question, "red or blue?");
+    assert_eq!(parsed.items[0].options, vec!["red", "blue"]);
+    assert_eq!(parsed.main_owner.as_deref(), Some("s1"));
+}
+
+#[test]
+fn decisions_from_json_reads_answer_text() {
+    let raw = r#"{"items":[
+        {"id":"aaaa1111","question":"color?","options":["red","blue"],"context":"","answer":null,"answer_text":"actually green","owner":"","owner_label":""}
+    ],"pending":1,"answered":0}"#;
+    let parsed = Decisions::from_json(raw).expect("snapshot parses");
+    assert_eq!(parsed.items[0].answer_text.as_deref(), Some("actually green"));
+}
+
+#[test]
+fn decisions_from_json_rejects_malformed_input() {
+    assert!(Decisions::from_json("not json").is_none());
+    assert!(Decisions::from_json("{}").is_none());
+    assert!(Decisions::from_json(r#"{"items":[{"id":"x"}]}"#).is_none());
+    // Missing required field: options must be an array of strings.
+    assert!(Decisions::from_json(
+        r#"{"items":[{"id":"x","question":"q","options":"not an array","context":"","answer":null}]}"#
+    )
+    .is_none());
+}
+
+#[test]
+fn decision_prompt_opens_and_closes() {
+    let mut app = App::new("t");
+    assert!(app.decision_prompt().is_none());
+
+    app.show_decision_prompt(DecisionPrompt {
+        id: "aaaa1111".to_string(),
+        question: "red or blue?".to_string(),
+        options: vec!["red".to_string(), "blue".to_string()],
+        context: "the banner".to_string(),
+    });
+    assert!(app.decision_prompt().is_some());
+    assert_eq!(app.decision_cursor(), 0);
+
+    app.clear_decision_prompt();
+    assert!(app.decision_prompt().is_none());
+    assert_eq!(app.decision_cursor(), 0);
+}
+
+#[test]
+fn decision_cursor_moves_and_clamps() {
+    let mut app = App::new("t");
+    app.show_decision_prompt(DecisionPrompt {
+        id: "aaaa1111".to_string(),
+        question: "red or blue?".to_string(),
+        options: vec!["red".to_string(), "blue".to_string(), "green".to_string()],
+        context: "".to_string(),
+    });
+
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(app.decision_cursor(), 2);
+
+    // Past the last option: clamped.
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(app.decision_cursor(), 2);
+
+    app.handle_key(key(KeyCode::Up));
+    app.handle_key(key(KeyCode::Up));
+    app.handle_key(key(KeyCode::Up));
+    assert_eq!(app.decision_cursor(), 0);
+
+    // Past the first option: clamped at 0.
+    app.handle_key(key(KeyCode::Up));
+    assert_eq!(app.decision_cursor(), 0);
+}
+
+#[test]
+fn digit_selects_option_directly() {
+    let mut app = App::new("t");
+    app.show_decision_prompt(DecisionPrompt {
+        id: "aaaa1111".to_string(),
+        question: "red or blue?".to_string(),
+        options: vec!["red".to_string(), "blue".to_string(), "green".to_string()],
+        context: "".to_string(),
+    });
+
+    assert_eq!(
+        app.handle_key(key(KeyCode::Char('2'))),
+        Some(Action::Decide(1))
+    );
+    assert_eq!(app.decision_cursor(), 1);
+
+    // Digit past the end does nothing.
+    app.handle_key(key(KeyCode::Char('9')));
+    assert_eq!(app.decision_cursor(), 1);
+}
+
+#[test]
+fn enter_emits_decide_for_cursor() {
+    let mut app = App::new("t");
+    app.show_decision_prompt(DecisionPrompt {
+        id: "aaaa1111".to_string(),
+        question: "red or blue?".to_string(),
+        options: vec!["red".to_string(), "blue".to_string()],
+        context: "".to_string(),
+    });
+
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Decide(1))
+    );
+    assert_eq!(app.decision_cursor(), 1);
+}
+
+#[test]
+fn enter_with_typed_text_emits_decide_free() {
+    let mut app = App::new("t");
+    app.show_decision_prompt(DecisionPrompt {
+        id: "aaaa1111".to_string(),
+        question: "red or blue?".to_string(),
+        options: vec!["red".to_string(), "blue".to_string()],
+        context: "".to_string(),
+    });
+
+    app.set_input("actually green".to_string());
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::DecideFree("actually green".to_string()))
+    );
+    assert_eq!(app.input(), "");
+}
+
+#[test]
+fn decision_modal_wins_over_permission_panel() {
+    // A decision modal interrupts everything else: opening it while a
+    // permission prompt is on screen replaces it.
+    let mut app = App::new("t");
+    app.show_permission("bash", "rm -rf target");
+    assert!(app.permission_prompt().is_some());
+
+    app.show_decision_prompt(DecisionPrompt {
+        id: "aaaa1111".to_string(),
+        question: "red or blue?".to_string(),
+        options: vec!["red".to_string(), "blue".to_string()],
+        context: "".to_string(),
+    });
+    assert!(app.permission_prompt().is_none());
+    assert!(app.decision_prompt().is_some());
+    assert!(app.has_overlay());
+}
+
+#[test]
+fn esc_is_ignored_while_decision_modal_is_open() {
+    let mut app = App::new("t");
+    app.show_decision_prompt(DecisionPrompt {
+        id: "aaaa1111".to_string(),
+        question: "red or blue?".to_string(),
+        options: vec!["red".to_string(), "blue".to_string()],
+        context: "".to_string(),
+    });
+
+    // Esc must not dismiss the modal.
+    assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
+    assert!(app.decision_prompt().is_some());
+}
+
+#[test]
+fn decision_pane_draws_pending_items_beside_transcript() {
+    let mut app = App::new("t");
+    app.apply(Update::Decisions(decisions(&[
+        ("aaaa1111", "red or blue?", "the banner", false),
+        ("bbbb2222", "vim or emacs?", "", true),
+    ])));
+    assert!(app.decisions_panel());
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 120, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("Decisions 1/2"), "{rendered}");
+    assert!(rendered.contains("aaaa1111"), "{rendered}");
+    assert!(rendered.contains("red or blue?"), "{rendered}");
+}
+
+#[test]
+fn decision_modal_draws_question_and_numbered_options() {
+    let mut app = App::new("t");
+    app.show_decision_prompt(DecisionPrompt {
+        id: "aaaa1111".to_string(),
+        question: "red or blue?".to_string(),
+        options: vec!["red".to_string(), "blue".to_string()],
+        context: "the banner".to_string(),
+    });
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 100, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("red or blue?"), "{rendered}");
+    assert!(rendered.contains("context: the banner"), "{rendered}");
+    assert!(rendered.contains("1. red"), "{rendered}");
+    assert!(rendered.contains("2. blue"), "{rendered}");
+    assert!(rendered.contains("[1-9] pick"), "{rendered}");
+}
+
+#[test]
+fn decision_pane_draws_a_row_handle_once() {
+    // The row used to interpolate the id twice (`{id} {question}  {id}`), so a
+    // reader could not tell a handle from part of the question.
+    let mut app = App::new("t");
+    app.apply(Update::Decisions(decisions(&[(
+        "aaaa1111",
+        "red or blue?",
+        "",
+        false,
+    )])));
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 120, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert_eq!(
+        rendered.matches("aaaa1111").count(),
+        1,
+        "the short handle must appear once per row: {rendered}"
+    );
+}
+
+#[test]
+fn decision_modal_highlights_only_a_real_option() {
+    // A question whose first words are numeric ("2023. plan?") used to be
+    // mistaken for option 1 because the renderer sniffed the rendered text for
+    // a `N.` prefix, so two rows looked selected at once.
+    let mut app = App::new("t");
+    app.show_decision_prompt(DecisionPrompt {
+        id: "aaaa1111".to_string(),
+        question: "2023. plan or 2024. plan?".to_string(),
+        options: vec!["keep 2023".to_string(), "move to 2024".to_string()],
+        context: String::new(),
+    });
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 100, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert_eq!(
+        rendered.matches('▸').count(),
+        1,
+        "exactly one option is the cursor: {rendered}"
+    );
+    assert!(rendered.contains("1. keep 2023"), "{rendered}");
+}
+
 #[test]
 fn pickers_still_highlight_their_selection() {
     // The no-selection sentinel must not leak into the interactive pickers.

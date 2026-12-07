@@ -23,6 +23,7 @@ use app::{prompt_parts, remember_active, short_session_id};
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 mod agent_cli;
 mod loop_run;
@@ -40,7 +41,7 @@ use provider::*;
 use review::*;
 pub use session::*;
 use skill::*;
-use turn::StdinApprover;
+use turn::{StdinApprover, StdinDecisionResponder};
 
 async fn handle_mcp(action: commands::McpAction) -> Result<String, String> {
     match action {
@@ -100,7 +101,15 @@ pub async fn run_once(
     store: &mut Store,
     text: &str,
 ) -> Result<()> {
-    // `--prompt` never reads stdin, so an `ask` verdict fails closed here.
+    // `--prompt` never reads stdin, so an `ask` verdict fails closed here, and
+    // `decision_ask` must fail *open*: with no responder and no listener
+    // installed the process is not interactive, so the tool returns its
+    // "no human is available" line instead of blocking for the default timeout.
+    // Clearing both is what guarantees that for every one-shot caller
+    // (`--prompt`, a schedule, `--tui --prompt`), even after an earlier turn in
+    // the same process installed a responder.
+    decision::decision_api().set_responder(None);
+    decision::decision_api().set_listener(None);
     let mut approver = DenyApprover;
     let cancel = CancelToken::default();
     if let Some(invocation) = skill_invocation_from_line(text) {
@@ -409,6 +418,7 @@ pub async fn run_chat(
                 }
                 Handled::Review(path) => {
                     let mut approver = StdinApprover;
+                    decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
                     let cancel = CancelToken::default();
                     review_code(
                         client,
@@ -426,6 +436,7 @@ pub async fn run_chat(
                     .await?;
                 }
                 Handled::Loop(request) => {
+                    decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
                     run_loop(
                         client,
                         &mut current_session,
@@ -440,6 +451,7 @@ pub async fn run_chat(
                 }
                 Handled::SkillInvoke(invocation) => {
                     let mut approver = StdinApprover;
+                    decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
                     let cancel = CancelToken::default();
                     run_skill(
                         client,
@@ -456,6 +468,35 @@ pub async fn run_chat(
                     )
                     .await?;
                 }
+                Handled::Decide(n) => {
+                    let api = decision::decision_api();
+                    match (api.newest_pending(), n) {
+                        // Bare `/decide` (and a non-numeric argument) shows what
+                        // is waiting, with the numbering `/decide <n>` accepts.
+                        (Ok(Some(pending)), 0) => {
+                            println!("Pending: {}", pending.question);
+                            for label in decision::DecisionApi::option_labels(&pending) {
+                                println!("  {label}");
+                            }
+                            println!("Answer it with /decide <n>.");
+                        }
+                        (Ok(Some(pending)), n) => match api.answer_by_number(n) {
+                            Ok(decision) => {
+                                let chosen = decision
+                                    .answer
+                                    .and_then(|i| decision.options.get(i))
+                                    .cloned()
+                                    .unwrap_or_default();
+                                println!("Decided: {chosen}");
+                            }
+                            Err(error) => {
+                                println!("Could not decide {}: {error:#}", pending.id.short());
+                            }
+                        },
+                        (Ok(None), _) => println!("No pending decision."),
+                        (Err(error), _) => println!("Could not read decisions: {error:#}"),
+                    }
+                },
                 Handled::New => {
                     let system_prompt = chat::system_prompt();
                     let new_session = store.create_session(NewSession {
@@ -523,6 +564,7 @@ pub async fn run_chat(
         }
 
         let mut approver = StdinApprover;
+        decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
         let cancel = CancelToken::default();
         run_once_with(
             client,

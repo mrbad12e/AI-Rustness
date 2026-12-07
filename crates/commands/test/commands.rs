@@ -129,6 +129,17 @@ fn parses_known_commands_and_toggle_values() {
     assert_eq!(Command::parse("/help"), Some(Command::Help));
     assert_eq!(Command::parse("/provider"), Some(Command::Provider));
     assert_eq!(Command::parse("/models"), Some(Command::Models));
+    // `/decide <n>`: `n` is the option number of the pending question, so the
+    // parse must keep it verbatim and treat "no number" as "show what's pending".
+    assert_eq!(Command::parse("/decide 2"), Some(Command::Decide(2)));
+    assert_eq!(Command::parse("/decide"), Some(Command::Decide(0)));
+    assert_eq!(Command::parse("/decide two"), Some(Command::Decide(0)));
+    assert_eq!(Command::parse("/decide 0"), Some(Command::Decide(0)));
+    assert_eq!(
+        Command::parse("/decide 3"),
+        Some(Command::Decide(3)),
+        "a trailing word must not turn the answer into a usage error"
+    );
     assert_eq!(
         Command::parse("/stream"),
         Some(Command::Stream(ToggleArg::Toggle))

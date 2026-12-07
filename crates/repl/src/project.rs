@@ -30,6 +30,10 @@ the tools when they help answer the user's request.
 For multi-step tasks, create a TODO list with `todo_add`, review it with
 `todo_list`, and mark items completed with `todo_toggle` as you finish them.
 
+When a task reaches a genuine fork where the user's preference decides — not a
+question you can answer yourself — ask with `decision_ask` and wait for the
+answer. Do not use it for questions you can answer on your own.
+
 ## Guidelines
 
 - Read files before editing them; do not assume you know their contents.

@@ -80,6 +80,9 @@ pub fn system_prompt() -> String {
         it afterwards instead of planning at length up front.\n\n\
         For multi-step tasks, keep a plan with the todo_add and todo_list tools, and mark \
         items completed with todo_toggle as you finish them.\n\n\
+        When a task reaches a genuine fork where the user's preference decides — not a \
+        question you can answer yourself — ask with decision_ask and wait for the answer. \
+        Do not use it for questions you can answer on your own.\n\n\
         The `subagent` tool hands one self-contained task to another assistant that runs in \
         its own session and reports back. Use it when a request would otherwise mean reading \
         many files (an exploration, a survey, a broad search) or when the user names an agent \

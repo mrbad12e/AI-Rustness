@@ -11,8 +11,10 @@ use std::io::Read;
 use std::path::Path;
 use std::process::Output;
 use std::sync::OnceLock;
+use decision::{decision_api, DecisionApi, Waited};
 use todo::{todo_api, TodoApi, TodoFilter};
 
+mod decisions;
 mod dispatch;
 mod file;
 mod knowledge;
@@ -22,6 +24,7 @@ mod spec;
 mod todos;
 mod web;
 
+pub(crate) use decisions::*;
 pub(crate) use file::*;
 pub(crate) use knowledge::*;
 pub(crate) use memory::*;
@@ -42,6 +45,7 @@ pub use spec::{
 	subagent_tools, subagent_tools_scoped, tools, SubagentScope, ToolSpec, SUBAGENT_EXCLUDED_TOOLS,
 };
 pub use todos::with_todo_owner;
+pub use decisions::with_decision_owner;
 
 #[cfg(test)]
 #[path = "../test/tools.rs"]

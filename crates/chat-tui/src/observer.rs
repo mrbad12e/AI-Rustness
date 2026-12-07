@@ -15,6 +15,20 @@ pub(super) fn publish_todos(updates_tx: Sender<Update>) {
     })));
 }
 
+/// Bridge the `decision` crate's mutation listener to the TUI's update channel.
+///
+/// Mirrors `publish_todos`: the snapshot is opaque JSON, so `chat-tui` stays
+/// free of a `decision` model dependency.
+pub(super) fn publish_decisions(updates_tx: Sender<Update>) {
+    let tx = updates_tx;
+    decision::decision_api().set_listener(Some(std::sync::Arc::new(move |snapshot| {
+        let raw = snapshot.to_json();
+        if let Some(decisions) = tui::Decisions::from_json(&raw) {
+            let _ = tx.send(tui::Update::Decisions(decisions));
+        }
+    })));
+}
+
 /// How long a cancelled turn gets to reach its next tool boundary and write
 /// its cancellation rows before the future is dropped.
 pub(super) const GRACE_PERIOD: std::time::Duration = std::time::Duration::from_secs(5);
@@ -206,6 +220,91 @@ impl permissions::Approver for TuiApprover {
                 warning: request.warning().unwrap_or_default(),
             });
         }
+        None
+    }
+}
+
+/// Asks the TUI for an answer to a pending decision.
+///
+/// The turn future polls this every 20 ms, so the UI event loop stays live and
+/// the user can pick an option from the modal or type free text. `asked`
+/// remembers the decision id currently on screen so the modal appears once per
+/// *decision* instead of on every poll — the responder is re-entered every 25
+/// ms while `ask_and_wait` waits, and without this guard the channel would be
+/// flooded with the same prompt.
+///
+/// `DecisionResponder::respond` takes `&self`, not `&mut self`, so the asked
+/// guard and the answer channel live behind interior mutability.
+pub struct TuiDecisionResponder {
+    tx: Sender<Update>,
+    answers: std::sync::Mutex<std::sync::mpsc::Receiver<usize>>,
+    /// The id of the decision whose prompt is currently displayed, if any.
+    asked: std::sync::Mutex<Option<String>>,
+    /// Free-text answer waiting to be delivered to `ask_and_wait`. `None`
+    /// until the user typed `DecideFree` on the input line.
+    free_text: std::sync::Mutex<Option<String>>,
+}
+
+impl TuiDecisionResponder {
+    pub fn new(tx: Sender<Update>) -> (std::sync::Arc<Self>, std::sync::mpsc::Sender<usize>) {
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+        (
+            std::sync::Arc::new(Self {
+                tx,
+                answers: std::sync::Mutex::new(answer_rx),
+                asked: std::sync::Mutex::new(None),
+                free_text: std::sync::Mutex::new(None),
+            }),
+            answer_tx,
+        )
+    }
+
+    /// Stores free text typed on the input line while the decision modal is
+    /// open, so the next `respond` call can persist it as the decision's
+    /// answer.
+    pub fn set_free_text(&self, text: String) {
+        let _ = self.free_text.lock().unwrap().replace(text);
+    }
+}
+
+impl decision::DecisionResponder for TuiDecisionResponder {
+    fn respond(&self, request: &decision::DecisionRequest<'_>) -> Option<usize> {
+        // Raise the modal once per decision id: `poll`/`respond` re-enters
+        // every 25 ms while `ask_and_wait` waits, and without this guard the
+        // same prompt would flood the channel.
+        let mut asked = self.asked.lock().unwrap();
+        let already = asked.as_deref() == Some(request.id);
+        if !already {
+            *asked = Some(request.id.to_string());
+        }
+        drop(asked);
+        if !already {
+            let _ = self.tx.send(tui::Update::DecisionPrompt(tui::DecisionPrompt {
+                id: request.id.to_string(),
+                question: request.question.to_string(),
+                options: request.options.to_vec(),
+                context: request.context.to_string(),
+            }));
+        }
+
+        // A numbered option arrived first.
+        if let Ok(answer) = self.answers.lock().unwrap().try_recv() {
+            return Some(answer);
+        }
+
+        // Free text typed on the input line while the modal was open.
+        if let Some(text) = self.free_text.lock().unwrap().take() {
+            if !text.is_empty() {
+                // Store free text on the pending decision; `ask_and_wait`'s poll
+                // loop will see it on the next stored read and return it.
+                let api = decision::decision_api();
+                if let Ok(id) = decision::DecisionId::parse(request.id) {
+                    let _ = api.answer_with_text(id, text);
+                }
+                return None; // `ask_and_wait` will see the stored answer next poll
+            }
+        }
+
         None
     }
 }

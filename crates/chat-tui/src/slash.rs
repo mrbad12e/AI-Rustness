@@ -256,6 +256,7 @@ pub(super) fn handle_command(
         Command::Provider => return Ok(CommandOutcome::Provider),
         Command::Models => return Ok(CommandOutcome::Models),
         Command::Mcp(action) => return Ok(CommandOutcome::Mcp(action)),
+        Command::Decide(n) => return Ok(CommandOutcome::Decide(n)),
         Command::Unknown(name) => {
             app.apply(Update::Error(format!(
                 "Unknown command '{}'. Try /help.",
@@ -296,5 +297,8 @@ pub(super) enum CommandOutcome {
     /// Discover or install an MCP server from the Official MCP Registry; the
     /// caller owns the registry client and manifest directory.
     Mcp(commands::McpAction),
+    /// Answer the pending decision by its number; the caller calls
+    /// `decision::decision_api().answer_by_number(n)`.
+    Decide(usize),
 }
 

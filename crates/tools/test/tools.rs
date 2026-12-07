@@ -58,6 +58,17 @@ fn grant_guard() -> std::sync::MutexGuard<'static, ()> {
 	LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The decision store and its listener are process-wide too, and that is
+/// sharper than the grant registry: while a listener is installed the session
+/// counts as *interactive*, so a `decision_ask` in one test blocks waiting for a
+/// human instead of failing open — a neighbouring test that expects the
+/// fail-open line would sit there for the full 300 s timeout. The end-to-end
+/// test installs a listener, so every decision test takes this lock.
+fn decision_guard() -> std::sync::MutexGuard<'static, ()> {
+	static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+	LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Whether the platform can sandbox a command at all.
 ///
 /// `SandboxedCommand::new` now fails closed when `bwrap`/`sandbox-exec` is
@@ -1419,6 +1430,9 @@ fn a_scope_narrows_a_subagents_tools_and_keeps_the_shared_ones() {
 	// Recursion is still removed.
 	assert!(!repo.contains(&"subagent"));
 	assert!(!repo.contains(&"request_access"));
+	assert!(!repo.contains(&"decision_ask"));
+	// decision_list stays available to sub-agents.
+	assert!(repo.contains(&"decision_list"));
 
 	// A web child gets the network and no local file/shell tools.
 	let web = subagent_tools_scoped(&available, SubagentScope::Web);
@@ -1444,4 +1458,170 @@ fn subagent_scope_parses_labels_and_rejects_typos() {
 	assert_eq!(SubagentScope::parse(""), Some(SubagentScope::All));
 	assert_eq!(SubagentScope::parse("workspace"), None);
 	assert_eq!(SubagentScope::Repo.label(), "repo");
+}
+
+fn decision_owner_name() -> String {
+	static NEXT: AtomicUsize = AtomicUsize::new(0);
+	format!("session-decision-{}-{}", process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+#[test]
+fn decision_ask_round_trip_and_validation() {
+	let _guard = grant_guard();
+	let _decisions = decision_guard();
+	// No responder installed: fail open immediately, never hang.
+	let owner = decision_owner_name();
+	let text = with_decision_owner(Some(&owner), Some("leader"), || {
+		execute_tool(
+			"decision_ask",
+			&serde_json::json!({
+				"question": "which color?",
+				"options": ["red", "blue"],
+				"context": "the banner"
+			}),
+		)
+	})
+	.expect("decision_ask should return Ok (fail-open)");
+	assert!(
+		text.contains("no human is available in this run"),
+		"{text}"
+	);
+
+	// Validation: empty question.
+	let error = with_decision_owner(Some(&owner), Some("leader"), || {
+		execute_tool(
+			"decision_ask",
+			&serde_json::json!({"question": "", "options": ["a", "b"]}),
+		)
+	})
+	.expect_err("empty question must be refused");
+	assert!(error.contains("question"), "{error}");
+
+	// Validation: one option.
+	let error = with_decision_owner(Some(&owner), Some("leader"), || {
+		execute_tool(
+			"decision_ask",
+			&serde_json::json!({"question": "q", "options": ["only one"]}),
+		)
+	})
+	.expect_err("one option must be refused");
+	assert!(error.contains("options"), "{error}");
+
+	// Validation: empty option.
+	let error = with_decision_owner(Some(&owner), Some("leader"), || {
+		execute_tool(
+			"decision_ask",
+			&serde_json::json!({"question": "q", "options": ["a", ""]}),
+		)
+	})
+	.expect_err("empty option must be refused");
+	assert!(error.contains("option"), "{error}");
+
+	// Validation: missing options.
+	let error = execute_tool("decision_ask", &serde_json::json!({"question": "q"}))
+		.expect_err("missing options must be refused");
+	assert!(error.contains("options"), "{error}");
+
+	// decision_list shows pending entries even though the ask returned fail-open.
+	let listed = with_decision_owner(Some(&owner), Some("leader"), || {
+		execute_tool("decision_list", &serde_json::json!({}))
+	})
+	.expect("list");
+	assert!(listed.contains("owner: leader"), "{listed}");
+	assert!(listed.contains("[pending] which color?"), "{listed}");
+	assert!(listed.contains("list totals"), "{listed}");
+}
+
+#[test]
+fn decision_list_totals_line() {
+	let _guard = grant_guard();
+	let _decisions = decision_guard();
+	let owner = decision_owner_name();
+	with_decision_owner(Some(&owner), Some("leader"), || {
+		execute_tool(
+			"decision_ask",
+			&serde_json::json!({
+				"question": "first",
+				"options": ["a", "b"]
+			}),
+		)
+		.expect("fail open without interactivity");
+	});
+
+	let listed = with_decision_owner(Some(&owner), Some("leader"), || {
+		execute_tool("decision_list", &serde_json::json!({}))
+	})
+	.expect("list");
+	assert!(listed.contains("owner: leader"), "{listed}");
+	assert!(listed.contains("[pending] first"), "{listed}");
+	assert!(listed.contains("list totals"), "{listed}");
+
+	decision_api_handle().clear();
+}
+
+/// The whole point of the feature, end to end: `decision_ask` blocks, the
+/// *user* answers through the TUI's path, and the tool returns that option.
+///
+/// `answer_by_number` (what `/decide <n>` and the TUI panel call) is invoked
+/// from another thread while this thread sits inside the tool — which is the
+/// real arrangement, since the tool runs in `spawn_blocking` and the UI loop
+/// answers from the main thread. Without the wait loop this test would hang
+/// rather than fail, so it also serves as a deadlock check.
+#[test]
+fn decision_ask_returns_the_answer_a_user_submits() {
+	let _decisions = decision_guard();
+	// A listener is what makes the session count as interactive; the TUI
+	// installs one to render the panel.
+	decision_api_handle().set_listener(Some(std::sync::Arc::new(|_| {})));
+	let owner = decision_owner_name();
+	decision_api_handle().set_ui_owner(Some(owner.clone()));
+
+	let waiter = std::thread::spawn({
+		let owner = owner.clone();
+		move || {
+			with_decision_owner(Some(&owner), Some("leader"), || {
+				execute_tool(
+					"decision_ask",
+					&serde_json::json!({
+						"question": "which layout?",
+						"options": ["grid", "list", "carousel"],
+						"timeout_secs": 30
+					}),
+				)
+			})
+		}
+	});
+
+	// Answer option 2 (1-based) as soon as the question is stored.
+	assert!(wait_for_pending(&owner), "decision_ask never stored a decision");
+	let decided = decision_api_handle()
+		.answer_by_number(2)
+		.expect("the user's answer must be accepted");
+	assert_eq!(decided.answer, Some(1));
+
+	let text = waiter
+		.join()
+		.expect("the blocked tool thread must not panic")
+		.expect("decision_ask returns Ok once answered");
+	assert_eq!(text, "the user chose: \"list\"");
+
+	decision_api_handle().set_listener(None);
+	decision_api_handle().set_ui_owner(None);
+	decision_api_handle().clear();
+}
+
+/// Polls until the owner has a pending decision, so the test does not race the
+/// blocked tool thread that is about to store it.
+fn wait_for_pending(owner: &str) -> bool {
+	for _ in 0..400 {
+		if decision_api_handle()
+			.list_for(Some(owner))
+			.iter()
+			.any(|decision| decision.answer.is_none())
+		{
+			return true;
+		}
+		std::thread::sleep(std::time::Duration::from_millis(5));
+	}
+	false
 }

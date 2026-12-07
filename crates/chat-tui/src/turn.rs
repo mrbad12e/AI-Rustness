@@ -77,6 +77,9 @@ pub(super) fn poll_ui(
                     }
                     // No turn is running here, so there is nothing to answer.
                     Some(Action::Permission(_)) => {}
+                    // A decision modal only exists while a turn is running; if it
+                    // is somehow open now, ignore it until a turn picks it up.
+                    Some(Action::Decide(_)) | Some(Action::DecideFree(_)) => {}
                     None => {}
                 }
             }
@@ -226,6 +229,12 @@ pub(super) async fn run_ui_turn(
         current_child: None,
     };
     let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
+    // A decision responder answers `decision_ask` on this turn's thread. It is
+    // cleared when the turn ends so a later non-interactive run does not
+    // inherit it.
+    let decision_responder = TuiDecisionResponder::new(updates_tx.clone());
+    let decision_tx = decision_responder.1.clone();
+    decision::decision_api().set_responder(Some(decision_responder.0.clone()));
     let turn = async {
         match submission {
             Submission::Typed { text, .. } => {
@@ -326,6 +335,20 @@ pub(super) async fn run_ui_turn(
                                 Some(Action::Permission(answer)) => {
                                     let _ = permission_tx.send(answer);
                                 }
+                                Some(Action::Decide(n)) => {
+                                    let _ = decision_tx.send(n);
+                                    // Drop the modal as soon as the answer is on
+                                    // its way: otherwise it stays on screen while
+                                    // the tool thread wakes and the model reads the
+                                    // answer, which looks like nothing happened.
+                                    app.clear_decision_prompt();
+                                    dirty = true;
+                                }
+                                Some(Action::DecideFree(text)) => {
+                                    decision_responder.0.set_free_text(text);
+                                    app.clear_decision_prompt();
+                                    dirty = true;
+                                }
                                 _other => {}
                             }
                         }
@@ -359,6 +382,10 @@ pub(super) async fn run_ui_turn(
     };
 
     app.apply(Update::Busy(false));
+    // Clear the responder so a later non-interactive run does not inherit it,
+    // including on cancel/error.
+    decision::decision_api().set_responder(None);
+    app.clear_decision_prompt();
     let report = match outcome {
         Ok(report) => Some(report),
         Err(error) => {
@@ -653,6 +680,12 @@ pub(super) async fn run_ui_review(
         current_child: None,
     };
     let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
+    // A decision responder answers `decision_ask` on this turn's thread. It is
+    // cleared when the turn ends so a later non-interactive run does not
+    // inherit it.
+    let decision_responder = TuiDecisionResponder::new(updates_tx.clone());
+    let decision_tx = decision_responder.1.clone();
+    decision::decision_api().set_responder(Some(decision_responder.0.clone()));
     // `/review` owns its input prompt, so nothing steers it mid-review.
     let steering = Steering::default();
     let cancel = CancelToken::default();
@@ -699,6 +732,14 @@ pub(super) async fn run_ui_review(
                                 Some(Action::Permission(answer)) => {
                                     let _ = permission_tx.send(answer);
                                 }
+                                Some(Action::Decide(n)) => {
+                                    let _ = decision_tx.send(n);
+                                    app.clear_decision_prompt();
+                                }
+                                Some(Action::DecideFree(text)) => {
+                                    decision_responder.0.set_free_text(text);
+                                    app.clear_decision_prompt();
+                                }
                                 _other => {}
                             }
                         }
@@ -719,6 +760,12 @@ pub(super) async fn run_ui_review(
     };
 
     drain_updates(updates, app);
+    // Clear the responder here too, not just in `run_ui_turn`: leaving it
+    // installed keeps the process "interactive" for every later turn, and a
+    // later `decision_ask` would raise its modal into a channel whose UI loop
+    // has ended — waiting out the full default timeout instead of failing open.
+    decision::decision_api().set_responder(None);
+    app.clear_decision_prompt();
     app.apply(Update::Busy(false));
     app.tick();
     terminal.draw(app)?;

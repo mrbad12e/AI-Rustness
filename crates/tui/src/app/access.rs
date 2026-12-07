@@ -98,6 +98,46 @@ impl App {
         &self.todos
     }
 
+    /// The model's decision list as last pushed by the binary.
+    pub fn decisions(&self) -> &Decisions {
+        &self.decisions
+    }
+
+    /// Replaces the decision list. An empty list returns the pane to ambient.
+    pub fn set_decisions(&mut self, decisions: Decisions) {
+        self.decisions = decisions;
+    }
+
+    /// The open decision modal, if a turn is blocked on `decision_ask`.
+    pub fn decision_prompt(&self) -> Option<&DecisionPrompt> {
+        self.decision_prompt.as_ref()
+    }
+
+    /// Opens a decision modal and resets the cursor to the first option.
+    /// It takes over the screen from other overlays so the answer cannot be
+    /// typed into something else by accident.
+    pub fn show_decision_prompt(&mut self, prompt: DecisionPrompt) {
+        self.picker = None;
+        self.shells_panel = None;
+        self.agent_form = None;
+        self.permission = None;
+        self.command_dismissed = true;
+        self.mention_dismissed = true;
+        self.decision_prompt = Some(prompt);
+        self.decision_cursor = 0;
+    }
+
+    /// Clears the decision modal once the turn's answer has landed.
+    pub fn clear_decision_prompt(&mut self) {
+        self.decision_prompt = None;
+        self.decision_cursor = 0;
+    }
+
+    /// The cursor index into the decision modal's numbered options.
+    pub fn decision_cursor(&self) -> usize {
+        self.decision_cursor
+    }
+
     /// The sub-agent rows, newest last.
     pub fn subagents(&self) -> &[SubagentRow] {
         &self.subagents
@@ -234,6 +274,7 @@ impl App {
         match section {
             PanelSection::Todos => self.todos_section.scroll,
             PanelSection::Subagents => self.subagents_section.scroll,
+            PanelSection::Decisions => self.decisions_section.scroll,
         }
     }
 
@@ -241,6 +282,7 @@ impl App {
         match section {
             PanelSection::Todos => &mut self.todos_section,
             PanelSection::Subagents => &mut self.subagents_section,
+            PanelSection::Decisions => &mut self.decisions_section,
         }
     }
 
@@ -272,6 +314,15 @@ impl App {
                 self.todos.items.len() + headers
             }
             PanelSection::Subagents => self.subagents.len().saturating_mul(2),
+            PanelSection::Decisions => {
+                let count = self
+                    .decisions
+                    .items
+                    .iter()
+                    .filter(|item| item.answer.is_none())
+                    .count();
+                count
+            }
         };
         let state = self.panel_section_state(section);
         if state.collapsed {
@@ -313,6 +364,17 @@ impl App {
     /// TODO pane, and hidden by the renderer on too-narrow terminals.
     pub fn subagents_panel(&self) -> bool {
         !self.subagents.is_empty()
+    }
+
+    /// Whether the docked decisions section should be drawn: ambient while the
+    /// model has pending decisions, hidden on too-narrow terminals.
+    pub fn decisions_panel(&self) -> bool {
+        self.decisions.pending > 0
+    }
+
+    /// Whether the docked decisions section is collapsed to its title.
+    pub fn decisions_pane_collapsed(&self) -> bool {
+        self.decisions_section.collapsed
     }
 
     pub fn shell_picker(&self) -> Option<&ShellPicker> {
@@ -385,6 +447,7 @@ impl App {
     /// model has a plan.
     pub fn has_overlay(&self) -> bool {
         self.permission.is_some()
+            || self.decision_prompt.is_some()
             || self.agent_form.is_some()
             || self.picker.is_some()
             || self.shells_panel.is_some()

@@ -25,6 +25,11 @@ pub struct CommandSpec {
 /// TUI picker.
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
+        name: "/decide",
+        arguments: "<n>",
+        description: "answer the pending decision by its number (see decision_list)",
+    },
+    CommandSpec {
         name: "/compact",
         arguments: "",
         description: "summarize older messages to free context",
@@ -290,6 +295,8 @@ pub enum Command {
     Skill(SkillSubcommand),
     Agent(AgentSubcommand),
     Mcp(McpAction),
+    /// `/decide <n>` — answer the pending question with option `n` (0 = show it).
+    Decide(usize),
     New,
     Help,
     Provider,
@@ -360,6 +367,10 @@ pub enum Handled {
     /// Discover or install an MCP server from the Official MCP Registry; the
     /// caller owns `reqwest` and the manifest directory.
     Mcp(McpAction),
+    /// Answer the pending decision: `n` is the 1-based option number, and
+    /// `0`/`None` means "show what is waiting". The caller owns the decision
+    /// store and calls `decision::decision_api()`.
+    Decide(usize),
 }
 
 impl Command {
@@ -402,6 +413,7 @@ impl Command {
             "/models" => Command::Models,
             "/mcp" => Command::Mcp(parse_mcp(parts)),
             "/agents" => Command::Agent(parse_agent(parts)),
+            "/decide" => Command::Decide(parse_decide(parts)),
             other => Command::Unknown(other.to_string()),
         };
         Some(command)
@@ -740,6 +752,21 @@ fn parse_memory_action(sub: Option<&str>, rest: &str) -> MemoryAction {
             Some((id, body)) => MemoryAction::Edit(id.to_string(), body.trim().to_string()),
         },
         _ => MemoryAction::List,
+    }
+}
+
+/// Parses `/decide <n>`: `n` is the 1-based **option number** of the pending
+/// question (the numbering `decision_ask` prints). Returns 0 when the argument
+/// is missing, zero, or non-numeric, which means "show what is pending" — the
+/// front end prints the question and its numbered options, so the numbering can
+/// be discovered rather than remembered.
+fn parse_decide(mut parts: std::str::SplitWhitespace<'_>) -> usize {
+    match parts.next()
+        .and_then(|number| number.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        Some(n) => n,
+        None => 0,
     }
 }
 
@@ -1276,6 +1303,7 @@ pub fn handle(
         Some(Command::Provider) => Ok(Handled::Provider),
         Some(Command::Models) => Ok(Handled::Models),
         Some(Command::Review(path)) => Ok(Handled::Review(path)),
+        Some(Command::Decide(n)) => Ok(Handled::Decide(n)),
         Some(Command::Loop(request)) => {
             if request.task.trim().is_empty() {
                 println!(
