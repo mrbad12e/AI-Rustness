@@ -316,6 +316,152 @@ pub(crate) async fn install_confirmed(
 	}
 }
 
+/// One step of the interactive `/mcp add` conversation.
+///
+/// The REPL asks on stdin; a front end that owns the terminal cannot, so the
+/// same decisions are exposed as steps instead of prompts.
+pub(crate) enum AddStep {
+	/// Ask for an environment variable's value.
+	Env {
+		name: String,
+		format: String,
+		description: String,
+		secret: bool,
+	},
+	/// Everything the user must see before anything is written, plus the
+	/// `Proceed? (y/N)` question at its end.
+	Confirm { screen: String },
+}
+
+/// A `/mcp add` in progress.
+///
+/// All the safety rules live here — the refusal check, command-line
+/// resolution, value validation, and the confirmation text — so a server the
+/// REPL refuses cannot be installed by the TUI either.
+pub(crate) struct AddFlow {
+	target_dir: PathBuf,
+	server: mcp::RegistryServer,
+	local: String,
+	command: String,
+	args: Vec<String>,
+	env_values: BTreeMap<String, String>,
+	/// Required variables with no declared default, in declaration order.
+	questions: Vec<mcp::EnvVar>,
+	asked: usize,
+}
+
+impl AddFlow {
+	/// Fetch `name` from the registry and plan an install into the project's
+	/// `.agents/mcp` directory.
+	pub(crate) async fn start(name: &str) -> Result<Self, String> {
+		let server = fetch_detail(name).await?;
+		Self::with_server(mcp_dir(), server)
+	}
+
+	/// [`AddFlow::start`] with the registry record supplied, so the flow can be
+	/// tested offline: fetching is the registry's problem, not this struct's.
+	pub(crate) fn with_server(
+		target_dir: PathBuf,
+		server: mcp::RegistryServer,
+	) -> Result<Self, String> {
+		refuse_unless_installable(&server)?;
+		let local = local_name(&server.name, &[]);
+		let (command, args, required) = resolve_command_line(&server);
+		let mut env_values = BTreeMap::new();
+		let mut questions = Vec::new();
+		for var in required {
+			match &var.default {
+				// A declared default satisfies the requirement without a prompt,
+				// exactly like the REPL's prompt loop.
+				Some(default) => {
+					env_values.insert(var.name.clone(), default.clone());
+				}
+				None => questions.push(var.clone()),
+			}
+		}
+		Ok(Self {
+			target_dir,
+			server,
+			local,
+			command,
+			args,
+			env_values,
+			questions,
+			asked: 0,
+		})
+	}
+
+	/// What the user is being asked for now.
+	pub(crate) fn step(&self) -> AddStep {
+		match self.questions.get(self.asked) {
+			Some(var) => AddStep::Env {
+				name: var.name.clone(),
+				format: var.format.clone(),
+				description: var.description.clone(),
+				secret: var.is_secret,
+			},
+			None => AddStep::Confirm {
+				screen: self.confirmation(),
+			},
+		}
+	}
+
+	/// Records one answer. An invalid value leaves the flow on the same
+	/// question, so the caller can simply ask again.
+	pub(crate) fn answer(&mut self, value: &str) -> Result<(), String> {
+		let Some(var) = self.questions.get(self.asked) else {
+			return Err("mcp add: no environment variable is being asked for".to_string());
+		};
+		if value.trim().is_empty() {
+			return Err(format!(
+				"mcp add: {} is required and cannot be blank.",
+				var.name
+			));
+		}
+		validate_env_value(&var.name, value, &var.format)?;
+		self.env_values.insert(var.name.clone(), value.to_string());
+		self.asked += 1;
+		Ok(())
+	}
+
+	/// The text the user consents to — the same screen the REPL prints.
+	pub(crate) fn confirmation(&self) -> String {
+		confirmation_screen(
+			&self.target_dir,
+			&self.server,
+			&self.local,
+			&self.command,
+			&self.args,
+			&self.env_values,
+		)
+	}
+
+	/// Writes the manifest, health-checks it, and rolls the write back if the
+	/// server cannot start.
+	pub(crate) async fn install(self) -> Result<String, String> {
+		install_confirmed(
+			&self.target_dir,
+			&self.server,
+			&self.local,
+			&self.command,
+			&self.args,
+			self.env_values,
+		)
+		.await
+	}
+}
+
+/// Fetch and parse the registry's latest detail record for `name`.
+async fn fetch_detail(name: &str) -> Result<mcp::RegistryServer, String> {
+	let client = Client::new();
+	let url = format!(
+		"{REGISTRY_BASE}/v0/servers/{}/versions/latest",
+		percent_encode(name)
+	);
+	let text = fetch_text(&client, &url).await?;
+	parse_detail(&text).map_err(|e| format!("registry detail: {e}"))
+}
+
 /// `mcp list` — list configured servers from the project and global trees.
 pub fn mcp_list() -> Result<String, String> {
 	mcp_list_in(&PathBuf::from(launch_dir()), home_dir().as_deref())

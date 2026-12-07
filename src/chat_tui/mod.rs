@@ -25,19 +25,21 @@ use tui::{
 use crate::config::AgentsConfig;
 use crate::models::fetch_models_timeout;
 use crate::repl::{activate_agent, compact_history, run_once_report, window_suffix};
-use crate::mcp_cmd::{mcp_inspect, mcp_list, mcp_search};
+use crate::mcp_cmd::{AddFlow, AddStep, mcp_inspect, mcp_list, mcp_remove, mcp_search};
 
 mod slash;
 mod observer;
 mod provider;
 mod session;
 mod turn;
+mod mcp_flow;
 
 use slash::*;
 use observer::*;
 use provider::*;
 use session::*;
 use turn::*;
+use mcp_flow::*;
 
 pub(crate) use observer::TuiApprover;
 
@@ -120,6 +122,9 @@ pub async fn run_chat(
     let mut dirty = true;
     let mut generation: Option<AgentGeneration> = None;
     let mut provider_flow: Option<ProviderFlow> = None;
+    // `/mcp add` asks for env values and then a confirmation, using the chat
+    // input; `None` means no add is in progress.
+    let mut mcp_flow: Option<McpFlow> = None;
     let mut pending_skill_remove: Option<String> = None;
     let mut pending_skill_edit: Option<String> = None;
     // Steering messages typed while a turn is running. They are delivered into
@@ -351,6 +356,8 @@ pub async fn run_chat(
                 } else {
                     app.apply(Update::Info(format!("Skill '{}' kept.", name)));
                 }
+            } else if let Some(flow) = mcp_flow.take() {
+                mcp_flow = advance_mcp_add_input(flow, &text, &mut app).await;
             } else if let Some(flow) = provider_flow.take() {
                 let previous_session_id = session.id.clone();
                 provider_flow = advance_provider_flow(
@@ -786,20 +793,18 @@ pub async fn run_chat(
                                 }
                             }
                             McpAction::Add(name) => {
-                                app.apply(Update::Info(format!(
-                                    "/mcp add needs interactive input — run `/mcp add {name}` from the REPL instead."
-                                )));
+                                // The env questions and the confirmation run
+                                // through the chat input; the turn loop
+                                // consumes the submitted lines.
+                                mcp_flow = start_mcp_add(&name, &mut app).await;
                             }
-                            McpAction::Remove(name) => {
-                                app.apply(Update::Info(format!(
-                                    "/mcp remove needs interactive input — run `/mcp remove {name}` from the REPL instead."
-                                )));
-                            }
-                            McpAction::Unknown(_) => {
-                                app.apply(Update::Info(format!(
-                                    "/mcp: unknown subcommand. Usage: /mcp <search|inspect|add|list|remove> <name>"
-                                )));
-                            }
+                            McpAction::Remove(name) => match mcp_remove(&name) {
+                                Ok(text) => app.apply(Update::Info(text)),
+                                Err(error) => {
+                                    app.apply(Update::Error(format!("mcp error: {error}")))
+                                }
+                            },
+                            McpAction::Unknown(message) => app.apply(Update::Info(message)),
                         }
                     }
                 }
