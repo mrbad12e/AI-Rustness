@@ -274,6 +274,17 @@ pub(super) fn seed_history(app: &mut App, history: &[ChatMessage]) {
     }
 }
 
+/// First line of a folded message, clipped, for the expanded view.
+fn stub(text: &str, max: usize) -> String {
+    let flattened = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flattened.chars().count() <= max {
+        return flattened;
+    }
+    let mut clipped: String = flattened.chars().take(max).collect();
+    clipped.push('…');
+    clipped
+}
+
 /// Inserts a compacted-context boundary row for the span the session's summary
 /// covers, so the reader can expand it to see what compaction folded away.
 ///
@@ -314,31 +325,31 @@ pub(crate) fn push_compacted_boundary(store: &Store, session: &Session, app: &mu
             return;
         }
     };
-    let mut body = format!("Summary of the compacted context:\n{summary}\n");
+    // The expanded row is the *summary*, which is what the model was given and
+    // therefore what the reader needs to check. The raw folded rows are shown
+    // after it, but only as stubs: replaying the tool output here is what made
+    // the row unusable as a summary, and the full text is still in the DB if it
+    // is ever needed.
+    let mut body = format!("What the model was given instead of these turns:\n{summary}\n");
     let mut chars = body.chars().count();
     const MAX_CHARS: usize = 20_000;
+    const STUB_CHARS: usize = 160;
     for message in &folded {
+        let content = message.content.clone().unwrap_or_default();
         let line = match message.role.as_str() {
-            "user" => format!("USER: {}\n", message.content.clone().unwrap_or_default()),
+            "user" => format!("USER: {}\n", stub(&content, STUB_CHARS)),
             "assistant" => {
-                let content = message.content.clone().unwrap_or_default();
                 if content.trim().is_empty() {
-                    "ASSISTANT: [no content]\n".to_string()
+                    "ASSISTANT: [tool call only]\n".to_string()
                 } else {
-                    format!("ASSISTANT: {content}\n")
+                    format!("ASSISTANT: {}\n", stub(&content, STUB_CHARS))
                 }
             }
             "tool" => {
                 let name = message.tool_name.as_deref().unwrap_or("tool");
-                format!(
-                    "TOOL RESULT ({name}): {}\n",
-                    message.content.clone().unwrap_or_default()
-                )
+                format!("TOOL ({name}): {}…\n", stub(&content, STUB_CHARS / 2))
             }
-            other => format!(
-                "{other}: {}\n",
-                message.content.clone().unwrap_or_default()
-            ),
+            other => format!("{other}: {}\n", stub(&content, STUB_CHARS)),
         };
         if chars + line.chars().count() > MAX_CHARS {
             body.push_str("… (truncated)\n");

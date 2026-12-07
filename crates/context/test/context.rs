@@ -1,6 +1,7 @@
 //! Unit tests for `context`.
 
 use super::*;
+use chat_protocol::{FunctionCall, ToolCall};
 
 fn message(role: &str, content: &str) -> ChatMessage {
     ChatMessage {
@@ -76,12 +77,115 @@ fn summary_input_is_one_string_with_instructions_and_transcript() {
     assert!(input.contains("Conversation transcript to summarize:"));
     assert!(input.contains("USER: first question"));
     assert!(input.contains("ASSISTANT: fourth answer"));
+    // The standing system prompt is not conversation: summarizing it wastes
+    // budget and makes the summary restate instructions back at the model.
+    assert!(
+        !input.contains("You are a test."),
+        "the system prompt must not reach the summarizer: {input}"
+    );
 
     let folded = summary_input(Some("earlier work"), &conversation());
     assert!(folded.contains("Summary so far:\nearlier work"));
     assert!(folded.contains("Fold these older messages into that summary:"));
     // A blank previous summary must not be restated.
     assert!(!summary_input(Some("   "), &conversation()).contains("Summary so far:"));
+}
+
+#[test]
+fn summary_input_folds_tool_results_into_the_calls_that_made_them() {
+    let history = vec![
+        message("user", "look at the parser"),
+        ChatMessage {
+            role: "assistant".to_string(),
+            content: Some("Reading it now.".to_string()),
+            tool_call_id: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "c1".to_string(),
+                type_field: "function".to_string(),
+                function: FunctionCall {
+                    name: "read_file".to_string(),
+                    arguments: r#"{"path":"src/parse.rs"}"#.to_string(),
+                },
+            }]),
+        },
+        tool_result("c1"),
+    ];
+
+    let input = summary_input(None, &history);
+    // One line carries the call and its result...
+    assert!(
+        input.contains(r#"- read_file: {"path":"src/parse.rs"} →"#),
+        "the call and its result must share one line: {input}"
+    );
+    // ...the result is flattened onto that line rather than replayed as its own
+    // block, and there is no separate `TOOL RESULT:` row any more.
+    assert!(
+        !input.contains("TOOL RESULT:"),
+        "tool output must not get its own row: {input}"
+    );
+    let tool_line = input
+        .lines()
+        .find(|line| line.starts_with("- read_file:"))
+        .unwrap_or_default();
+    assert!(
+        tool_line.contains("ok") && tool_line.starts_with("- read_file:"),
+        "the whole round must be one line: {input}"
+    );
+    // The facts are not in the prompt (that would duplicate the transcript);
+    // they are appended to the stored summary instead, so they cannot be
+    // dropped by the model.
+    assert!(!input.contains("FILES TOUCHED:"), "{input}");
+    let stored = with_facts("GOAL: read the parser.", &history);
+    assert!(stored.contains("FILES TOUCHED: src/parse.rs"), "{stored}");
+}
+
+#[test]
+fn summary_input_records_commands_and_skips_subagent_instructions() {
+    let history = vec![
+        message("user", "run the tests"),
+        ChatMessage {
+            role: "assistant".to_string(),
+            content: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![
+                ToolCall {
+                    id: "c1".to_string(),
+                    type_field: "function".to_string(),
+                    function: FunctionCall {
+                        name: "bash".to_string(),
+                        arguments: r#"{"command":"cargo test -p store"}"#.to_string(),
+                    },
+                },
+                ToolCall {
+                    id: "c2".to_string(),
+                    type_field: "function".to_string(),
+                    function: FunctionCall {
+                        name: "subagent".to_string(),
+                        arguments: r#"{"task":"survey the store crate","agent":"explorer"}"#
+                            .to_string(),
+                    },
+                },
+            ]),
+        },
+        tool_result("c1"),
+        tool_result("c2"),
+    ];
+
+    let input = summary_input(None, &history);
+    // A delegated child's task is that child's instruction, not something the
+    // parent has to carry forward. It must not reach the summarizer at all.
+    assert!(
+        !input.contains("survey the store crate"),
+        "subagent instructions must not be summarized as parent context: {input}"
+    );
+    // The command it ran is recorded mechanically, flattened onto one line.
+    let stored = with_facts("GOAL: run the tests.", &history);
+    assert!(stored.contains("COMMANDS RUN: cargo test -p store"), "{stored}");
+    assert!(
+        !stored.contains("survey the store crate"),
+        "a delegated task is not a parent command: {stored}"
+    );
+    assert!(input.contains("- subagent: delegated to explorer"), "{input}");
 }
 
 #[test]
@@ -231,6 +335,68 @@ async fn compact_replaces_old_turns_with_a_summary() {
 
 fn never_summarizes(_: String) -> std::future::Ready<Result<String>> {
     panic!("summarizer must not run for a short history");
+}
+
+/// The files and commands the folded turns touched end up in the *stored*
+/// summary, because the model is told not to list them itself.
+#[tokio::test]
+async fn compact_appends_the_files_and_commands_to_the_summary() {
+    let history = vec![
+        message("system", "You are a test."),
+        message("user", "read the parser and run the tests"),
+        ChatMessage {
+            role: "assistant".to_string(),
+            content: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![
+                ToolCall {
+                    id: "c1".to_string(),
+                    type_field: "function".to_string(),
+                    function: FunctionCall {
+                        name: "read_file".to_string(),
+                        arguments: r#"{"path":"src/parse.rs"}"#.to_string(),
+                    },
+                },
+                ToolCall {
+                    id: "c2".to_string(),
+                    type_field: "function".to_string(),
+                    function: FunctionCall {
+                        name: "bash".to_string(),
+                        arguments: r#"{"command":"cargo test -p store"}"#.to_string(),
+                    },
+                },
+            ]),
+        },
+        tool_result("c1"),
+        tool_result("c2"),
+        message("user", "now summarize"),
+        message("assistant", "sure"),
+        message("user", "third question"),
+        message("assistant", "third answer"),
+        message("user", "fourth question"),
+        message("assistant", "fourth answer"),
+    ];
+
+    let compacted = compact(&history, 3, |_| async { Ok("GOAL: run the tests.".to_string()) })
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(compacted.summary.contains("GOAL: run the tests."), "{}", compacted.summary);
+    assert!(
+        compacted.summary.contains("FILES TOUCHED: src/parse.rs"),
+        "the summary must carry the file: {}",
+        compacted.summary
+    );
+    assert!(
+        compacted.summary.contains("COMMANDS RUN: cargo test -p store"),
+        "the summary must carry the command: {}",
+        compacted.summary
+    );
+    // The facts ride in the summary message the model is given, not off to the
+    // side where they would be lost on resume.
+    let given = compacted.history[1].content.as_deref().unwrap();
+    assert!(given.contains("FILES TOUCHED: src/parse.rs"), "{given}");
 }
 
 #[tokio::test]

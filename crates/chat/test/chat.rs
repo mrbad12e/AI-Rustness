@@ -669,7 +669,7 @@ fn responses_request_matches_the_documented_body() {
         json["input"],
         "Please briefly introduce artificial intelligence."
     );
-    assert_eq!(json["max_output_tokens"], 131072);
+    assert_eq!(json["max_output_tokens"], context::SUMMARY_MAX_OUTPUT_TOKENS);
     // Nothing else is sent: the endpoint rejects unknown control fields.
     assert_eq!(json.as_object().unwrap().len(), 3);
 }
