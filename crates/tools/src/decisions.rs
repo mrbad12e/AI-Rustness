@@ -194,8 +194,16 @@ pub(super) fn decision_list(args: &Value) -> Result<String, String> {
 
 	let all = api.list_for(scope);
 	let decisions = match filter {
-		"pending" => all.iter().filter(|d| d.answer.is_none()).cloned().collect(),
-		"answered" => all.iter().filter(|d| d.answer.is_some()).cloned().collect(),
+		"pending" => all
+			.iter()
+			.filter(|d| d.answer.is_none() && d.answer_text.is_none())
+			.cloned()
+			.collect(),
+		"answered" => all
+			.iter()
+			.filter(|d| d.answer.is_some() || d.answer_text.is_some())
+			.cloned()
+			.collect(),
 		_ => all,
 	};
 
@@ -213,7 +221,10 @@ pub(super) fn decision_list(args: &Value) -> Result<String, String> {
 		for decision in &decisions {
 			let state = match decision.answer {
 				Some(index) => format!("answered: {}", decision.options[index]),
-				None => "pending".to_string(),
+				None => match &decision.answer_text {
+					Some(text) => format!("answered: \"{text}\""),
+					None => "pending".to_string(),
+				},
 			};
 			output.push_str(&format!(
 				"{} [{}] {}\n",

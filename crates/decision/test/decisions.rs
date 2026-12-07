@@ -181,6 +181,14 @@ fn ask_and_wait_returns_unavailable_immediately_without_interactivity() {
 	);
 }
 
+struct AlwaysAnswers;
+
+impl DecisionResponder for AlwaysAnswers {
+	fn respond(&self, _request: &DecisionRequest<'_>) -> Option<usize> {
+		Some(0)
+	}
+}
+
 #[test]
 fn ask_and_wait_answers_when_responder_answers() {
 	let api = DecisionApi::new();
@@ -354,8 +362,36 @@ fn answer_text_stores_free_text_and_blocks_further_answers() {
 		.answer_text(decision.id, "still green".to_string())
 		.is_err());
 
+	// Free text counts as answered: the decision no longer appears pending.
+	assert!(store.pending().is_empty());
+	let stats = store.stats();
+	assert_eq!(stats.total, 1);
+	assert_eq!(stats.pending, 0);
+	assert_eq!(stats.answered, 1);
+
 	let got = store.get(decision.id).unwrap();
 	assert_eq!(got.answer_text.as_deref(), Some("actually green"));
+}
+
+#[test]
+fn answer_text_is_rejected_when_empty_or_too_long() {
+	let store = MemoryDecisionStore::new();
+	let decision = store
+		.ask(NewDecision::new(
+			"which color?".to_string(),
+			vec!["red".to_string(), "blue".to_string()],
+			"".to_string(),
+		))
+		.unwrap();
+
+	assert!(store.answer_text(decision.id, "   ".to_string()).is_err());
+	let long = "x".repeat(201);
+	assert!(store
+		.answer_text(decision.id, long)
+		.is_err());
+	let ok = store.answer_text(decision.id, "  fine  ".to_string()).unwrap();
+	assert_eq!(ok.answer_text.as_deref(), Some("fine"));
+	assert!(store.pending().is_empty());
 }
 
 #[test]
@@ -374,20 +410,58 @@ fn decision_api_answer_with_text_notifies_listener() {
 	let id = decision.id;
 	api.answer_with_text(id, "actually green".to_string()).unwrap();
 
+	// Free text counts as answered: it drops out of the pending snapshot.
 	let snapshot = api.snapshot();
-	assert_eq!(snapshot.items.len(), 1); // answer_text keeps it pending (answer stays None)
-	assert_eq!(snapshot.items[0].answer_text.as_deref(), Some("actually green"));
+	assert_eq!(snapshot.items.len(), 0);
+	assert_eq!(snapshot.pending, 0);
+	assert_eq!(snapshot.answered, 1);
 	assert_eq!(*calls.lock().unwrap(), 2);
 
 	let got = api.get(id).unwrap();
 	assert_eq!(got.answer_text.as_deref(), Some("actually green"));
+	assert_eq!(api.stats().pending, 0);
+	assert_eq!(api.stats().answered, 1);
 }
 
-struct AlwaysAnswers;
+#[test]
+fn ask_and_wait_answers_from_answer_with_text_before_timeout() {
+	// Free text must break the `ask_and_wait` poll loop: store free text on
+	// another thread before the timeout, and `ask_and_wait` must return
+	// `Waited::Answered` instead of waiting out the deadline. A small timeout
+	// (100 ms) makes a regression fail fast instead of hanging.
+	let api = DecisionApi::new();
+	let api_clone = api.clone();
+	api.set_responder(Some(Arc::new(AlwaysAnswersText { api: api_clone })));
+	let result = api.ask_and_wait(
+		"pick one".to_string(),
+		vec!["a".to_string(), "b".to_string()],
+		"".to_string(),
+		"sess",
+		"label",
+		Duration::from_millis(100),
+	);
+	let Waited::Answered { decision, index } = result else {
+		panic!("expected Answered before the timeout, got {result:?}");
+	};
+	// Free text counts as answered; `index` is 0 for a text answer.
+	assert_eq!(index, 0);
+	assert_eq!(decision.answer, None);
+	assert_eq!(decision.answer_text.as_deref(), Some("in my own words"));
+}
 
-impl DecisionResponder for AlwaysAnswers {
-	fn respond(&self, _request: &DecisionRequest<'_>) -> Option<usize> {
-		Some(0)
+struct AlwaysAnswersText {
+	api: DecisionApi,
+}
+
+impl DecisionResponder for AlwaysAnswersText {
+	fn respond(&self, request: &DecisionRequest<'_>) -> Option<usize> {
+		// The TUI responder persists free text through `answer_with_text`
+		// and returns `None`; `ask_and_wait`'s poll loop picks it up next
+		// pass. Simulate that by storing the text ourselves here.
+		if let Ok(id) = DecisionId::parse(request.id) {
+			let _ = self.api.answer_with_text(id, "in my own words".to_string());
+		}
+		None
 	}
 }
 

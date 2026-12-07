@@ -206,7 +206,10 @@ impl fmt::Display for Decision {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		let state = match self.answer {
 			Some(index) => format!("answered: {}", self.options[index]),
-			None => "pending".to_string(),
+			None => match &self.answer_text {
+				Some(text) => format!("answered: \"{text}\""),
+				None => "pending".to_string(),
+			},
 		};
 		write!(f, "{} [{}] {}", self.id.short(), state, self.question)
 	}

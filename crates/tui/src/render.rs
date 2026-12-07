@@ -35,7 +35,9 @@ mod wrap;
 mod agent_form;
 
 use commands::draw_commands;
-use decision::{decision_modal, draw_decision, draw_decisions_pane, decisions_status};
+use decision::{
+    decision_modal, draw_decision_prompt, draw_decisions_pane, decisions_status,
+};
 use input::draw_input;
 use permission::draw_permission;
 use picker::draw_picker;
@@ -145,20 +147,35 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
         0
     };
     let menu_rows = command_rows.max(mention_rows);
-    let status_y = height.saturating_sub(input_rows + 1 + menu_rows);
-    let menu_start_y = status_y + 1;
-    let input_start_y = height.saturating_sub(input_rows);
 
-    // The right column is docked beside the transcript, not floated over it, so
-    // it is not an overlay: clicks and the other overlay-gated behaviours keep
-    // working while the model has a plan. The column holds two stacked sections
-    // — TODOs on top, sub-agents below — and is shown when either wants to be.
-    // The split is a step function of the terminal width (never animated):
-    // `EntryLayout` is keyed by width, so an eased pane width would invalidate
-    // every entry's wrap cache each frame.
-    let todo_wants = app.todos_panel() && width >= TODO_PANE_MIN_WIDTH;
-    let subagent_wants = app.subagents_panel() && width >= TODO_PANE_MIN_WIDTH;
-    let decisions_wants = app.decisions_panel() && width >= TODO_PANE_MIN_WIDTH;
+    // The decision prompt docks directly above the input line, sharing the
+    // composer rows with the command and mention menus (only one of the three
+    // is ever open). It takes precedence over them while it is open, so the
+    // status line and transcript shrink by `prompt_rows` instead of the prompt
+    // drawing over them. Row budget: question + optional context + one row per
+    // option + the extra "(N+1) type my own answer" row + a hint row, capped
+    // by `menu_capacity`.
+    let prompt_rows = app
+        .decision_prompt()
+        .map(|prompt| {
+            let mut rows = 1usize; // question
+            if !prompt.context.is_empty() {
+                rows += 1;
+            }
+            rows += prompt.options.len(); // one row per option
+            rows += 1; // the extra "type my own answer" row
+            rows += 1; // hint row
+            rows.min(menu_capacity)
+        })
+        .unwrap_or(0);
+
+    // While a decision is pending the whole right column is hidden: the
+    // todos/sub-agents/decisions pane must not take space away from the
+    // question. The ambient pane still has its job when no turn is blocked.
+    let prompt_open = app.decision_prompt().is_some();
+    let todo_wants = !prompt_open && app.todos_panel() && width >= TODO_PANE_MIN_WIDTH;
+    let subagent_wants = !prompt_open && app.subagents_panel() && width >= TODO_PANE_MIN_WIDTH;
+    let decisions_wants = !prompt_open && app.decisions_panel() && width >= TODO_PANE_MIN_WIDTH;
     let pane_visible = todo_wants || subagent_wants || decisions_wants;
     let pane_width = if pane_visible {
         (width / 3)
@@ -168,6 +185,11 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
         0
     };
     let body_width = width.saturating_sub(pane_width + usize::from(pane_visible));
+
+    let menu_rows = menu_rows.max(prompt_rows);
+    let status_y = height.saturating_sub(input_rows + 1 + menu_rows);
+    let menu_start_y = status_y + 1;
+    let input_start_y = height.saturating_sub(input_rows);
 
     // A focused sub-agent takes over the transcript body, so its breadcrumb in
     // the title is the only thing that says which view is on screen.
@@ -426,11 +448,12 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
         draw_spans(out, status_y, width, &status_line(app, width))?;
     }
 
-    // The decision modal interrupts the screen: it is drawn after everything
+    // The decision prompt interrupts the screen: it is drawn after everything
     // else so it cannot be hidden behind other overlays, like the permission
-    // panel.
+    // panel. It docks directly above the input line, sharing the composer rows
+    // with the command and mention menus (only one is ever open).
     if let Some((prompt, cursor)) = decision_modal(app) {
-        draw_decision(out, prompt, cursor, width, status_y)?;
+        draw_decision_prompt(out, app, prompt, cursor, width, menu_start_y, prompt_rows)?;
     }
 
     if let Some(picker) = app.picker() {

@@ -2605,9 +2605,13 @@ fn decision_cursor_moves_and_clamps() {
     app.handle_key(key(KeyCode::Down));
     assert_eq!(app.decision_cursor(), 2);
 
-    // Past the last option: clamped.
+    // Down past the last option reaches the extra "type my own answer" row.
     app.handle_key(key(KeyCode::Down));
-    assert_eq!(app.decision_cursor(), 2);
+    assert_eq!(app.decision_cursor(), 3);
+
+    // Past the extra row: clamped at options.len().
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(app.decision_cursor(), 3);
 
     app.handle_key(key(KeyCode::Up));
     app.handle_key(key(KeyCode::Up));
@@ -2620,28 +2624,7 @@ fn decision_cursor_moves_and_clamps() {
 }
 
 #[test]
-fn digit_selects_option_directly() {
-    let mut app = App::new("t");
-    app.show_decision_prompt(DecisionPrompt {
-        id: "aaaa1111".to_string(),
-        question: "red or blue?".to_string(),
-        options: vec!["red".to_string(), "blue".to_string(), "green".to_string()],
-        context: "".to_string(),
-    });
-
-    assert_eq!(
-        app.handle_key(key(KeyCode::Char('2'))),
-        Some(Action::Decide(1))
-    );
-    assert_eq!(app.decision_cursor(), 1);
-
-    // Digit past the end does nothing.
-    app.handle_key(key(KeyCode::Char('9')));
-    assert_eq!(app.decision_cursor(), 1);
-}
-
-#[test]
-fn enter_emits_decide_for_cursor() {
+fn enter_on_an_option_emits_decide() {
     let mut app = App::new("t");
     app.show_decision_prompt(DecisionPrompt {
         id: "aaaa1111".to_string(),
@@ -2656,10 +2639,11 @@ fn enter_emits_decide_for_cursor() {
         Some(Action::Decide(1))
     );
     assert_eq!(app.decision_cursor(), 1);
+    assert_eq!(app.input(), "");
 }
 
 #[test]
-fn enter_with_typed_text_emits_decide_free() {
+fn enter_on_the_extra_row_emits_decide_free() {
     let mut app = App::new("t");
     app.show_decision_prompt(DecisionPrompt {
         id: "aaaa1111".to_string(),
@@ -2668,12 +2652,49 @@ fn enter_with_typed_text_emits_decide_free() {
         context: "".to_string(),
     });
 
+    // Type the answer, move to the extra row, then Enter submits it.
     app.set_input("actually green".to_string());
+    for _ in 0..3 {
+        app.handle_key(key(KeyCode::Down));
+    }
+    assert_eq!(app.decision_cursor(), 2);
     assert_eq!(
         app.handle_key(key(KeyCode::Enter)),
         Some(Action::DecideFree("actually green".to_string()))
     );
     assert_eq!(app.input(), "");
+}
+
+#[test]
+fn enter_on_the_extra_row_with_empty_input_submits_nothing() {
+    let mut app = App::new("t");
+    app.show_decision_prompt(DecisionPrompt {
+        id: "aaaa1111".to_string(),
+        question: "red or blue?".to_string(),
+        options: vec!["red".to_string(), "blue".to_string()],
+        context: "".to_string(),
+    });
+
+    // Move to the extra row with nothing typed: Enter must not submit.
+    for _ in 0..3 {
+        app.handle_key(key(KeyCode::Down));
+    }
+    assert_eq!(app.decision_cursor(), 2);
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+    assert!(app.decision_prompt().is_some());
+
+    // Typed text alone (with the cursor back on a real option row) does not
+    // emit DecideFree — Enter on an option row emits Decide(index) instead.
+    app.handle_key(key(KeyCode::Up));
+    assert_eq!(app.decision_cursor(), 1);
+    app.set_input("typed answer");
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::Decide(1))
+    );
+    assert_eq!(app.input(), "");
+    // `handle_key` returns the action; the caller clears the prompt.
+    assert!(app.decision_prompt().is_some());
 }
 
 #[test]
@@ -2744,7 +2765,68 @@ fn decision_modal_draws_question_and_numbered_options() {
     assert!(rendered.contains("context: the banner"), "{rendered}");
     assert!(rendered.contains("1. red"), "{rendered}");
     assert!(rendered.contains("2. blue"), "{rendered}");
-    assert!(rendered.contains("[1-9] pick"), "{rendered}");
+    assert!(rendered.contains("3. type my own answer"), "{rendered}");
+    // No digit shortcuts: the number row is selectable with ↑/↓, not pressed.
+    assert!(!rendered.contains("[1-9]"), "{rendered}");
+    assert!(rendered.contains("[↑/↓] move"), "{rendered}");
+}
+
+#[test]
+fn decision_prompt_hides_the_right_column() {
+    // While a decision is pending the docked right column takes no space:
+    // no separator, no pane title, nothing.
+    let mut app = App::new("t");
+    app.show_decision_prompt(DecisionPrompt {
+        id: "aaaa1111".to_string(),
+        question: "red or blue?".to_string(),
+        options: vec!["red".to_string(), "blue".to_string()],
+        context: "".to_string(),
+    });
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 120, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(
+        !rendered.contains("│"),
+        "no right-column separator while a decision is pending: {rendered}"
+    );
+    assert!(
+        !rendered.contains("Decisions"),
+        "no decisions pane while a decision is pending: {rendered}"
+    );
+    assert!(
+        !rendered.contains("TODOs"),
+        "no todos pane while a decision is pending: {rendered}"
+    );
+    assert!(
+        !rendered.contains("Sub-agents"),
+        "no sub-agents pane while a decision is pending: {rendered}"
+    );
+    // The prompt itself must still appear docked above the input.
+    assert!(rendered.contains("red or blue?"), "{rendered}");
+    assert!(rendered.contains("1. red"), "{rendered}");
+    assert!(rendered.contains("3. type my own answer"), "{rendered}");
+}
+
+#[test]
+fn right_column_draws_when_no_prompt_is_open() {
+    // The ambient decisions pane still draws its job when no turn is blocked.
+    let mut app = App::new("t");
+    app.apply(Update::Decisions(decisions(&[
+        ("aaaa1111", "red or blue?", "the banner", false),
+        ("bbbb2222", "vim or emacs?", "", true),
+    ])));
+    assert!(app.decision_prompt().is_none());
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 120, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(
+        rendered.contains("│"),
+        "separator must appear with the ambient pane: {rendered}"
+    );
+    assert!(rendered.contains("Decisions 1/2"), "{rendered}");
+    assert!(rendered.contains("aaaa1111"), "{rendered}");
 }
 
 #[test]

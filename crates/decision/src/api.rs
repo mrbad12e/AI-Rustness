@@ -220,7 +220,8 @@ impl DecisionApi {
 		self.store.list()
 	}
 
-	/// Aggregate counts, optionally restricted to one owner.
+	/// Aggregate counts, optionally restricted to one owner. A free-text
+	/// answer counts as answered.
 	pub fn stats_for(&self, owner: Option<&str>) -> DecisionStats {
 		if owner.is_none() {
 			return self.store.stats();
@@ -228,7 +229,7 @@ impl DecisionApi {
 		let mut stats = DecisionStats::default();
 		for decision in self.list_for(owner) {
 			stats.total += 1;
-			if decision.answer.is_some() {
+			if decision.answer.is_some() || decision.answer_text.is_some() {
 				stats.answered += 1;
 			} else {
 				stats.pending += 1;
@@ -388,9 +389,11 @@ impl DecisionApi {
 		loop {
 			// 3. An answer already recorded — by `/decide`, by the TUI's
 			//    responder calling `answer_with_text`, or by anything else that
-			//    holds the API — wins over asking again.
+			//    holds the API — wins over asking again. A free-text answer
+			//    (`answer_text`) counts as answered too: `decision_ask` reads
+			//    it when `answer` is None.
 			if let Ok(current) = self.store.get(decision.id)
-				&& let Some(index) = current.answer
+				&& let Some(index) = current.answer.or(current.answer_text.as_ref().map(|_| 0))
 			{
 				return Waited::Answered {
 					decision: current,

@@ -1559,6 +1559,61 @@ fn decision_list_totals_line() {
 	decision_api_handle().clear();
 }
 
+/// A free-text answer counts as answered: `decision_list` (default pending
+/// filter) omits it, while `filter=answered` lists it with its text.
+#[test]
+fn decision_list_classifies_free_text_as_answered() {
+	let _guard = grant_guard();
+	let _decisions = decision_guard();
+	let owner = decision_owner_name();
+	with_decision_owner(Some(&owner), Some("leader"), || {
+		execute_tool(
+			"decision_ask",
+			&serde_json::json!({
+				"question": "which color?",
+				"options": ["red", "blue"]
+			}),
+		)
+		.expect("fail open without interactivity");
+	});
+
+	// The TUI's free-text path: `answer_with_text`, which leaves `answer`
+	// as None but sets `answer_text`.
+	let id = with_decision_owner(Some(&owner), Some("leader"), || {
+		decision_api_handle()
+			.list_for(Some(&owner))
+			.into_iter()
+			.find(|d| d.question == "which color?")
+			.map(|d| d.id)
+			.expect("stored decision")
+	});
+	decision_api_handle()
+		.answer_with_text(id, "  actually green  ".to_string())
+		.expect("free text accepted");
+
+	// Pending filter omits it; the answered filter shows it with the text.
+	let pending = with_decision_owner(Some(&owner), Some("leader"), || {
+		execute_tool("decision_list", &serde_json::json!({"filter": "pending"}))
+	})
+	.expect("list");
+	assert!(!pending.contains("actually green"), "{pending}");
+
+	let answered = with_decision_owner(Some(&owner), Some("leader"), || {
+		execute_tool("decision_list", &serde_json::json!({"filter": "answered"}))
+	})
+	.expect("list");
+	assert!(answered.contains("actually green"), "{answered}");
+	assert!(answered.contains("answered: \"actually green\""), "{answered}");
+
+	let totals = with_decision_owner(Some(&owner), Some("leader"), || {
+		execute_tool("decision_list", &serde_json::json!({}))
+	})
+	.expect("list");
+	assert!(totals.contains("1 total, 0 pending, 1 answered"), "{totals}");
+
+	decision_api_handle().clear();
+}
+
 /// The whole point of the feature, end to end: `decision_ask` blocks, the
 /// *user* answers through the TUI's path, and the tool returns that option.
 ///

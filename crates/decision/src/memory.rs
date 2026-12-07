@@ -96,6 +96,17 @@ impl DecisionStore for MemoryDecisionStore {
 	}
 
 	fn answer_text(&self, id: DecisionId, text: String) -> Result<Decision> {
+		let trimmed = text.trim();
+		if trimmed.is_empty() {
+			bail!("decision {} free-text answer is empty; type something or pick a numbered option", id.short());
+		}
+		if trimmed.chars().count() > MAX_OPTION_CHARS {
+			bail!(
+				"decision {} free-text answer is {} characters (limit {MAX_OPTION_CHARS}); shorten it",
+				id.short(),
+				trimmed.chars().count()
+			);
+		}
 		let mut map = self.inner.write().unwrap();
 		let decision = map.get_mut(&id).ok_or_else(|| {
 			anyhow::anyhow!("decision {} not found", id.short())
@@ -103,7 +114,7 @@ impl DecisionStore for MemoryDecisionStore {
 		if decision.answer.is_some() || decision.answer_text.is_some() {
 			bail!("decision {} already answered", id.short());
 		}
-		decision.answer_text = Some(text);
+		decision.answer_text = Some(text.trim().to_string());
 		Ok(decision.clone())
 	}
 
@@ -125,7 +136,7 @@ impl DecisionStore for MemoryDecisionStore {
 		let map = self.inner.read().unwrap();
 		let mut decisions: Vec<_> = map
 			.values()
-			.filter(|decision| decision.answer.is_none())
+			.filter(|decision| decision.answer.is_none() && decision.answer_text.is_none())
 			.cloned()
 			.collect();
 		decisions.reverse();
@@ -137,7 +148,7 @@ impl DecisionStore for MemoryDecisionStore {
 		let mut stats = DecisionStats::default();
 		for decision in map.values() {
 			stats.total += 1;
-			if decision.answer.is_some() {
+			if decision.answer.is_some() || decision.answer_text.is_some() {
 				stats.answered += 1;
 			} else {
 				stats.pending += 1;

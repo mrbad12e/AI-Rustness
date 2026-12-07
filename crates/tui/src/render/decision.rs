@@ -1,9 +1,10 @@
-//! The decision panel and the decision prompt modal.
+//! The decision panel and the decision prompt.
 //!
 //! The pending list is an ambient pane (like the TODOs pane): it shares the
-//! screen with the transcript instead of covering it. The prompt modal is a
-//! centered box the turn is blocked on while `decision_ask` waits for an
-//! answer — it interrupts the screen, like the permission panel.
+//! screen with the transcript instead of covering it. The prompt no longer
+//! floats over the conversation: it docks directly above the input line, like
+//! the `/`-command and `@`-mention palettes, so it reads as one unit with the
+//! composer.
 
 use std::io::{self, Write};
 
@@ -13,7 +14,7 @@ use crate::app::{App, DecisionPrompt, DecisionRow};
 use crate::markdown::{Span, Style};
 
 use super::{draw_spans_at, draw_text_at};
-use super::wrap::{clip_to_width, spans_width, text_width};
+use super::wrap::{clip_to_width, text_width};
 
 /// Width of the progress bar drawn beside the pending count.
 const BAR_WIDTH: usize = 20;
@@ -80,7 +81,7 @@ pub(super) fn draw_decisions_pane(
     let items: Vec<&DecisionRow> = decisions
         .items
         .iter()
-        .filter(|item| item.answer.is_none())
+        .filter(|item| item.answer.is_none() && item.answer_text.is_none())
         .collect();
     let max_start = items.len().saturating_sub(item_rows);
     let section = crate::app::PanelSection::Decisions;
@@ -175,7 +176,7 @@ fn progress_row_fitted(completed: usize, total: usize, width: usize) -> String {
 
 /// The status-line gauge: `decisions 3/8` in the same dim style as the mode
 /// flags. Drawn even when the pane is hidden, so the narrow-terminal fallback
-/// still reports pending decisions.
+/// still reports pending decisions. A free-text answer counts as answered.
 pub(super) fn decisions_status(app: &App) -> Option<(String, Style)> {
     let decisions = app.decisions();
     let total = decisions.pending + decisions.answered;
@@ -196,115 +197,86 @@ pub(super) fn decisions_status(app: &App) -> Option<(String, Style)> {
     Some((format!("decisions {}/{}", decisions.pending, total), style))
 }
 
-/// The decision prompt modal: a centered box over the transcript. The turn is
-/// blocked here until `decision_ask` gets an answer.
+/// The decision prompt, docked directly above the input line like the
+/// `/`-command and `@`-mention palettes. It does not float over the
+/// conversation: it reads as one unit with the composer.
 ///
-/// `cursor` is the 0-based index of the highlighted option. `bottom_row` is
-/// the last row the box may occupy (the status line sits just above it).
-pub(super) fn draw_decision(
+/// `cursor` is the 0-based index into the options, extended to
+/// `0..=options.len()`: the last row is the extra "type my own answer" row.
+/// `menu_start_y` is the first row above the input, `status_y` the status
+/// line row just above it, and `prompt_rows` the row budget (already capped
+/// by `menu_capacity`).
+pub(super) fn draw_decision_prompt(
     out: &mut impl Write,
+    _app: &App,
     prompt: &DecisionPrompt,
     cursor: usize,
     width: usize,
-    bottom_row: usize,
+    menu_start_y: usize,
+    prompt_rows: usize,
 ) -> io::Result<()> {
-    let panel_width = width.min(88);
-    let inner = panel_width.saturating_sub(4);
-    if panel_width < 10 || bottom_row < 3 {
-        return Ok(());
-    }
-
-    let margin = " ".repeat(width.saturating_sub(panel_width) / 2);
-    let border = Style::fg(Color::DarkGrey);
-    let title_style = Style {
+    let width = width.max(1);
+    let question_style = Style {
         fg: Some(Color::Cyan),
         bold: true,
         ..Style::default()
     };
+    let hint_style = Style::fg(Color::DarkGrey);
 
-    // Body rows: question, optional context, blank, then one entry per option.
-    //
-    // These are typed as `BodyRow` rather than sniffed out of the rendered
-    // string: an earlier version decided "is this an option?" by checking
-    // whether the text before the first `.` parsed as a number, which
-    // mis-highlighted a question whose first words happen to be numeric
-    // ("2024 revenue?").
-    enum BodyRow {
-        Plain(String),
-        Option(usize, String),
-    }
-
-    let mut body: Vec<BodyRow> = Vec::new();
-    body.push(BodyRow::Plain(prompt.question.clone()));
+    // Body: question, optional context, one row per option, then the extra
+    // "(N+1) type my own answer" row. Cursor may land on the extra row
+    // (index == options.len()).
+    let mut body: Vec<(bool, String)> = Vec::new();
+    body.push((false, prompt.question.clone()));
     if !prompt.context.is_empty() {
-        body.push(BodyRow::Plain(format!("context: {}", prompt.context)));
+        body.push((false, format!("context: {}", prompt.context)));
     }
-    body.push(BodyRow::Plain(String::new()));
     for (index, option) in prompt.options.iter().enumerate() {
-        body.push(BodyRow::Option(index, format!("{}. {}", index + 1, option)));
+        let is_cursor = index == cursor;
+        body.push((is_cursor, format!("{}. {}", index + 1, option)));
     }
+    let extra_index = prompt.options.len();
+    let on_extra = cursor == extra_index;
+    body.push((
+        on_extra,
+        format!("{}. type my own answer", extra_index + 1),
+    ));
 
-    let panel_height = body.len() + 4; // top border + body + bottom border + footer
-    let top = 1 + bottom_row.saturating_sub(panel_height) / 2;
-    let left = width.saturating_sub(panel_width) / 2;
-
-    // Top border with title.
-    let title = clip_to_width(" Decision required ", panel_width.saturating_sub(4));
-    let title_width = text_width(&title);
-    let mut spans: Vec<Span> = vec![Span::new(margin.clone(), Style::default())];
-    spans.push(Span::new("┌".to_string(), border));
-    spans.push(Span::new(title, title_style));
-    let fill = panel_width.saturating_sub(2 + title_width);
-    spans.push(Span::new("─".repeat(fill), border));
-    spans.push(Span::new("┐".to_string(), border));
-    draw_spans_at(out, left, top, panel_width, &spans)?;
-
-    // Body rows.
-    for (offset, row) in body.iter().enumerate() {
-        let (cursor_row, row_text) = match row {
-            BodyRow::Plain(text) => (false, text.as_str()),
-            BodyRow::Option(index, text) => (*index == cursor, text.as_str()),
-        };
-        let marker = if cursor_row { "▸ " } else { "  " };
-        let style = if cursor_row {
+    let mut row = menu_start_y;
+    let mut drawn = 0usize;
+    // Reserve the last row of the budget for the hint, so the question +
+    // context + options + extra row always fit within `prompt_rows`.
+    let body_budget = prompt_rows.saturating_sub(1);
+    for (is_cursor, text) in &body {
+        if drawn >= body_budget {
+            break;
+        }
+        let marker = if *is_cursor { "▸ " } else { "  " };
+        let style = if *is_cursor {
             Style {
                 bg: Some(Color::DarkGrey),
                 bold: true,
                 ..Style::default()
             }
+        } else if drawn == 0 {
+            // The question row leads the block.
+            question_style
         } else {
             Style::default()
         };
-        let content = clip_to_width(&format!("{}{}", marker, row_text), inner);
-        let mut row_spans: Vec<Span> = vec![
-            Span::new(margin.clone(), Style::default()),
-            Span::new("│".to_string(), border),
-            Span::new(" ".to_string(), Style::default()),
-            Span::new(content, style),
-        ];
-        let used = spans_width(&row_spans);
-        if used < panel_width - 2 {
-            row_spans.push(Span::new(" ".repeat(panel_width - 2 - used), Style::default()));
-        }
-        row_spans.push(Span::new(" ".to_string(), Style::default()));
-        row_spans.push(Span::new("│".to_string(), border));
-        draw_spans_at(out, left, top + 1 + offset, panel_width, &row_spans)?;
+        let content = clip_to_width(&format!("{}{}", marker, text), width);
+        draw_spans_at(out, 0, row, width, &[Span::new(content, style)])?;
+        row += 1;
+        drawn += 1;
     }
 
-    // Bottom border.
-    let mut bottom_spans: Vec<Span> = vec![Span::new(margin.clone(), Style::default())];
-    bottom_spans.push(Span::new("└".to_string(), border));
-    bottom_spans.push(Span::new("─".repeat(panel_width.saturating_sub(2)), border));
-    bottom_spans.push(Span::new("┘".to_string(), border));
-    draw_spans_at(out, left, top + 1 + body.len(), panel_width, &bottom_spans)?;
-
-    // Footer hint line just under the box.
-    let footer =
-        "[1-9] pick   [j/k] move   [Enter] submit   or type your own answer";
-    let footer = clip_to_width(footer, inner);
-    let mut hint_spans: Vec<Span> = vec![Span::new(margin, Style::default())];
-    hint_spans.push(Span::new(footer, Style::fg(Color::DarkGrey)));
-    draw_spans_at(out, left, top + 2 + body.len(), panel_width, &hint_spans)?;
+    // Hint row: how to answer, and what the extra row means.
+    let hint = "[↑/↓] move  [Enter] select  ·  ↑/↓ to \"type my own answer\" then type";
+    let hint = clip_to_width(hint, width);
+    let hint_row = menu_start_y + body_budget;
+    if hint_row < menu_start_y + prompt_rows {
+        draw_spans_at(out, 0, hint_row, width, &[Span::new(hint, hint_style)])?;
+    }
 
     Ok(())
 }

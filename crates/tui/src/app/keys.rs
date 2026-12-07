@@ -172,17 +172,20 @@ impl App {
             return Some(Action::ToggleMouseCapture);
         }
         if self.decision_prompt.is_some() {
-            // The turn is blocked on this modal: it owns the keyboard until the
-            // model gets an answer. Cursor keys move the selection, a digit
-            // picks that option directly, and Enter submits the cursor. Esc is
-            // deliberately ignored — dismissing it strands the tool until the
-            // 300 s decision_ask timeout.
+            // The turn is blocked on this prompt: it owns the keyboard until the
+            // model gets an answer. Up/Down/j/k move the selection over
+            // `0..=options.len()` — the last row is the extra "type my own
+            // answer" row — Enter submits the highlighted row, and Esc is
+            // deliberately ignored (dismissing strands the tool until its
+            // 300 s decision_ask timeout).
             //
             // Ordinary typed text is NOT swallowed: the input line stays usable
-            // so Action::DecideFree can carry an answer the numbered list
-            // cannot express. Unhandled keys fall through to the normal input
-            // path below instead of returning.
+            // so the user can type free text before moving to the extra row.
+            // Typed text alone never submits — only Enter on the extra row does
+            // (see below). Unhandled keys fall through to the normal input path
+            // below instead of returning.
             let Some(prompt) = self.decision_prompt.as_ref() else { unreachable!() };
+            let last = prompt.options.len(); // the extra row sits at index `options.len()`
             match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     if self.decision_cursor > 0 {
@@ -191,26 +194,26 @@ impl App {
                     return None;
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    let last = prompt.options.len().saturating_sub(1);
                     if self.decision_cursor < last {
                         self.decision_cursor += 1;
                     }
                     return None;
                 }
-                KeyCode::Char(ch) if ch.is_ascii_digit() && ch != '0' => {
-                    let index = ch.to_digit(10).unwrap() as usize - 1;
-                    if index < prompt.options.len() {
-                        self.decision_cursor = index;
-                        return Some(Action::Decide(index));
-                    }
-                    return None;
-                }
                 KeyCode::Enter => {
-                    let text = self.input.trim().to_string();
-                    if !text.is_empty() {
+                    let is_extra = self.decision_cursor == last;
+                    if is_extra {
+                        // The extra row submits only what the user typed. An
+                        // empty input line means "I haven't typed anything yet":
+                        // keep the prompt open and let the hint row nudge the
+                        // user.
+                        let text = self.input.trim().to_string();
+                        if text.is_empty() {
+                            return None;
+                        }
                         self.clear_input();
                         return Some(Action::DecideFree(text));
                     }
+                    self.clear_input();
                     return Some(Action::Decide(self.decision_cursor));
                 }
                 KeyCode::Esc => {
