@@ -40,6 +40,68 @@ impl Origin {
 	}
 }
 
+/// Which tree a `/mcp add` writes into.
+///
+/// The two trees already existed on the read side ([`load`]); this is only the
+/// write side, which used to be project-only. It exists as one type rather than a
+/// `bool` so the directory and the [`Origin`] a manifest is stamped with come
+/// from the same value: anything that renders "which tree is this going into"
+/// asks [`InstallScope::origin`] instead of spelling the answer out a second time.
+/// A literal once said "project" regardless of the path, which is the kind of
+/// line that keeps reassuring a user after the behaviour behind it changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InstallScope {
+	/// `<cwd>/.agents/mcp/` — repository-controlled, and the default so an
+	/// install lands next to the work that needs it.
+	#[default]
+	Project,
+	/// `~/.agents/mcp/` — the user's own tree, visible from every project.
+	Global,
+}
+
+impl InstallScope {
+	/// The origin a manifest written into this tree is stamped with, so
+	/// `mcp list` and the `@mcp:` palette label it correctly.
+	pub fn origin(self) -> Origin {
+		match self {
+			InstallScope::Project => Origin::Project,
+			InstallScope::Global => Origin::Global,
+		}
+	}
+
+	/// The directory this scope installs into.
+	///
+	/// `home` is explicit, like the rest of this crate, so a test never reads the
+	/// real `$HOME`. A global install with no `$HOME` is an error rather than a
+	/// guess: falling back to a relative `.agents/mcp` would write a *project*
+	/// manifest while the caller believes it asked for a global one.
+	pub fn dir(self, project_dir: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
+		match self {
+			InstallScope::Project => Ok(project_dir.join(".agents").join("mcp")),
+			InstallScope::Global => home
+				.map(|home| home.join(".agents").join("mcp"))
+				.ok_or_else(|| {
+					"a global install needs $HOME, which is not set; \
+					 install project-local instead (omit --global)"
+						.to_string()
+				}),
+		}
+	}
+
+	/// Parses the optional command-line scope flag. `None` is [`InstallScope::Project`],
+	/// so the flag only ever has to be written when it is wanted.
+	pub fn parse(flag: Option<&str>) -> Result<Self, String> {
+		match flag {
+			None => Ok(InstallScope::Project),
+			Some("--global") | Some("global") => Ok(InstallScope::Global),
+			Some("--project") | Some("project") => Ok(InstallScope::Project),
+			Some(other) => Err(format!(
+				"unknown scope '{other}'; expected --global or --project"
+			)),
+		}
+	}
+}
+
 /// What `load` returns: the merged server map plus one warning per unreadable
 /// file (never per-server, never partial).
 #[derive(Debug, Clone, Default)]

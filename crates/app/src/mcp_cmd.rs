@@ -4,8 +4,8 @@
 //! Each command builds its own `reqwest::Client` (do not thread one through
 //! `run_chat`'s signature) and returns `Result<String, String>` so output is
 //! testable without capturing stdout. The manifest directory is resolved from
-//! `chat::launch_dir()` and `home_dir()`, mirroring `install_mcp()` in
-//! `src/main.rs`.
+//! `chat::launch_dir()` and `home_dir()` through `mcp::InstallScope`, mirroring
+//! `install_mcp()` in `src/main.rs` — the same two trees the loader reads.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,10 +13,16 @@ use std::path::{Path, PathBuf};
 use chat::launch_dir;
 use mcp::{
     classify, local_name, parse_detail, parse_list, remove_manifest, validate_env_value,
-    write_manifest, Class,
+    write_manifest, Class, InstallScope,
 };
 use reqwest::Client;
 use std::io::Write;
+
+/// Re-exported so a front end that already depends on `app::mcp_cmd` can name the
+/// scope without taking a dependency on `mcp` itself. `commands` carries the
+/// scope as a plain `bool` for the same reason: the parser must not need the MCP
+/// crate to describe what it parsed.
+pub use mcp::InstallScope as Scope;
 
 const REGISTRY_BASE: &str = "https://registry.modelcontextprotocol.io";
 
@@ -129,13 +135,19 @@ pub async fn mcp_inspect(name: &str) -> Result<String, String> {
 
 /// Full `/mcp add` sequence: fetch, classify, prompt env, confirm, write,
 /// health-check, and report. Refuses class B and C before writing anything.
-pub async fn mcp_add(name: &str) -> Result<String, String> {
+///
+/// `scope` chooses the tree: the project's `.agents/mcp/` by default, or the
+/// user's `~/.agents/mcp/` for an install that should be visible from every
+/// project. A global install with no `$HOME` fails here, before anything is
+/// fetched, rather than silently writing to the project tree.
+pub async fn mcp_add(name: &str, scope: InstallScope) -> Result<String, String> {
+	let project = PathBuf::from(launch_dir());
+	let mcp_dir = scope.dir(&project, home_dir().as_deref())?;
 	let client = Client::new();
 	let url = format!("{REGISTRY_BASE}/v0/servers/{}/versions/latest", percent_encode(name));
 	let text = fetch_text(&client, &url).await?;
 	let server = parse_detail(&text).map_err(|e| format!("registry detail: {e}"))?;
-	let mcp_dir = mcp_dir();
-	mcp_add_with_server(&client, &mcp_dir, &server).await
+	mcp_add_with_server(&client, &mcp_dir, scope, &server).await
 }
 
 /// Inner, testable entry point: takes a parsed `RegistryServer` so offline
@@ -143,6 +155,7 @@ pub async fn mcp_add(name: &str) -> Result<String, String> {
 pub(crate) async fn mcp_add_with_server(
 	client: &Client,
 	mcp_dir: &Path,
+	scope: InstallScope,
 	server: &mcp::RegistryServer,
 ) -> Result<String, String> {
 	refuse_unless_installable(server)?;
@@ -184,7 +197,7 @@ pub(crate) async fn mcp_add_with_server(
 	// Keep the client alive for the install step's signature symmetry; the
 	// health check itself spawns a child and needs no registry access.
 	let _ = client;
-	confirm_and_install(mcp_dir, server, &local, &command, &args, env_values).await
+	confirm_and_install(mcp_dir, scope, server, &local, &command, &args, env_values).await
 }
 
 /// Refuse a server this harness cannot run, before anything is written.
@@ -217,6 +230,7 @@ pub(crate) fn refuse_unless_installable(server: &mcp::RegistryServer) -> Result<
 /// [`install_confirmed`] does everything after the "y".
 pub(crate) async fn confirm_and_install(
 	mcp_dir: &Path,
+	scope: InstallScope,
 	server: &mcp::RegistryServer,
 	local: &str,
 	command: &str,
@@ -225,7 +239,7 @@ pub(crate) async fn confirm_and_install(
 ) -> Result<String, String> {
 
 	// Confirmation screen.
-	let out = confirmation_screen(mcp_dir, server, local, command, args, &env_values);
+	let out = confirmation_screen(mcp_dir, scope, server, local, command, args, &env_values);
 
 	print!("{out}");
 	std::io::stdout().flush().map_err(|e| e.to_string())?;
@@ -237,7 +251,7 @@ pub(crate) async fn confirm_and_install(
 		return Ok("/mcp add: cancelled — nothing written.".to_string());
 	}
 
-	install_confirmed(mcp_dir, server, local, command, args, env_values).await
+	install_confirmed(mcp_dir, scope, server, local, command, args, env_values).await
 }
 
 /// The text a user reads before anything is written.
@@ -245,8 +259,15 @@ pub(crate) async fn confirm_and_install(
 /// Rendered separately from the prompt so a test can assert what the
 /// confirmation discloses — the resolved command line, the target path, and the
 /// plaintext-secret warning — without a terminal.
+///
+/// The "Target tree" line is derived from `scope` rather than spelled out. It
+/// used to be the literal "project (.agents/mcp)", which was invisible while the
+/// project tree was the only one that existed and would have gone on saying
+/// "project" for a global install — the one line whose whole job is to tell the
+/// user what is about to gain code execution.
 pub(crate) fn confirmation_screen(
 	mcp_dir: &Path,
+	scope: InstallScope,
 	server: &mcp::RegistryServer,
 	local: &str,
 	command: &str,
@@ -259,7 +280,7 @@ pub(crate) fn confirmation_screen(
 	out.push_str("/mcp add — confirm installation\n");
 	out.push_str(&format!("Registry title: {}\n", server.title));
 	out.push_str(&format!("Local name: {local}\n"));
-	out.push_str(&format!("Target tree: project (.agents/mcp)\n"));
+	out.push_str(&format!("Target tree: {}\n", scope_line(scope)));
 	out.push_str(&format!("Target path: {}\n", target.display()));
 	// The spawn line leads, because it is arbitrary code execution at connect
 	// time: a surprise here must be visible before the "y".
@@ -288,6 +309,7 @@ pub(crate) fn confirmation_screen(
 /// write back if the server cannot start.
 pub(crate) async fn install_confirmed(
 	mcp_dir: &Path,
+	scope: InstallScope,
 	server: &mcp::RegistryServer,
 	local: &str,
 	command: &str,
@@ -300,11 +322,12 @@ pub(crate) async fn install_confirmed(
 		.map_err(|e| format!("could not write manifest: {e}"))?;
 
 	// Health check: spawn + initialize + tools/list.
-	match health_check(local, command, args, &env_values).await {
+	match health_check(local, scope.origin(), command, args, &env_values).await {
 		Ok(tool_count) => Ok(format!(
-			"/mcp add: '{local}' installed and reachable ({tool_count} tool(s)). \
+			"/mcp add: '{local}' installed into the {} tree and reachable ({tool_count} tool(s)). \
 			 The hub is a OnceLock with first-call-wins, so this server is NOT \
-			 live in this session — restart the binary and then type @mcp:{local}."
+			 live in this session — restart the binary and then type @mcp:{local}.",
+			scope.origin().label()
 		)),
 		Err(error) => {
 			// A broken server must never sit in `.agents/mcp` looking installed.
@@ -313,6 +336,17 @@ pub(crate) async fn install_confirmed(
 				"/mcp add: '{local}' health check failed — manifest deleted. {error}"
 			))
 		}
+	}
+}
+
+/// The "Target tree" line for the confirmation screen.
+///
+/// One function so the wording cannot drift between the two scopes, and so a test
+/// can assert on the exact text a user agrees to.
+fn scope_line(scope: InstallScope) -> &'static str {
+	match scope {
+		InstallScope::Project => "project (.agents/mcp) — this directory only",
+		InstallScope::Global => "global (~/.agents/mcp) — every project on this machine",
 	}
 }
 
@@ -340,6 +374,10 @@ pub enum AddStep {
 /// REPL refuses cannot be installed by the TUI either.
 pub struct AddFlow {
 	target_dir: PathBuf,
+	/// Which tree `target_dir` is, kept alongside it so the confirmation screen and
+	/// the manifest's `Origin` are derived from one value rather than inferred from
+	/// the path string.
+	scope: InstallScope,
 	server: mcp::RegistryServer,
 	local: String,
 	command: String,
@@ -351,17 +389,19 @@ pub struct AddFlow {
 }
 
 impl AddFlow {
-	/// Fetch `name` from the registry and plan an install into the project's
-	/// `.agents/mcp` directory.
-	pub async fn start(name: &str) -> Result<Self, String> {
+	/// Fetch `name` from the registry and plan an install into the requested tree.
+	pub async fn start(name: &str, scope: InstallScope) -> Result<Self, String> {
+		let project = PathBuf::from(launch_dir());
+		let target_dir = scope.dir(&project, home_dir().as_deref())?;
 		let server = fetch_detail(name).await?;
-		Self::with_server(mcp_dir(), server)
+		Self::with_server(target_dir, scope, server)
 	}
 
 	/// [`AddFlow::start`] with the registry record supplied, so the flow can be
 	/// tested offline: fetching is the registry's problem, not this struct's.
 	pub(crate) fn with_server(
 		target_dir: PathBuf,
+		scope: InstallScope,
 		server: mcp::RegistryServer,
 	) -> Result<Self, String> {
 		refuse_unless_installable(&server)?;
@@ -381,6 +421,7 @@ impl AddFlow {
 		}
 		Ok(Self {
 			target_dir,
+			scope,
 			server,
 			local,
 			command,
@@ -428,6 +469,7 @@ impl AddFlow {
 	pub fn confirmation(&self) -> String {
 		confirmation_screen(
 			&self.target_dir,
+			self.scope,
 			&self.server,
 			&self.local,
 			&self.command,
@@ -441,6 +483,7 @@ impl AddFlow {
 	pub async fn install(self) -> Result<String, String> {
 		install_confirmed(
 			&self.target_dir,
+			self.scope,
 			&self.server,
 			&self.local,
 			&self.command,
@@ -614,6 +657,7 @@ fn is_secret_env(server: &mcp::RegistryServer, name: &str) -> bool {
 /// harness, and its read loop parks a task forever.
 async fn health_check(
 	name: &str,
+	origin: mcp::Origin,
 	command: &str,
 	args: &[String],
 	env: &BTreeMap<String, String>,
@@ -624,7 +668,7 @@ async fn health_check(
 		args: args.to_vec(),
 		env: env.clone(),
 		permissions: Vec::new(),
-		origin: mcp::Origin::Project,
+		origin,
 		source: PathBuf::from("<health-check>"),
 	};
 
@@ -635,11 +679,6 @@ async fn health_check(
 	// child down with it.
 	let tools = server.tools_list().await?;
 	Ok(tools.len())
-}
-
-/// The `.agents/mcp` directory under the launch (project) directory.
-fn mcp_dir() -> PathBuf {
-	PathBuf::from(launch_dir()).join(".agents").join("mcp")
 }
 
 fn home_dir() -> Option<PathBuf> {

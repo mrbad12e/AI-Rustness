@@ -47,7 +47,14 @@ async fn handle_mcp(action: commands::McpAction) -> Result<String, String> {
     match action {
         commands::McpAction::Search(term) => mcp_search(&term).await,
         commands::McpAction::Inspect(name) => mcp_inspect(&name).await,
-        commands::McpAction::Add(name) => mcp_add(&name).await,
+        commands::McpAction::Add { name, global } => {
+            let scope = if global {
+                app::mcp_cmd::Scope::Global
+            } else {
+                app::mcp_cmd::Scope::Project
+            };
+            mcp_add(&name, scope).await
+        }
         commands::McpAction::List => mcp_list(),
         commands::McpAction::Remove(name) => mcp_remove(&name),
         commands::McpAction::Unknown(message) => Err(message),

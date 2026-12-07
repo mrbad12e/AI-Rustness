@@ -159,8 +159,8 @@ pub const MCP_SUBCOMMANDS: &[SubcommandSpec] = &[
     },
     SubcommandSpec {
         name: "add",
-        arguments: "<name>",
-        description: "install a server into .agents/mcp, then health-check it",
+        arguments: "<name> [--global]",
+        description: "install a server into .agents/mcp (or --global for ~/.agents/mcp), then health-check it",
     },
     SubcommandSpec {
         name: "list",
@@ -263,7 +263,9 @@ pub enum MemoryAction {
 pub enum McpAction {
     Search(String),
     Inspect(String),
-    Add(String),
+    /// Install, into the tree named by `global`: `~/.agents/mcp/` when true and
+    /// the project's `.agents/mcp/` when false.
+    Add { name: String, global: bool },
     List,
     Remove(String),
     Unknown(String),
@@ -681,6 +683,10 @@ pub fn skill_report(subcommand: &SkillSubcommand) -> SkillReport {
 /// Parses `/mcp <subcommand> <name>` space-separated, consistent with
 /// `/agents add x`. Bare `/mcp` (no subcommand) is a usage error, so it maps to
 /// `Unknown` with a message naming the five subcommands.
+///
+/// `/mcp add` accepts `--global` (or the bare word `global`) in either position,
+/// because a flag is normally written before the thing it modifies but typing
+/// `/mcp add <name> --global` is the natural mistake to make.
 fn parse_mcp(mut parts: std::str::SplitWhitespace<'_>) -> McpAction {
     match parts.next() {
         Some("search") => match parts.next() {
@@ -691,10 +697,29 @@ fn parse_mcp(mut parts: std::str::SplitWhitespace<'_>) -> McpAction {
             Some(name) => McpAction::Inspect(name.to_string()),
             None => McpAction::Unknown("/mcp inspect <name>: missing server name".to_string()),
         },
-        Some("add") => match parts.next() {
-            Some(name) => McpAction::Add(name.to_string()),
-            None => McpAction::Unknown("/mcp add <name>: missing server name".to_string()),
-        },
+        Some("add") => {
+            let mut global = false;
+            let mut name: Option<String> = None;
+            for word in parts {
+                match word {
+                    "--global" | "global" => global = true,
+                    "--project" | "project" => global = false,
+                    other if name.is_none() => name = Some(other.to_string()),
+                    other => {
+                        return McpAction::Unknown(format!(
+                            "/mcp add: unexpected '{other}'. Usage: \
+                             /mcp add <name> [--global]"
+                        ))
+                    }
+                }
+            }
+            match name {
+                Some(name) => McpAction::Add { name, global },
+                None => McpAction::Unknown(
+                    "/mcp add <name> [--global]: missing server name".to_string(),
+                ),
+            }
+        }
         Some("list") => McpAction::List,
         Some("remove") => match parts.next() {
             Some(name) => McpAction::Remove(name.to_string()),

@@ -15,8 +15,12 @@ pub(super) enum McpFlow {
 /// Starts `/mcp add <name>`: fetch, classify, then ask for the first required
 /// variable or show the confirmation screen. `None` means the command is over
 /// (refused, failed, or nothing to ask).
-pub(super) async fn start_mcp_add(name: &str, app: &mut App) -> Option<McpFlow> {
-    match AddFlow::start(name).await {
+pub(super) async fn start_mcp_add(
+    name: &str,
+    scope: app::mcp_cmd::Scope,
+    app: &mut App,
+) -> Option<McpFlow> {
+    match AddFlow::start(name, scope).await {
         Ok(flow) => advance_mcp_add(flow, app),
         Err(error) => {
             app.apply(Update::Error(format!("mcp add: {error}")));

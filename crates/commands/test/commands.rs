@@ -693,10 +693,41 @@ fn mcp_subcommands_parse_to_the_right_actions() {
     );
     assert_eq!(
         Command::parse("/mcp add io.github.User/mcp-filesystem"),
-        Some(Command::Mcp(McpAction::Add(
-            "io.github.User/mcp-filesystem".to_string()
-        )))
+        Some(Command::Mcp(McpAction::Add {
+            name: "io.github.User/mcp-filesystem".to_string(),
+            global: false,
+        }))
     );
+    // `--global` may lead or trail, and the bare word works too: a flag is
+    // normally written first, but `add <name> --global` is the natural mistake.
+    for line in [
+        "/mcp add --global fs-server",
+        "/mcp add fs-server --global",
+        "/mcp add global fs-server",
+        "/mcp add fs-server global",
+    ] {
+        assert_eq!(
+            Command::parse(line),
+            Some(Command::Mcp(McpAction::Add {
+                name: "fs-server".to_string(),
+                global: true,
+            })),
+            "{line}"
+        );
+    }
+    // `--project` is the default, and it overrides an earlier `--global`.
+    assert_eq!(
+        Command::parse("/mcp add --global fs-server --project"),
+        Some(Command::Mcp(McpAction::Add {
+            name: "fs-server".to_string(),
+            global: false,
+        }))
+    );
+    // A second positional is a usage error, not a silently dropped word.
+    assert!(matches!(
+        Command::parse("/mcp add fs-server extra"),
+        Some(Command::Mcp(McpAction::Unknown(_)))
+    ));
     assert_eq!(
         Command::parse("/mcp list"),
         Some(Command::Mcp(McpAction::List))
@@ -756,7 +787,7 @@ fn bare_mcp_is_a_usage_error_not_a_prompt() {
     assert_eq!(
         Command::parse("/mcp add"),
         Some(Command::Mcp(McpAction::Unknown(
-            "/mcp add <name>: missing server name".to_string()
+            "/mcp add <name> [--global]: missing server name".to_string()
         )))
     );
 }

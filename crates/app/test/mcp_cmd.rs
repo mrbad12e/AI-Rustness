@@ -7,7 +7,7 @@
 //! entry points take their trees as parameters (`mcp_list_in`/`mcp_remove_in`)
 //! so no test can touch the real `~/.agents`.
 
-use mcp::{Class, EnvVar, Package, RegistryServer, Remote};
+use mcp::{Class, EnvVar, InstallScope, Package, RegistryServer, Remote};
 use std::path::{Path, PathBuf};
 
 use crate::mcp_cmd::{AddFlow, AddStep, mcp_add_with_server, mcp_list_in, mcp_remove_in};
@@ -138,7 +138,7 @@ fn add_flow_asks_only_for_required_vars_without_defaults() {
 		.push(env_var("OPTIONAL", false, false, "string"));
 	let server = server(vec![pkg], vec![]);
 
-	let mut flow = AddFlow::with_server(dir.path.join(".agents/mcp"), server).unwrap();
+	let mut flow = AddFlow::with_server(dir.path.join(".agents/mcp"), InstallScope::Project, server).unwrap();
 	match flow.step() {
 		AddStep::Env { name, secret, .. } => {
 			assert_eq!(name, "NEEDED");
@@ -168,7 +168,7 @@ fn add_flow_keeps_the_question_on_an_invalid_value() {
 	let mut pkg = stdio_package(vec![env_var("NEEDED", true, false, "string")]);
 	pkg.runtime_hint = Some("npx".to_string());
 	let server = server(vec![pkg], vec![]);
-	let mut flow = AddFlow::with_server(dir.path.join(".agents/mcp"), server).unwrap();
+	let mut flow = AddFlow::with_server(dir.path.join(".agents/mcp"), InstallScope::Project, server).unwrap();
 
 	let error = flow.answer("   ").unwrap_err();
 	assert!(error.contains("NEEDED"), "{error}");
@@ -192,7 +192,7 @@ fn add_flow_refuses_an_oauth_server_before_asking_anything() {
 		)])],
 		vec![],
 	);
-	let error = AddFlow::with_server(dir.path.join(".agents/mcp"), server)
+	let error = AddFlow::with_server(dir.path.join(".agents/mcp"), InstallScope::Project, server)
 		.err()
 		.expect("an OAuth server must be refused");
 	assert!(error.contains("refused"), "{error}");
@@ -213,7 +213,7 @@ fn add_flow_installs_after_confirmation() {
 	pkg.version = None;
 	let server = server(vec![pkg], vec![]);
 
-	let flow = AddFlow::with_server(mcp_dir.clone(), server).unwrap();
+	let flow = AddFlow::with_server(mcp_dir.clone(), InstallScope::Project, server).unwrap();
 	assert!(matches!(flow.step(), AddStep::Confirm { .. }));
 	let runtime = tokio::runtime::Runtime::new().unwrap();
 	let report = runtime.block_on(flow.install()).expect("install");
@@ -300,7 +300,13 @@ fn confirmation_screen_discloses_command_path_and_warns_about_secrets() {
 	env.insert("API_KEY".to_string(), "super-secret-value".to_string());
 
 	let text = crate::mcp_cmd::confirmation_screen(
-		&mcp_dir, &server, "my-server", "npx", &["@scope/server@1.2.3".to_string()], &env,
+		&mcp_dir,
+		InstallScope::Project,
+		&server,
+		"my-server",
+		"npx",
+		&["@scope/server@1.2.3".to_string()],
+		&env,
 	);
 	assert!(text.contains("npx @scope/server@1.2.3"), "spawn line: {text}");
 	assert!(text.contains("my-server.json"), "target path: {text}");
@@ -319,6 +325,148 @@ fn list_reports_the_directories_it_looked_in_when_empty() {
 	assert!(out.contains("No MCP servers configured"), "{out}");
 	assert!(out.contains(".agents"), "should name the paths: {out}");
 	assert!(out.contains("/mcp add"), "should say how to add one: {out}");
+}
+
+// ------------------------------------------------------------- scoping ----
+
+/// A global install writes into `$HOME/.agents/mcp`, not the project tree, and
+/// the manifest is stamped `global` so `mcp list` and the `@mcp:` palette label
+/// it honestly.
+#[test]
+fn global_install_writes_the_home_tree_and_is_labelled_global() {
+	let dir = temp_dir("global-install");
+	let home = temp_dir("global-home");
+	let project = dir.path.join("project");
+	std::fs::create_dir_all(&project).unwrap();
+
+	let script = write_script(&dir, FAKE_SERVER);
+	let mut pkg = stdio_package(vec![]);
+	pkg.registry_type = "pypi".to_string();
+	pkg.runtime_hint = Some("python3".to_string());
+	pkg.identifier = script.display().to_string();
+	pkg.version = None;
+	let server = server(vec![pkg], vec![]);
+
+	let global_dir = InstallScope::Global
+		.dir(&project, Some(&home.path))
+		.expect("global dir");
+	assert_eq!(global_dir, home.path.join(".agents").join("mcp"));
+
+	let report = install_scoped(&global_dir, InstallScope::Global, &server, "mcp-filesystem")
+		.expect("global install should succeed");
+	assert!(report.contains("global"), "must name the tree: {report}");
+	assert!(
+		global_dir.join("mcp-filesystem.json").is_file(),
+		"the manifest belongs in $HOME, not the project"
+	);
+	assert!(
+		!project.join(".agents").join("mcp").exists(),
+		"a global install must not touch the project tree"
+	);
+
+	// The loader sees it from a *different* project directory, as `global`.
+	let loaded = mcp::load(&project, Some(&home.path));
+	assert_eq!(loaded.servers.len(), 1, "warnings: {:?}", loaded.warnings);
+	assert_eq!(loaded.servers["mcp-filesystem"].origin, mcp::Origin::Global);
+
+	let listing = mcp_list_in(&project, Some(&home.path)).unwrap();
+	assert!(listing.contains("global"), "{listing}");
+}
+
+/// The tree line on the confirmation screen is derived from the scope. It used
+/// to be a hardcoded "project", which would have kept saying "project" for an
+/// install into `$HOME` — the one line whose job is to say where code execution
+/// is about to be planted.
+#[test]
+fn confirmation_screen_names_the_tree_it_will_write_into() {
+	let dir = temp_dir("confirm-scope");
+	let mcp_dir = dir.path.join(".agents").join("mcp");
+	let server = server(vec![stdio_package(vec![])], vec![]);
+	let env = std::collections::BTreeMap::new();
+
+	let project_text = crate::mcp_cmd::confirmation_screen(
+		&mcp_dir,
+		InstallScope::Project,
+		&server,
+		"fs",
+		"npx",
+		&[],
+		&env,
+	);
+	assert!(
+		project_text.contains("Target tree: project"),
+		"{project_text}"
+	);
+
+	let global_text = crate::mcp_cmd::confirmation_screen(
+		&mcp_dir,
+		InstallScope::Global,
+		&server,
+		"fs",
+		"npx",
+		&[],
+		&env,
+	);
+	assert!(
+		global_text.contains("Target tree: global") && global_text.contains("~/.agents/mcp"),
+		"{global_text}"
+	);
+	assert!(
+		!global_text.contains("Target tree: project"),
+		"the label must not contradict the scope: {global_text}"
+	);
+}
+
+/// A global install cannot be planned without `$HOME`. Guessing would write a
+/// project manifest while the caller believes it asked for a global one.
+#[test]
+fn global_install_without_home_is_an_error_not_a_silent_project_write() {
+	let dir = temp_dir("global-nohome");
+	let error = InstallScope::Global
+		.dir(&dir.path, None)
+		.expect_err("no HOME must not resolve a directory");
+	assert!(error.contains("$HOME"), "{error}");
+}
+
+/// Re-installing a server must not erase the deny rules its manifest declared.
+/// `write_manifest` used to put a hardcoded empty list here, so every `/mcp add`
+/// silently widened a narrowed server.
+#[test]
+fn rewriting_a_manifest_keeps_the_narrowings_already_on_disk() {
+	let dir = temp_dir("narrowings");
+	let mcp_dir = dir.path.join(".agents").join("mcp");
+	std::fs::create_dir_all(&mcp_dir).unwrap();
+	let path = mcp_dir.join("fs.json");
+	std::fs::write(
+		&path,
+		r#"{"command":"npx","args":[],"env":{},"permissions":[
+			{"kind":"Tool","pattern":"mcp__fs__rm","allow":false}
+		]}"#,
+	)
+	.unwrap();
+
+	// `force = true` is what the install path always passes.
+	mcp::write_manifest(
+		&mcp_dir,
+		"fs",
+		"python3",
+		&[],
+		&std::collections::BTreeMap::new(),
+		true,
+	)
+	.expect("force rewrite");
+
+	let loaded = mcp::load(&dir.path, None);
+	let config = &loaded.servers["fs"];
+	assert_eq!(config.command, "python3", "the new command must be written");
+	assert_eq!(
+		config.permissions.len(),
+		1,
+		"the deny rule must survive a re-install: {:?}",
+		config.permissions
+	);
+	assert_eq!(config.permissions[0].pattern, "mcp__fs__rm");
+	assert!(!config.permissions[0].is_allow());
 }
 
 #[test]
@@ -345,16 +493,31 @@ fn remove_reports_which_tree_it_deleted_from() {
 fn run_add(mcp_dir: &Path, server: &RegistryServer) -> Result<String, String> {
 	let runtime = tokio::runtime::Runtime::new().unwrap();
 	let client = reqwest::Client::new();
-	runtime.block_on(mcp_add_with_server(&client, mcp_dir, server))
+	runtime.block_on(mcp_add_with_server(
+		&client,
+		mcp_dir,
+		InstallScope::Project,
+		server,
+	))
 }
 
 /// Drive the post-confirmation install path directly: the refusals and the
 /// write/health-check/rollback logic, with no terminal in the way.
 fn install(mcp_dir: &Path, server: &RegistryServer, local: &str) -> Result<String, String> {
+	install_scoped(mcp_dir, InstallScope::Project, server, local)
+}
+
+fn install_scoped(
+	mcp_dir: &Path,
+	scope: InstallScope,
+	server: &RegistryServer,
+	local: &str,
+) -> Result<String, String> {
 	let (command, args, _) = crate::mcp_cmd::resolve_command_line(server);
 	let runtime = tokio::runtime::Runtime::new().unwrap();
 	runtime.block_on(crate::mcp_cmd::install_confirmed(
 		mcp_dir,
+		scope,
 		server,
 		local,
 		&command,

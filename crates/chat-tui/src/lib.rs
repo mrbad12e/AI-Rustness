@@ -803,11 +803,16 @@ pub async fn run_chat(
                                     }
                                 }
                             }
-                            McpAction::Add(name) => {
+                            McpAction::Add { name, global } => {
                                 // The env questions and the confirmation run
                                 // through the chat input; the turn loop
                                 // consumes the submitted lines.
-                                mcp_flow = start_mcp_add(&name, &mut app).await;
+                                let scope = if global {
+                                    app::mcp_cmd::Scope::Global
+                                } else {
+                                    app::mcp_cmd::Scope::Project
+                                };
+                                mcp_flow = start_mcp_add(&name, scope, &mut app).await;
                             }
                             McpAction::Remove(name) => match mcp_remove(&name) {
                                 Ok(text) => app.apply(Update::Info(text)),

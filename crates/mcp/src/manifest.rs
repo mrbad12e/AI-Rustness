@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use permissions::{Decision, Rule};
+
 use crate::config::{McpManifestFile, validate_server_name};
 
 /// Write one manifest file: `<mcp_dir>/<name>.json`. Refuses to overwrite an
@@ -18,6 +20,12 @@ use crate::config::{McpManifestFile, validate_server_name};
 /// * Creates `mcp_dir` (and parents) if missing.
 /// * Existing file without `force` -> error naming the path.
 /// * Writes `serde_json::to_string_pretty` + a trailing newline.
+/// * **The narrowings of an existing manifest survive a `force` overwrite.** This
+///   function does not know what rules the user meant, so it must not write an
+///   empty list over rules it cannot restore: `permissions` here used to be a
+///   hardcoded `Vec::new()`, which meant every `/mcp add` erased the deny rules a
+///   hand-written manifest had, and the narrowing half of the trust model was
+///   unreachable for anything installed by the tool.
 pub fn write_manifest(
 	mcp_dir: &Path,
 	name: &str,
@@ -41,12 +49,21 @@ pub fn write_manifest(
 			path = path.display()
 		));
 	}
+	// Read the old narrowings before the overwrite, so a re-install cannot
+	// silently widen a server the user had narrowed. An unreadable old file is
+	// not a reason to fail the write the caller asked for — it simply has no
+	// rules to preserve.
+	let preserved = if path.is_file() {
+		preserved_permissions(&path)
+	} else {
+		Vec::new()
+	};
 
 	let file = McpManifestFile {
 		command: command.to_string(),
 		args: args.to_vec(),
 		env: env.clone(),
-		permissions: Vec::new(),
+		permissions: preserved,
 	};
 	let body = serde_json::to_string_pretty(&file)
 		.map_err(|error| format!("could not serialize manifest '{name}': {error}"))?;
@@ -54,6 +71,25 @@ pub fn write_manifest(
 		.map_err(|error| format!("could not write {path}: {error}", path = path.display()))?;
 
 	Ok(path)
+}
+
+/// The narrowings already declared at `path`, or none when the file cannot be
+/// read or parsed.
+///
+/// Only `Deny`/`Ask` are kept, matching [`crate::config::load`]: a write must
+/// never be the thing that introduces a grant into a repository-controlled file.
+fn preserved_permissions(path: &Path) -> Vec<Rule> {
+	let Ok(data) = fs::read_to_string(path) else {
+		return Vec::new();
+	};
+	let Ok(file) = serde_json::from_str::<McpManifestFile>(data.trim()) else {
+		return Vec::new();
+	};
+	file
+		.permissions
+		.into_iter()
+		.filter(|rule| rule.decision != Decision::Allow)
+		.collect()
 }
 
 /// Remove one manifest file: `<mcp_dir>/<name>.json`. Errors naming the path
