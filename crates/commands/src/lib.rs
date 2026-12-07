@@ -95,6 +95,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "manage and switch assistant agents",
     },
     CommandSpec {
+        name: "/mcp",
+        arguments: "<search|inspect|add|list|remove> <name>",
+        description: "discover and install MCP servers from the Official MCP Registry",
+    },
+    CommandSpec {
         name: "/new",
         arguments: "",
         description: "start a fresh conversation session",
@@ -193,6 +198,18 @@ pub enum MemoryAction {
     Path,
 }
 
+/// What `/mcp` should do. Parsed here so the REPL and the TUI share the rules
+/// without either owning the registry client or the manifest directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpAction {
+    Search(String),
+    Inspect(String),
+    Add(String),
+    List,
+    Remove(String),
+    Unknown(String),
+}
+
 /// One `/loop` request: the task plus the number of turns it may take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoopRequest {
@@ -218,6 +235,7 @@ pub enum Command {
     Sessions,
     Skill(SkillSubcommand),
     Agent(AgentSubcommand),
+    Mcp(McpAction),
     New,
     Help,
     Provider,
@@ -285,6 +303,9 @@ pub enum Handled {
     /// owns the chat client and the turn runner, so `commands` only reads the
     /// skill and composes the prompt.
     SkillInvoke(SkillInvocation),
+    /// Discover or install an MCP server from the Official MCP Registry; the
+    /// caller owns `reqwest` and the manifest directory.
+    Mcp(McpAction),
 }
 
 impl Command {
@@ -325,6 +346,7 @@ impl Command {
             "/help" => Command::Help,
             "/provider" => Command::Provider,
             "/models" => Command::Models,
+            "/mcp" => Command::Mcp(parse_mcp(parts)),
             "/agents" => Command::Agent(parse_agent(parts)),
             other => Command::Unknown(other.to_string()),
         };
@@ -587,6 +609,33 @@ pub fn skill_report(subcommand: &SkillSubcommand) -> SkillReport {
             Ok(invocation) => SkillReport::Invoke(invocation),
             Err(message) => SkillReport::Error(message),
         },
+    }
+}
+
+/// Parses `/mcp <subcommand> <name>` space-separated, consistent with
+/// `/agents add x`. Bare `/mcp` (no subcommand) is a usage error, so it maps to
+/// `Unknown` with a message naming the five subcommands.
+fn parse_mcp(mut parts: std::str::SplitWhitespace<'_>) -> McpAction {
+    match parts.next() {
+        Some("search") => match parts.next() {
+            Some(term) => McpAction::Search(term.to_string()),
+            None => McpAction::Unknown("/mcp search <term>: missing search term".to_string()),
+        },
+        Some("inspect") => match parts.next() {
+            Some(name) => McpAction::Inspect(name.to_string()),
+            None => McpAction::Unknown("/mcp inspect <name>: missing server name".to_string()),
+        },
+        Some("add") => match parts.next() {
+            Some(name) => McpAction::Add(name.to_string()),
+            None => McpAction::Unknown("/mcp add <name>: missing server name".to_string()),
+        },
+        Some("list") => McpAction::List,
+        Some("remove") => match parts.next() {
+            Some(name) => McpAction::Remove(name.to_string()),
+            None => McpAction::Unknown("/mcp remove <name>: missing server name".to_string()),
+        },
+        Some(other) => McpAction::Unknown(format!("/mcp: unknown subcommand '{other}'. Usage: /mcp <search|inspect|add|list|remove> <name>")),
+        None => McpAction::Unknown("/mcp: missing subcommand. Usage: /mcp <search|inspect|add|list|remove> <name>".to_string()),
     }
 }
 
@@ -1161,6 +1210,7 @@ pub fn handle(
             Ok(Handled::Done)
         }
         Some(Command::Agent(agent)) => handle_agent(agent),
+        Some(Command::Mcp(action)) => Ok(Handled::Mcp(action)),
         Some(Command::New) => {
             println!("Starting a new conversation session.");
             Ok(Handled::New)

@@ -667,3 +667,75 @@ fn new_commands_appear_in_help_and_the_palette() {
         assert!(help_text().contains(name), "{name} is missing from /help");
     }
 }
+
+#[test]
+fn mcp_subcommands_parse_to_the_right_actions() {
+    assert_eq!(
+        Command::parse("/mcp search filesystem"),
+        Some(Command::Mcp(McpAction::Search("filesystem".to_string())))
+    );
+    assert_eq!(
+        Command::parse("/mcp inspect io.github.User/mcp-filesystem"),
+        Some(Command::Mcp(McpAction::Inspect(
+            "io.github.User/mcp-filesystem".to_string()
+        )))
+    );
+    assert_eq!(
+        Command::parse("/mcp add io.github.User/mcp-filesystem"),
+        Some(Command::Mcp(McpAction::Add(
+            "io.github.User/mcp-filesystem".to_string()
+        )))
+    );
+    assert_eq!(
+        Command::parse("/mcp list"),
+        Some(Command::Mcp(McpAction::List))
+    );
+    assert_eq!(
+        Command::parse("/mcp remove fs-server"),
+        Some(Command::Mcp(McpAction::Remove("fs-server".to_string())))
+    );
+}
+
+#[test]
+fn bare_mcp_is_a_usage_error_not_a_prompt() {
+    // Bare `/mcp` must not be treated as a normal prompt: it names the five
+    // subcommands.
+    assert_eq!(
+        Command::parse("/mcp"),
+        Some(Command::Mcp(McpAction::Unknown(
+            "/mcp: missing subcommand. Usage: /mcp <search|inspect|add|list|remove> <name>"
+                .to_string()
+        )))
+    );
+    assert_eq!(
+        Command::parse("/mcp bogus"),
+        Some(Command::Mcp(McpAction::Unknown(
+            "/mcp: unknown subcommand 'bogus'. Usage: /mcp <search|inspect|add|list|remove> <name>"
+                .to_string()
+        )))
+    );
+    // Missing required argument is a usage error.
+    assert_eq!(
+        Command::parse("/mcp search"),
+        Some(Command::Mcp(McpAction::Unknown(
+            "/mcp search <term>: missing search term".to_string()
+        )))
+    );
+    assert_eq!(
+        Command::parse("/mcp add"),
+        Some(Command::Mcp(McpAction::Unknown(
+            "/mcp add <name>: missing server name".to_string()
+        )))
+    );
+}
+
+#[test]
+fn mcp_appears_in_commands_and_help() {
+    assert!(
+        COMMANDS.iter().any(|spec| spec.name == "/mcp"),
+        "/mcp is missing from COMMANDS"
+    );
+    let help = help_text();
+    assert!(help.contains("/mcp"), "/mcp missing from /help: {help}");
+    assert!(help.contains("search|inspect|add|list|remove"), "{help}");
+}

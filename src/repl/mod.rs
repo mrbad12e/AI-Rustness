@@ -16,6 +16,7 @@ use crate::config::{AgentsConfig, load_config, save_provider_config};
 use crate::mentions::expand_with_installed_agents;
 use crate::models::fetch_models_timeout;
 use crate::prompt::{prompt, prompt_or_eof};
+use crate::mcp_cmd::{mcp_add, mcp_inspect, mcp_list, mcp_remove, mcp_search};
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -42,6 +43,17 @@ use turn::StdinApprover;
 
 fn short_session_id(id: &str) -> &str {
     id.get(..16).unwrap_or(id)
+}
+
+async fn handle_mcp(action: commands::McpAction) -> Result<String, String> {
+    match action {
+        commands::McpAction::Search(term) => mcp_search(&term).await,
+        commands::McpAction::Inspect(name) => mcp_inspect(&name).await,
+        commands::McpAction::Add(name) => mcp_add(&name).await,
+        commands::McpAction::List => mcp_list(),
+        commands::McpAction::Remove(name) => mcp_remove(&name),
+        commands::McpAction::Unknown(message) => Err(message),
+    }
 }
 
 /// The skill invocation in a one-line prompt, or `None` when the prompt is
@@ -497,6 +509,14 @@ pub async fn run_chat(
                             println!("Edit that file to describe the project for coding agents.");
                         }
                         Err(error) => println!("Could not initialize project: {}", error),
+                    }
+                }
+                Handled::Mcp(action) => {
+                    let rt = tokio::runtime::Runtime::new().map_err(|e| anyhow::anyhow!(e))?;
+                    let result = rt.block_on(handle_mcp(action));
+                    match result {
+                        Ok(text) => println!("{text}"),
+                        Err(error) => eprintln!("mcp error: {error}"),
                     }
                 }
             }

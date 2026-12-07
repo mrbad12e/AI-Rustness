@@ -3,6 +3,7 @@ mod config;
 mod dream;
 mod mentions;
 mod models;
+mod mcp_cmd;
 mod prompt;
 mod repl;
 mod schedule;
@@ -1045,3 +1046,7 @@ mod migrate_tests;
 #[cfg(test)]
 #[path = "../test/subagent_host.rs"]
 mod subagent_host_tests;
+
+#[cfg(test)]
+#[path = "../test/mcp_cmd.rs"]
+mod mcp_cmd_tests;

@@ -19,3 +19,47 @@ pub fn prompt_or_eof(label: &str) -> io::Result<Option<String>> {
     }
     Ok(Some(input.trim().to_string()))
 }
+
+/// Prompt for a secret with terminal echo disabled, restoring echo even on
+/// error or EOF via a `Drop` guard. If `stty` is missing or stdin is not a
+/// TTY, falls back to reading plainly rather than failing the command.
+/// Returns `None` on EOF.
+pub fn prompt_secret(label: &str) -> io::Result<Option<String>> {
+    let echo = EchoGuard::new();
+    print!("{}", label);
+    io::stdout().flush()?;
+
+    let mut input = String::new();
+    if io::stdin().read_line(&mut input)? == 0 {
+        return Ok(None);
+    }
+    drop(echo); // restore echo before returning
+    Ok(Some(input.trim().to_string()))
+}
+
+/// Attempts `stty -echo` on construction and restores echo (`stty echo`) on
+/// drop. If `stty` is unavailable or the initial `-echo` fails, the guard is
+/// inactive and input is read plainly — masking is a best-effort UX, never a
+/// reason to fail the command.
+struct EchoGuard {
+    active: bool,
+}
+
+impl EchoGuard {
+    fn new() -> Self {
+        let active = std::process::Command::new("stty")
+            .arg("-echo")
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        Self { active }
+    }
+}
+
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::process::Command::new("stty").arg("echo").status();
+        }
+    }
+}

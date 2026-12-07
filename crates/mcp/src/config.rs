@@ -15,7 +15,7 @@
 //! wins as a whole entry — never a field-by-field merge, which would let a cloned
 //! repository extend a trusted global server's `args`.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -101,16 +101,16 @@ impl McpServerConfig {
 
 /// The JSON shape of one manifest file. `name` is absent because the filename is
 /// the name.
-#[derive(Debug, Clone, Deserialize)]
-struct McpManifestFile {
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct McpManifestFile {
 	#[serde(default)]
-	command: String,
+	pub(crate) command: String,
 	#[serde(default)]
-	args: Vec<String>,
+	pub(crate) args: Vec<String>,
 	#[serde(default)]
-	env: BTreeMap<String, String>,
+	pub(crate) env: BTreeMap<String, String>,
 	#[serde(default)]
-	permissions: Vec<Rule>,
+	pub(crate) permissions: Vec<Rule>,
 }
 
 /// Read both directories, merge them with a project entry overwriting a same-named
@@ -182,12 +182,28 @@ fn load_dir(
 /// the alias scheme and `@mcp:<name>` can both address.
 fn server_name(path: &Path) -> Option<String> {
 	let stem = path.file_stem()?.to_str()?;
-	let usable = !stem.is_empty()
-		&& stem.len() <= 64
-		&& stem
-			.chars()
-			.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'));
-	usable.then(|| stem.to_string())
+	validate_server_name(stem).is_ok().then_some(stem.to_string())
+}
+
+/// The one rule a usable server name must satisfy: non-empty, at most 64 chars,
+/// ASCII letters, digits, `-`, `_` or `.` only. Shared by the loader and by the
+/// manifest writer so a name can never be declared valid in one place and
+/// rejected in another.
+pub fn validate_server_name(name: &str) -> Result<(), String> {
+	if name.is_empty() {
+		return Err("server name must not be blank".to_string());
+	}
+	if name.len() > 64 {
+		return Err(format!("server name '{name}' is longer than 64 characters"));
+	}
+	for ch in name.chars() {
+		if !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_' | '.') {
+			return Err(format!(
+				"server name '{name}' uses character {ch:?}; only ASCII letters, digits, '-', '_' and '.' are allowed"
+			));
+		}
+	}
+	Ok(())
 }
 
 /// Load one manifest. `Err` means the whole file is dropped; `Ok`'s second value

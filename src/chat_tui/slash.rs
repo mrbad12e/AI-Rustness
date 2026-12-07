@@ -255,6 +255,7 @@ pub(super) fn handle_command(
         Command::Mouse(request) => set_mouse_capture(request, app, terminal),
         Command::Provider => return Ok(CommandOutcome::Provider),
         Command::Models => return Ok(CommandOutcome::Models),
+        Command::Mcp(action) => return Ok(CommandOutcome::Mcp(action)),
         Command::Unknown(name) => {
             app.apply(Update::Error(format!(
                 "Unknown command '{}'. Try /help.",
@@ -292,5 +293,8 @@ pub(super) enum CommandOutcome {
     SkillEdit(String),
     /// Run a turn under an installed skill; the caller owns the turn runner.
     SkillInvoke(commands::SkillInvocation),
+    /// Discover or install an MCP server from the Official MCP Registry; the
+    /// caller owns the registry client and manifest directory.
+    Mcp(commands::McpAction),
 }
 

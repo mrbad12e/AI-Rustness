@@ -7,6 +7,7 @@
 
 use super::*;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
@@ -134,6 +135,68 @@ fn a_manifest_allow_rule_is_dropped_and_reported() {
 	assert_eq!(config.permissions[0].pattern, "mcp__fs__secret");
 	assert_eq!(loaded.warnings.len(), 1);
 	assert!(loaded.warnings[0].contains("ignored 1 allow rule"));
+}
+
+// ---------------------------------------------------------------- manifest ----
+
+#[test]
+fn manifest_write_remove_round_trip() {
+	let dir = temp_dir("manifest-roundtrip");
+	let mcp_dir = dir.join(".agents").join("mcp");
+	let mut env = BTreeMap::new();
+	env.insert("ROOT".to_string(), "/tmp".to_string());
+	let path = write_manifest(&mcp_dir, "fs-server", "npx", &["-y".to_string()], &env, false)
+		.unwrap();
+	assert!(path.ends_with("fs-server.json"));
+
+	let content = std::fs::read_to_string(&path).unwrap();
+	let parsed: crate::config::McpManifestFile = serde_json::from_str(&content).unwrap();
+	assert_eq!(parsed.command, "npx");
+	assert_eq!(parsed.args, vec!["-y".to_string()]);
+	assert_eq!(parsed.env.get("ROOT").unwrap(), "/tmp");
+	assert!(content.ends_with('\n'));
+
+	let removed = remove_manifest(&mcp_dir, "fs-server").unwrap();
+	assert_eq!(removed, path);
+	assert!(!path.is_file());
+}
+
+#[test]
+fn manifest_second_remove_errors_naming_the_path() {
+	let dir = temp_dir("manifest-remove-absent");
+	let mcp_dir = dir.join(".agents").join("mcp");
+	let error = remove_manifest(&mcp_dir, "nope").unwrap_err();
+	assert!(error.contains("no manifest named"));
+	assert!(error.contains("nope.json"));
+}
+
+#[test]
+fn manifest_refuses_overwrite_unless_force() {
+	let dir = temp_dir("manifest-force");
+	let mcp_dir = dir.join(".agents").join("mcp");
+	write_manifest(&mcp_dir, "fs-server", "npx", &[], &BTreeMap::new(), false).unwrap();
+	let error = write_manifest(&mcp_dir, "fs-server", "npx", &[], &BTreeMap::new(), false)
+		.unwrap_err();
+	assert!(error.contains("already exists"));
+	write_manifest(&mcp_dir, "fs-server", "echo", &[], &BTreeMap::new(), true).unwrap();
+}
+
+#[test]
+fn manifest_rejects_invalid_name() {
+	let dir = temp_dir("manifest-invalid");
+	let mcp_dir = dir.join(".agents").join("mcp");
+	let error = write_manifest(&mcp_dir, "bad name", "npx", &[], &BTreeMap::new(), false)
+		.unwrap_err();
+	assert!(error.contains("uses character"));
+}
+
+#[test]
+fn manifest_rejects_blank_command() {
+	let dir = temp_dir("manifest-blank");
+	let mcp_dir = dir.join(".agents").join("mcp");
+	let error = write_manifest(&mcp_dir, "fs-server", "   ", &[], &BTreeMap::new(), false)
+		.unwrap_err();
+	assert!(error.contains("command must not be blank"));
 }
 
 // ------------------------------------------------------------ activation ----

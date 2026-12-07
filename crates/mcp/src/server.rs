@@ -250,6 +250,11 @@ impl McpServer {
 			cmd.env(k, v);
 		}
 		let mut child = cmd
+			// A server that is dropped — a failed handshake, a health check, a hub
+			// entry going away — must not linger: the child is arbitrary
+			// third-party code holding our privileges, and its read loop parks a
+			// task for as long as the pipe stays open.
+			.kill_on_drop(true)
 			.stdin(std::process::Stdio::piped())
 			.stdout(std::process::Stdio::piped())
 			.stderr(std::process::Stdio::piped())

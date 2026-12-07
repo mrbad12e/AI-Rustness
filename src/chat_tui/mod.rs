@@ -25,6 +25,7 @@ use tui::{
 use crate::config::AgentsConfig;
 use crate::models::fetch_models_timeout;
 use crate::repl::{activate_agent, compact_history, run_once_report, window_suffix};
+use crate::mcp_cmd::{mcp_inspect, mcp_list, mcp_search};
 
 mod slash;
 mod observer;
@@ -738,6 +739,60 @@ pub async fn run_chat(
                         dirty = true;
                     }
                     CommandOutcome::None => {}
+                    CommandOutcome::Mcp(action) => {
+                        // The TUI runs read-only MCP commands inline and reports
+                        // results as info; `add` needs interactive env prompts,
+                        // so it instructs the user to run it from the REPL.
+                        use commands::McpAction;
+                        match action {
+                            McpAction::Search(_)
+                            | McpAction::Inspect(_)
+                            | McpAction::List => {
+                                let rt = match tokio::runtime::Runtime::new() {
+                                    Ok(rt) => rt,
+                                    Err(error) => {
+                                        app.apply(Update::Error(format!(
+                                            "could not start async runtime: {error}"
+                                        )));
+                                        continue;
+                                    }
+                                };
+                                let result = rt.block_on(async {
+                                    match action {
+                                        McpAction::Search(term) => mcp_search(&term).await,
+                                        McpAction::Inspect(name) => mcp_inspect(&name).await,
+                                        McpAction::List => mcp_list(),
+                                        _ => unreachable!(),
+                                    }
+                                });
+                                match result {
+                                    Ok(text) => {
+                                        for line in text.lines() {
+                                            app.apply(Update::Info(line.to_string()));
+                                        }
+                                    }
+                                    Err(error) => {
+                                        app.apply(Update::Error(format!("mcp error: {error}")));
+                                    }
+                                }
+                            }
+                            McpAction::Add(name) => {
+                                app.apply(Update::Info(format!(
+                                    "/mcp add needs interactive input — run `/mcp add {name}` from the REPL instead."
+                                )));
+                            }
+                            McpAction::Remove(name) => {
+                                app.apply(Update::Info(format!(
+                                    "/mcp remove needs interactive input — run `/mcp remove {name}` from the REPL instead."
+                                )));
+                            }
+                            McpAction::Unknown(_) => {
+                                app.apply(Update::Info(format!(
+                                    "/mcp: unknown subcommand. Usage: /mcp <search|inspect|add|list|remove> <name>"
+                                )));
+                            }
+                        }
+                    }
                 }
             } else {
                 // Text queued after this submission was collected (for example

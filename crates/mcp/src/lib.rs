@@ -14,13 +14,17 @@ use std::time::Duration;
 mod activate;
 mod config;
 mod convert;
+mod manifest;
 mod registry;
+mod registry_api;
 mod server;
 
 pub use activate::{already_active, is_useful, summary as activation_summary, tool_narrowings, Activation};
-pub use config::{load, LoadedServers, McpServerConfig, Origin};
+pub use config::{load, LoadedServers, McpServerConfig, Origin, validate_server_name};
 pub use convert::{alias, call_result_text, split_alias, tool_spec};
+pub use manifest::{remove_manifest, validate_env_value, write_manifest};
 pub use registry::{McpHub, Route};
+pub use registry_api::{Class, EnvVar, Package, Remote, RegistryServer, classify, local_name, parse_detail, parse_list};
 pub use server::{JsonRpcPeer, McpServer};
 
 /// The wire types the scripted test server manipulates directly.
@@ -71,3 +75,8 @@ mod tests;
 #[cfg(test)]
 #[path = "../test/e2e.rs"]
 mod e2e_tests;
+
+/// Pure registry parsing + classification: offline fixtures only.
+#[cfg(test)]
+#[path = "../test/registry_api.rs"]
+mod registry_api_tests;
