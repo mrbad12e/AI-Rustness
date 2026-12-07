@@ -162,7 +162,7 @@ impl ChatObserver for TuiObserver {
 /// a plain "already asked" flag raised the panel for the first `ask` of a turn
 /// and then swallowed every later one, leaving the next tool to wait out the
 /// 300 s approval timeout with nothing on screen.
-pub(crate) struct TuiApprover {
+pub struct TuiApprover {
     pub(super) tx: Sender<Update>,
     answers: std::sync::mpsc::Receiver<permissions::Approval>,
     /// `(tool, summary)` of the prompt currently displayed, if any.
@@ -170,7 +170,7 @@ pub(crate) struct TuiApprover {
 }
 
 impl TuiApprover {
-    pub(crate) fn new(tx: Sender<Update>) -> (Self, std::sync::mpsc::Sender<permissions::Approval>) {
+    pub fn new(tx: Sender<Update>) -> (Self, std::sync::mpsc::Sender<permissions::Approval>) {
         let (answer_tx, answer_rx) = std::sync::mpsc::channel();
         (
             Self {

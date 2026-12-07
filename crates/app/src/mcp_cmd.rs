@@ -320,7 +320,7 @@ pub(crate) async fn install_confirmed(
 ///
 /// The REPL asks on stdin; a front end that owns the terminal cannot, so the
 /// same decisions are exposed as steps instead of prompts.
-pub(crate) enum AddStep {
+pub enum AddStep {
 	/// Ask for an environment variable's value.
 	Env {
 		name: String,
@@ -338,7 +338,7 @@ pub(crate) enum AddStep {
 /// All the safety rules live here — the refusal check, command-line
 /// resolution, value validation, and the confirmation text — so a server the
 /// REPL refuses cannot be installed by the TUI either.
-pub(crate) struct AddFlow {
+pub struct AddFlow {
 	target_dir: PathBuf,
 	server: mcp::RegistryServer,
 	local: String,
@@ -353,7 +353,7 @@ pub(crate) struct AddFlow {
 impl AddFlow {
 	/// Fetch `name` from the registry and plan an install into the project's
 	/// `.agents/mcp` directory.
-	pub(crate) async fn start(name: &str) -> Result<Self, String> {
+	pub async fn start(name: &str) -> Result<Self, String> {
 		let server = fetch_detail(name).await?;
 		Self::with_server(mcp_dir(), server)
 	}
@@ -392,7 +392,7 @@ impl AddFlow {
 	}
 
 	/// What the user is being asked for now.
-	pub(crate) fn step(&self) -> AddStep {
+	pub fn step(&self) -> AddStep {
 		match self.questions.get(self.asked) {
 			Some(var) => AddStep::Env {
 				name: var.name.clone(),
@@ -408,7 +408,7 @@ impl AddFlow {
 
 	/// Records one answer. An invalid value leaves the flow on the same
 	/// question, so the caller can simply ask again.
-	pub(crate) fn answer(&mut self, value: &str) -> Result<(), String> {
+	pub fn answer(&mut self, value: &str) -> Result<(), String> {
 		let Some(var) = self.questions.get(self.asked) else {
 			return Err("mcp add: no environment variable is being asked for".to_string());
 		};
@@ -425,7 +425,7 @@ impl AddFlow {
 	}
 
 	/// The text the user consents to — the same screen the REPL prints.
-	pub(crate) fn confirmation(&self) -> String {
+	pub fn confirmation(&self) -> String {
 		confirmation_screen(
 			&self.target_dir,
 			&self.server,
@@ -438,7 +438,7 @@ impl AddFlow {
 
 	/// Writes the manifest, health-checks it, and rolls the write back if the
 	/// server cannot start.
-	pub(crate) async fn install(self) -> Result<String, String> {
+	pub async fn install(self) -> Result<String, String> {
 		install_confirmed(
 			&self.target_dir,
 			&self.server,

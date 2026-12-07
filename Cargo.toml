@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/chat-protocol", "crates/tools", "crates/store", "crates/context", "crates/chat", "crates/commands", "crates/agents", "crates/mentions", "crates/todo", "crates/tui-markdown", "crates/tui", "crates/shells", "crates/permissions", "crates/mcp"]
-default-members = [".", "crates/chat-protocol", "crates/tools", "crates/store", "crates/context", "crates/chat", "crates/commands", "crates/agents", "crates/mentions", "crates/todo", "crates/tui-markdown", "crates/tui", "crates/shells", "crates/permissions", "crates/mcp"]
+members = [".", "crates/app", "crates/chat-protocol", "crates/tools", "crates/store", "crates/context", "crates/chat", "crates/commands", "crates/agents", "crates/mentions", "crates/todo", "crates/tui-markdown", "crates/tui", "crates/shells", "crates/permissions", "crates/mcp", "crates/repl", "crates/chat-tui"]
+default-members = [".", "crates/app", "crates/chat-protocol", "crates/tools", "crates/store", "crates/context", "crates/chat", "crates/commands", "crates/agents", "crates/mentions", "crates/todo", "crates/tui-markdown", "crates/tui", "crates/shells", "crates/permissions", "crates/mcp", "crates/repl", "crates/chat-tui"]
 resolver = "3"
 
 [workspace.package]
@@ -28,20 +28,18 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 agents = { path = "crates/agents" }
+app = { path = "crates/app" }
 chat = { path = "crates/chat" }
+chat-tui = { path = "crates/chat-tui" }
 commands = { path = "crates/commands" }
-context = { path = "crates/context" }
-mentions = { path = "crates/mentions" }
 mcp = { path = "crates/mcp" }
 permissions = { path = "crates/permissions" }
+repl = { path = "crates/repl" }
 reqwest.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 store = { path = "crates/store" }
 tokio.workspace = true
-todo = { path = "crates/todo" }
 tools = { path = "crates/tools" }
-tui = { path = "crates/tui" }
 
 [profile.release]
 opt-level = 3

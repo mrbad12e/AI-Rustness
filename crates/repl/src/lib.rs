@@ -12,18 +12,20 @@ use permissions::{Approval, ApprovalRequest, Approver, DenyApprover};
 use reqwest::Client;
 use store::{NewMessage, NewSession, Session, Store};
 
-use crate::config::{AgentsConfig, load_config, save_provider_config};
-use crate::mentions::expand_with_installed_agents;
-use crate::models::fetch_models_timeout;
-use crate::prompt::{prompt, prompt_or_eof};
-use crate::mcp_cmd::{mcp_add, mcp_inspect, mcp_list, mcp_remove, mcp_search};
+use app::config::{self, AgentsConfig, load_config, save_provider_config};
+use app::dream;
+use app::mcp_cmd::{mcp_add, mcp_inspect, mcp_list, mcp_remove, mcp_search};
+use app::memory::{edit_memory_by_prefix, memory_report, remove_memory_by_prefix, short_id};
+use app::mentions::{self, expand_with_installed_agents};
+use app::models::fetch_models_timeout;
+use app::prompt::{prompt, prompt_or_eof};
+use app::{prompt_parts, remember_active, short_session_id};
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
 mod agent_cli;
 mod loop_run;
-mod memory;
 mod project;
 mod provider;
 mod review;
@@ -31,19 +33,14 @@ mod session;
 mod skill;
 mod turn;
 
-pub(crate) use agent_cli::*;
-pub(crate) use loop_run::*;
-pub use memory::*;
-pub(crate) use project::*;
+pub use agent_cli::*;
+pub use loop_run::*;
+pub use project::*;
 use provider::*;
 use review::*;
 pub use session::*;
 use skill::*;
 use turn::StdinApprover;
-
-fn short_session_id(id: &str) -> &str {
-    id.get(..16).unwrap_or(id)
-}
 
 async fn handle_mcp(action: commands::McpAction) -> Result<String, String> {
     match action {

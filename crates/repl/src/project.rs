@@ -3,7 +3,7 @@ use super::*;
 /// Initializes project instructions by writing an  file in the
 /// current working directory with a template for coding agents. instructions by writing an `AGENTS.md` file in the
 /// current working directory with a template for coding agents.
-pub(crate) fn init_project() -> Result<PathBuf> {
+pub fn init_project() -> Result<PathBuf> {
     let cwd = std::env::current_dir()?;
     let path = cwd.join("AGENTS.md");
 

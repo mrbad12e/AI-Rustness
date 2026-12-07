@@ -17,7 +17,7 @@ use chat::{SubagentHost, SubagentRequest, SubagentTarget};
 use permissions::{Action, ActionKind, Decision, Policy, Rule, Verdict};
 use store::Session;
 
-use crate::config::{AgentsConfig, ProviderConfig, load_config};
+use app::config::{AgentsConfig, ProviderConfig, load_config};
 
 /// Resolves delegations against the saved providers and installed agents.
 pub struct HarnessSubagentHost {

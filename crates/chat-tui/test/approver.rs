@@ -12,7 +12,7 @@ use permissions::{Action, Approval, ApprovalRequest, Approver};
 use std::sync::mpsc::{Receiver, Sender};
 use tui::Update;
 
-use crate::chat_tui::TuiApprover;
+use crate::TuiApprover;
 
 /// An approver plus the two ends a test needs: the `Update` receiver the panel
 /// arrives on, and the sender the UI would answer with.

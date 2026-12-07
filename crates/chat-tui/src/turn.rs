@@ -246,7 +246,7 @@ pub(super) async fn run_ui_turn(
                 .await
             }
             Submission::Composed { prompt, .. } => {
-                crate::repl::submit_turn(
+                repl::submit_turn(
                     client,
                     session,
                     api_key,
@@ -427,7 +427,7 @@ pub(super) async fn run_ui_loop(
         // A fresh token per iteration: Esc only cancels the turn it is pressed
         // during, and a completed iteration must not poison the next one.
         cancel.reset();
-        let tools_before = crate::repl::tool_result_count(history);
+        let tools_before = repl::tool_result_count(history);
         let outcome = run_ui_turn(
             client,
             session,
@@ -452,7 +452,7 @@ pub(super) async fn run_ui_loop(
         };
         let cancelled = cancel.is_cancelled();
         let failure = report.as_ref().and_then(|report| report.failure.clone());
-        let tools_ran = crate::repl::tool_result_count(history) > tools_before;
+        let tools_ran = repl::tool_result_count(history) > tools_before;
         last_report = report;
 
         if cancelled {
@@ -469,7 +469,7 @@ pub(super) async fn run_ui_loop(
             return Ok(TurnOutcome::Ended(last_report));
         }
 
-        let answer = crate::repl::last_assistant_answer(history).unwrap_or_default();
+        let answer = repl::last_assistant_answer(history).unwrap_or_default();
         if commands::loop_is_done(&answer) {
             app.apply(Update::Info(format!(
                 "Loop complete after {} iteration(s).",
@@ -656,7 +656,7 @@ pub(super) async fn run_ui_review(
     // `/review` owns its input prompt, so nothing steers it mid-review.
     let steering = Steering::default();
     let cancel = CancelToken::default();
-    let turn = crate::repl::run_once_with(
+    let turn = repl::run_once_with(
         client,
         session,
         api_key,

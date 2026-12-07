@@ -1,0 +1,15 @@
+[package]
+name = "repl"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+agents = { path = "../agents" }
+anyhow.workspace = true
+app = { path = "../app" }
+chat = { path = "../chat" }
+commands = { path = "../commands" }
+context = { path = "../context" }
+permissions = { path = "../permissions" }
+reqwest.workspace = true
+store = { path = "../store" }

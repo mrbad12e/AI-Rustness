@@ -104,7 +104,7 @@ pub(super) fn handle_command(
         Command::Memory(action) => return Ok(CommandOutcome::Memory(action)),
         Command::Rewind => open_rewind(store, &session.id, app),
         Command::Init => {
-            match crate::repl::init_project() {
+            match repl::init_project() {
                 Ok(path) => app.apply(Update::Info(format!(
                     "Project instructions initialized at {}. Edit that file to describe the project for coding agents.",
                     path.display()

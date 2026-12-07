@@ -8,7 +8,7 @@ use super::*;
 /// provider, a new session is created with those settings and the agent prompt
 /// so the next request uses them.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn activate_agent(
+pub fn activate_agent(
     agent_name: &str,
     current_session: &mut Session,
     history: &mut Vec<ChatMessage>,
@@ -220,7 +220,7 @@ pub(super) fn edit_agent(name: &str, observer: &mut dyn ChatObserver) -> Result<
 
 /// Formats a model's context window for a listing, or an empty string when the
 /// provider does not advertise one.
-pub(crate) fn window_suffix(window: Option<usize>) -> String {
+pub fn window_suffix(window: Option<usize>) -> String {
     match window {
         Some(tokens) => format!(" ({} tokens)", tokens),
         None => String::new(),

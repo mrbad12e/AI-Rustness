@@ -22,10 +22,14 @@ use tui::{
     Terminal, Todos, Update,
 };
 
-use crate::config::AgentsConfig;
-use crate::models::fetch_models_timeout;
-use crate::repl::{activate_agent, compact_history, run_once_report, window_suffix};
-use crate::mcp_cmd::{AddFlow, AddStep, mcp_inspect, mcp_list, mcp_remove, mcp_search};
+use app::config::{self, AgentsConfig};
+use app::dream;
+use app::mcp_cmd::{AddFlow, AddStep, mcp_inspect, mcp_list, mcp_remove, mcp_search};
+use app::memory::{edit_memory_by_prefix, memory_report, remove_memory_by_prefix, short_id};
+use app::mentions;
+use app::models::fetch_models_timeout;
+use app::{clip, prompt_parts, remember_active, short_session_id};
+use repl::{activate_agent, compact_history, run_once_report, window_suffix};
 
 mod slash;
 mod observer;
@@ -41,7 +45,11 @@ use session::*;
 use turn::*;
 use mcp_flow::*;
 
-pub(crate) use observer::TuiApprover;
+pub use observer::TuiApprover;
+
+#[cfg(test)]
+#[path = "../test/approver.rs"]
+mod approver_tests;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_chat(
@@ -422,7 +430,7 @@ pub async fn run_chat(
                         let memory = store::MemoryStore::new(chat::launch_dir());
                         match action {
                             commands::MemoryAction::List => {
-                                match crate::repl::memory_report(&memory) {
+                                match memory_report(&memory) {
                                     Ok(lines) => {
                                         for line in lines {
                                             app.apply(Update::Info(line));
@@ -450,10 +458,10 @@ pub async fn run_chat(
                                 }
                             }
                             commands::MemoryAction::Edit(id, body) => {
-                                match crate::repl::edit_memory_by_prefix(&memory, &id, &body) {
+                                match edit_memory_by_prefix(&memory, &id, &body) {
                                     Ok(edited) => app.apply(Update::Info(format!(
                                         "Edited memory {}. It applies on the next history build.",
-                                        crate::repl::short_id(&edited)
+                                        short_id(&edited)
                                     ))),
                                     Err(error) => app.apply(Update::Error(format!(
                                         "Could not edit memory: {:#}",
@@ -467,7 +475,7 @@ pub async fn run_chat(
                                 match memory.find(&id) {
                                     Ok(Some(memory)) => app.apply(Update::Info(format!(
                                         "Edit {} in your editor, then it applies on the next turn.\n  {}",
-                                        crate::repl::short_id(&memory.id),
+                                        short_id(&memory.id),
                                         memory.path
                                     ))),
                                     Ok(None) => app.apply(Update::Error(format!(
@@ -481,10 +489,10 @@ pub async fn run_chat(
                                 }
                             }
                             commands::MemoryAction::Remove(id) => {
-                                match crate::repl::remove_memory_by_prefix(&memory, &id) {
+                                match remove_memory_by_prefix(&memory, &id) {
                                     Ok(removed) => app.apply(Update::Info(format!(
                                         "Removed memory {}. It will not be injected into the next session.",
-                                        crate::repl::short_id(&removed)
+                                        short_id(&removed)
                                     ))),
                                     Err(error) => app.apply(Update::Error(format!(
                                         "Could not remove memory: {:#}",

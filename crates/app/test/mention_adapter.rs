@@ -109,7 +109,7 @@ async fn an_mcp_mention_grants_the_session_and_persists_it() {
     let dir = scratch_dir("mcp-activate");
     // The fixture the e2e suite already uses: two-tool echo server.
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("crates/mcp/test/fixtures/fake_mcp_server.py");
+        .join("../../crates/mcp/test/fixtures/fake_mcp_server.py");
     let config = mcp::McpServerConfig {
         name: "fake".to_string(),
         command: "python3".to_string(),

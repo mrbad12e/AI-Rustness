@@ -78,7 +78,7 @@ async fn run_dream_job(
     let session = ensure_session(store, schedule)?;
     let project = project_dir(schedule);
     let mut observer = SilentObserver;
-    let report = crate::dream::run_dream(
+    let report = app::dream::run_dream(
         client,
         &session,
         api_key,
@@ -189,7 +189,7 @@ async fn apply(
 /// having no rule flag at all because it implies a safety that is not there.
 fn ensure_session(store: &mut Store, schedule: &Schedule) -> Result<store::Session> {
     let cwd = project_dir(schedule);
-    let active = crate::config::load_active()
+    let active = app::config::load_active()
         .map_err(|error| anyhow::anyhow!("reading the last-used model: {error}"))?
         .ok_or_else(|| {
             anyhow::anyhow!(
