@@ -39,6 +39,7 @@ pub use dispatch::execute_tool;
 /// can apply the same limit to `tools/call` output without reaching into
 /// `dispatch` internals.
 pub use dispatch::clip_tool_output;
+pub use dispatch::render_subagent_list;
 pub use knowledge::{set_knowledge_db, with_note_scope};
 pub use memory::set_memory_roots;
 pub use spec::{

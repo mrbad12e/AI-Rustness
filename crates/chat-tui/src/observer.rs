@@ -436,6 +436,9 @@ pub(super) async fn auto_compact_on_threshold(
     )
     .await?;
     if !quit {
+        // The transcript just gained a compacted span; show a boundary row so
+        // the reader can expand it to see what was folded.
+        push_compacted_boundary(store, session, app);
         // Re-gauge and re-arm the alert. `observe` returns Some only on an
         // upward crossing, so staying at the same level cannot re-fire a
         // compaction here; dropping back to Normal re-arms later crossings.

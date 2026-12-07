@@ -172,6 +172,55 @@ impl Store {
 		Ok(points)
 	}
 
+	/// The session's saved compaction summary and boundary, read straight from
+	/// the row.
+	///
+	/// A caller that just ran a compaction may still be holding the `Session`
+	/// value it passed in ([`crate::Store::save_compaction`] takes an id, not a
+	/// `&mut Session`), so the UI reads the state here rather than from its own
+	/// copy. `None` when the session row is gone.
+	pub fn compaction_state(&self, session_id: &str) -> Result<Option<(String, i64)>> {
+		self.conn
+			.query_row(
+				"SELECT context_summary, compacted_until FROM sessions WHERE id = ?1",
+				params![session_id],
+				|row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+			)
+			.optional()
+			.map_err(Into::into)
+	}
+
+	/// Every non-system row folded into this session's compaction summary,
+	/// oldest first. Compaction only stores the summary and the boundary; the
+	/// rows stay in the table, and `load_session` filters them out, so this is
+	/// the on-demand reader that lets the UI show what was compacted.
+	///
+	/// With `compacted_until = -1` the subquery yields no rows, so this
+	/// naturally returns an empty vec.
+	pub fn compacted_messages(&self, session_id: &str) -> Result<Vec<StoredMessage>> {
+		let mut stmt = self.conn.prepare(
+			"SELECT seq, role, content, reasoning_content, tool_calls_json,
+			        tool_call_id, tool_name, is_error
+			 FROM messages
+			 WHERE session_id = ?1 AND role <> 'system'
+			     AND seq <= (SELECT compacted_until FROM sessions WHERE id = ?1)
+			 ORDER BY seq",
+		)?;
+		let rows = stmt.query_map(params![session_id], |row| {
+			Ok(StoredMessage {
+				seq: row.get(0)?,
+				role: row.get(1)?,
+				content: row.get(2)?,
+				reasoning_content: row.get(3)?,
+				tool_calls_json: row.get(4)?,
+				tool_call_id: row.get(5)?,
+				tool_name: row.get(6)?,
+				is_error: row.get::<_, i64>(7)? != 0,
+			})
+		})?;
+		rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+	}
+
 	/// Deletes the user message at `seq` and everything after it. Rewinding to
 	/// or before a compaction boundary also drops the now-invalid summary, so
 	/// the restored turns are visible again on the next load.

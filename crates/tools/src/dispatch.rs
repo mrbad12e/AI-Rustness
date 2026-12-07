@@ -1,5 +1,7 @@
 use super::*;
 
+use agents;
+
 /// Execute a registered tool by name with JSON arguments, returning a string result.
 pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 	let result = match name {
@@ -234,11 +236,41 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 			let limit = positive_usize(&args["limit"]).unwrap_or(10);
 			memory_search(query, limit)
 		}
+		"list_subagents" => agents::AgentStore::open()
+			.and_then(|store| store.list())
+			.map(|agents| render_subagent_list(&agents))
+			.map_err(|e| format!("list_subagents: {e}")),
 		_ => Err(format!("unknown tool: {}", name)),
 	};
 	result
 		.map(clip_tool_output)
 		.map_err(clip_tool_output)
+}
+
+/// Renders the installed agents as the `list_subagents` result.
+///
+/// Split out from the dispatch arm so the exact wording — including the
+/// empty-install case and the `-` placeholders for an agent with no preferred
+/// model or provider — is testable without a filesystem: `agents::Agent` can be
+/// built in memory, while `AgentStore::open()` needs `$HOME`.
+pub fn render_subagent_list(agents: &[agents::Agent]) -> String {
+	if agents.is_empty() {
+		return "No sub-agents installed.".to_string();
+	}
+	let mut lines = String::from(
+		"Sub-agents installed for this harness (newest first). Delegate with the \
+		 `subagent` tool's `agent` argument:\n",
+	);
+	for agent in agents {
+		lines.push_str(&format!(
+			"- {} — {} (model: {}, provider: {})\n",
+			agent.name,
+			agent.description,
+			agent.model.as_deref().unwrap_or("-"),
+			agent.provider.as_deref().unwrap_or("-"),
+		));
+	}
+	lines
 }
 
 /// Keeps a single result from exhausting the context window. The head and tail

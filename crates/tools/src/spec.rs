@@ -187,6 +187,11 @@ pub fn tools() -> &'static [ToolSpec] {
 				"List this session's decisions with short ids, the chosen option when answered, and a totals line. Use `filter` to show pending, answered, or all decisions.",
 				json!({"type":"object","properties":{"filter":{"type":"string","enum":["pending","answered","all"],"description":"Which decisions to list. Defaults to pending."}},"additionalProperties":false}),
 			),
+			ToolSpec::new(
+				"list_subagents",
+				"List the installed sub-agents this session can delegate to with the `subagent` tool's `agent` argument (the same set the `@<name>` mention offers). Returns each agent's name, description, preferred model and provider; use it before delegating when you do not know which personas exist. An empty install returns \"No sub-agents installed.\".",
+				json!({"type":"object","properties":{},"additionalProperties":false}),
+			),
 		]
 	})
 }
@@ -199,8 +204,18 @@ pub fn tools() -> &'static [ToolSpec] {
 /// its approval prompt belongs to a human watching the interactive session, and
 /// nobody is watching this one. `decision_ask` and `multiple_ask` are removed
 /// because a sub-agent has no human to wait on.
+/// The tools a sub-agent run never gets.
+///
+/// `subagent` itself is removed so delegation cannot recurse: a delegated run
+/// already costs one stack frame, and a model that could delegate from a
+/// delegated run could nest without bound. `request_access` is removed because
+/// its approval prompt belongs to a human watching the interactive session, and
+/// nobody is watching this one. `decision_ask` and `multiple_ask` are removed
+/// because a sub-agent has no human to wait on. `list_subagents` is removed
+/// because a sub-agent runs a fixed persona and cannot delegate further
+/// (`chat::MAX_SUBAGENT_DEPTH == 1`), so discovery belongs to the leader only.
 pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] =
-	&["subagent", "request_access", "decision_ask", "multiple_ask"];
+	&["subagent", "request_access", "decision_ask", "multiple_ask", "list_subagents"];
 
 /// The tool set a sub-agent run may use, derived from the tools the parent had.
 ///

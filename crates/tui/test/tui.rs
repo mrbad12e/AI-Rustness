@@ -1004,6 +1004,53 @@ fn clicking_a_scrolled_row_toggles_the_visible_thinking_entry() {
     );
 }
 
+/// A compacted entry renders a placeholder while collapsed, and expands to
+/// show its summary and the raw folded rows.
+#[test]
+fn a_compacted_entry_renders_a_placeholder_and_expands_to_the_summary() {
+    let mut app = App::new("test");
+    app.push_compacted(
+        12,
+        "Summary of the compacted context:\nThe user asked about the parser.\n\
+         USER: old question\nASSISTANT: old answer\n",
+    );
+
+    let drawn = rendered(&app);
+    assert!(
+        drawn.contains("12 messages compacted — click to expand"),
+        "placeholder missing: {drawn}"
+    );
+    assert!(!drawn.contains("Summary of the compacted context"), "{drawn}");
+    assert!(!drawn.contains("old question"), "{drawn}");
+
+    app.toggle_collapse(0);
+
+    let drawn = rendered(&app);
+    assert!(
+        !drawn.contains("12 messages compacted — click to expand"),
+        "placeholder still visible after expand: {drawn}"
+    );
+    assert!(drawn.contains("Summary of the compacted context"), "{drawn}");
+    assert!(drawn.contains("old question"), "{drawn}");
+}
+
+/// A click on a compacted row resolves through `row_to_entry` to
+/// `Action::ToggleCollapse(index)`, mirroring the thinking-entry click test.
+#[test]
+fn clicking_a_compacted_row_toggles_it() {
+    let mut app = App::new("test");
+    app.push_compacted(3, "Summary:\nUSER: hi\n");
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 40, 10).unwrap();
+
+    let visible_entry = app.row_to_entry[0];
+    assert_eq!(
+        app.handle_event(mouse(MouseEventKind::Down(MouseButton::Left), 1)),
+        Some(Action::ToggleCollapse(visible_entry))
+    );
+}
+
 #[test]
 fn clicking_the_todos_pane_title_collapses_and_expands_it() {
     let mut app = App::new("t");

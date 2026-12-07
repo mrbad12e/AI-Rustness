@@ -32,6 +32,11 @@ pub struct Entry {
     /// default keeps a short preview visible; clicking the row swaps between
     /// that preview and the full body.
     pub(crate) expanded: bool,
+    /// A compacted context span this entry marks the boundary of. When `Some`,
+    /// the entry is a collapsible/expandable row: collapsed it shows a single
+    /// placeholder marker, expanded it renders its `blocks` (summary plus the
+    /// raw folded rows).
+    pub compacted: Option<CompactedSpan>,
     /// Wrapped lines, reused while the entry, width, and tool toggle agree.
     /// `None` means the entry needs (re)wrapping at the current width.
     pub(crate) layout: Option<EntryLayout>,
@@ -52,6 +57,16 @@ pub(crate) struct EntryLayout {
     pub(crate) width: usize,
     pub(crate) show_tool_output: bool,
     pub(crate) lines: Vec<RenderedLine>,
+}
+
+/// One collapsed/expandable compacted context span in the transcript.
+///
+/// `rows` is how many messages were folded into the span, which is all the
+/// collapsed placeholder needs. The expanded view is `Entry.text`, already
+/// preformatted by the binary that built the entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactedSpan {
+    pub rows: usize,
 }
 
 /// What the transcript draws for a tool row.
@@ -265,6 +280,7 @@ impl Entry {
             tool: None,
             collapsed: false,
             expanded: false,
+            compacted: None,
             layout: None,
             owner: None,
         }
@@ -341,10 +357,13 @@ impl Entry {
         }
     }
 
-    /// Whether a click on this row toggles it. Thinking blocks and shell
-    /// previews are the only collapsible transcript rows.
+    /// Whether a click on this row toggles it. Thinking blocks, shell
+    /// previews, and compacted context spans are the only collapsible
+    /// transcript rows.
     pub(crate) fn collapse_toggleable(&self) -> bool {
-        self.role == Role::Thinking || self.tool_preview_name().is_some()
+        self.role == Role::Thinking
+            || self.tool_preview_name().is_some()
+            || self.compacted.is_some()
     }
 }
 

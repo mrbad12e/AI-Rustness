@@ -76,6 +76,10 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		// what this session may touch. Asking first made every delegation open a
 		// prompt, which is exactly what a user delegating work to avoid.
 		Rule::allow_tool("subagent"),
+		// Listing agents is read-only discovery of personas; it touches no
+		// project file, so it does not warrant the blanket `ask_tool("*")`
+		// prompt below.
+		Rule::allow_tool("list_subagents"),
 		// Web research is part of the leader's work: an external scouter or
 		// scraper has nothing to do if the session cannot fetch a page. Only the
 		// harness's HTTP tools get this; `bash` is still `--unshare-net`.

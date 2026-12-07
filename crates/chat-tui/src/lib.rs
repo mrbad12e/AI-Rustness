@@ -109,6 +109,9 @@ pub async fn run_chat(
     // one; a child's list appears as its own group instead of merging in.
     adopt_todos_for(&session, &mut app);
     seed_history(&mut app, &history);
+    // A resumed session may already carry a compaction summary; show the span it
+    // replaced, or the reader has no way to look at what was folded away.
+    push_compacted_boundary(store, &session, &mut app);
     let mut context_alert = context::ContextAlert::default();
     if auto_compact_on_threshold(
         client,
@@ -253,6 +256,11 @@ pub async fn run_chat(
                         // wipe it and seed the restored messages from scratch.
                         app.reset(session_title(&session));
                         seed_history(&mut app, &history);
+                        // A rewind may have kept the compaction (it only clears
+                        // the summary when the rewind goes back past the
+                        // boundary), so re-derive the boundary row for the span
+                        // that still stands.
+                        push_compacted_boundary(store, &session, &mut app);
                         // Rewinding is not a threshold crossing: update the gauge
                         // and seed the alert without warning or auto-compacting.
                         context_alert = context::ContextAlert::default();
@@ -428,6 +436,10 @@ pub async fn run_chat(
                             &mut context_alert,
                             session_context_window(&session),
                         );
+                        // The transcript just gained a compacted span; show a
+                        // boundary row so the reader can expand it to see what
+                        // was folded. `session` reflects the compaction now.
+                        push_compacted_boundary(store, &session, &mut app);
                     }
                     CommandOutcome::Memory(action) => {
                         let memory = store::MemoryStore::new(chat::launch_dir());
@@ -598,6 +610,11 @@ pub async fn run_chat(
                                 app.set_thinking(options.thinking);
                                 app.set_stream(options.stream);
                                 seed_history(&mut app, &history);
+                                // Activating an agent either starts a fresh
+                                // session or keeps this one, whose history may
+                                // still carry a compaction summary: the new
+                                // transcript has to show its span again.
+                                push_compacted_boundary(store, &session, &mut app);
                                 // An agent with a different provider/model
                                 // starts a new session, which also gets its own
                                 // TODO owner.

@@ -53,6 +53,9 @@ impl App {
             Role::ToolCall | Role::Tool if entry.tool_preview_name().is_some() => {
                 entry.expanded = !entry.expanded;
             }
+            Role::Info if entry.compacted.is_some() => {
+                entry.collapsed = !entry.collapsed;
+            }
             _ => return,
         }
         // The cached lines describe the previous collapse/expand state.

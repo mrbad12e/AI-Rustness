@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+agents = { path = "../agents" }
 glob.workspace = true
 permissions = { path = "../permissions" }
 reqwest = { workspace = true, features = ["blocking"] }
