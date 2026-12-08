@@ -9,8 +9,10 @@
 
 pub mod config;
 pub mod dream;
+pub mod handoff;
 pub mod mcp_cmd;
 pub mod memory;
+pub mod memorize;
 pub mod mentions;
 pub mod models;
 pub mod prompt;
@@ -18,25 +20,29 @@ pub mod prompt;
 use store::Store;
 
 /// Build the generated part of the system prompt for this run: the launch
-/// directory the tools resolve against, and the memory that applies to it.
+/// directory the tools resolve against, the memory that applies to it, and the
+/// project's `HANDOFF.md` if an earlier session left one.
 ///
 /// Memory is re-read from `<launch>/.agents/memory/` and `~/.agents/memory/` each
 /// time a history is built, so `memory_add` during a session is visible to the next
 /// one without a restart, an edit made in an editor is picked up by the next turn,
 /// and a `--resume` elsewhere picks up that project's entries. A directory that
 /// cannot be read degrades to "no memory" rather than failing the session: recall
-/// is an enhancement, not a prerequisite.
-pub fn prompt_parts(_store: &Store) -> (String, String) {
+/// is an enhancement, not a prerequisite. The handoff is read the same way for the
+/// same reason — `/clear` writes the file and starts a new session, so the file is
+/// the only channel through which continuity survives the reset.
+pub fn prompt_parts(_store: &Store) -> (String, String, String) {
     prompt_parts_for(_store, &chat::launch_dir())
 }
 
 /// [`prompt_parts`] with an explicit directory, so a test can point it at a temp
 /// project instead of the real launch directory.
-pub fn prompt_parts_for(_store: &Store, launch_dir: &str) -> (String, String) {
+pub fn prompt_parts_for(_store: &Store, launch_dir: &str) -> (String, String, String) {
     let memory = store::MemoryStore::new(launch_dir);
     (
         launch_dir.to_string(),
         store::render_memory_block(&memory.all()),
+        handoff::read(launch_dir),
     )
 }
 
@@ -79,6 +85,10 @@ mod mention_adapter_tests;
 #[cfg(test)]
 #[path = "../test/memory.rs"]
 mod memory_tests;
+
+#[cfg(test)]
+#[path = "../test/knowledge.rs"]
+mod knowledge_tests;
 
 #[cfg(test)]
 #[path = "../test/migrate.rs"]

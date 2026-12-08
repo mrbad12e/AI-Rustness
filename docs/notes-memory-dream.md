@@ -11,6 +11,8 @@ something.
 | A fact available in **every** future session, automatically | **memory** (`memory_add`, `/memory`, or edit the file) | you or the model |
 | To jot something down now and decide later whether it matters | **note** (`note_add`) | usually the model |
 | To turn a pile of notes into a few durable memories | **`/dream`** | you |
+| To shrink, merge, correct, or prune memory against what you just did | **`/memorize <task>`** | you |
+| To reset context but leave a file behind for the next session | **`/clear`** | you |
 | To find what was said in a past conversation | `recall` | the model (or ask it) |
 | To shrink the current conversation to fit the context window | `/compact` | you |
 

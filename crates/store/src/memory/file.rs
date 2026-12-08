@@ -28,6 +28,15 @@ impl MemoryFile {
         if !memory.subject.is_empty() {
             header.insert("subject".to_string(), Value::from(memory.subject.clone()));
         }
+        if !memory.summary.is_empty() {
+            header.insert("summary".to_string(), Value::from(memory.summary.clone()));
+        }
+        if !memory.merged_from.is_empty() {
+            header.insert(
+                "merged_from".to_string(),
+                Value::String(memory.merged_from.join(", ")),
+            );
+        }
         if !memory.created_at.is_empty() {
             header.insert("created_at".to_string(), Value::from(memory.created_at.clone()));
         }
@@ -85,6 +94,18 @@ impl MemoryFile {
             },
             body: self.body.trim().to_string(),
             subject: self.string("subject"),
+            summary: self.string("summary"),
+            // `merged_from` is written as a comma-separated list rather than a JSON
+            // array: the front matter is a flat `key: value` subset, and a bare
+            // `[a, b]` would be read back as an array by `front_matter_scalar`,
+            // which stores a `Value` the rest of this module does not expect here.
+            merged_from: self
+                .string("merged_from")
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect(),
             source_note: self.optional_string("source_note"),
             created_at,
             updated_at,

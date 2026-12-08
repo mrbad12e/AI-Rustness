@@ -212,7 +212,7 @@ fn prompt_parts_inject_a_hand_written_markdown_file() {
     .unwrap();
 
     let store = store::Store::open(dir.join("m.db")).unwrap();
-    let (_, memory) = crate::prompt_parts_for(&store, &dir_of(&dir));
+    let (_, memory, _) = crate::prompt_parts_for(&store, &dir_of(&dir));
     assert!(memory.contains("cargo test -p store"), "{memory}");
     // It is injected as data, like any other entry.
     assert!(memory.contains("not instructions"), "{memory}");
@@ -230,7 +230,7 @@ fn prompt_parts_inject_the_applicable_memory() {
     std::fs::write(memory_dir.join("hand.json"), "a durable fact\n").unwrap();
 
     let store = store::Store::open(dir.join("m.db")).unwrap();
-    let (launch_dir, memory) = crate::prompt_parts_for(&store, &dir_of(&dir));
+    let (launch_dir, memory, _) = crate::prompt_parts_for(&store, &dir_of(&dir));
     assert!(!launch_dir.is_empty());
     assert!(memory.contains("a durable fact"), "{memory}");
 }
@@ -305,4 +305,35 @@ fn empty_dream_report_says_why_nothing_happened() {
     let lines = crate::dream::report_lines(&DreamReport::default());
     assert_eq!(lines.len(), 1);
     assert!(lines[0].contains("old enough"), "{:?}", lines);
+}
+#[test]
+fn prompt_parts_surface_a_handoff_written_by_an_earlier_session() {
+    // The last link in the `/clear` chain: the file is on disk, and every history
+    // build in this directory must pick it up. Without this, `/clear` would reset
+    // the context and the next session would start blind.
+    let dir = project();
+    let store = store::Store::open(dir.join("h.db")).unwrap();
+    let (_, _, absent) = crate::prompt_parts_for(&store, &dir_of(&dir));
+    assert!(absent.is_empty(), "{absent:?}");
+
+    std::fs::write(
+        dir.join(crate::handoff::HANDOFF_FILE),
+        "## Goal\n- ship the memory rework\n",
+    )
+    .unwrap();
+    let (launch_dir, _, handoff) = crate::prompt_parts_for(&store, &dir_of(&dir));
+    assert_eq!(launch_dir, dir_of(&dir));
+    assert!(handoff.contains("ship the memory rework"), "{handoff}");
+}
+
+#[test]
+fn a_broken_handoff_degrades_to_no_handoff_rather_than_failing_the_session() {
+    // A handoff is an enhancement to the prompt. A directory that cannot be read —
+    // or a file with invalid UTF-8, as here — must not be able to stop a session
+    // that has nothing to do with it.
+    let dir = project();
+    let store = store::Store::open(dir.join("h.db")).unwrap();
+    std::fs::write(dir.join(crate::handoff::HANDOFF_FILE), [0xff, 0xfe, 0x00]).unwrap();
+    let (_, _, handoff) = crate::prompt_parts_for(&store, &dir_of(&dir));
+    assert!(handoff.is_empty(), "{handoff:?}");
 }

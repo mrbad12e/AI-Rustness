@@ -182,12 +182,13 @@ pub(super) async fn advance_provider_flow(
             })?;
             *api_key = key;
             *session = new_session;
-            let (launch_dir, memory) = crate::prompt_parts(store);
+            let (launch_dir, memory, handoff) = crate::prompt_parts(store);
             *history = initial_history(
                 session,
                 &chat::PromptParts {
                     launch_dir: &launch_dir,
                     memory: &memory,
+                    handoff: &handoff,
                 },
             );
             *next_seq = 1;

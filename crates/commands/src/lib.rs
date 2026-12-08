@@ -45,6 +45,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "curate old notes into memory (one model request)",
     },
     CommandSpec {
+        name: "/memorize",
+        arguments: "<task>",
+        description: "consolidate and prune memory against this session's work (one model request)",
+    },
+    CommandSpec {
+        name: "/clear",
+        arguments: "",
+        description: "write HANDOFF.md for the next session, then start fresh",
+    },
+    CommandSpec {
         name: "/rewind",
         arguments: "",
         description: "jump back to an earlier turn in the TUI",
@@ -283,6 +293,10 @@ pub enum Command {
     Compact,
     Memory(MemoryAction),
     Dream,
+    /// `/memorize <task>` — consolidate and prune memory against this session.
+    Memorize(String),
+    /// `/clear` — write `HANDOFF.md`, then start a fresh session.
+    Clear,
     Rewind,
     Init,
     Review(Option<String>),
@@ -338,6 +352,13 @@ pub enum Handled {
     /// Curate stale notes into memory; the caller owns the model request and the
     /// store, `commands` owns only the parsing.
     Dream,
+    /// Consolidate and prune memory against this session's work. Carries the task
+    /// text verbatim (it may contain spaces), because it decides which terms the
+    /// gather stage searches for.
+    Memorize(String),
+    /// Write `HANDOFF.md` and start a fresh session. The caller owns the turn that
+    /// revises the file and the session reset, because both need its chat client.
+    Clear,
     /// Show or prune curated memory; the caller owns the store.
     Memory(MemoryAction),
     New,
@@ -386,6 +407,10 @@ impl Command {
         let command = match name {
             "/compact" => Command::Compact,
             "/dream" => Command::Dream,
+            // The rest of the line is the task, kept verbatim: it becomes a prompt
+            // and a model reads the line breaks.
+            "/memorize" => Command::Memorize(input[name.len()..].trim().to_string()),
+            "/clear" => Command::Clear,
             "/memory" => {
                 // The body of `/memory edit` may contain spaces, so the rest of the
                 // line is passed through unsplit instead of taking one word.
@@ -1229,6 +1254,20 @@ pub fn handle(
     match Command::parse(input) {
         Some(Command::Compact) => Ok(Handled::Compact),
         Some(Command::Dream) => Ok(Handled::Dream),
+        // A bare `/memorize` is a usage error rather than a silent pass: the task
+        // is what the gather stage searches for, so without one the command would
+        // be `/dream` with a different name and a worse candidate list.
+        Some(Command::Memorize(task)) => {
+            if task.trim().is_empty() {
+                println!(
+                    "Usage: /memorize <task> — for example /memorize \"the bwrap sandbox fix\"."
+                );
+                Ok(Handled::Done)
+            } else {
+                Ok(Handled::Memorize(task))
+            }
+        }
+        Some(Command::Clear) => Ok(Handled::Clear),
         Some(Command::Memory(action)) => Ok(Handled::Memory(action)),
         Some(Command::Rewind) => {
             println!("Rewind is available in the TUI (/rewind).");

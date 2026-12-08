@@ -150,6 +150,9 @@ async fn apply(
         &chat::PromptParts {
             launch_dir: &project_dir(schedule),
             memory: "",
+            // A scheduled run is unattended: handing it the *interactive* session's
+            // work-in-progress would let a background job act on half-finished work.
+            handoff: "",
         },
     );
     let mut next_seq = 1;

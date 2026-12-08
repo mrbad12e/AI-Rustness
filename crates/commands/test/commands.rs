@@ -125,6 +125,23 @@ fn parses_known_commands_and_toggle_values() {
         Command::parse("/skill list remove"),
         Some(Command::Skill(SkillSubcommand::Remove("list".to_string())))
     );
+    // `/memorize` carries the rest of the line verbatim: the task decides which
+    // terms the gather stage searches for, so its spacing must survive.
+    assert_eq!(
+        Command::parse("/memorize  the bwrap fix "),
+        Some(Command::Memorize("the bwrap fix".to_string()))
+    );
+    assert_eq!(
+        Command::parse("/memorize tidy up:\nmemory"),
+        Some(Command::Memorize("tidy up:\nmemory".to_string()))
+    );
+    // A bare `/memorize` is parsed rather than rejected, so `handle` can print the
+    // usage instead of the line looking like a prompt.
+    assert_eq!(
+        Command::parse("/memorize"),
+        Some(Command::Memorize(String::new()))
+    );
+    assert_eq!(Command::parse("/clear"), Some(Command::Clear));
     assert_eq!(Command::parse("/new"), Some(Command::New));
     assert_eq!(Command::parse("/help"), Some(Command::Help));
     assert_eq!(Command::parse("/provider"), Some(Command::Provider));

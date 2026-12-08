@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 mod agent_cli;
+mod knowledge;
 mod loop_run;
 mod project;
 mod provider;
@@ -35,6 +36,7 @@ mod skill;
 mod turn;
 
 pub use agent_cli::*;
+pub use knowledge::*;
 pub use loop_run::*;
 pub use project::*;
 use provider::*;
@@ -396,6 +398,162 @@ pub async fn run_chat(
                             .error(&format!("Dreaming failed: {:#}", error)),
                     }
                 }
+                Handled::Memorize(task) => {
+                    let mut observer = PrintObserver::default();
+                    // The confirmation is asked on stdin, for the same reason
+                    // `/skill remove` asks: these are file rewrites on memory the
+                    // user may have written by hand, and `.agents/` is git-ignored
+                    // so there is no diff to fall back on.
+                    //
+                    // The plan is printed from the collect side of the callback and
+                    // the answer is read on stdin directly, so the observer is not
+                    // borrowed while `run_memorize` holds it.
+                    let mut show_plan = |lines: &[String]| -> Result<()> {
+                        for line in lines {
+                            println!("{line}");
+                        }
+                        Ok(())
+                    };
+                    match run_memorize(
+                        client,
+                        &current_session,
+                        api_key.as_str(),
+                        store,
+                        &history,
+                        &task,
+                        &mut observer,
+                        &mut show_plan,
+                        &mut || {
+                            print!("Apply this plan? [y/N]: ");
+                            io::stdout().flush()?;
+                            let mut answer = String::new();
+                            io::stdin().read_line(&mut answer)?;
+                            Ok(matches!(
+                                answer.trim().to_ascii_lowercase().as_str(),
+                                "y" | "yes"
+                            ))
+                        },
+                    )
+                    .await
+                    {
+                        Ok(_) => {}
+                        Err(error) => observer.error(&format!("Memorizing failed: {:#}", error)),
+                    }
+                }
+                Handled::Clear => {
+                    let mut observer = PrintObserver::default();
+                    let launch_dir = chat::launch_dir();
+                    // 1. Seed the skeleton so the model's edits have unambiguous
+                    //    targets, then let the model revise it in an ordinary turn:
+                    //    `str_replace` there is gated by this session's
+                    //    `ask_tool("str_replace")` rule, so every section edit is
+                    //    approved by the user. That is the safety property — the
+                    //    file is the only record of the session, and a single blind
+                    //    whole-file write is what would lose it.
+                    match app::handoff::clear_prepare(&launch_dir) {
+                        Ok((existing, seeded)) => {
+                            if seeded {
+                                observer.info(
+                                    "Seeded HANDOFF.md with the section template; the model will \
+                                     fill it in with reviewed edits.",
+                                );
+                            }
+                            let prompt = app::handoff::clear_prompt(&existing, seeded);
+                            let mut approver = StdinApprover;
+                            let cancel = CancelToken::default();
+                            submit_turn(
+                                client,
+                                &mut current_session,
+                                api_key.as_str(),
+                                &options,
+                                &mut history,
+                                &mut next_seq,
+                                store,
+                                &prompt,
+                                &mut observer,
+                                &mut approver,
+                                &Steering::default(),
+                                &cancel,
+                            )
+                            .await?;
+                            // 2. Read the file back. "The model said it wrote it"
+                            //    is not evidence, and resetting on an unverified
+                            //    handoff would destroy the session it describes.
+                            match app::handoff::clear_finish(
+                                &launch_dir,
+                                &app::handoff::fact_sections(&history),
+                            ) {
+                                Ok(outcome) => {
+                                    observer.info(&format!(
+                                        "Handoff written to {} ({} chars{}).",
+                                        outcome.path,
+                                        outcome.chars,
+                                        if outcome.facts_appended {
+                                            ", with the files and commands appended"
+                                        } else {
+                                            ""
+                                        }
+                                    ));
+                                    // 3. Only now is the old context expendable.
+                                    let system_prompt = chat::system_prompt();
+                                    let new_session = store.create_session(NewSession {
+                                        provider: &current_session.provider,
+                                        base_url: &current_session.base_url,
+                                        model: &current_session.model,
+                                        cwd: &current_session.cwd,
+                                        system_prompt: &system_prompt,
+                                        options_json: &options.to_json(),
+                                        context_window: current_session.context_window,
+                                        permissions: &permissions::default_session_rules(
+                                            &current_session.cwd,
+                                        ),
+                                        ..NewSession::default()
+                                    })?;
+                                    let options_json = new_session.options_json.clone();
+                                    options = SessionOptions::from_json(&options_json)
+                                        .with_retry_overrides_from_env();
+                                    let model = new_session.model.clone();
+                                    println!(
+                                        "\nStarted new session {} (resume with --resume {}).",
+                                        new_session.id,
+                                        short_session_id(&new_session.id)
+                                    );
+                                    current_session = new_session;
+                                    // The handoff was just written, so this rebuild
+                                    // is what carries the work into the fresh
+                                    // session.
+                                    let (launch_dir, memory, handoff) =
+                                        crate::prompt_parts(store);
+                                    history = initial_history(
+                                        &current_session,
+                                        &chat::PromptParts {
+                                            launch_dir: &launch_dir,
+                                            memory: &memory,
+                                            handoff: &handoff,
+                                        },
+                                    );
+                                    next_seq = 1;
+                                    println!(
+                                        "Chatting with model '{}' (session {}, thinking: {}, stream: {}, native tools: ON). Type /help for commands, /quit to exit.",
+                                        model,
+                                        current_session.id,
+                                        if options.thinking { "ON" } else { "OFF" },
+                                        if options.stream { "ON" } else { "OFF" }
+                                    );
+                                }
+                                Err(error) => observer.error(&format!(
+                                    "The handoff is not usable yet, so this session was kept: \
+                                     {:#}",
+                                    error
+                                )),
+                            }
+                        }
+                        Err(error) => observer.error(&format!(
+                            "Could not prepare HANDOFF.md: {:#}",
+                            error
+                        )),
+                    }
+                }
                 Handled::AgentActivated(agent_name) => {
                     activate_agent(
                         &agent_name,
@@ -543,12 +701,13 @@ pub async fn run_chat(
                         new_session.id, short_id
                     );
                     current_session = new_session;
-                    let (launch_dir, memory) = crate::prompt_parts(store);
+                    let (launch_dir, memory, handoff) = crate::prompt_parts(store);
                     history = initial_history(
                         &current_session,
                         &chat::PromptParts {
                             launch_dir: &launch_dir,
                             memory: &memory,
+                            handoff: &handoff,
                         },
                     );
                     next_seq = 1;

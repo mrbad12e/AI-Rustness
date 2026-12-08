@@ -284,6 +284,8 @@ fn prompt_numbers_notes_and_shows_related_memory() {
 			kind: "fact".to_string(),
 			body: "cargo test takes 40 seconds".to_string(),
 			subject: String::new(),
+			summary: String::new(),
+			merged_from: Vec::new(),
 			source_note: None,
 			created_at: String::new(),
 			updated_at: String::new(),

@@ -120,10 +120,11 @@ pub(super) fn switch_session(
     })?;
     // Memory is re-read for the session being loaded: a switch re-applies the
     // process's current memory instead of dropping the generated block.
-    let (launch_dir, memory) = crate::prompt_parts(store);
+    let (launch_dir, memory, handoff) = crate::prompt_parts(store);
     let parts = chat::PromptParts {
         launch_dir: &launch_dir,
         memory: &memory,
+        handoff: &handoff,
     };
     let (loaded_history, loaded_seq) = history_from_session(&loaded, &messages, &parts)?;
 
@@ -240,10 +241,11 @@ pub(super) fn rewind_chat(
 ) -> Result<()> {
     store.rewind_session(&session.id, seq)?;
     let loaded = store.load_session(&session.id)?;
-    let (launch_dir, memory) = crate::prompt_parts(store);
+    let (launch_dir, memory, handoff) = crate::prompt_parts(store);
     let parts = chat::PromptParts {
         launch_dir: &launch_dir,
         memory: &memory,
+        handoff: &handoff,
     };
     let (rewound, seq_after) =
         history_from_session(&loaded.session, &loaded.messages, &parts)?;

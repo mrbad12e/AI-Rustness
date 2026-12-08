@@ -823,10 +823,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
             &loaded.session.model,
         );
 
-        let (launch, memory) = prompt_parts(&store);
+        let (launch, memory, handoff) = prompt_parts(&store);
         let parts = chat::PromptParts {
             launch_dir: &launch,
             memory: &memory,
+            handoff: &handoff,
         };
         let (mut history, mut next_seq) =
             history_from_session(&loaded.session, &loaded.messages, &parts)?;
@@ -906,10 +907,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         session.id, short_id
     );
 
-    let (launch, memory) = prompt_parts(&store);
+    let (launch, memory, handoff) = prompt_parts(&store);
     let parts = chat::PromptParts {
         launch_dir: &launch,
         memory: &memory,
+        handoff: &handoff,
     };
     let mut history = initial_history(&session, &parts);
     let mut next_seq = 1;

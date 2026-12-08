@@ -101,6 +101,19 @@ pub(super) fn handle_command(
     match command {
         Command::Compact => return Ok(CommandOutcome::Compact),
         Command::Dream => return Ok(CommandOutcome::Dream),
+        // A bare `/memorize` is a usage error, not a silent pass: the task is what
+        // the gather stage searches for.
+        Command::Memorize(task) => {
+            if task.trim().is_empty() {
+                app.apply(Update::Error(
+                    "Usage: /memorize <task> — for example /memorize \"the bwrap sandbox fix\"."
+                        .to_string(),
+                ));
+            } else {
+                return Ok(CommandOutcome::Memorize(task));
+            }
+        }
+        Command::Clear => return Ok(CommandOutcome::Clear),
         Command::Memory(action) => return Ok(CommandOutcome::Memory(action)),
         Command::Rewind => open_rewind(store, &session.id, app),
         Command::Init => {
@@ -275,6 +288,12 @@ pub(super) enum CommandOutcome {
     Compact,
     /// Curate notes into memory; the caller owns the model request.
     Dream,
+    /// Consolidate and prune memory against this session's work; the caller owns
+    /// the model request and the confirmation prompt.
+    Memorize(String),
+    /// Write `HANDOFF.md` and start a fresh session; the caller owns the turn and
+    /// the reset.
+    Clear,
     /// Show or prune curated memory; the caller owns the store.
     Memory(commands::MemoryAction),
     New,

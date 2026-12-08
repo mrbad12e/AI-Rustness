@@ -85,12 +85,13 @@ pub fn activate_agent(
             new_session.provider
         ));
         *current_session = new_session;
-        let (launch_dir, memory) = crate::prompt_parts(store);
+        let (launch_dir, memory, handoff) = crate::prompt_parts(store);
         *history = initial_history(
             current_session,
             &chat::PromptParts {
                 launch_dir: &launch_dir,
                 memory: &memory,
+                handoff: &handoff,
             },
         );
         *next_seq = 1;
@@ -106,10 +107,11 @@ pub fn activate_agent(
     // Rebuild the system message rather than overwriting it with the bare prompt:
     // the generated launch-directory and memory sections must survive an agent
     // activation.
-    let (launch_dir, memory) = crate::prompt_parts(store);
+    let (launch_dir, memory, handoff) = crate::prompt_parts(store);
     let parts = chat::PromptParts {
         launch_dir: &launch_dir,
         memory: &memory,
+        handoff: &handoff,
     };
     if let Some(first) = history.first_mut()
         && first.role == "system"

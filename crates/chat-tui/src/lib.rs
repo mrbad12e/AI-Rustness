@@ -30,6 +30,7 @@ use app::mentions;
 use app::models::fetch_models_timeout;
 use app::{clip, prompt_parts, remember_active, short_session_id};
 use repl::{activate_agent, compact_history, run_once_report, window_suffix};
+use repl::{apply_memorize, plan_memorize};
 
 mod slash;
 mod observer;
@@ -37,6 +38,7 @@ mod provider;
 mod session;
 mod turn;
 mod mcp_flow;
+mod clear;
 
 use slash::*;
 use observer::*;
@@ -44,6 +46,7 @@ use provider::*;
 use session::*;
 use turn::*;
 use mcp_flow::*;
+use clear::*;
 
 pub use observer::TuiApprover;
 
@@ -141,6 +144,9 @@ pub async fn run_chat(
     let mut mcp_flow: Option<McpFlow> = None;
     let mut pending_skill_remove: Option<String> = None;
     let mut pending_skill_edit: Option<String> = None;
+    // A `/memorize` plan waiting for the user to type `y`. The memory handle is
+    // captured with the plan so applying it cannot pick up a different project.
+    let mut pending_memorize: Option<(app::memorize::Plan, store::MemoryStore)> = None;
     // Steering messages typed while a turn is running. They are delivered into
     // that turn; failed turns hand their undelivered text back here.
     let mut steer_queue: Vec<String> = Vec::new();
@@ -360,7 +366,23 @@ pub async fn run_chat(
                 dirty = true;
                 continue;
             }
-            if let Some(name) = pending_skill_remove.take() {
+            if let Some((plan, memory)) = pending_memorize.take() {
+                if text.trim().eq_ignore_ascii_case("y") {
+                    match apply_memorize(store, &memory, &plan) {
+                        Ok(applied) => {
+                            for line in app::memorize::report_lines(&applied) {
+                                app.apply(Update::Info(line));
+                            }
+                        }
+                        Err(error) => app.apply(Update::Error(format!(
+                            "Could not apply the memory plan: {:#}",
+                            error
+                        ))),
+                    }
+                } else {
+                    app.apply(Update::Info("Memory plan discarded; nothing was changed.".to_string()));
+                }
+            } else if let Some(name) = pending_skill_remove.take() {
                 if text.trim().eq_ignore_ascii_case("y") {
                     match commands::remove_skill(&name) {
                         Ok(true) => app.apply(Update::Info(format!("Skill '{}' removed.", name))),
@@ -548,6 +570,156 @@ pub async fn run_chat(
                             ))),
                         }
                     }
+                    CommandOutcome::Clear => {
+                        // The handoff is written by the model in an ordinary
+                        // turn: `str_replace` there is gated by this session's
+                        // `ask_tool("str_replace")` rule, so the user approves each
+                        // section edit in the permission panel. That is the whole
+                        // safety story — a single blind whole-file write of the only
+                        // record of a session is exactly where a mistake is
+                        // unrecoverable — so the reset below happens only after the
+                        // file has been read back and checked.
+                        let launch_dir = chat::launch_dir();
+                        match app::handoff::clear_prepare(&launch_dir) {
+                            Ok((existing, seeded)) => {
+                                if seeded {
+                                    app.apply(Update::Info(
+                                        "Seeded HANDOFF.md with the section template; the model \
+                                         will fill it in with edits you approve."
+                                            .to_string(),
+                                    ));
+                                }
+                                let prompt = app::handoff::clear_prompt(&existing, seeded);
+                                cancel.reset();
+                                let quit = run_ui_turn(
+                                    client,
+                                    &mut session,
+                                    &api_key,
+                                    &options,
+                                    &mut history,
+                                    &mut next_seq,
+                                    store,
+                                    Submission::Composed {
+                                        prompt: &prompt,
+                                        display: "/clear — writing HANDOFF.md",
+                                    },
+                                    &steering,
+                                    &cancel,
+                                    &updates_tx,
+                                    &events,
+                                    &updates,
+                                    &mut app,
+                                    &mut terminal,
+                                )
+                                .await?;
+                                if matches!(quit, TurnOutcome::Quit) {
+                                    break;
+                                }
+                                // Verification, not trust: "the model said it
+                                // wrote the file" is not evidence, and resetting
+                                // on an unusable handoff would destroy the session
+                                // it describes.
+                                match app::handoff::clear_finish(
+                                    &launch_dir,
+                                    &app::handoff::fact_sections(&history),
+                                ) {
+                                    Ok(outcome) => {
+                                        app.apply(Update::Info(format!(
+                                            "Handoff written to {} ({} chars{}).",
+                                            outcome.path,
+                                            outcome.chars,
+                                            if outcome.facts_appended {
+                                                ", with the files and commands appended"
+                                            } else {
+                                                ""
+                                            }
+                                        )));
+                                        reset_after_clear(
+                                            store,
+                                            &mut session,
+                                            &mut app,
+                                            &mut api_key,
+                                            &mut options,
+                                            &mut history,
+                                            &mut next_seq,
+                                        )?;
+                                        push_compacted_boundary(store, &session, &mut app);
+                                        context_alert = context::ContextAlert::default();
+                                        refresh_context_usage(
+                                            &mut app,
+                                            &history,
+                                            &mut context_alert,
+                                            session_context_window(&session),
+                                        );
+                                    }
+                                    Err(error) => app.apply(Update::Error(format!(
+                                        "The handoff is not usable yet, so this session was kept: \
+                                         {:#}",
+                                        error
+                                    ))),
+                                }
+                            }
+                            Err(error) => app.apply(Update::Error(format!(
+                                "Could not prepare HANDOFF.md: {:#}",
+                                error
+                            ))),
+                        }
+                        dirty = true;
+                    }
+                    CommandOutcome::Memorize(task) => {
+                        // Two stages, because the TUI cannot block on stdin for a
+                        // confirmation: the plan is shown now, and the `y` is taken
+                        // from the input line by the `pending_memorize` branch.
+                        let mut observer = TuiObserver {
+                            tx: updates_tx.clone(),
+                            current_child: None,
+                        };
+                        match plan_memorize(
+                            client,
+                            &session,
+                            &api_key,
+                            store,
+                            &history,
+                            &task,
+                            &mut observer,
+                        )
+                        .await
+                        {
+                            Ok((plan, orientation)) => {
+                                let memory = store::MemoryStore::new(chat::launch_dir());
+                                let lines = app::memorize::plan_lines(&plan, &orientation);
+                                if plan
+                                    .verdicts
+                                    .iter()
+                                    .all(|verdict| matches!(
+                                        verdict,
+                                        app::memorize::Verdict::Keep { .. }
+                                    ))
+                                {
+                                    for line in lines {
+                                        app.apply(Update::Info(line));
+                                    }
+                                    app.apply(Update::Info(
+                                        "Nothing to change; memory was left as it is.".to_string(),
+                                    ));
+                                } else {
+                                    for line in lines {
+                                        app.apply(Update::Info(line));
+                                    }
+                                    app.apply(Update::Info(
+                                        "Type 'y' to apply this plan, anything else to cancel."
+                                            .to_string(),
+                                    ));
+                                    pending_memorize = Some((plan, memory));
+                                }
+                            }
+                            Err(error) => app.apply(Update::Error(format!(
+                                "Memorizing failed: {:#}",
+                                error
+                            ))),
+                        }
+                        dirty = true;
+                    }
                     CommandOutcome::New => {
                         // Create a new session and reset the TUI state.
                         let new_session = create_new_session(
@@ -572,12 +744,13 @@ pub async fn run_chat(
                         // previous plan into it.
                         reset_todos_for(&session, &mut app);
                         reset_background_jobs_for(&session);
-                        let (launch_dir, memory) = crate::prompt_parts(store);
+                        let (launch_dir, memory, handoff) = crate::prompt_parts(store);
                         history = initial_history(
                             &session,
                             &chat::PromptParts {
                                 launch_dir: &launch_dir,
                                 memory: &memory,
+                                handoff: &handoff,
                             },
                         );
                         next_seq = 1;

@@ -35,8 +35,8 @@ pub use dream::{
 	build_prompt, parse_json_verdicts, parse_verdicts, select_candidates, settle_cutoff,
 };
 pub use memory::{
-	MEMORY_DIR, MEMORY_INJECT_MAX_CHARS, MEMORY_KEYS, Memory, MemoryFile, MemoryHit, MemoryStore,
-	memory_dir, render_memory_block, short_id,
+	EntryEdit, MEMORY_DIR, MEMORY_INJECT_MAX_CHARS, MEMORY_SUMMARY_CHARS, MEMORY_TRASH_DIR, Memory,
+	index_chars, MemoryFile, MemoryHit, MemoryStore, memory_dir, render_memory_block, short_id,
 };
 pub use notes::{NOTE_MAX_CHARS, Note, NoteHit};
 pub use recall::RecallHit;

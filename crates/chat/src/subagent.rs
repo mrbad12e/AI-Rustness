@@ -396,6 +396,10 @@ pub async fn run_subagent(
             // The child of a different project would otherwise carry this one's
             // curated memory into its prompt. Memory belongs to a directory.
             memory: "",
+            // A handoff describes the *leader's* work in progress; a child is given
+            // a self-contained task instead, and handing it the parent's history
+            // summary would invite it to redo or second-guess that work.
+            handoff: "",
         },
     );
     // A same-provider child borrows the parent's key: the host has no access to
