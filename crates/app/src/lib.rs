@@ -16,6 +16,7 @@ pub mod memorize;
 pub mod mentions;
 pub mod models;
 pub mod prompt;
+pub mod schedule;
 
 use store::Store;
 
@@ -97,3 +98,7 @@ mod migrate_tests;
 #[cfg(test)]
 #[path = "../test/mcp_cmd.rs"]
 mod mcp_cmd_tests;
+
+#[cfg(test)]
+#[path = "../test/schedule.rs"]
+mod schedule_tests;

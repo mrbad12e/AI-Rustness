@@ -15,6 +15,7 @@ something.
 | To reset context but leave a file behind for the next session | **`/clear`** | you |
 | To find what was said in a past conversation | `recall` | the model (or ask it) |
 | To shrink the current conversation to fit the context window | `/compact` | you |
+| To run a prompt on a schedule, or see what a job did | `--schedule-add`, `/schedule` (see [`schedule.md`](schedule.md)) | you, or cron via `--run-schedules` |
 
 The one-sentence version:
 

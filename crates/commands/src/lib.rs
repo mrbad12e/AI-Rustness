@@ -115,6 +115,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "discover and install MCP servers from the Official MCP Registry",
     },
     CommandSpec {
+        name: "/schedule",
+        arguments: "[list|add <name> [mode=.. every=.. task=\"..\" rules=<path>]|remove|enable|disable|run|log <name>]",
+        description: "list, create, run, or inspect scheduled jobs (added by --schedule-add)",
+    },
+    CommandSpec {
         name: "/new",
         arguments: "",
         description: "start a fresh conversation session",
@@ -184,6 +189,49 @@ pub const MCP_SUBCOMMANDS: &[SubcommandSpec] = &[
     },
 ];
 
+/// The `/schedule` verbs, in the order the command's own usage message names them.
+///
+/// The argument form is `key=value` rather than bare positionals because a job has
+/// four optional settings and only one of them (`task`) is free text: `every=30`
+/// cannot be mistaken for a task, while `add nightly 30` can.
+pub const SCHEDULE_SUBCOMMANDS: &[SubcommandSpec] = &[
+    SubcommandSpec {
+        name: "list",
+        arguments: "",
+        description: "show every job, its next run, and its last three runs",
+    },
+    SubcommandSpec {
+        name: "add",
+        arguments: "<name> [mode=propose|apply] [every=<minutes>] [task=\"...\"] [rules=<path>]",
+        description: "create a job (defaults: the dream pass, propose-only, daily)",
+    },
+    SubcommandSpec {
+        name: "remove",
+        arguments: "<name>",
+        description: "delete a job and its run history",
+    },
+    SubcommandSpec {
+        name: "enable",
+        arguments: "<name>",
+        description: "allow a job to run again",
+    },
+    SubcommandSpec {
+        name: "disable",
+        arguments: "<name>",
+        description: "stop a job from being due; its history is kept",
+    },
+    SubcommandSpec {
+        name: "run",
+        arguments: "<name>",
+        description: "run a job now, whether or not it is due (needs the model)",
+    },
+    SubcommandSpec {
+        name: "log",
+        arguments: "<name> [<runs>]",
+        description: "show every recorded run with its full summary or proposal",
+    },
+];
+
 /// The subcommands the input palette offers after `command`.
 ///
 /// A command without a fixed verb set returns an empty slice, so the palette
@@ -191,6 +239,7 @@ pub const MCP_SUBCOMMANDS: &[SubcommandSpec] = &[
 pub fn subcommands(command: &str) -> &'static [SubcommandSpec] {
     match command {
         "/mcp" => MCP_SUBCOMMANDS,
+        "/schedule" => SCHEDULE_SUBCOMMANDS,
         _ => &[],
     }
 }
@@ -267,6 +316,240 @@ pub enum MemoryAction {
     Path,
 }
 
+/// What `/schedule` should do. Parsed here so the REPL and the TUI share the
+/// verbs and the argument rules; the store and the model request stay with the
+/// caller.
+///
+/// Deliberately not a "run this job" toy: `Run` carries only the name, and the
+/// caller resolves it, because running a job is the same operation `--run-schedules`
+/// performs and there must be exactly one implementation of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleAction {
+    List,
+    /// Create a job. The rules file is read by the caller (it needs the filesystem
+    /// and `store::validate_rules`), so this carries the path, not the text.
+    Add {
+        name: String,
+        mode: Option<String>,
+        every_minutes: Option<i64>,
+        task: Option<String>,
+        rules_path: Option<PathBuf>,
+    },
+    Remove(String),
+    Enable(String),
+    Disable(String),
+    /// Run a job now, ignoring whether it is due. Carries the job name.
+    Run(String),
+    /// Show a job's recorded runs; `limit` is how many.
+    Log { name: String, limit: usize },
+    /// A verb this version does not know, with the text the user typed.
+    Unknown(String),
+}
+
+/// How many runs `/schedule log` prints when the user does not say.
+pub const DEFAULT_SCHEDULE_LOG_RUNS: usize = 10;
+
+/// Parses the text after `/schedule`.
+///
+/// The name is the first bare word; everything after it is `key=value` pairs, and a
+/// `task=` value may be quoted so it can contain spaces. A malformed pair is an
+/// error rather than being ignored: a user who typed `every=30m` expects to be told
+/// it is not a number of minutes, not to get a daily job.
+fn parse_schedule_action(rest: &str) -> ScheduleAction {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return ScheduleAction::List;
+    }
+    let (verb, tail) = match rest.split_once(char::is_whitespace) {
+        Some((verb, tail)) => (verb, tail.trim()),
+        None => (rest, ""),
+    };
+    let mut words = tail.split_whitespace();
+    let name = || {
+        words
+            .clone()
+            .next()
+            .map(|word| word.to_string())
+            .unwrap_or_default()
+    };
+    match verb {
+        "list" => ScheduleAction::List,
+        "add" => parse_schedule_add(tail),
+        "remove" => named(tail).map_or_else(
+            || ScheduleAction::Unknown("usage: /schedule remove <name>".to_string()),
+            ScheduleAction::Remove,
+        ),
+        "enable" => named(tail).map_or_else(
+            || ScheduleAction::Unknown("usage: /schedule enable <name>".to_string()),
+            ScheduleAction::Enable,
+        ),
+        "disable" => named(tail).map_or_else(
+            || ScheduleAction::Unknown("usage: /schedule disable <name>".to_string()),
+            ScheduleAction::Disable,
+        ),
+        "run" => named(tail).map_or_else(
+            || {
+                ScheduleAction::Unknown(
+                    "usage: /schedule run <name> — run a job now, whether or not it is due"
+                        .to_string(),
+                )
+            },
+            ScheduleAction::Run,
+        ),
+        "log" => match name() {
+            name if name.is_empty() => {
+                ScheduleAction::Unknown("usage: /schedule log <name> [<runs>]".to_string())
+            }
+            name => {
+                let limit = words
+                    .nth(1)
+                    .and_then(|word| word.parse::<usize>().ok())
+                    .unwrap_or(DEFAULT_SCHEDULE_LOG_RUNS)
+                    .clamp(1, 100);
+                ScheduleAction::Log { name, limit }
+            }
+        },
+        _ => ScheduleAction::Unknown(format!(
+            "unknown /schedule command '{}'. Try /schedule list, add, remove, enable, \
+             disable, run, or log.",
+            verb
+        )),
+    }
+}
+
+/// The name after a verb that takes only a name.
+fn named(tail: &str) -> Option<String> {
+    let name = tail.split_whitespace().next()?.to_string();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+/// Parses `add <name> [key=value]...`.
+fn parse_schedule_add(tail: &str) -> ScheduleAction {
+    let Some((name, rest)) = tail.split_once(char::is_whitespace) else {
+        return if tail.trim().is_empty() {
+            usage_add()
+        } else {
+            ScheduleAction::Add {
+                name: tail.trim().to_string(),
+                mode: None,
+                every_minutes: None,
+                task: None,
+                rules_path: None,
+            }
+        };
+    };
+    let name = name.trim().to_string();
+    let mut mode = None;
+    let mut every_minutes = None;
+    let mut task = None;
+    let mut rules_path = None;
+    let Some(settings) = pairs(rest.trim()) else {
+        return ScheduleAction::Unknown(format!(
+            "unbalanced quotes in '{}'. Close the value, as in task=\"review the diff\"",
+            rest.trim()
+        ));
+    };
+    for pair in settings {
+        let Some((key, value)) = pair.split_once('=') else {
+            return ScheduleAction::Unknown(format!(
+                "'{}' is not a setting. Use key=value: mode=propose, every=1440, \
+                 task=\"...\", rules=/path/to/rules.json",
+                pair
+            ));
+        };
+        let value = unquote(value.trim());
+        match key.trim() {
+            "mode" => mode = Some(value),
+            "every" => match value.parse::<i64>() {
+                Ok(minutes) => every_minutes = Some(minutes),
+                Err(_) => {
+                    return ScheduleAction::Unknown(format!(
+                        "every={} is not a number of minutes; write every=30 for half hourly",
+                        value
+                    ));
+                }
+            },
+            "task" => task = Some(value),
+            "rules" => rules_path = Some(PathBuf::from(value)),
+            other => {
+                return ScheduleAction::Unknown(format!(
+                    "unknown setting '{}'; /schedule add understands mode, every, task, \
+                     and rules",
+                    other
+                ));
+            }
+        }
+    }
+    ScheduleAction::Add {
+        name,
+        mode,
+        every_minutes,
+        task,
+        rules_path,
+    }
+}
+
+fn usage_add() -> ScheduleAction {
+    ScheduleAction::Unknown(
+        "usage: /schedule add <name> [mode=propose|apply] [every=<minutes>] \
+         [task=\"...\"] [rules=<path>]. The default is the dream pass, propose-only, \
+         daily."
+            .to_string(),
+    )
+}
+
+/// Splits `key=value` settings, keeping a quoted value such as `task="review it"`
+/// together.
+///
+/// Returns `None` when a quote is never closed. That is deliberate: silently
+/// dropping the unterminated remainder would create a job whose task is the first
+/// half of what the user wrote, and the user would only find out when it ran.
+fn pairs(text: &str) -> Option<Vec<String>> {
+    let mut pairs = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for character in text.chars() {
+        match quote {
+            Some(open) => {
+                current.push(character);
+                if character == open {
+                    quote = None;
+                }
+            }
+            None if character == '"' || character == '\'' => {
+                quote = Some(character);
+                current.push(character);
+            }
+            None if character.is_whitespace() => {
+                if !current.is_empty() {
+                    pairs.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(character),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if !current.is_empty() {
+        pairs.push(current);
+    }
+    Some(pairs)
+}
+
+/// Strips one layer of matching quotes, so `task="review it"` stores `review it`.
+fn unquote(value: &str) -> String {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 {
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if (first == b'"' || first == b'\'') && first == last {
+            return value[1..value.len() - 1].to_string();
+        }
+    }
+    value.to_string()
+}
+
 /// What `/mcp` should do. Parsed here so the REPL and the TUI share the rules
 /// without either owning the registry client or the manifest directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,6 +594,10 @@ pub enum Command {
     Skill(SkillSubcommand),
     Agent(AgentSubcommand),
     Mcp(McpAction),
+    /// `/schedule [list|add|remove|enable|disable|run|log]` — manage the jobs
+    /// `--schedule-add` defines. Carries the parsed action only; the store and the
+    /// model request stay with the caller.
+    Schedule(ScheduleAction),
     /// `/decide <n>` — answer the pending question with option `n` (0 = show it).
     Decide(usize),
     New,
@@ -390,6 +677,9 @@ pub enum Handled {
     /// Discover or install an MCP server from the Official MCP Registry; the
     /// caller owns `reqwest` and the manifest directory.
     Mcp(McpAction),
+    /// List, create, run, or inspect scheduled jobs; the caller owns the store and
+    /// the model request a run needs.
+    Schedule(ScheduleAction),
     /// Answer the pending decision: `n` is the 1-based option number, and
     /// `0`/`None` means "show what is waiting". The caller owns the decision
     /// store and calls `decision::decision_api()`.
@@ -439,6 +729,8 @@ impl Command {
             "/provider" => Command::Provider,
             "/models" => Command::Models,
             "/mcp" => Command::Mcp(parse_mcp(parts)),
+            // The whole remainder, unsplit: `task="review the diff"` contains spaces.
+            "/schedule" => Command::Schedule(parse_schedule_action(&input[name.len()..])),
             "/agents" => Command::Agent(parse_agent(parts)),
             "/decide" => Command::Decide(parse_decide(parts)),
             other => Command::Unknown(other.to_string()),
@@ -1357,6 +1649,7 @@ pub fn handle(
         }
         Some(Command::Agent(agent)) => handle_agent(agent),
         Some(Command::Mcp(action)) => Ok(Handled::Mcp(action)),
+        Some(Command::Schedule(action)) => Ok(Handled::Schedule(action)),
         Some(Command::New) => {
             println!("Starting a new conversation session.");
             Ok(Handled::New)

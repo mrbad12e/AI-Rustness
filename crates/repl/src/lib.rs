@@ -31,6 +31,7 @@ mod loop_run;
 mod project;
 mod provider;
 mod review;
+pub mod schedule;
 mod session;
 mod skill;
 mod turn;
@@ -727,6 +728,40 @@ pub async fn run_chat(
                             println!("Edit that file to describe the project for coding agents.");
                         }
                         Err(error) => println!("Could not initialize project: {}", error),
+                    }
+                }
+                Handled::Schedule(action) => {
+                    let mut observer = PrintObserver::default();
+                    // `run` is the one verb that needs the chat client, so it is
+                    // separated here rather than inside the command layer: the TUI
+                    // reaches the same `run_named`, which is what keeps a manual
+                    // run and a due run the same operation.
+                    match crate::schedule::handle(store, &action, &chat::launch_dir()) {
+                        Ok(crate::schedule::Action::Lines(lines)) => {
+                            for line in lines {
+                                observer.info(&line);
+                            }
+                        }
+                        Ok(crate::schedule::Action::Run(name)) => {
+                            match crate::schedule::run_named(
+                                client,
+                                store,
+                                &name,
+                                api_key.as_str(),
+                            )
+                            .await
+                            {
+                                Ok(lines) => {
+                                    for line in lines {
+                                        observer.info(&line);
+                                    }
+                                }
+                                Err(error) => {
+                                    observer.error(&format!("Running '{name}' failed: {error:#}"))
+                                }
+                            }
+                        }
+                        Err(error) => observer.error(&format!("{error:#}")),
                     }
                 }
                 Handled::Mcp(action) => {

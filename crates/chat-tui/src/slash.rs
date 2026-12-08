@@ -269,6 +269,9 @@ pub(super) fn handle_command(
         Command::Provider => return Ok(CommandOutcome::Provider),
         Command::Models => return Ok(CommandOutcome::Models),
         Command::Mcp(action) => return Ok(CommandOutcome::Mcp(action)),
+        Command::Schedule(action) => {
+            return Ok(CommandOutcome::Schedule(action));
+        }
         Command::Decide(n) => return Ok(CommandOutcome::Decide(n)),
         Command::Unknown(name) => {
             app.apply(Update::Error(format!(
@@ -316,6 +319,9 @@ pub(super) enum CommandOutcome {
     /// Discover or install an MCP server from the Official MCP Registry; the
     /// caller owns the registry client and manifest directory.
     Mcp(commands::McpAction),
+    /// List, create, run, or inspect scheduled jobs; the caller owns the store and
+    /// the model request `run` needs.
+    Schedule(commands::ScheduleAction),
     /// Answer the pending decision by its number; the caller calls
     /// `decision::decision_api().answer_by_number(n)`.
     Decide(usize),

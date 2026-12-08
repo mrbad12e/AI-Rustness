@@ -48,11 +48,44 @@ use turn::*;
 use mcp_flow::*;
 use clear::*;
 
+/// Show a `/schedule` report in the transcript.
+///
+/// The lines come from `app::schedule`, which is the same formatter `--schedules`
+/// prints, so the two cannot diverge. The first line becomes the block's title row
+/// (the listing's header, or a run's outcome) and the rest are indented under it, so
+/// a report reads as one unit rather than as N unrelated transcript rows.
+///
+/// `InfoBlock` is the *replacing* update — deliberately: repeated `/schedule list`
+/// used to stack an equally tall report each time. A confirmation (`add`, `enable`,
+/// `remove`) must not come through here, because replacing it would erase the
+/// listing the user is comparing against; those are plain `Update::Info` and
+/// therefore append.
+pub fn push_schedule_report(app: &mut App, lines: &[String]) {
+    let Some((head, rest)) = lines.split_first() else {
+        return;
+    };
+    let mut text = head.clone();
+    for line in rest {
+        text.push('\n');
+        if line.starts_with("    ") {
+            text.push_str(line.trim_start());
+        } else {
+            text.push_str("  ");
+            text.push_str(line);
+        }
+    }
+    app.apply(Update::InfoBlock(text));
+}
+
 pub use observer::TuiApprover;
 
 #[cfg(test)]
 #[path = "../test/approver.rs"]
 mod approver_tests;
+
+#[cfg(test)]
+#[path = "../test/schedule_report.rs"]
+mod schedule_report_tests;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_chat(
@@ -1017,6 +1050,59 @@ pub async fn run_chat(
                             },
                             McpAction::Unknown(message) => app.apply(Update::Info(message)),
                         }
+                    }
+                    CommandOutcome::Schedule(action) => {
+                        // `run` is the only verb that needs the model, and it goes
+                        // through `repl::schedule::run_named` — the same function
+                        // `--run-schedules` and the REPL use — so a manual run and
+                        // a due run are one operation with one safety story.
+                        //
+                        // Reports (`list`, `log`, a run's outcome) go through
+                        // `InfoBlock`, which *replaces* the previous block, so a
+                        // repeated `/schedule list` does not stack an equally tall
+                        // report each time. A confirmation (`add`, `enable`,
+                        // `remove`) goes through `Info`, which appends: replacing it
+                        // would wipe the listing the user is comparing against, and
+                        // `/schedule log` right after `/schedule run` used to
+                        // disappear that way.
+                        match repl::schedule::handle(store, &action, &chat::launch_dir()) {
+                            Ok(repl::schedule::Action::Lines(lines)) => {
+                                push_schedule_report(&mut app, &lines);
+                            }
+                            Ok(repl::schedule::Action::Run(name)) => {
+                                // A job can take minutes (a dream pass is one model
+                                // request, an apply job is a whole turn), and this
+                                // arm owns `store` for as long as it awaits, so the
+                                // event loop cannot run. Say so before blocking:
+                                // the status line's busy marker is the only feedback
+                                // available until it returns.
+                                app.apply(Update::Info(format!(
+                                    "Running '{}' (this waits for the model)…",
+                                    name
+                                )));
+                                app.apply(Update::Busy(true));
+                                terminal.draw(&mut app)?;
+                                let result = repl::schedule::run_named(
+                                    client,
+                                    store,
+                                    &name,
+                                    &api_key,
+                                )
+                                .await;
+                                app.apply(Update::Busy(false));
+                                match result {
+                                    Ok(lines) => push_schedule_report(&mut app, &lines),
+                                    Err(error) => app.apply(Update::Error(format!(
+                                        "Running '{}' failed: {:#}",
+                                        name, error
+                                    ))),
+                                }
+                            }
+                            Err(error) => {
+                                app.apply(Update::Error(format!("{:#}", error)))
+                            }
+                        }
+                        dirty = true;
                     }
                     CommandOutcome::Decide(n) => {
                         // Phase 2 answers through the same path the panel uses:

@@ -1,4 +1,3 @@
-mod schedule;
 mod subagent;
 
 use std::env;
@@ -295,126 +294,53 @@ fn install_mcp() {
 
 /// Resolve a schedule by exact name (names are unique), for the management flags.
 fn find_schedule(store: &Store, name: &str) -> Result<store::Schedule, Box<dyn Error>> {
-    let schedules = store.list_schedules()?;
-    schedules
-        .into_iter()
-        .find(|schedule| schedule.name == name)
-        .ok_or_else(|| format!("no schedule named '{name}'; run --schedules to list them").into())
+    Ok(app::schedule::find(store, name)?)
 }
 
 /// Build a schedule from the CLI flags.
 ///
 /// Defaults are the safe ones: `propose` mode and the built-in dream pass, which
 /// cannot modify the working tree. `apply` mode with no rules is refused by the
-/// store, and this function does not paper over that error.
-/// Read and validate a permission rule set from a file.
-///
-/// Re-serializes the parsed rules instead of storing the file verbatim: that
-/// guarantees the stored JSON deserializes back into the same
-/// [`permissions::Rule`] values later, so a typo cannot create a job whose rules
-/// silently fail to apply at run time (which would leave it running under the
-/// policy default — the behaviour this check exists to prevent).
-fn load_rule_file(path: &std::path::Path) -> Result<String, Box<dyn Error>> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("reading rules from {}: {error}", path.display()))?;
-    let rules = store::validate_rules(&text).map_err(|error| {
-        format!(
-            "invalid rule set in {}: {error}\n\
-             Expected a JSON array of {{\"kind\": ..., \"pattern\": ..., \"allow\": bool}} \
-             objects, where kind is one of ReadFile, WriteFile, RunCommand, Network.",
-            path.display()
-        )
-    })?;
-    Ok(serde_json::to_string(&rules)?)
-}
-
-
+/// shared creation path, and this function does not paper over that error.
 fn create_schedule(
     store: &Store,
     cli: &Cli,
     name: &str,
 ) -> Result<store::Schedule, Box<dyn Error>> {
-    let mode = store::Mode::parse(cli.schedule_mode.as_deref().unwrap_or("propose"))?;
-    let every_minutes = cli.schedule_every.unwrap_or(24 * 60);
-    let (kind, task) = match &cli.schedule_task {
-        Some(task) => (store::Kind::Task, task.clone()),
-        None => (
-            store::Kind::Dream,
-            "Curate old notes into long-term memory.".to_string(),
-        ),
+    // Read and validate the rule file here, and hand the *re-serialized* form to
+    // `app::schedule::create`: the store re-parses it, so a typo cannot create a job
+    // whose rules silently fail to apply at run time (which would leave it running
+    // under the policy default — the behaviour this check exists to prevent). The
+    // reader already names the path and the accepted kinds, so its error is passed
+    // through unchanged rather than wrapped a second time.
+    let rules_json = match cli.schedule_rules.as_deref() {
+        Some(path) => Some(app::schedule::load_rule_file(path)?),
+        None => None,
     };
-    // An `apply` job can change the working tree with nobody watching, so it must
-    // carry an explicit rule set. There is deliberately no implicit default: a
-    // permissive fallback here is the one thing this feature must not do.
-    let rules_json = match (mode, cli.schedule_rules.as_deref()) {
-        (store::Mode::Apply, Some(path)) => load_rule_file(path)?,
-        (store::Mode::Apply, None) => {
-            return Err(
-                "--schedule-mode apply needs --schedule-rules <PATH>: an unattended job that \
-                 can change the working tree must say exactly what it may do. Use the default \
-                 'propose' mode if you only want suggestions."
-                    .into(),
-            );
-        }
-        (store::Mode::Propose, Some(_)) => {
-            // Not an error: rules are unused in propose mode. Say so rather than
-            // silently ignoring the flag.
-            eprintln!(
-                "note: --schedule-rules is ignored in 'propose' mode; only 'apply' jobs \
-                 consult their rule set"
-            );
-            "[]".to_string()
-        }
-        (store::Mode::Propose, None) => "[]".to_string(),
-    };
-    let schedule = store.add_schedule(&store::NewSchedule {
-        name,
-        task: &task,
-        kind,
-        mode,
-        cwd: &chat::launch_dir(),
-        every_minutes,
-        rules_json: &rules_json,
-        first_run_in_minutes: 0,
-    })?;
-    Ok(schedule)
+    let created = app::schedule::create(
+        store,
+        &app::schedule::NewJob {
+            name,
+            task: cli.schedule_task.as_deref(),
+            mode: cli.schedule_mode.as_deref(),
+            every_minutes: cli.schedule_every,
+            rules_json: rules_json.as_deref(),
+            cwd: &chat::launch_dir(),
+        },
+    )?;
+    // `create` reports what it ignored rather than printing, so the flags and the
+    // slash command describe the same job the same way.
+    for warning in &created.warnings {
+        eprintln!("note: {warning}");
+    }
+    Ok(created.schedule)
 }
 
 fn print_schedules(store: &Store) -> Result<(), Box<dyn Error>> {
-    let schedules = store.list_schedules()?;
-    if schedules.is_empty() {
-        println!(
-            "No scheduled jobs. Add one with --schedule-add <NAME>: the default is the dream \
-             pass, propose-only, running daily."
-        );
-        return Ok(());
-    }
-    for schedule in schedules {
-        println!(
-            "{:<24} {:<8} {:<9} every {:>5}m  next {}  {}",
-            schedule.name,
-            schedule.kind.as_str(),
-            schedule.mode.as_str(),
-            schedule.every_minutes,
-            schedule.next_run_at,
-            if schedule.enabled { "enabled" } else { "disabled" }
-        );
-        if !schedule.is_safe_unattended() {
-            println!("    warning: apply mode with no permission rules");
-        }
-        for run in store.list_runs(&schedule.id, 3)? {
-            let detail = if !run.error.is_empty() {
-                run.error.replace('\n', " ")
-            } else {
-                run.summary.replace('\n', " ")
-            };
-            println!(
-                "    {} {:<9} {}",
-                run.started_at,
-                run.status,
-                clip(&detail, 90)
-            );
-        }
+    // The same formatter `/schedule list` uses: a job that reads as safe in one and
+    // unsafe in the other would be worse than no listing at all.
+    for line in app::schedule::report_lines(store)? {
+        println!("{line}");
     }
     Ok(())
 }
@@ -425,16 +351,28 @@ async fn run_due_schedules(
     store: &mut Store,
 ) -> Result<(), Box<dyn Error>> {
     let now = store.now_iso()?;
-    let due = store.due_schedules(&now)?;
-    if due.is_empty() {
+    if store.due_schedules(&now)?.is_empty() {
         return Ok(());
     }
+    let api_key = active_api_key()?;
+    let outcomes = repl::schedule::run_due_schedules(client, store, &api_key).await?;
+    for line in repl::schedule::summarize(&outcomes) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// The key for whichever provider the last session used.
+///
+/// Shared by `--run-schedules` and `--prompt`, which both run without a session row
+/// to read it from.
+fn active_api_key() -> Result<String, Box<dyn Error>> {
     let active = config::load_active()
         .map_err(|error| format!("reading the last-used model: {error}"))?
         .ok_or_else(|| {
             "no last-used model is recorded; run the harness once interactively first".to_string()
         })?;
-    let api_key = load_config()?
+    load_config()?
         .get(&active.provider)
         .map(|provider| provider.key.clone())
         .ok_or_else(|| {
@@ -442,16 +380,8 @@ async fn run_due_schedules(
                 "provider '{}' is not in ~/.agents/config.json",
                 active.provider
             )
-        })?;
-    let mut outcomes = Vec::new();
-    for schedule in due {
-        let outcome = crate::schedule::run_schedule(client, store, &schedule, &api_key).await;
-        outcomes.push((schedule, outcome));
-    }
-    for line in crate::schedule::summarize(&outcomes) {
-        println!("{line}");
-    }
-    Ok(())
+            .into()
+        })
 }
 fn print_sessions(store: &Store) -> Result<(), Box<dyn Error>> {
     // Sub-agent child sessions are deliberately not listed: they are evidence a
