@@ -7,15 +7,15 @@
 //!
 //! - the child is spawned by [`sandbox::SandboxedCommand`], so it gets the same
 //!   bwrap argv, the same environment allowlist, the same home mask and the same
-//!   `--unshare-net` as a bounded `bash` call. "Unbounded" buys time, not
+//!   network decision as a bounded `bash` call. "Unbounded" buys time, not
 //!   visibility;
 //! - `--die-with-parent` therefore names the *harness*, which is the intended
 //!   lifetime now. The child is owned by a process-wide registry instead of the
 //!   tool call, and nothing it starts can outlive the harness;
-//! - a job may only use directories that are still granted after the turn ends.
-//!   bwrap fixes its mounts at `exec`, so a one-turn `y` approval would otherwise
-//!   survive inside the job for as long as it runs, which is not what the user
-//!   answered;
+//! - a job may only use grants that are still in force after the turn ends.
+//!   bwrap fixes its mounts and its network namespace at `exec`, so a one-turn
+//!   `y` approval would otherwise survive inside the job for as long as it runs,
+//!   which is not what the user answered;
 //! - every job is killed after [`BACKGROUND_TTL`] (45 min). Past that the model is
 //!   told to hand the command to the user rather than invent a way around it.
 //!
@@ -219,19 +219,19 @@ pub fn start(command: &str, log: &str) -> Result<String, String> {
 		));
 	}
 
-	// Only directories that survive this turn. A one-turn approval is enough for
-	// `bash`, which finishes inside the turn, but a job keeps its bwrap mounts for
-	// as long as it runs.
+	// Only grants that survive this turn. A one-turn approval is enough for
+	// `bash`, which finishes inside the turn, but a job keeps its bwrap mounts
+	// and network namespace for as long as it runs.
 	let (installed, persistent) = sandbox::access_grants_with_persistence();
 	let transient: Vec<&str> = installed
 		.iter()
 		.filter(|grant| !persistent.iter().any(|kept| kept.covers(grant)))
-		.map(|grant| grant.path.as_str())
+		.map(|grant| if grant.network { "the network" } else { grant.path.as_str() })
 		.collect();
 	if !transient.is_empty() {
 		return Err(format!(
-			"background_exec: these directories were granted for this turn only, and a background job \
-			 outlives the turn whose approval it used: {}. Ask the user for session or project access \
+			"background_exec: these were granted for this turn only, and a background job outlives \
+			 the turn whose approval it used: {}. Ask the user for session or project access \
 			 (`request_access` with the same path), or run the command in the foreground with bash.",
 			transient.join(", ")
 		));

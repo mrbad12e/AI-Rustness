@@ -92,7 +92,8 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		Rule::allow_tool("list_subagents"),
 		// Web research is part of the leader's work: an external scouter or
 		// scraper has nothing to do if the session cannot fetch a page. Only the
-		// harness's HTTP tools get this; `bash` is still `--unshare-net`.
+		// harness's HTTP tools get this; `bash` is still sandboxed, with no
+		// network unless the session approved one.
 		Rule::allow_tool("web_fetch"),
 		Rule::allow_tool("web_search"),
 		// A future tool has to be named; do not let it inherit "allow".

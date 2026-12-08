@@ -1,14 +1,29 @@
 use super::*;
 
-/// A directory the user made available to sandboxed commands for one session.
+/// A capability the user made available to sandboxed commands for one session.
 ///
 /// A [`Rule`] decides whether a built-in tool call may run; a grant is the
-/// sandbox counterpart, naming a directory `bash`/`execute` may see beyond the
-/// launch directory and `/tmp`. `write` implies read.
+/// sandbox counterpart, naming a directory `bash` may see beyond the launch
+/// directory and `/tmp`, or the network the sandbox otherwise removes entirely.
+/// `write` implies read.
+///
+/// A network grant carries no path: the `network` flag is the whole grant, and
+/// `path` is empty. It rides the same storage (the session row, the user's
+/// project approvals) because a grant with no path would be a second type to
+/// persist, merge, and approval-record beside this one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessGrant {
 	pub path: String,
 	pub write: bool,
+	/// Whether the sandbox's network namespace is kept instead of removed.
+	/// Omitted from the serialized form when false, so a directory grant keeps
+	/// the shape it had in approvals files written before this field existed.
+	#[serde(default, skip_serializing_if = "is_false")]
+	pub network: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+	!*value
 }
 
 impl AccessGrant {
@@ -17,6 +32,7 @@ impl AccessGrant {
 		Self {
 			path: path.into(),
 			write: false,
+			network: false,
 		}
 	}
 
@@ -25,17 +41,46 @@ impl AccessGrant {
 		Self {
 			path: path.into(),
 			write: true,
+			network: false,
+		}
+	}
+
+	/// The network the sandbox denies by default.
+	pub fn network() -> Self {
+		Self {
+			path: String::new(),
+			write: false,
+			network: true,
 		}
 	}
 
 	/// How the grant is shown to the user.
 	pub fn mode_label(&self) -> &'static str {
-		if self.write { "read+write" } else { "read" }
+		if self.network {
+			"network"
+		} else if self.write {
+			"read+write"
+		} else {
+			"read"
+		}
+	}
+
+	/// What the grant applies to, for messages: the path, or the network.
+	pub fn target_label(&self) -> &str {
+		if self.network {
+			"the network"
+		} else {
+			&self.path
+		}
 	}
 
 	/// True when this grant already satisfies `other`: the same directory or a
-	/// parent of it, with at least as much access.
+	/// parent of it, with at least as much access. A network grant satisfies only
+	/// another network grant, because it is not a path and cannot be nested.
 	pub fn covers(&self, other: &AccessGrant) -> bool {
+		if self.network || other.network {
+			return self.network && other.network;
+		}
 		let own = self.path.trim_end_matches('/');
 		let wanted = other.path.trim_end_matches('/');
 		if own.is_empty() {

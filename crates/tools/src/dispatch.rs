@@ -141,10 +141,21 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 			background::kill(id)
 		}
 		"request_access" => {
+			// A network grant has no path, so it is checked first: the same
+			// tool asks for either a directory or the namespace, and a model
+			// that asked for the network must never be told its 'path' is
+			// missing.
+			if args.get("network").and_then(Value::as_bool).unwrap_or(false) {
+				sandbox::add_access_grant(permissions::AccessGrant::network());
+				return Ok("network access is granted; commands run from this session can reach the network now. \
+				A one-turn approval ends with this turn, a session approval is kept on resume, and a \
+				project approval is kept for every session in this directory."
+					.to_string());
+			}
 			let path = args
 				.get("path")
 				.and_then(Value::as_str)
-				.ok_or("request_access: missing 'path' argument")?;
+				.ok_or("request_access: missing 'path' argument (pass network: true to ask for network access instead)")?;
 			let access = args.get("access").and_then(Value::as_str).unwrap_or("read");
 			let write = match access {
 				"read" => false,

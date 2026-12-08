@@ -325,6 +325,59 @@ fn request_access_grants_a_directory_for_the_session() {
 
 
 #[test]
+fn request_access_grants_the_network_without_a_path() {
+	let _guard = grant_guard();
+	let result = execute_tool("request_access", &serde_json::json!({"network": true}))
+		.expect("grant network access");
+	assert!(result.contains("network access is granted"), "{result}");
+	assert!(sandbox::access_grants().iter().any(|grant| grant.network));
+
+	// A second request is a no-op, not a duplicate entry in the session row.
+	execute_tool("request_access", &serde_json::json!({"network": true}))
+		.expect("grant network access again");
+	assert_eq!(
+		sandbox::access_grants()
+			.iter()
+			.filter(|grant| grant.network)
+			.count(),
+		1
+	);
+	sandbox::set_access_grants(Vec::new());
+}
+
+
+/// The network is removed only while no grant opens it. This pins the pairing:
+/// a command built with a network grant must not carry `--unshare-net`, or the
+/// grant would be accepted, stored, displayed, and still do nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_network_grant_removes_the_network_namespace_flag() {
+	let _guard = grant_guard();
+	if !sandbox_available() {
+		return;
+	}
+	sandbox::set_access_grants(Vec::new());
+	let confined = sandbox::SandboxedCommand::new("sh", &["-c", "true"])
+		.expect("build a sandboxed command")
+		.into_command();
+	assert!(
+		confined.get_args().any(|arg| arg == "--unshare-net"),
+		"the default sandbox must remove the network"
+	);
+
+	sandbox::set_access_grants(vec![permissions::AccessGrant::network()]);
+	let open = sandbox::SandboxedCommand::new("sh", &["-c", "true"])
+		.expect("build a sandboxed command")
+		.into_command();
+	assert!(
+		!open.get_args().any(|arg| arg == "--unshare-net"),
+		"a network grant must keep the network namespace"
+	);
+	sandbox::set_access_grants(Vec::new());
+}
+
+
+#[test]
 fn request_access_rejects_missing_paths_the_root_and_unknown_modes() {
 	let _guard = grant_guard();
 	let missing = execute_tool(

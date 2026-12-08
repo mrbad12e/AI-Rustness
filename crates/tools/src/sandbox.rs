@@ -74,6 +74,12 @@ pub fn access_grants() -> Vec<AccessGrant> {
 /// duplicating it. Returns the resulting set.
 pub fn add_access_grant(grant: AccessGrant) -> Vec<AccessGrant> {
     let mut current = lock_grants();
+    if grant.network {
+        if !current.iter().any(|existing| existing.network) {
+            current.push(grant);
+        }
+        return current.clone();
+    }
     match current.iter_mut().find(|existing| existing.path == grant.path) {
         Some(existing) => existing.write |= grant.write,
         None => current.push(grant),
@@ -125,12 +131,13 @@ pub fn grant_directory(path: &str, write: bool) -> Result<AccessGrant, String> {
 
 /// Grants ordered widest-first, so a nested grant (a read-only hole inside a
 /// writable parent) is bound later and therefore wins. Paths that no longer
-/// exist are skipped rather than failing the whole command in bubblewrap.
+/// exist are skipped rather than failing the whole command in bubblewrap, and a
+/// network grant is not a mount at all.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn ordered_grants(grants: &[AccessGrant]) -> Vec<AccessGrant> {
     let mut ordered: Vec<AccessGrant> = grants
         .iter()
-        .filter(|grant| std::path::Path::new(&grant.path).exists())
+        .filter(|grant| !grant.network && std::path::Path::new(&grant.path).exists())
         .cloned()
         .collect();
     ordered.sort_by_key(|grant| grant.path.matches('/').count());
@@ -230,9 +237,10 @@ impl SandboxedCommand {
 
         #[cfg(target_os = "macos")]
         {
+            let grants = access_grants();
             let mut cmd = Command::new("sandbox-exec");
             cmd.arg("-p")
-                .arg(seatbelt_profile(&project, &access_grants()))
+                .arg(seatbelt_profile(&project, &grants))
                 .arg(command)
                 .args(&args);
             // The harness process carries provider keys and session sockets that
@@ -278,17 +286,19 @@ impl SandboxedCommand {
             // even though the built-in file tools were scoped. Here `/` is a
             // throwaway tmpfs and only the system tree, the project, `/tmp`, the
             // toolchain caches, and explicit grants are mounted into it.
-            cmd.args([
-                "--die-with-parent",
-                "--new-session",
-                "--unshare-net",
+            let grants = access_grants();
+            cmd.args(["--die-with-parent", "--new-session"])
                 // Own PID namespace: `/proc` then lists only the sandbox, so the
                 // harness process's `/proc/<pid>/environ` (tokens, sockets) is
                 // not readable from a command.
-                "--unshare-pid",
-            ])
-            .arg("--tmpfs")
-            .arg("/");
+                .arg("--unshare-pid");
+            // The network is removed unless the session approved it through
+            // `request_access`. It stays all-or-nothing: a namespace is created
+            // at `exec`, so there is no per-host rule to install here.
+            if !grants.iter().any(|grant| grant.network) {
+                cmd.arg("--unshare-net");
+            }
+            cmd.arg("--tmpfs").arg("/");
             bind_system_roots(&mut cmd);
             cmd.args(["--dev", "/dev"])
                 .args(["--proc", "/proc"])
@@ -317,8 +327,9 @@ impl SandboxedCommand {
             let masked_runtime = mask_runtime_sockets(&mut cmd);
             // Session grants: directories the user approved through
             // request_access. Applied after the whitelist root, the project
-            // bind, and the home mask, so they overlay all of them.
-            for grant in ordered_grants(&access_grants()) {
+            // bind, and the home mask, so they overlay all of them. A network
+            // grant has no mount and was handled above.
+            for grant in ordered_grants(&grants) {
                 cmd.arg(if grant.write { "--bind" } else { "--ro-bind" })
                     .arg(&grant.path)
                     .arg(&grant.path);
@@ -666,7 +677,14 @@ fn seatbelt_profile(project: &Path, grants: &[AccessGrant]) -> String {
             escape_seatbelt(Path::new(&grant.path))
         ));
     }
-    profile.push_str("(deny network*)\n");
+    // Same rule as `--unshare-net`: the network is denied unless the session
+    // asked for it. The profile is `(deny default)`, so no line means denied,
+    // but the explicit deny keeps the intent readable in the profile text.
+    if grants.iter().any(|grant| grant.network) {
+        profile.push_str("(allow network*)\n");
+    } else {
+        profile.push_str("(deny network*)\n");
+    }
     profile
 }
 
@@ -888,9 +906,8 @@ fn apply_sandbox_env(cmd: &mut Command) {
 ///   `std::process::Command`), never by a sandboxed shell.
 /// - `--ro-bind <cargo home> …` and `--ro-bind <rustup home> …` put the build caches
 ///   back. Read-only on purpose: a sandboxed command must not be able to replace
-///   the toolchain binaries it runs, and `--unshare-net` means the registry
-///   cannot be populated from inside anyway. A build against an already-populated
-///   cache works (verified with `cargo check`).
+///   the toolchain binaries it runs. A build against an already-populated cache
+///   works (verified with `cargo check`).
 ///
 /// Paths are checked with `is_dir` before they are bound, because bubblewrap
 /// fails the whole command on a `--tmpfs`/`--bind` whose source is missing.
@@ -922,9 +939,8 @@ fn mask_home(cmd: &mut Command, project: &Path) -> Vec<String> {
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".cargo"));
     // Read-only on purpose: a sandboxed command must not be able to replace the
-    // toolchain it runs, and `--unshare-net` means the registry cannot be
-    // populated from inside anyway. A build against an already-populated cache
-    // works (verified with `cargo check`).
+    // toolchain it runs. A build against an already-populated cache works
+    // (verified with `cargo check`).
     if cargo_home.is_dir() {
         cmd.arg("--ro-bind").arg(&cargo_home).arg(&cargo_home);
     }

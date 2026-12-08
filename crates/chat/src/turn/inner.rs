@@ -445,8 +445,12 @@ pub(super) async fn run_turn_inner<'a>(
                 DenialCause::Programs(&denied_programs)
             };
             // What the approver is shown, and what a session approval grants.
+            // A network grant has no path, so it is shown as the network target
+            // it is; `read_file ""` would name no directory at all.
             let display_action = access_grant.as_ref().map(|grant| {
-                if grant.write {
+                if grant.network {
+                    Action::network("access")
+                } else if grant.write {
                     Action::write_file(&grant.path)
                 } else {
                     Action::read_file(&grant.path)
@@ -770,13 +774,19 @@ pub(super) async fn run_turn_inner<'a>(
                 && !is_error
                 && let Some(grant) = &access_grant
             {
-                match session
-                    .sandbox_grants
-                    .iter_mut()
-                    .find(|existing| existing.path == grant.path)
-                {
-                    Some(existing) => existing.write |= grant.write,
-                    None => session.sandbox_grants.push(grant.clone()),
+                if grant.network {
+                    if !session.sandbox_grants.iter().any(|existing| existing.network) {
+                        session.sandbox_grants.push(grant.clone());
+                    }
+                } else {
+                    match session
+                        .sandbox_grants
+                        .iter_mut()
+                        .find(|existing| existing.path == grant.path)
+                    {
+                        Some(existing) => existing.write |= grant.write,
+                        None => session.sandbox_grants.push(grant.clone()),
+                    }
                 }
                 if let Err(error) =
                     store.update_sandbox_grants(&session.id, &session.sandbox_grants)

@@ -129,8 +129,8 @@ pub fn tools() -> &'static [ToolSpec] {
 			),
 			ToolSpec::new(
 				"request_access",
-				"Ask the user to make an existing directory outside the launch directory and /tmp available to bash. A write grant also allows reading. The user chooses whether the grant lasts one turn or the rest of the session, so ask once when a copy, move, or build output targets another directory instead of reporting the task impossible.",
-				json!({"type":"object","properties":{"path":{"type":"string","description":"Existing directory to grant."},"access":{"type":"string","enum":["read","write"],"description":"'read' (default) or 'write' (read and write)."}},"required":["path"],"additionalProperties":false}),
+				"Ask the user to make an existing directory outside the launch directory and /tmp available to bash, or to let sandboxed commands reach the network, which is otherwise disabled. A write grant also allows reading. The user chooses whether the grant lasts one turn or the rest of the session, so ask once when a copy, move, build output or dependency download needs it instead of reporting the task impossible.",
+				json!({"type":"object","properties":{"path":{"type":"string","description":"Existing directory to grant. Omit when asking for network access."},"access":{"type":"string","enum":["read","write"],"description":"'read' (default) or 'write' (read and write)."},"network":{"type":"boolean","description":"Set true to grant network access instead of a directory. Defaults to false."}},"required":[],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"web_search",

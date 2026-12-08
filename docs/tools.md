@@ -308,7 +308,8 @@ exit.
 
 | Tool | Arguments | Notes |
 | --- | --- | --- |
-| `request_access` | `path`, `access` (`"read"` default, or `"write"`) | asks the user, installs a grant |
+| `request_access` | `path`, `access` (`"read"` default, or `"write"`) | asks the user, installs a directory grant |
+| `request_access` | `network: true` | asks the user, lets sandboxed commands reach the network |
 
 This is the only tool that **forces a user approval even on an unrestricted
 session** — the request *is* the consent question. Validation lives in
@@ -326,6 +327,11 @@ duplicating) and the tool returns:
 > `read+write access to <path> is granted; bash can use it now. A one-turn
 > approval ends with this turn, a session approval is kept on resume, and a
 > project approval is kept for every session in this directory.`
+
+A network grant has no path and installs no mount: it stops
+`SandboxedCommand::new` from adding `--unshare-net`, under the same one-turn /
+session / project lifetime as a directory grant. It is all-or-nothing — a
+`bwrap` namespace is fixed at `exec` — so there is no per-host variant.
 
 The full lifecycle — where grants are stored, how they are bound, `covers()` —
 is in [`permissions.md`](permissions.md#directory-grants). The short version is
@@ -345,9 +351,9 @@ Both use `reqwest::blocking` with `user_agent("my-rust-harness/0.1.0")`, and bot
 are **denied** by the default profile.
 
 These do **not** go through the sandbox — they are the harness's own HTTP
-client, which is why `bash` cannot reach the network while `web_fetch` can. The
-distinction is worth being precise about: `--unshare-net` confines the *command*,
-not the process.
+client, which is why a `bash` call without a network grant cannot reach the
+network while `web_fetch` can. The distinction is worth being precise about:
+`--unshare-net` confines the *command*, not the process.
 
 `web_search` parses the HTML with hand-rolled string scanning
 (`extract_duckduckgo_results` → `extract_attr` → `strip_tags`), not an HTML
@@ -487,7 +493,7 @@ pub struct SandboxedCommand {
 **Linux — bubblewrap** (`bwrap`, used if found on `PATH`):
 
 ```
---die-with-parent --new-session --unshare-net
+--die-with-parent --new-session [--unshare-net unless a network grant]
 --ro-bind / /            read-only root
 --dev /dev  --proc /proc
 --bind /tmp /tmp         host /tmp writable
@@ -510,7 +516,7 @@ in the real `/tmp`, so the file tools and `Ctrl-B` can see them.
 (allow file-write* (subpath "<project>"))
 (deny file-write* (subpath "<project>/.git"))
 (allow file-write* (subpath "<grant>"))   per write grant
-(deny network*)
+(deny network*)           (allow network* when a network grant is installed)
 ```
 
 Note the asymmetry: on macOS every read is allowed, so read grants need no

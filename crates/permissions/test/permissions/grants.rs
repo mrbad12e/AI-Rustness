@@ -59,3 +59,29 @@ fn access_grants_cover_nested_paths_and_keep_their_mode() {
 	);
 }
 
+
+#[test]
+fn a_network_grant_covers_only_the_network() {
+	let network = AccessGrant::network();
+	assert_eq!(network.mode_label(), "network");
+	assert_eq!(network.target_label(), "the network");
+	assert!(network.covers(&AccessGrant::network()));
+
+	// It is not a path, so it can neither cover nor be covered by a directory.
+	assert!(!network.covers(&AccessGrant::read("/var/tmp/work")));
+	assert!(!AccessGrant::write("/var/tmp/work").covers(&network));
+
+	// Older stored grants have no `network` key; they must still load as
+	// directory grants.
+	let legacy: AccessGrant =
+		serde_json::from_str(r#"{"path":"/var/tmp/work","write":true}"#).unwrap();
+	assert_eq!(legacy, AccessGrant::write("/var/tmp/work"));
+	assert!(!legacy.network);
+
+	let json = serde_json::to_string(&AccessGrant::network()).unwrap();
+	assert_eq!(
+		serde_json::from_str::<AccessGrant>(&json).unwrap(),
+		AccessGrant::network()
+	);
+}
+

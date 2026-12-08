@@ -82,8 +82,10 @@ survive the `/tmp` bind, so it gets an explicit `--tmpfs`.
 
 - `--die-with-parent --new-session` — the command cannot outlive the harness,
   and the timeout can kill its whole process tree.
-- `--unshare-net` — no network namespace, so `cargo fetch`, `curl`, and a
-  Python `socket` call all fail with "Network is unreachable".
+- `--unshare-net` — added unless the session holds a network grant (see
+  [The network](#the-network)). Without it there is no network namespace, so
+  `cargo fetch`, `curl`, and a Python `socket` call all fail with "Network is
+  unreachable".
 - `--unshare-pid` — the command gets its own PID namespace. `/proc` then lists
   only the sandbox, so the harness process's `/proc/<pid>/environ` (which holds
   provider tokens and session sockets) is not readable.
@@ -161,9 +163,9 @@ program". The policy cannot see the child, so a denied `ls` still runs under
 
 What changed is the blast radius. The child is still inside the whitelist root:
 it cannot read `$HOME`, `/run`, another checkout, or the harness environment, it
-cannot write outside the project/`/tmp`/grant, and it cannot use the network. A
-deny-list bypass is now an efficiency and audit concern, not a credential
-escape.
+cannot write outside the project/`/tmp`/grant, and it has no network unless the
+session approved one. A deny-list bypass is now an efficiency and audit concern,
+not a credential escape.
 
 Full interception would need seccomp or a per-program sandbox profile. That is
 out of scope here and is the honest remaining limitation.
@@ -190,6 +192,25 @@ For anything outside the project and `/tmp`, the intended path is the model's
 `--prompt` and schedules use `DenyApprover`, so they can never approve a
 directory request — they fail closed.
 
+## The network
+
+The sandbox has no network unless the session granted it. The model asks for one
+with `request_access` and no path:
+
+```json
+{ "network": true }
+```
+
+It goes through the same approval and storage path as a directory grant — one
+turn, session, or project — so a resumed session keeps what it was approved for.
+The grant installs no mount; it simply stops `SandboxedCommand::new` from adding
+`--unshare-net` (and turns the macOS seatbelt `(deny network*)` into an allow).
+
+This is all-or-nothing and deliberately so: `bwrap` creates the namespace at
+`exec`, so there is no per-host or per-port rule to install. Grant the network
+when a build must fetch dependencies, and remember that every program in that
+command can then reach anything the host can.
+
 ## Decision guide
 
 - Read or edit a file in the project → **built-in tool** (`read_file`,
@@ -202,6 +223,8 @@ directory request — they fail closed.
 - Write outside the project → **`request_access` (write)**, then either.
 - A toolchain outside `/usr`/`CARGO_HOME`/`RUSTUP_HOME` → grant its directory
   with `request_access`, or run it outside the sandbox.
+- A command that must reach the network → **`request_access` (`network: true`)**,
+  then `bash`.
 
 ## What is not protected
 

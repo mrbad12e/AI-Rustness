@@ -243,13 +243,14 @@ Read it as five groups, in evaluation order.
 
 The web tools are allowed so the session can be the leader of a research
 delegation. They use the harness's own HTTP client; `bash` stays
-network-isolated, so `curl` in the shell still cannot reach the internet.
+network-isolated unless a network grant is installed, so `curl` in the shell
+cannot reach the internet by default.
 
 The `background_*` family is allowed because it is `bash` with a longer clock,
 not a wider view: `background_exec`'s command line goes through the same
 `Action::run_command` check (so `deny_command("sed")` still applies), the child is
 spawned by the same `SandboxedCommand` (same bwrap argv, env allowlist, home mask,
-`--unshare-net`), and `background_poll`/`background_kill` only read or reap a job
+network decision), and `background_poll`/`background_kill` only read or reap a job
 this session already started. They were initially left to the `ask_tool("*")`
 catch-all, which made them unusable from `--prompt` (no approver, so it fails
 closed) — an integration run, not the unit tests, is what surfaced that. They are
@@ -540,19 +541,22 @@ It does not poll forever, and it does not silently allow.
 ## Directory grants
 
 A grant is the sandbox counterpart of a rule: a directory plus a `write` flag.
-`write` implies read.
+`write` implies read. The one pathless grant is the network, which carries
+`network: true` and an empty path.
 
 ```rust
 pub struct AccessGrant {
     pub path: String,
     pub write: bool,
+    pub network: bool,   // a network grant has no path
 }
 ```
 
 ### Requesting one
 
 The model calls `request_access` with `path` and `access` (`"read"` default, or
-`"write"`). Validation, in `sandbox::grant_directory`:
+`"write"`), or with `network: true` and no path to ask for the network instead.
+Validation, in `sandbox::grant_directory`:
 
 | Condition | Result |
 | --- | --- |
@@ -607,8 +611,11 @@ Two things, and both are needed:
    after the project bind. Grants are ordered **widest-first** (fewest `/`),
    so a narrow read-only hole inside a writable parent is bound last and wins.
    Paths that no longer exist are skipped rather than failing the whole command.
+   A network grant installs no mount: it only stops `--unshare-net` (Linux) or
+   the seatbelt `(deny network*)` (macOS) from being applied.
 2. **Policy** — `policy_for_session` prepends matching read/write rules, so the
-   built-in file tools accept the same directory.
+   built-in file tools accept the same directory. A network grant contributes
+   no rule: it changes the sandbox namespace, not the file policy.
 
 ### `covers()`
 
@@ -625,6 +632,10 @@ write("/var/tmp/work")  covers  write("/var/tmp")                → false  (par
 
 The sibling case is the subtle one: `/var/tmp/workshop` starts with
 `/var/tmp/work` as a string, so the check requires the next byte to be `/`.
+
+A network grant covers only a network grant. It has no path to be a parent of,
+so it can neither narrow nor widen a directory grant — which is also why asking
+for the network twice produces one entry and one prompt.
 
 ### Grants are not an allowlist
 
