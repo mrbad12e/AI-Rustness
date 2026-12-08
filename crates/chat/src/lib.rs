@@ -114,13 +114,13 @@ pub fn system_prompt() -> String {
 }
 
 #[cfg(test)]
-#[path = "../test/subagent.rs"]
+#[path = "../test/subagent/mod.rs"]
 mod subagent_tests;
 
 #[cfg(test)]
-#[path = "../test/cancel.rs"]
+#[path = "../test/cancel/mod.rs"]
 mod cancel_tests;
 
 #[cfg(test)]
-#[path = "../test/chat.rs"]
+#[path = "../test/chat/mod.rs"]
 mod tests;

@@ -67,7 +67,7 @@ pub fn hub() -> Option<&'static McpHub> {
 }
 
 #[cfg(test)]
-#[path = "../test/mcp.rs"]
+#[path = "../test/mcp/mod.rs"]
 mod tests;
 
 /// The end-to-end check that spawns a real child process. Kept separate so it

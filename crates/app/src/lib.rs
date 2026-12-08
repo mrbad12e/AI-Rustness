@@ -88,7 +88,7 @@ mod mention_adapter_tests;
 mod memory_tests;
 
 #[cfg(test)]
-#[path = "../test/knowledge.rs"]
+#[path = "../test/knowledge/mod.rs"]
 mod knowledge_tests;
 
 #[cfg(test)]
@@ -96,7 +96,7 @@ mod knowledge_tests;
 mod migrate_tests;
 
 #[cfg(test)]
-#[path = "../test/mcp_cmd.rs"]
+#[path = "../test/mcp_cmd/mod.rs"]
 mod mcp_cmd_tests;
 
 #[cfg(test)]

@@ -39,7 +39,7 @@ pub enum Verdict {
 }
 
 #[cfg(test)]
-#[path = "../test/permissions.rs"]
+#[path = "../test/permissions/mod.rs"]
 mod tests;
 
 /// Simple glob matcher supporting `*` (matches anything except `/`), `**`

@@ -54,5 +54,5 @@ pub use background::{
 };
 
 #[cfg(test)]
-#[path = "../test/tools.rs"]
+#[path = "../test/tools/mod.rs"]
 mod tests;

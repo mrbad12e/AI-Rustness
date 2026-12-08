@@ -1,0 +1,289 @@
+use super::*;
+
+/// A throttled request is retried, so one `429` no longer discards a whole run.
+///
+/// This is the companion to [`a_failed_request_is_an_ok_turn_that_says_why`]: the
+/// failure field reports a *final* failure, and this pins that a transient one
+/// never becomes final. Before the retry existed, a single `429` in the middle of
+/// a 20-step delegation threw away every tool call the child had made, because
+/// only its last message crosses back to the parent.
+#[tokio::test]
+async fn a_throttled_request_is_retried_and_the_turn_recovers() {
+    use std::sync::atomic::Ordering;
+
+    let (base_url, hits) = serve_then_succeed(1, Some("1"));
+
+    let db = std::env::temp_dir().join(format!(
+        "chat-retry-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut store = store::Store::open(&db).unwrap();
+    let _cleanup = ScratchDb(db);
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let mut session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &[],
+            ..store::NewSession::default()
+        })
+        .unwrap();
+
+    let mut history = vec![ChatMessage {
+        role: "user".to_string(),
+        content: Some("go".to_string()),
+        tool_call_id: None,
+        tool_calls: None,
+    }];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    let mut observer = RecordingObserver::default();
+    let mut approver = permissions::DenyApprover;
+    let started = std::time::Instant::now();
+    let report = run_turn(
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await
+    .expect("a retried turn is not an error");
+
+    assert!(
+        report.failure.is_none(),
+        "the retry must leave no failure: {:?}",
+        report.failure
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "the request must have been sent twice: once throttled, once retried"
+    );
+    // The provider asked for 1s; the retry must have honoured it rather than
+    // falling back to the 250ms schedule, or a real rate limit would be ignored.
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(900),
+        "Retry-After must be honoured, waited only {:?}",
+        started.elapsed()
+    );
+
+    // The retried attempt's answer is the one in the transcript.
+    let loaded = store.load_session(&session.id).unwrap();
+    let assistant: Vec<&str> = loaded
+        .messages
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .filter_map(|m| m.content.as_deref())
+        .collect();
+    assert_eq!(assistant, vec!["recovered"]);
+}
+
+
+/// A `Retry-After` longer than the session will honour stops the turn instead of
+/// being clamped and hammered.
+///
+/// The clamp alone was a trap: a provider asking for two minutes got five
+/// attempts spread over a window that was still shut, so the turn spent the whole
+/// budget to arrive at the failure it could have reported at once — and the user
+/// saw four "retrying in 15s" lines that could not have helped.
+#[tokio::test]
+async fn a_wait_longer_than_the_budget_stops_instead_of_hammering() {
+    use std::sync::atomic::Ordering;
+
+    let (base_url, hits) = serve_then_succeed(usize::MAX, Some("120"));
+
+    let db = std::env::temp_dir().join(format!(
+        "chat-retry-too-long-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut store = store::Store::open(&db).unwrap();
+    let _cleanup = ScratchDb(db);
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let mut session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &[],
+            ..store::NewSession::default()
+        })
+        .unwrap();
+
+    let mut history = vec![ChatMessage {
+        role: "user".to_string(),
+        content: Some("go".to_string()),
+        tool_call_id: None,
+        tool_calls: None,
+    }];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    let mut observer = RecordingObserver::default();
+    let mut approver = permissions::DenyApprover;
+    let report = run_turn(
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await
+    .expect("a failed request is not a turn-level error");
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "a wait this session cannot honour must not be retried"
+    );
+    let failure = report.failure.as_deref().expect("the reason must survive");
+    assert!(failure.contains("429"), "{failure:?}");
+
+    // The user is told why waiting is what helps even though this turn stopped:
+    // the failure is still a rate limit, and the sub-agent caveat says the same.
+    assert!(
+        observer.warnings.iter().any(|line| line.contains("120")),
+        "the too-long wait must be explained: {:?}",
+        observer.warnings
+    );
+    assert!(
+        report.failure.is_some(),
+        "the failure must be reported, not silently retried into the budget"
+    );
+}
+
+
+/// A non-retryable status is reported at once instead of being retried.
+///
+/// Retrying a bad key or an unknown model would only delay the message the user
+/// needs, so the status decides — not the attempt count.
+#[tokio::test]
+async fn a_client_error_is_not_retried() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buffer = [0u8; 8192];
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    let _ = String::from_utf8_lossy(&buffer[..read]);
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"error":{"message":"invalid api key"}}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    let base_url = format!("http://{address}");
+
+    let db = std::env::temp_dir().join(format!(
+        "chat-no-retry-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut store = store::Store::open(&db).unwrap();
+    let _cleanup = ScratchDb(db);
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let mut session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &[],
+            ..store::NewSession::default()
+        })
+        .unwrap();
+
+    let mut history = vec![ChatMessage {
+        role: "user".to_string(),
+        content: Some("go".to_string()),
+        tool_call_id: None,
+        tool_calls: None,
+    }];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    let mut observer = RecordingObserver::default();
+    let mut approver = permissions::DenyApprover;
+    let report = run_turn(
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await
+    .expect("a failed request is not a turn-level error");
+
+    let failure = report.failure.as_deref().expect("the reason must survive");
+    assert!(failure.contains("401"), "status must be reported: {failure:?}");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "a 401 must not be retried"
+    );
+}
+
+

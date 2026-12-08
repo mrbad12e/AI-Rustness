@@ -44,10 +44,10 @@ pub use schedule::{Kind, Mode, NewSchedule, Run, Schedule, validate_rules};
 pub use sessions::{LoadedSession, NewSession, Session, SessionSummary};
 
 #[cfg(test)]
-#[path = "../test/store.rs"]
+#[path = "../test/store/mod.rs"]
 mod tests;
 #[cfg(test)]
-#[path = "../test/memory.rs"]
+#[path = "../test/memory/mod.rs"]
 mod memory_tests;
 
 #[cfg(test)]
@@ -55,7 +55,7 @@ mod memory_tests;
 mod notes_tests;
 
 #[cfg(test)]
-#[path = "../test/dream.rs"]
+#[path = "../test/dream/mod.rs"]
 mod dream_tests;
 
 #[cfg(test)]

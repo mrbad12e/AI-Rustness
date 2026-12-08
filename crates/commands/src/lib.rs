@@ -1788,5 +1788,5 @@ fn agent_name(subcommand: &AgentSubcommand) -> Option<&str> {
 }
 
 #[cfg(test)]
-#[path = "../test/commands.rs"]
+#[path = "../test/commands/mod.rs"]
 mod tests;

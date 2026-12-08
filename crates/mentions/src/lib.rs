@@ -30,5 +30,5 @@ pub use token::{Mention, MentionQuery, mention_at, parse_mentions};
 pub use walk::{DEFAULT_WALK_LIMIT, collect_entries, walk};
 
 #[cfg(test)]
-#[path = "../test/mentions.rs"]
+#[path = "../test/mentions/mod.rs"]
 mod tests;
