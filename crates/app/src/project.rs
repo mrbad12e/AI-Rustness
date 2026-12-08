@@ -106,6 +106,28 @@ pub struct ProjectConfig {
     /// The `HARNESS_CACHE_TTL_SECS` environment variable overrides this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_ttl_secs: Option<u64>,
+    /// Fallback providers to try when the primary provider fails after all
+    /// retries. Each entry names a provider from `~/.agents/credential/config.json`
+    /// and optionally a model (omitting the model keeps the current model name,
+    /// useful when multiple providers serve the same model).
+    ///
+    /// Only transient failures (429, 5xx, connection, timeout) trigger fallback;
+    /// auth errors, bad requests, and context-too-long do not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback: Vec<FallbackEntry>,
+}
+
+/// One entry in the fallback chain: a provider (and optionally a model) to try
+/// when the primary provider fails.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FallbackEntry {
+    /// Provider name as spelled in `~/.agents/credential/config.json`.
+    pub provider: String,
+    /// Model to use on this provider. `None` means "same model name as the
+    /// current session", which is the right default when multiple providers
+    /// serve the same model through compatible APIs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// A permission rule as a config file spells it.
@@ -249,6 +271,9 @@ impl ProjectConfig {
         }
         if other.cache_ttl_secs.is_some() {
             self.cache_ttl_secs = other.cache_ttl_secs;
+        }
+        if !other.fallback.is_empty() {
+            self.fallback = other.fallback;
         }
     }
 }

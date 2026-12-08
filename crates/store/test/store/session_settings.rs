@@ -68,4 +68,44 @@ fn sandbox_grants_round_trip_and_load_empty_by_default() {
 	);
 }
 
+#[test]
+fn update_provider_switches_the_session_endpoint_and_model() {
+	let mut store = Store::open_in_memory().unwrap();
+	let session = store
+		.create_session(NewSession {
+			provider: "openai",
+			base_url: "https://api.openai.com/v1",
+			model: "gpt-4o",
+			cwd: "/tmp",
+			system_prompt: "sys",
+			options_json: "{}",
+			context_window: 0,
+			..NewSession::default()
+		})
+		.unwrap();
+	assert_eq!(session.provider, "openai");
+	assert_eq!(session.model, "gpt-4o");
+
+	store
+		.update_provider(
+			&session.id,
+			"anthropic",
+			"https://api.anthropic.com",
+			"claude-3-5-sonnet",
+		)
+		.unwrap();
+
+	let loaded = store.load_session(&session.id).unwrap();
+	assert_eq!(loaded.session.provider, "anthropic");
+	assert_eq!(loaded.session.base_url, "https://api.anthropic.com");
+	assert_eq!(loaded.session.model, "claude-3-5-sonnet");
+}
+
+#[test]
+fn update_provider_on_a_missing_session_is_an_error() {
+	let mut store = Store::open_in_memory().unwrap();
+	let result = store.update_provider("nonexistent", "p", "http://x", "m");
+	assert!(result.is_err());
+}
+
 

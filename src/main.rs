@@ -766,6 +766,52 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let cfg = load_config()?;
 
+    // Resolve the fallback chain from the project config and the credentials.
+    // Each entry names a provider in `~/.agents/credential/config.json` and
+    // optionally a model; an unknown provider is warned and skipped, so one
+    // typo does not disable the whole chain.
+    {
+        let mut resolved = Vec::new();
+        for entry in &project_config.config.fallback {
+            let Some(cred) = cfg.get(&entry.provider) else {
+                eprintln!(
+                    "config: fallback provider '{}' is not in ~/.agents/config.json; skipped",
+                    entry.provider
+                );
+                continue;
+            };
+            let model = entry
+                .model
+                .clone()
+                .unwrap_or_else(|| project_config.config.model.clone().unwrap_or_default());
+            if model.is_empty() {
+                eprintln!(
+                    "config: fallback provider '{}' has no model (and no project model is set); skipped",
+                    entry.provider
+                );
+                continue;
+            }
+            resolved.push(chat::FallbackTarget {
+                provider: entry.provider.clone(),
+                base_url: cred.base_url.clone(),
+                model,
+                api_key: cred.key.clone(),
+            });
+        }
+        if !resolved.is_empty() {
+            let names: Vec<String> = resolved
+                .iter()
+                .map(|f| format!("{}:{}", f.provider, f.model))
+                .collect();
+            eprintln!(
+                "config: {} fallback provider(s) configured ({})",
+                resolved.len(),
+                names.join(", ")
+            );
+        }
+        chat::set_fallbacks(resolved);
+    }
+
     if let Some(target) = cli.resume.as_deref() {
         let mut loaded = store.load_session(target)?;
         let provider = loaded.session.provider.clone();

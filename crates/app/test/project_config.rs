@@ -2,7 +2,8 @@
 
 use crate::cost::{Price, PriceTable};
 use crate::project::{
-    CONFIG_FILE, PermissionRule, ProjectConfig, context_windows, load, permission_rules,
+    CONFIG_FILE, FallbackEntry, PermissionRule, ProjectConfig, context_windows, load,
+    permission_rules,
 };
 use std::path::{Path, PathBuf};
 
@@ -414,4 +415,76 @@ fn a_crossing_threshold_pair_is_repaired_rather_than_used() {
     assert_eq!(repaired.critical_percent, 90);
     // Zero would summarize the very message the model is answering.
     assert_eq!(repaired.keep_recent, 1);
+}
+
+#[test]
+fn fallback_entries_are_parsed_from_the_config() {
+    let dir = write_project(
+        "fallback-parse",
+        r#"
+model = "gpt-4o"
+
+[[fallback]]
+provider = "openai"
+model = "gpt-4o-mini"
+
+[[fallback]]
+provider = "anthropic"
+"#,
+    );
+    let loaded = load(&dir, None);
+    assert_eq!(loaded.config.fallback.len(), 2);
+    assert_eq!(loaded.config.fallback[0].provider, "openai");
+    assert_eq!(
+        loaded.config.fallback[0].model.as_deref(),
+        Some("gpt-4o-mini")
+    );
+    assert_eq!(loaded.config.fallback[1].provider, "anthropic");
+    assert_eq!(loaded.config.fallback[1].model, None);
+}
+
+#[test]
+fn an_empty_fallback_list_is_the_default() {
+    let dir = write_project("fallback-empty", "model = \"gpt-4o\"\n");
+    let loaded = load(&dir, None);
+    assert!(loaded.config.fallback.is_empty());
+}
+
+#[test]
+fn a_project_fallback_replaces_a_global_one() {
+    let dir = scratch("fallback-overlay");
+    write_global(
+        &dir,
+        r#"
+[[fallback]]
+provider = "global-provider"
+model = "global-model"
+"#,
+    );
+    std::fs::create_dir_all(dir.join("project/.agents")).unwrap();
+    std::fs::write(
+        dir.join("project/.agents/config.toml"),
+        r#"
+[[fallback]]
+provider = "project-provider"
+model = "project-model"
+"#,
+    )
+    .unwrap();
+    let loaded = load(&dir.join("project"), Some(&dir));
+    // The project's fallback replaces the global one (not appended).
+    assert_eq!(loaded.config.fallback.len(), 1);
+    assert_eq!(loaded.config.fallback[0].provider, "project-provider");
+}
+
+#[test]
+fn fallback_entry_serializes_without_optional_model() {
+    let entry = FallbackEntry {
+        provider: "anthropic".to_string(),
+        model: None,
+    };
+    let toml_str = toml::to_string(&entry).unwrap();
+    assert!(toml_str.contains("provider"));
+    // The model field is skipped when None.
+    assert!(!toml_str.contains("model"));
 }

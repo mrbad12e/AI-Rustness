@@ -17,8 +17,15 @@ pub(super) async fn run_turn_inner<'a>(
     counter: Option<StepCounter>,
 ) -> Result<TurnReport> {
     let mut counter = counter;
-    let clean_base = session.base_url.trim_end_matches('/');
-    let chat_url = format!("{}/chat/completions", clean_base);
+    // The active API key: starts as the caller's key and is reassigned when a
+    // fallback switch changes the provider. A local `String` rather than a
+    // reborrow of the parameter, because the parameter is `&str` and the
+    // fallback's key lives in the `FallbackTarget`.
+    let mut active_api_key = api_key.to_string();
+    // Which fallback entry to try next. Advanced when the current provider
+    // exhausts its retries on a transient failure; reset is not needed because
+    // a successful request never reaches the fallback code.
+    let mut fallback_index: usize = 0;
 
     // The root session id of this turn: a child's `parent_id` is the leader's id,
     // and delegation is at most one level deep, so the whole delegation tree shares
@@ -138,6 +145,11 @@ pub(super) async fn run_turn_inner<'a>(
             observer.steering(&text);
         }
 
+        // Recomputed each iteration because a fallback switch changes
+        // `session.base_url` and therefore the endpoint.
+        let clean_base = session.base_url.trim_end_matches('/');
+        let chat_url = format!("{}/chat/completions", clean_base);
+
         let payload = ChatRequest {
             model: session.model.clone(),
             messages: history.clone(),
@@ -157,8 +169,8 @@ pub(super) async fn run_turn_inner<'a>(
         let (msg, streamed) = match Box::pin(send_request(
             || {
                 let mut request = client.post(&chat_url).json(&payload);
-                if !api_key.is_empty() {
-                    request = request.bearer_auth(api_key);
+                if !active_api_key.is_empty() {
+                    request = request.bearer_auth(&active_api_key);
                 }
                 request
             },
@@ -172,6 +184,43 @@ pub(super) async fn run_turn_inner<'a>(
         {
                 Ok(result) => result,
                 Err(error) => {
+                    // A transient failure may be recoverable by switching to a
+                    // fallback provider. Only retryable failures (429, 5xx,
+                    // connection, timeout) are worth trying — a bad key or a
+                    // wrong model on the next provider would not help.
+                    let fallbacks = super::fallbacks();
+                    if error.is_retryable() && fallback_index < fallbacks.len() {
+                        let next = &fallbacks[fallback_index];
+                        fallback_index += 1;
+                        observer.info(&format!(
+                            "provider '{}' failed ({}), switching to fallback '{}' (model '{}')",
+                            session.provider,
+                            error.message("chat request"),
+                            next.provider,
+                            next.model,
+                        ));
+                        // Update the session in memory and in the store, so a
+                        // resume keeps the provider it ended on.
+                        session.provider = next.provider.clone();
+                        session.base_url = next.base_url.clone();
+                        session.model = next.model.clone();
+                        active_api_key = next.api_key.clone();
+                        if let Err(err) = store.update_provider(
+                            &session.id,
+                            &session.provider,
+                            &session.base_url,
+                            &session.model,
+                        ) {
+                            observer.warning(&format!(
+                                "could not persist fallback switch: {err:#}"
+                            ));
+                        }
+                        // Retry the request with the new provider. The next
+                        // iteration of the loop rebuilds the payload (which
+                        // reads `session.model`) and the chat URL (which reads
+                        // `session.base_url`).
+                        continue 'tool_round;
+                    }
                     // Keep the reason for the caller: `observer.error` is the
                     // only thing the *user* sees, and it writes no message row,
                     // so a delegation would otherwise lose the cause entirely.

@@ -253,6 +253,29 @@ impl Store {
 		Ok(())
 	}
 
+	/// Updates the session's provider, base URL, and model, so a fallback switch
+	/// persists and a resumed session keeps the provider it ended on. Returns
+	/// an error if the session does not exist.
+	pub fn update_provider(
+		&mut self,
+		session_id: &str,
+		provider: &str,
+		base_url: &str,
+		model: &str,
+	) -> Result<()> {
+		let changed = self.conn.execute(
+			"UPDATE sessions
+			 SET provider = ?1, base_url = ?2, model = ?3,
+			     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+			 WHERE id = ?4",
+			params![provider, base_url, model, session_id],
+		)?;
+		if changed == 0 {
+			bail!("session {} not found", session_id);
+		}
+		Ok(())
+	}
+
 	/// Replaces the session's permission rules, so agent activation persists the
 	/// policy that `chat::run_turn` enforces. Returns an error if the session
 	/// does not exist.
