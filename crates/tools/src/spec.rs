@@ -99,8 +99,23 @@ pub fn tools() -> &'static [ToolSpec] {
 			),
 			ToolSpec::new(
 				"bash",
-				"Run a shell command in the launch working directory. Each call starts a fresh shell, so a `cd` does not persist to the next bash call and the file tools never see it; change directory inside the same command (`cd sub && cargo test`) instead of relying on state. Use the dedicated file tools for reading and editing. Write access is limited to the launch directory and /tmp; call request_access first for any other directory. Commands are killed after 5 minutes by default; pass timeout_secs (1-3600) for a long build or test run, and the timeout applies only to this call. stdin is closed. If you start a background process, redirect both streams (`nohup cmd >/tmp/cmd.log 2>&1 &`); a child that keeps stdout open delays the result until it exits.",
+				"Run a shell command in the launch working directory. Each call starts a fresh shell, so a `cd` does not persist to the next bash call and the file tools never see it; change directory inside the same command (`cd sub && cargo test`) instead of relying on state. Use the dedicated file tools for reading and editing. Write access is limited to the launch directory and /tmp; call request_access first for any other directory. Commands are killed after 5 minutes by default; pass timeout_secs (1-3600) for a long build or test run, and the timeout applies only to this call. Put a long command's progress somewhere durable (`cmd 2>&1 | tee /tmp/x.log`) because on a timeout only the last 2000 chars of stderr are reported. stdin is closed. A process started here does not survive the call, so for a job of unknown duration (a huge copy, a dump) use background_exec instead. If a command backgrounds work anyway, redirect both streams (`cmd >/tmp/log 2>&1 &`) so the result is not delayed by the open pipe.",
 				json!({"type":"object","properties":{"command":{"type":"string","description":"Command line passed to bash -c."},"timeout_secs":{"type":"integer","description":"Seconds this command may run before it is killed. Defaults to 300; clamped to 1..=3600."}},"required":["command"],"additionalProperties":false}),
+			),
+			ToolSpec::new(
+				"background_exec",
+				"Start a shell command that keeps running after this call returns, for work whose duration you cannot estimate (a large rsync/cp, a database dump, a full test sweep). Same sandbox as bash: no network, no $HOME, no secrets, and it dies when the harness exits. The command MUST write its output to the .log/.txt path in `log` (e.g. `cmd >> /tmp/job.log 2>&1`) because only the last 2000 chars of each stream are reported. Poll it with background_poll every 5-10 minutes and do other work in between; it is killed after 45 minutes, and past that you must tell the user the exact command and log path and ask them to run it. It may only use directories granted for the session or the project, not a one-turn approval. If the job can finish inside 1 hour, `bash` with timeout_secs is simpler.",
+				json!({"type":"object","properties":{"command":{"type":"string","description":"Command line passed to bash -c. Redirect its output into the log path."},"log":{"type":"string","description":"Where the command writes its output; must end in .log or .txt, e.g. /tmp/copy.log"}},"required":["command","log"],"additionalProperties":false}),
+			),
+			ToolSpec::new(
+				"background_poll",
+				"Check a background job. Pass its id to get state (running / exited N / killed), elapsed time, the log path, and the output written since the last poll; omit the id to list this session's jobs. Poll every 5-10 minutes, not in a tight loop. Read the log file with read_file when you need the full output.",
+				json!({"type":"object","properties":{"id":{"type":"string","description":"Job id from background_exec. Omit to list every job in this session."}},"required":[],"additionalProperties":false}),
+			),
+			ToolSpec::new(
+				"background_kill",
+				"Stop a background job by id, killing its whole process group, and report the output it had produced. Use it when the job is no longer wanted or cannot finish inside the 45 minute limit.",
+				json!({"type":"object","properties":{"id":{"type":"string","description":"Job id from background_exec."}},"required":["id"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"request_access",
@@ -203,19 +218,26 @@ pub fn tools() -> &'static [ToolSpec] {
 /// delegated run could nest without bound. `request_access` is removed because
 /// its approval prompt belongs to a human watching the interactive session, and
 /// nobody is watching this one. `decision_ask` and `multiple_ask` are removed
-/// because a sub-agent has no human to wait on.
-/// The tools a sub-agent run never gets.
-///
-/// `subagent` itself is removed so delegation cannot recurse: a delegated run
-/// already costs one stack frame, and a model that could delegate from a
-/// delegated run could nest without bound. `request_access` is removed because
-/// its approval prompt belongs to a human watching the interactive session, and
-/// nobody is watching this one. `decision_ask` and `multiple_ask` are removed
 /// because a sub-agent has no human to wait on. `list_subagents` is removed
 /// because a sub-agent runs a fixed persona and cannot delegate further
 /// (`chat::MAX_SUBAGENT_DEPTH == 1`), so discovery belongs to the leader only.
-pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] =
-	&["subagent", "request_access", "decision_ask", "multiple_ask", "list_subagents"];
+///
+/// The `background_*` family is leader-only for now. A child runs inside the
+/// leader's turn and reports back when it returns, so a job it left running would
+/// have nobody to poll it and would still be holding the leader's grant set; the
+/// leader starts the job instead. (This is a scope decision, not a permission:
+/// the jobs are session-scoped by `with_background_owner`, so a leader that
+/// enables one in an agent's rules still gets a tool the child never receives.)
+pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
+	"subagent",
+	"request_access",
+	"decision_ask",
+	"multiple_ask",
+	"list_subagents",
+	"background_exec",
+	"background_poll",
+	"background_kill",
+];
 
 /// The tool set a sub-agent run may use, derived from the tools the parent had.
 ///
@@ -239,6 +261,11 @@ pub const WEB_TOOLS: &[&str] = &["web_fetch", "web_search"];
 
 /// Tools that read, edit, or run against the repository. A `repo`-scoped child
 /// keeps these and loses the network ones.
+///
+/// The `background_*` family belongs here, not in [`WEB_TOOLS`]: a job's sandbox
+/// has no network, but a model that could poll one *and* fetch a URL could move a
+/// command's output off the machine. Keeping the two lanes apart makes that
+/// pairing unreachable by construction rather than by intent.
 pub const LOCAL_TOOLS: &[&str] = &[
 	"read_file",
 	"read_lines",
@@ -248,6 +275,9 @@ pub const LOCAL_TOOLS: &[&str] = &[
 	"find_files",
 	"grep",
 	"bash",
+	"background_exec",
+	"background_poll",
+	"background_kill",
 ];
 
 /// Coordination tools every sub-agent keeps regardless of scope: transcript

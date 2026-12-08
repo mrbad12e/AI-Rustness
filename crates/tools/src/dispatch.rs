@@ -104,6 +104,29 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 			sandbox::run_command_with_timeout("bash", &["-c", command], timeout)
 				.map_err(|e| e.to_string())
 		}
+		"background_exec" => {
+			let command = args
+				.get("command")
+				.and_then(Value::as_str)
+				.ok_or("background_exec: missing 'command' argument")?;
+			let log = args
+				.get("log")
+				.and_then(Value::as_str)
+				.ok_or("background_exec: missing 'log' argument")?;
+			background::start(command, log)
+				.map(|id| background::started_message(&id, log.trim()))
+		}
+		"background_poll" => {
+			let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+			background::poll(id)
+		}
+		"background_kill" => {
+			let id = args
+				.get("id")
+				.and_then(Value::as_str)
+				.ok_or("background_kill: missing 'id' argument")?;
+			background::kill(id)
+		}
 		"request_access" => {
 			let path = args
 				.get("path")

@@ -240,6 +240,48 @@ fn tool_calls_map_to_permission_actions() {
     assert_eq!(command_for_tool("read_file", &path), None);
 }
 
+/// A background job runs the same command line through the same sandbox, so the
+/// shell policy must see it exactly as it sees `bash`. If `command_for_tool` or
+/// `action_for_tool` omits the arm, `deny_command("sed")` applies to a foreground
+/// call and silently does not apply to a job — a difference the model cannot see
+/// and the user cannot notice.
+#[test]
+fn background_exec_is_checked_as_a_command_like_bash() {
+    use crate::turn::{action_for_tool, command_for_tool};
+    use permissions::{Action, Rule, Verdict};
+
+    let command = "sed -i s/a/b/ src/main.rs";
+    let args = serde_json::json!({ "command": command, "log": "/tmp/job.log" });
+    for tool in ["bash", "background_exec"] {
+        assert_eq!(
+            command_for_tool(tool, &args).as_deref(),
+            Some(command),
+            "{tool} must be inspected as a command line"
+        );
+        assert_eq!(
+            action_for_tool(tool, &args, true),
+            Some(Action::run_command(command)),
+            "{tool} must carry the command as its policy target"
+        );
+    }
+
+    // And the policy really refuses it under a deny rule, for both tools.
+    let session = store::Session {
+        permissions: vec![
+            Rule::allow_tool("bash"),
+            Rule::allow_tool("background_exec"),
+            Rule::deny_command("sed"),
+        ],
+        ..session_at("/tmp", "You are a test.")
+    };
+    let policy = crate::turn::policy_for_session(&session);
+    for tool in ["bash", "background_exec"] {
+        let line = command_for_tool(tool, &args).expect("a command");
+        let result = policy.allows_bash(&line).expect("a parsable command");
+        assert_eq!(result.verdict, Verdict::Denied, "{tool} slipped past deny_command");
+    }
+}
+
 #[test]
 fn default_session_policy_permits_builtins_and_gates_shell() {
     use crate::turn::{action_for_tool, command_for_tool};

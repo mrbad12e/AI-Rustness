@@ -28,10 +28,41 @@ fn lock_grants() -> std::sync::MutexGuard<'static, Vec<AccessGrant>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Directories that will still be granted after this turn ends: the session row
+/// plus the user's project-level `access` entries. Empty outside a turn.
+///
+/// A `bash` call may use a one-turn `y` approval because it finishes inside the
+/// turn that granted it. A background job outlives the turn, and bwrap fixes its
+/// mounts at `exec`, so a directory that is only in [`access_grants`] would stay
+/// in the job's namespace long after the user's "this turn only" answer expired.
+/// `background_exec` refuses such a job instead of widening an approval.
+static PERSISTENT_GRANTS: OnceLock<Mutex<Vec<AccessGrant>>> = OnceLock::new();
+
+fn persistent_grants_slot() -> &'static Mutex<Vec<AccessGrant>> {
+    PERSISTENT_GRANTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
 /// Replaces the active grant set. Called at the start of a turn so a resumed
 /// session only sees the directories recorded on its own row.
 pub fn set_access_grants(grants: Vec<AccessGrant>) {
     *lock_grants() = grants;
+}
+
+/// Replaces the set of grants that outlive the turn. See [`PERSISTENT_GRANTS`].
+pub fn set_persistent_grants(grants: Vec<AccessGrant>) {
+    *persistent_grants_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = grants;
+}
+
+/// The grants currently installed, and the subset of them that survives the end
+/// of this turn.
+pub fn access_grants_with_persistence() -> (Vec<AccessGrant>, Vec<AccessGrant>) {
+    let persistent = persistent_grants_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    (access_grants(), persistent)
 }
 
 /// The directories currently granted, in insertion order.
@@ -320,6 +351,58 @@ impl SandboxedCommand {
     /// readers get a short grace period after the child exits and then the
     /// output so far is returned.
     pub fn run_output(&mut self) -> io::Result<Output> {
+        let mut spawned = self.spawn_output()?;
+        let (stdout, stderr, readers) = (
+            spawned.stdout.clone(),
+            spawned.stderr.clone(),
+            spawned.readers.clone(),
+        );
+
+        let deadline = Instant::now() + self.timeout;
+        let mut timed_out = false;
+        let status = loop {
+            if let Some(status) = spawned.child.try_wait()? {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                spawned.kill();
+                break spawned.child.wait().ok();
+            }
+            thread::sleep(POLL_INTERVAL);
+        };
+
+        // A child that backgrounded a process inheriting stdout leaves the
+        // reader blocked after the shell exits. Do not wait for it.
+        drain(&readers);
+
+        let stdout = take_buffer(&stdout);
+        let stderr = take_buffer(&stderr);
+
+        if timed_out {
+            return Err(self.timed_out_error(&stdout, &stderr));
+        }
+
+        let status = status.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Other, "command exited without a status")
+        })?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// Spawns the command with both streams piped to background readers, without
+    /// waiting for it.
+    ///
+    /// Split out of [`run_output`](Self::run_output) for `background_exec`, which
+    /// must return an id while the command keeps running: the registry owns the
+    /// child and drains the buffers later. This is deliberately the *same* spawn
+    /// path — same bwrap argv, same environment allowlist, same `--die-with-parent`
+    /// — because "the job is unbounded" must not buy it a wider view of the
+    /// machine than a bounded `bash` call gets.
+    pub fn spawn_output(&mut self) -> io::Result<SpawnedCommand> {
         self.command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -338,53 +421,37 @@ impl SandboxedCommand {
             readers.fetch_add(1, Ordering::SeqCst);
             read_in_background(pipe, Arc::clone(&stderr), Arc::clone(&readers));
         }
-
-        let deadline = Instant::now() + self.timeout;
-        let mut timed_out = false;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break Some(status);
-            }
-            if Instant::now() >= deadline {
-                timed_out = true;
-                kill_process_group(&mut child);
-                break child.wait().ok();
-            }
-            thread::sleep(POLL_INTERVAL);
-        };
-
-        // A child that backgrounded a process inheriting stdout leaves the
-        // reader blocked after the shell exits. Do not wait for it.
-        let drain_deadline = Instant::now() + DRAIN_GRACE;
-        while readers.load(Ordering::SeqCst) > 0 && Instant::now() < drain_deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-
-        let stdout = take_buffer(&stdout);
-        let stderr = take_buffer(&stderr);
-
-        if timed_out {
-            let mut message = format!(
-                "command timed out after {} and was killed",
-                describe_timeout(self.timeout)
-            );
-            let detail = String::from_utf8_lossy(&stderr);
-            let detail = detail.trim();
-            if !detail.is_empty() {
-                message.push_str(": ");
-                message.push_str(tail(detail, 2_000));
-            }
-            return Err(io::Error::new(io::ErrorKind::TimedOut, message));
-        }
-
-        let status = status.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "command exited without a status")
-        })?;
-        Ok(Output {
-            status,
+        Ok(SpawnedCommand {
+            child,
             stdout,
             stderr,
+            readers,
         })
+    }
+
+    /// The error a command killed by its own timeout produces.
+    ///
+    /// Both tails are reported, and stdout first: a killed command's buffered
+    /// stdout used to be discarded outright, so a model that logged progress to
+    /// stdout got a bare "timed out" with nothing to diagnose. The message also
+    /// names the recovery, because the model reads it at the moment it needs
+    /// that advice and not before.
+    fn timed_out_error(&self, stdout: &[u8], stderr: &[u8]) -> io::Error {
+        let mut message = format!(
+            "command timed out after {} and was killed. Nothing started by this call survives it: \
+             re-run a resumable command (`rsync --partial`, `cp -u`, `cargo build`) with a larger \
+             timeout_secs (max 3600), or bound each call with its own `timeout` and poll. For work \
+             whose duration you cannot estimate, use background_exec.",
+            describe_timeout(self.timeout)
+        );
+        push_tail(&mut message, "stdout", stdout);
+        push_tail(&mut message, "stderr", stderr);
+        io::Error::new(io::ErrorKind::TimedOut, message)
+    }
+
+    /// The prompt-visible timeout, for the registry's TTL bookkeeping.
+    pub fn configured_timeout(&self) -> Duration {
+        self.timeout
     }
 
     pub fn is_sandboxed(&self) -> bool {
@@ -435,6 +502,41 @@ fn read_in_background(
     });
 }
 
+/// A started command whose streams are being captured, owned by whoever will
+/// reap it — a tool call reading to completion, or the background registry.
+pub struct SpawnedCommand {
+    pub child: Child,
+    pub stdout: Arc<Mutex<Vec<u8>>>,
+    pub stderr: Arc<Mutex<Vec<u8>>>,
+    pub readers: Arc<AtomicUsize>,
+}
+
+impl SpawnedCommand {
+    /// Kills the whole process group and reaps the shell.
+    pub fn kill(&mut self) {
+        kill_process_group(&mut self.child);
+    }
+
+    /// Waits at most `DRAIN_GRACE` for the reader threads, then hands back what
+    /// each stream captured so far. Taking is destructive: the caller polls a
+    /// job, so the next call reports only what was written since this one.
+    pub fn take_output(&mut self) -> (String, String) {
+        drain(&self.readers);
+        let stdout = String::from_utf8_lossy(&take_buffer(&self.stdout)).to_string();
+        let stderr = String::from_utf8_lossy(&take_buffer(&self.stderr)).to_string();
+        (stdout, stderr)
+    }
+}
+
+/// Waits briefly for the reader threads. A backgrounded writer that inherited
+/// `stdout` holds the pipe open after its parent exits, so this must be bounded.
+fn drain(readers: &Arc<AtomicUsize>) {
+    let deadline = Instant::now() + DRAIN_GRACE;
+    while readers.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn take_buffer(buffer: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
     buffer
         .lock()
@@ -459,6 +561,18 @@ fn tail(text: &str, max: usize) -> &str {
         start += 1;
     }
     &text[start..]
+}
+
+/// Appends a labelled tail of `bytes` to `message` when there is anything worth
+/// showing. Shared by the timeout error so a killed command reports both streams.
+fn push_tail(message: &mut String, label: &str, bytes: &[u8]) {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    message.push_str(&format!("\n\n[last 2000 chars of {label}]\n"));
+    message.push_str(tail(text, 2_000));
 }
 
 /// Kills the command's process group so background children do not survive a

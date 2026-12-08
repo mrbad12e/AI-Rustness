@@ -23,6 +23,7 @@ mod search;
 mod spec;
 mod todos;
 mod web;
+mod background;
 
 pub(crate) use decisions::*;
 pub(crate) use file::*;
@@ -47,6 +48,10 @@ pub use spec::{
 };
 pub use todos::with_todo_owner;
 pub use decisions::with_decision_owner;
+pub use background::{
+	clear_session as clear_background_session, session_ids as background_session_ids,
+	with_background_owner, BACKGROUND_TTL, MAX_BACKGROUND_JOBS,
+};
 
 #[cfg(test)]
 #[path = "../test/tools.rs"]

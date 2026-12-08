@@ -55,6 +55,14 @@ pub(super) async fn run_turn_inner<'a>(
     // and only a `dyn`-free borrow stops that — the restore has to happen in the
     // delegation frame, which is where the parent's value is still known.
     tools::sandbox::set_access_grants(turn_grants(session));
+    // The subset of those that outlives the turn: the session row and the user's
+    // project approvals, but *not* a one-turn `y` answer. `background_exec` reads
+    // this to refuse a job whose sandbox would keep a temporary grant alive for
+    // as long as it runs (bwrap fixes its mounts at `exec`).
+    tools::sandbox::set_persistent_grants(merge_grants(
+        &session.sandbox_grants,
+        &user_approvals(session).access,
+    ));
 
     // Built once, at the turn boundary. `api_tools` is never rebuilt between
     // rounds: mutating the tool array mid-turn invalidates the provider's prompt
@@ -652,9 +660,11 @@ pub(super) async fn run_turn_inner<'a>(
                 let owner = todo_owner.clone();
                 let label = todo_label.clone();
                 match tokio::task::spawn_blocking(move || {
-                    tools::with_decision_owner(Some(&owner), Some(&label), || {
-                        tools::with_todo_owner(Some(&owner), Some(&label), || {
-                            tools::with_note_scope(Some(&run), || execute_tool(&name, &args))
+                    tools::with_background_owner(Some(&owner), || {
+                        tools::with_decision_owner(Some(&owner), Some(&label), || {
+                            tools::with_todo_owner(Some(&owner), Some(&label), || {
+                                tools::with_note_scope(Some(&run), || execute_tool(&name, &args))
+                            })
                         })
                     })
                 })

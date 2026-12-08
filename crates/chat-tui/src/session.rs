@@ -44,6 +44,15 @@ pub(super) fn reset_todos_for(session: &Session, app: &mut App) {
     app.set_todos(Todos::default());
 }
 
+/// Drop the previous session's background jobs.
+///
+/// TODO items are in-memory process state, so a `/new`, a session switch, or a
+/// provider switch would otherwise keep showing the old session's groups. The
+/// tools are already scoped by session id; this is the display half.
+pub(super) fn reset_background_jobs_for(session: &Session) {
+    tools::clear_background_session(&session.id);
+}
+
 /// Point the pane at `session` without clearing (startup, or an agent that
 /// updated the current session instead of creating a new one).
 pub(super) fn adopt_todos_for(session: &Session, app: &mut App) {
@@ -131,6 +140,9 @@ pub(super) fn switch_session(
     // The TODO list belongs to the session that created it; a switch starts a
     // new group instead of inheriting (or showing) the previous plan.
     reset_todos_for(session, app);
+    // Background jobs are scoped the same way; a switch must not leave the
+    // previous session's jobs answering polls in this one.
+    reset_background_jobs_for(session);
     // The working directory may differ between sessions, so the `@` palette's
     // file list is rebuilt rather than kept from the previous session.
     set_mention_entries(app);

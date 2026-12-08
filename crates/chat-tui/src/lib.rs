@@ -394,9 +394,10 @@ pub async fn run_chat(
                 .await?;
                 if session.id != previous_session_id {
                     // The chosen model may report a different context window,
-                    // and the new session gets its own TODO list.
+                    // and the new session gets its own TODO list and jobs.
                     context_alert = context::ContextAlert::default();
                     reset_todos_for(&session, &mut app);
+                    reset_background_jobs_for(&session);
                 }
             } else if is_exit(&text) {
                 break;
@@ -570,6 +571,7 @@ pub async fn run_chat(
                         // A new session gets a new TODO owner; do not carry the
                         // previous plan into it.
                         reset_todos_for(&session, &mut app);
+                        reset_background_jobs_for(&session);
                         let (launch_dir, memory) = crate::prompt_parts(store);
                         history = initial_history(
                             &session,
@@ -620,6 +622,7 @@ pub async fn run_chat(
                                 // TODO owner.
                                 if session.id != previous_session_id {
                                     reset_todos_for(&session, &mut app);
+                                    reset_background_jobs_for(&session);
                                 }
                                 // A new session may have a different window;
                                 // reseed the gauge without auto-compacting.

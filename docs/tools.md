@@ -217,7 +217,83 @@ sandbox described below:
 
 The `bash` description is written for the model and carries most of the
 operational advice: `cd` does not persist between calls, redirect both streams
-for background processes, use the file tools for files.
+for a backgrounded child, use the file tools for files.
+
+A command killed by its own timeout reports the last 2 000 chars of **stdout and
+stderr** and names the recovery (a resumable tool, a larger `timeout_secs`, or
+`background_exec`). It used to report stderr only, so a model that logged
+progress to stdout got a bare "timed out" and nothing to diagnose.
+
+### Background jobs
+
+| Tool | Arguments | Notes |
+| --- | --- | --- |
+| `background_exec` | `command`, `log` | starts a job that outlives the call; same sandbox as `bash` |
+| `background_poll` | `id` (optional) | state, elapsed, log path, output since the last poll; no id lists the session's jobs |
+| `background_kill` | `id` | `SIGKILL` to the process group, plus the output so far |
+
+`bash` is bounded at 300 s (3600 s at most), which leaves a command whose
+duration cannot be estimated — a huge `rsync`, a `pg_dump`, a full test sweep —
+with nowhere to go. These three tools add that, and change as little as
+possible:
+
+- **the child is spawned by `SandboxedCommand`**, so `background_exec` cannot
+  drift from `bash`: same bwrap argv, same `SANDBOX_ENV` allowlist, same home
+  mask, same `--unshare-net`. "Unbounded" buys time, not visibility. This is the
+  one property to preserve in any future edit; the check is that `spawn_output`
+  is the *only* spawn path;
+- **`--die-with-parent` now names the harness.** The registry owns the child, so
+  the tool call can return while the command keeps running, and nothing a job
+  starts can outlive the harness. (A model cannot detach on its own: `nohup … &`
+  and `setsid` both die with the sandbox, which the `bash` description no longer
+  claims otherwise — it asks only for the redirection, which is still what keeps
+  `DRAIN_GRACE` from delaying the result);
+- **the job is inspected as a command**, on both axes: `Action::tool(name)` and
+  `Action::run_command(command)`. `action_for_tool` and `command_for_tool` each
+  carry a `background_exec` arm, so `deny_command("sed")` applies to a job
+  exactly as it applies to `bash`. Dropping either arm has no visible symptom —
+  the deny would simply stop firing — which is why
+  `chat::turn::policy`'s test asserts both tools produce the same verdict;
+- **only persistent grants may back a job.** bwrap fixes its mounts at `exec`,
+  so a directory granted with a one-turn `y` would stay in the job's namespace
+  for the job's whole life — the user answered "this turn only" and would get an
+  hour. `run_turn` publishes `turn_grants(session)` as the *installed* set and
+  `merge_grants(session.sandbox_grants, user_approvals)` as the *persistent* one
+  (`set_persistent_grants`); `background_exec` refuses and names the fix
+  (`request_access` for session/project access, or a foreground `bash`) when a
+  directory is only in the first;
+- **45 minutes max** (`BACKGROUND_TTL`), killed on the poll that notices it. The
+  report tells the model to hand the command and the log path to the user
+  instead, because a job that long is a human's decision;
+- **four concurrent** per session (`MAX_BACKGROUND_JOBS`); bwrap sets no memory
+  or CPU ceiling of its own, so a model that could start sixteen builds (as the
+  TUI's `crates/shells` allows a human to) would be a way to exhaust the machine;
+- **the log is required and must end in `.log`/`.txt`.** A poll reports only the
+  last 2 000 chars per stream, so the full output has to be somewhere durable
+  that `read_file` can reach. The tool description says so, and the refusal for a
+  bad path repeats the `>> path 2>&1` form;
+- **leader-only.** The family is in `SUBAGENT_EXCLUDED_TOOLS`: a child runs
+  inside the leader's turn and reports back when it returns, so a job it left
+  would have nobody to poll it and would still be holding the parent's grants.
+  It is in `LOCAL_TOOLS`, never `WEB_TOOLS`, so a `repo` child could not pair a
+  poll with a fetch even if the exclusion were lifted;
+- **session-scoped** by `with_background_owner` (the `with_todo_owner` shape),
+  cleared by `clear_background_session` on the TUI's `/new` and session switch.
+  One session's id is not addressable from another.
+
+`background_poll` is the clock: there is no monitor thread. `reap` runs at the
+top of every `background_*` call, so an exit is noticed by the poll that reads it
+— and the reap deliberately does not drain the buffers, so the final output is
+still reported once instead of being discarded by the call that observed the
+exit.
+
+> **Not reused: `crates/shells`.** It is the right shape (`start`/`poll`/`kill`,
+> bounded tail, outlives the turn) but it is deliberately unsandboxed — "these
+> are the user's own commands" — so a model tool built on it would hand a job
+> every credential bwrap hides. The poll/tail *code* is the pattern; `start()` is
+> the trap.
+
+### `request_access` and directory grants
 
 > **There used to be an `execute` tool** taking `program` + `args` and running it
 > without a shell. It was removed because it bought nothing: the sandbox and the
