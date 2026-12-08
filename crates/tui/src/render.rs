@@ -48,7 +48,6 @@ pub use transcript::{cached_wrapped_lines, wrapped_lines};
 use wrap::{clip_to_width, spans_width, text_width};
 
 const INPUT_PREFIX: &str = "❯ ";
-const SPINNER: [char; 4] = ['|', '/', '-', '\\'];
 /// Below this width the docked TODO pane is skipped entirely; the status-line
 /// gauge is the narrow-terminal fallback, so nothing is lost.
 const TODO_PANE_MIN_WIDTH: usize = 72;
@@ -840,8 +839,7 @@ fn status_line(app: &App, width: usize) -> Vec<Span> {
     // hints still come last because anything after them is clipped away.
     let mut spans = Vec::new();
     if app.busy() {
-        let spinner = SPINNER[(app.tick_count() as usize) % SPINNER.len()];
-        spans.push(Span::new(format!("{} working…  ", spinner), base));
+        spans.push(Span::new("Working…  ", base));
     }
 
     // Taking over the transcript body hides the session's own output, so name
