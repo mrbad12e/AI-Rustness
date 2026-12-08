@@ -53,158 +53,115 @@ pub(super) fn start_provider_flow(app: &mut App) -> Result<Option<ProviderFlow>>
     Ok(Some(ProviderFlow::ChooseProvider(providers)))
 }
 
-/// Consumes one line of input for the active `/provider` flow.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn advance_provider_flow(
-    flow: ProviderFlow,
-    input: &str,
-    client: &Client,
-    session: &mut Session,
-    api_key: &mut String,
-    options: &SessionOptions,
-    history: &mut Vec<ChatMessage>,
-    next_seq: &mut i64,
-    store: &mut Store,
-    app: &mut App,
-) -> Result<Option<ProviderFlow>> {
-    let text = input.trim();
+impl ChatSession<'_> {
+    /// Consumes one line of input for the active `/provider` flow.
+    pub(super) async fn advance_provider_flow(
+        &mut self,
+        flow: ProviderFlow,
+        input: &str,
+        client: &Client,
+    ) -> Result<Option<ProviderFlow>> {
+        let text = input.trim();
 
-    if text.eq_ignore_ascii_case("cancel") || text == "/cancel" {
-        app.apply(Update::Info("Provider selection cancelled.".to_string()));
-        return Ok(None);
-    }
+        if text.eq_ignore_ascii_case("cancel") || text == "/cancel" {
+            self.info("Provider selection cancelled.".to_string());
+            return Ok(None);
+        }
 
-    // An empty API key is valid; every other step cancels on a blank line.
-    if text.is_empty() && !matches!(&flow, ProviderFlow::AddKey { .. }) {
-        app.apply(Update::Info("Provider selection cancelled.".to_string()));
-        return Ok(None);
-    }
+        // An empty API key is valid; every other step cancels on a blank line.
+        if text.is_empty() && !matches!(&flow, ProviderFlow::AddKey { .. }) {
+            self.info("Provider selection cancelled.".to_string());
+            return Ok(None);
+        }
 
-    match flow {
-        ProviderFlow::ChooseProvider(providers) => {
-            if text.eq_ignore_ascii_case("n") || text.eq_ignore_ascii_case("new") {
-                app.apply(Update::Info(
-                    "Provider name (type 'cancel' to abort):".to_string(),
-                ));
-                return Ok(Some(ProviderFlow::AddName));
-            }
+        match flow {
+            ProviderFlow::ChooseProvider(providers) => {
+                if text.eq_ignore_ascii_case("n") || text.eq_ignore_ascii_case("new") {
+                    self.info("Provider name (type 'cancel' to abort):".to_string());
+                    return Ok(Some(ProviderFlow::AddName));
+                }
 
-            match text.parse::<usize>() {
-                Ok(index) => match providers.get(index) {
-                    Some((name, base_url, key)) => {
-                        fetch_models_flow(client, name, base_url, key, app).await
-                    }
-                    None => {
-                        app.apply(Update::Error(format!(
-                            "Invalid provider index {}.",
-                            index
-                        )));
+                match text.parse::<usize>() {
+                    Ok(index) => match providers.get(index) {
+                        Some((name, base_url, key)) => {
+                            fetch_models_flow(client, name, base_url, key, self.app()).await
+                        }
+                        None => {
+                            self.error(format!("Invalid provider index {}.", index));
+                            Ok(Some(ProviderFlow::ChooseProvider(providers)))
+                        }
+                    },
+                    Err(_) => {
+                        self.error(format!(
+                            "Invalid option '{}'; enter an index or N.",
+                            text
+                        ));
                         Ok(Some(ProviderFlow::ChooseProvider(providers)))
                     }
-                },
-                Err(_) => {
-                    app.apply(Update::Error(format!(
-                        "Invalid option '{}'; enter an index or N.",
-                        text
-                    )));
-                    Ok(Some(ProviderFlow::ChooseProvider(providers)))
                 }
             }
-        }
-        ProviderFlow::AddName => {
-            app.apply(Update::Info(format!(
-                "Base URL for provider '{}':",
-                text
-            )));
-            Ok(Some(ProviderFlow::AddBaseUrl {
-                name: text.to_string(),
-            }))
-        }
-        ProviderFlow::AddBaseUrl { name } => {
-            app.apply(Update::Info(format!(
-                "API key for provider '{}' ('-' for none, 'cancel' to abort):",
-                name
-            )));
-            Ok(Some(ProviderFlow::AddKey {
-                name,
-                base_url: text.to_string(),
-            }))
-        }
-        ProviderFlow::AddKey { name, base_url } => {
-            let key = if text == "-" { "" } else { text };
-            match crate::config::save_provider_config(&name, &base_url, key) {
-                Ok(path) => app.apply(Update::Info(format!(
-                    "Saved provider '{}' to {}.",
+            ProviderFlow::AddName => {
+                self.info(format!("Base URL for provider '{}':", text));
+                Ok(Some(ProviderFlow::AddBaseUrl {
+                    name: text.to_string(),
+                }))
+            }
+            ProviderFlow::AddBaseUrl { name } => {
+                self.info(format!(
+                    "API key for provider '{}' ('-' for none, 'cancel' to abort):",
+                    name
+                ));
+                Ok(Some(ProviderFlow::AddKey {
                     name,
-                    path.display()
-                ))),
-                Err(error) => {
-                    app.apply(Update::Error(format!(
-                        "Could not save provider '{}': {}",
-                        name, error
-                    )));
-                    return Ok(None);
-                }
+                    base_url: text.to_string(),
+                }))
             }
-            fetch_models_flow(client, &name, &base_url, key, app).await
-        }
-        ProviderFlow::ChooseModel {
-            provider,
-            base_url,
-            api_key: key,
-            models,
-        } => {
-            let index: usize = text.parse().unwrap_or(0);
-            let Some((model, context_window)) = models.get(index).cloned() else {
-                app.apply(Update::Error(format!(
-                    "Invalid model index {}.",
-                    index
-                )));
-                return Ok(Some(ProviderFlow::ChooseModel {
-                    provider,
-                    base_url,
-                    api_key: key,
-                    models,
-                }));
-            };
+            ProviderFlow::AddKey { name, base_url } => {
+                let key = if text == "-" { "" } else { text };
+                match crate::config::save_provider_config(&name, &base_url, key) {
+                    Ok(path) => {
+                        self.info(format!("Saved provider '{}' to {}.", name, path.display()))
+                    }
+                    Err(error) => {
+                        self.error(format!("Could not save provider '{}': {}", name, error));
+                        return Ok(None);
+                    }
+                }
+                fetch_models_flow(client, &name, &base_url, key, self.app()).await
+            }
+            ProviderFlow::ChooseModel {
+                provider,
+                base_url,
+                api_key: key,
+                models,
+            } => {
+                let index: usize = text.parse().unwrap_or(0);
+                let Some((model, context_window)) = models.get(index).cloned() else {
+                    self.error(format!("Invalid model index {}.", index));
+                    return Ok(Some(ProviderFlow::ChooseModel {
+                        provider,
+                        base_url,
+                        api_key: key,
+                        models,
+                    }));
+                };
 
-            let new_session = store.create_session(store::NewSession {
-                provider: &provider,
-                base_url: &base_url,
-                model: &model,
-                cwd: &session.cwd,
-                system_prompt: &session.system_prompt,
-                options_json: &options.to_json(),
-                context_window: context_window.map_or(0, |window| window as i64),
-                // Keep the current tool policy across the switch.
-                permissions: &session.permissions,
-                ..store::NewSession::default()
-            })?;
-            *api_key = key;
-            *session = new_session;
-            let (launch_dir, memory, handoff) = crate::prompt_parts(store);
-            *history = initial_history(
-                session,
-                &chat::PromptParts {
-                    launch_dir: &launch_dir,
-                    memory: &memory,
-                    handoff: &handoff,
-                },
-            );
-            *next_seq = 1;
-            crate::remember_active(&session.provider, &session.base_url, &session.model);
-            app.reset(session_title(session));
-            app.set_thinking(options.thinking);
-            app.set_stream(options.stream);
-            seed_history(app, history);
-            let _ = update_context_gauge(app, history, session_context_window(session));
-            app.apply(Update::Info(format!(
-                "Switched to provider '{}', model '{}' (new session {}).",
-                session.provider,
-                session.model,
-                crate::short_session_id(&session.id)
-            )));
-            Ok(None)
+                self.adopt_provider_model(
+                    &provider,
+                    &base_url,
+                    &model,
+                    context_window,
+                    key.clone(),
+                )?;
+                self.next_seq = 1;
+                self.info(format!(
+                    "Switched to provider '{}', model '{}' (new session {}).",
+                    self.session.provider,
+                    self.session.model,
+                    crate::short_session_id(&self.session.id)
+                ));
+                Ok(None)
+            }
         }
     }
 }
@@ -258,14 +215,20 @@ pub(super) async fn fetch_models_flow(
 }
 
 /// Lists the current session provider's models without changing the session.
-pub(super) async fn show_models_tui(client: &Client, session: &Session, api_key: &str, app: &mut App) {
-    match fetch_models_timeout(client, &session.base_url, api_key).await {
+pub(super) async fn show_models_tui(
+    client: &Client,
+    provider: &str,
+    base_url: &str,
+    api_key: &str,
+    app: &mut App,
+) {
+    match fetch_models_timeout(client, base_url, api_key).await {
         Ok(response) if response.data.is_empty() => app.apply(Update::Warning(format!(
             "Provider '{}' reports no models.",
-            session.provider
+            provider
         ))),
         Ok(response) => {
-            let mut text = format!("Available models for provider '{}':\n", session.provider);
+            let mut text = format!("Available models for provider '{}':\n", provider);
             for (index, model) in response.data.iter().enumerate() {
                 text.push_str(&format!(
                     "  [{}] {}{}\n",
@@ -278,7 +241,7 @@ pub(super) async fn show_models_tui(client: &Client, session: &Session, api_key:
         }
         Err(error) => app.apply(Update::Error(format!(
             "Could not fetch models for provider '{}': {}",
-            session.provider, error
+            provider, error
         ))),
     }
 }

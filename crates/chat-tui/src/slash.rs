@@ -1,291 +1,248 @@
 use super::*;
 
-pub(super) fn set_thinking(
-    desired: bool,
-    options: &mut SessionOptions,
-    store: &mut Store,
-    session: &Session,
-    app: &mut App,
-) -> Result<()> {
-    options.thinking = desired;
-    store.update_options(&session.id, &options.to_json())?;
-    app.set_thinking(desired);
-    app.apply(Update::Info(format!(
-        "Thinking mode {}.",
-        if desired { "ON" } else { "OFF" }
-    )));
-    Ok(())
-}
-
-pub(super) fn set_stream(
-    desired: bool,
-    options: &mut SessionOptions,
-    store: &mut Store,
-    session: &Session,
-    app: &mut App,
-) -> Result<()> {
-    options.stream = desired;
-    store.update_options(&session.id, &options.to_json())?;
-    app.set_stream(desired);
-    app.apply(Update::Info(format!(
-        "Streaming mode {}.",
-        if desired { "ON" } else { "OFF" }
-    )));
-    Ok(())
-}
-
-/// Reconciles the terminal's mouse reporting with the app's flag and says what
-/// changed.
+/// Applies one slash command.
 ///
-/// Ctrl-G and `/mouse` both end up here, so the app flag, the terminal mode, and
-/// the message can never disagree: the flag is the single source of truth and the
-/// terminal is only ever told what the app already believes.
-pub(super) fn apply_mouse_capture(app: &mut App, terminal: &mut Terminal) {
-    let enabled = app.mouse_capture();
-    match terminal.set_mouse_capture(enabled) {
-        Ok(()) => app.apply(Update::Info(if enabled {
-            "Mouse capture ON: wheel scroll and click-to-collapse work; Ctrl-G or /mouse off releases the mouse for text selection.".to_string()
-        } else {
-            // The bypass matters: most terminals select natively while a
-            // modifier is held, which is the option that never collides with an
-            // editor binding. Inside tmux the harness's requests are proxied and
-            // tmux keeps the drag for its own copy-mode, so Shift is required
-            // there — hence the explicit caveat rather than a bare "Shift+drag".
-            "Mouse capture OFF: drag to select and copy with the terminal; inside tmux hold Shift (tmux keeps the drag). /mouse on or Ctrl-G restores wheel/click handling.".to_string()
-        })),
-        Err(error) => {
-            // Keep the UI flag in sync if the terminal rejected the change.
-            app.set_mouse_capture(!enabled);
-            app.apply(Update::Error(format!(
-                "Could not change mouse capture: {}",
-                error
-            )));
-        }
-    }
-}
-
-/// Resolves a `/mouse [on|off]` argument against the current state and applies
-/// it.
-pub(super) fn set_mouse_capture(request: ToggleArg, app: &mut App, terminal: &mut Terminal) {
-    let desired = match request {
-        ToggleArg::Toggle => !app.mouse_capture(),
-        ToggleArg::On => true,
-        ToggleArg::Off => false,
-        ToggleArg::Invalid(value) => {
-            app.apply(Update::Error(format!(
-                "Unknown value '{}'. Usage: /mouse [on|off]",
-                value
-            )));
-            return;
-        }
-    };
-    app.set_mouse_capture(desired);
-    apply_mouse_capture(app, terminal);
-}
-
-/// Applies one slash command to the UI. Returns `true` when the caller should
-/// run `/compact` (it needs the chat client and the live history).
-pub(super) fn handle_command(
-    input: &str,
-    options: &mut SessionOptions,
-    store: &mut Store,
-    session: &Session,
-    app: &mut App,
-    history_len: usize,
-    terminal: &mut Terminal,
-) -> Result<CommandOutcome> {
-    let Some(command) = Command::parse(input) else {
-        return Ok(CommandOutcome::None);
-    };
-
-    match command {
-        Command::Compact => return Ok(CommandOutcome::Compact),
-        Command::Dream => return Ok(CommandOutcome::Dream),
-        // A bare `/memorize` is a usage error, not a silent pass: the task is what
-        // the gather stage searches for.
-        Command::Memorize(task) => {
-            if task.trim().is_empty() {
-                app.apply(Update::Error(
-                    "Usage: /memorize <task> — for example /memorize \"the bwrap sandbox fix\"."
-                        .to_string(),
-                ));
-            } else {
-                return Ok(CommandOutcome::Memorize(task));
+/// Returns the work that needs the live loop — a turn, the model client, or a
+/// confirmation — which [`ChatSession::run_command`] then performs. Commands that
+/// are pure UI stay here.
+impl ChatSession<'_> {
+    pub(super) fn handle_command(&mut self, input: &str) -> Result<CommandOutcome> {
+        let Some(command) = Command::parse(input) else {
+            return Ok(CommandOutcome::None);
+        };
+        match command {
+            Command::Compact => return Ok(CommandOutcome::Compact),
+            Command::Dream => return Ok(CommandOutcome::Dream),
+            // A bare `/memorize` is a usage error, not a silent pass: the task is
+            // what the gather stage searches for.
+            Command::Memorize(task) => {
+                if task.trim().is_empty() {
+                    self.app().apply(Update::Error(
+                        "Usage: /memorize <task> — for example /memorize \"the bwrap sandbox fix\"."
+                            .to_string(),
+                    ));
+                } else {
+                    return Ok(CommandOutcome::Memorize(task));
+                }
             }
-        }
-        Command::Clear => return Ok(CommandOutcome::Clear),
-        Command::Memory(action) => return Ok(CommandOutcome::Memory(action)),
-        Command::Rewind => open_rewind(store, &session.id, app),
-        Command::Init => {
-            match repl::init_project() {
-                Ok(path) => app.apply(Update::Info(format!(
+            Command::Clear => return Ok(CommandOutcome::Clear),
+            Command::Memory(action) => return Ok(CommandOutcome::Memory(action)),
+            Command::Rewind => self.open_rewind(),
+            Command::Init => match repl::init_project() {
+                Ok(path) => self.info(format!(
                     "Project instructions initialized at {}. Edit that file to describe the project for coding agents.",
                     path.display()
-                ))),
-                Err(error) => app.apply(Update::Error(format!(
-                    "Could not initialize project: {}",
-                    error
-                ))),
-            }
-        }
-        Command::Doctor => return Ok(CommandOutcome::Doctor),
-        Command::Export(request) => return Ok(CommandOutcome::Export(request)),
-        Command::Import(path) => return Ok(CommandOutcome::Import(path)),
-        Command::Review(path) => return Ok(CommandOutcome::Review(path)),
-        Command::Loop(request) => {
-            if request.task.trim().is_empty() {
-                app.apply(Update::Error(format!(
-                    "Usage: /loop [<iterations>] <task> (iterations default {}, max {})",
-                    commands::DEFAULT_LOOP_ITERATIONS,
-                    commands::MAX_LOOP_ITERATIONS
-                )));
-            } else {
-                return Ok(CommandOutcome::Loop(request));
-            }
-        }
-        Command::History => {
-            app.apply(Update::Info(format!(
-                "{} messages in this session. Use ↑/↓, PgUp/PgDn, Shift-↑/↓, or Ctrl-Home/Ctrl-End to scroll. /sessions opens the session picker. Shift-Enter adds a newline to the input.",
-                history_len
-            )));
-        }
-        Command::Sessions => {
-            open_session_picker(store, app);
-        }
-        Command::Skill(subcommand) => match commands::skill_report(&subcommand) {
-            commands::SkillReport::Info(text) => app.apply(Update::Info(text)),
-            commands::SkillReport::Error(text) => app.apply(Update::Error(text)),
-            commands::SkillReport::Edit(name) => return Ok(CommandOutcome::SkillEdit(name)),
-            commands::SkillReport::Remove(name) => {
-                app.apply(Update::Info(format!(
-                    "Remove skill '{}' and its directory? Type 'y' to confirm, anything else to cancel.",
-                    name
-                )));
-                return Ok(CommandOutcome::SkillRemove(name));
-            }
-            // The skill file is already read and the prompt composed; the caller
-            // runs the turn, because it owns the client and the live event loop.
-            commands::SkillReport::Invoke(invocation) => {
-                return Ok(CommandOutcome::SkillInvoke(invocation));
-            }
-        },
-        Command::Agent(subcommand) => match subcommand {
-            commands::AgentSubcommand::List => {
-                match agent_store_list(app) {
-                    Ok(()) => {}
-                    Err(error) => app.apply(Update::Error(format!(
-                        "Could not list agents: {:#}",
-                        error
-                    ))),
-                }
-            }
-            commands::AgentSubcommand::Show(name) => {
-                match agent_store_show(&name, app) {
-                    Ok(()) => {}
-                    Err(error) => app.apply(Update::Error(format!(
-                        "Could not show agent '{}': {:#}",
-                        name, error
-                    ))),
-                }
-            }
-            commands::AgentSubcommand::Activate(name) => {
-                return Ok(CommandOutcome::AgentActivated(name));
-            }
-            commands::AgentSubcommand::Add(name) => match agent_store_contains(&name) {
-                Ok(true) => app.apply(Update::Info(format!(
-                    "Agent '{}' already exists. Use /agents edit <name> in the REPL to change it.",
-                    name
-                ))),
-                Ok(false) => {
-                    app.start_agent_form();
-                    // Seed the name field with the name from the command line.
-                    if let Some(form) = app.agent_form_mut() {
-                        form.name = name.clone();
-                        app.set_input(&name);
-                    }
-                }
-                Err(error) => app.apply(Update::Error(format!(
-                    "Could not check for an existing agent named '{}': {:#}",
-                    name, error
-                ))),
+                )),
+                Err(error) => self.error(format!("Could not initialize project: {}", error)),
             },
-            commands::AgentSubcommand::Remove(_name) => {
-                app.apply(Update::Info(
-                    "Agent removal is not yet available in the TUI. Use /agents remove <name> in the REPL."
-                        .to_string(),
+            Command::Doctor => return Ok(CommandOutcome::Doctor),
+            Command::Export(request) => return Ok(CommandOutcome::Export(request)),
+            Command::Import(path) => return Ok(CommandOutcome::Import(path)),
+            Command::Review(path) => return Ok(CommandOutcome::Review(path)),
+            Command::Loop(request) => {
+                if request.task.trim().is_empty() {
+                    self.app().apply(Update::Error(format!(
+                        "Usage: /loop [<iterations>] <task> (iterations default {}, max {})",
+                        commands::DEFAULT_LOOP_ITERATIONS,
+                        commands::MAX_LOOP_ITERATIONS
+                    )));
+                } else {
+                    return Ok(CommandOutcome::Loop(request));
+                }
+            }
+            Command::History => {
+                self.info(format!(
+                    "{} messages in this session. Use ↑/↓, PgUp/PgDn, Shift-↑/↓, or Ctrl-Home/Ctrl-End to scroll. /sessions opens the session picker. Shift-Enter adds a newline to the input.",
+                    self.history().len()
                 ));
             }
-            commands::AgentSubcommand::Edit(_name) => {
-                app.apply(Update::Info(
-                    "Agent editing is not yet available in the TUI. Use /agents edit <name> in the REPL."
-                        .to_string(),
+            Command::Sessions => self.open_session_picker(),
+            Command::Skill(subcommand) => match commands::skill_report(&subcommand) {
+                commands::SkillReport::Info(text) => self.info(text),
+                commands::SkillReport::Error(text) => self.error(text),
+                commands::SkillReport::Edit(name) => return Ok(CommandOutcome::SkillEdit(name)),
+                commands::SkillReport::Remove(name) => {
+                    self.info(format!(
+                        "Remove skill '{}' and its directory? Type 'y' to confirm, anything else to cancel.",
+                        name
+                    ));
+                    return Ok(CommandOutcome::SkillRemove(name));
+                }
+                // The skill file is already read and the prompt composed; the
+                // caller runs the turn, because it owns the client and the loop.
+                commands::SkillReport::Invoke(invocation) => {
+                    return Ok(CommandOutcome::SkillInvoke(invocation));
+                }
+            },
+            Command::Agent(subcommand) => match subcommand {
+                commands::AgentSubcommand::List => match agent_store_list(self.app()) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        self.error(format!("Could not list agents: {:#}", error));
+                    }
+                },
+                commands::AgentSubcommand::Show(name) => match agent_store_show(&name, self.app()) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        self.error(format!("Could not show agent '{}': {:#}", name, error));
+                    }
+                },
+                commands::AgentSubcommand::Activate(name) => {
+                    return Ok(CommandOutcome::AgentActivated(name));
+                }
+                commands::AgentSubcommand::Add(name) => match agent_store_contains(&name) {
+                    Ok(true) => self.info(format!(
+                        "Agent '{}' already exists. Use /agents edit <name> in the REPL to change it.",
+                        name
+                    )),
+                    Ok(false) => {
+                        self.app().start_agent_form();
+                        if let Some(form) = self.app().agent_form_mut() {
+                            form.name = name.clone();
+                            self.app().set_input(&name);
+                        }
+                    }
+                    Err(error) => self.error(format!(
+                        "Could not check for an existing agent named '{}': {:#}",
+                        name, error
+                    )),
+                },
+                // Removal and editing stay REPL-only: the form cannot edit an
+                // existing agent's fields, and deleting one needs a confirmation
+                // the TUI form has no screen for.
+                commands::AgentSubcommand::Remove(_) | commands::AgentSubcommand::Edit(_) => {
+                    self.info(
+                        "Agent editing and removal are not yet available in the TUI. Use /agents in the REPL."
+                            .to_string(),
+                    );
+                }
+                commands::AgentSubcommand::Unknown(usage) => {
+                    self.error(format!("Unknown agent command '{}'. Try /help.", usage));
+                }
+            },
+            Command::New => {
+                self.info("Starting a new conversation session...".to_string());
+                return Ok(CommandOutcome::New);
+            }
+            Command::Help => {
+                self.info(format!(
+                    "{}\n\nTUI: Enter send · Shift-Enter newline · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-C quit · type / for commands\nMouse: /mouse off (or Ctrl-G) releases capture so drag selects and copies; Shift+drag always bypasses capture, including inside tmux",
+                    help_text()
                 ));
             }
-            commands::AgentSubcommand::Unknown(usage) => {
-                app.apply(Update::Error(format!(
-                    "Unknown agent command '{}'. Try /help.",
-                    usage
-                )));
+            Command::Stream(request) => return self.toggle_stream(request),
+            Command::Thinking(request) => return self.toggle_thinking(request),
+            Command::Mouse(request) => self.set_mouse_capture(request),
+            Command::Provider => return Ok(CommandOutcome::Provider),
+            Command::Models => return Ok(CommandOutcome::Models),
+            Command::Mcp(action) => return Ok(CommandOutcome::Mcp(action)),
+            Command::Schedule(action) => return Ok(CommandOutcome::Schedule(action)),
+            Command::Cost(action) => return Ok(CommandOutcome::Cost(action)),
+            Command::Decide(n) => return Ok(CommandOutcome::Decide(n)),
+            Command::Unknown(name) => {
+                self.error(format!("Unknown command '{}'. Try /help.", name));
             }
-        },
-        Command::New => {
-            app.apply(Update::Info("Starting a new conversation session...".to_string()));
-            return Ok(CommandOutcome::New);
         }
-        Command::Help => {
-            app.apply(Update::Info(format!(
-                "{}\n\nTUI: Enter send · Shift-Enter newline · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-C quit · type / for commands\nMouse: /mouse off (or Ctrl-G) releases capture so drag selects and copies; Shift+drag always bypasses capture, including inside tmux",
-                help_text()
-            )));
+
+        Ok(CommandOutcome::None)
+    }
+
+    /// Persist a `/thinking` or `/stream` choice on the session row and mirror
+    /// it to the screen.
+    fn set_flag(&mut self, desired: bool, thinking: bool) -> Result<()> {
+        if thinking {
+            self.options.thinking = desired;
+        } else {
+            self.options.stream = desired;
         }
-        Command::Stream(ToggleArg::Toggle) => {
-            set_stream(!options.stream, options, store, session, app)?;
+        let (id, json) = (self.session.id.clone(), self.options.to_json());
+        self.store().update_options(&id, &json)?;
+        if thinking {
+            self.app().set_thinking(desired);
+        } else {
+            self.app().set_stream(desired);
         }
-        Command::Stream(ToggleArg::On) => {
-            set_stream(true, options, store, session, app)?;
-        }
-        Command::Stream(ToggleArg::Off) => {
-            set_stream(false, options, store, session, app)?;
-        }
-        Command::Stream(ToggleArg::Invalid(value)) => {
-            app.apply(Update::Error(format!(
-                "Unknown value '{}'. Usage: /stream [on|off]",
-                value
-            )));
-        }
-        Command::Thinking(ToggleArg::Toggle) => {
-            set_thinking(!options.thinking, options, store, session, app)?;
-        }
-        Command::Thinking(ToggleArg::On) => {
-            set_thinking(true, options, store, session, app)?;
-        }
-        Command::Thinking(ToggleArg::Off) => {
-            set_thinking(false, options, store, session, app)?;
-        }
-        Command::Thinking(ToggleArg::Invalid(value)) => {
-            app.apply(Update::Error(format!(
-                "Unknown value '{}'. Usage: /thinking [on|off]",
-                value
-            )));
-        }
-        Command::Mouse(request) => set_mouse_capture(request, app, terminal),
-        Command::Provider => return Ok(CommandOutcome::Provider),
-        Command::Models => return Ok(CommandOutcome::Models),
-        Command::Mcp(action) => return Ok(CommandOutcome::Mcp(action)),
-        Command::Schedule(action) => {
-            return Ok(CommandOutcome::Schedule(action));
-        }
-        Command::Cost(action) => return Ok(CommandOutcome::Cost(action)),
-        Command::Decide(n) => return Ok(CommandOutcome::Decide(n)),
-        Command::Unknown(name) => {
-            app.apply(Update::Error(format!(
-                "Unknown command '{}'. Try /help.",
-                name
-            )));
+        let (name, mode) = (
+            if thinking { "Thinking" } else { "Streaming" },
+            if desired { "ON" } else { "OFF" },
+        );
+        self.info(format!("{} mode {}.", name, mode));
+        Ok(())
+    }
+
+    /// Resolve a `[on|off]` toggle argument against the current flag, refusing an
+    /// unknown value rather than silently ignoring it.
+    fn resolve_toggle(&mut self, request: ToggleArg, thinking: bool, usage: &str) -> Result<Option<bool>> {
+        match request {
+            ToggleArg::Toggle => Ok(Some(if thinking {
+                !self.options().thinking
+            } else {
+                !self.options().stream
+            })),
+            ToggleArg::On => Ok(Some(true)),
+            ToggleArg::Off => Ok(Some(false)),
+            ToggleArg::Invalid(value) => {
+                self.error(format!("Unknown value '{}'. Usage: {}", value, usage));
+                Ok(None)
+            }
         }
     }
 
-    Ok(CommandOutcome::None)
+    /// Reconciles the terminal's mouse reporting with the app's flag and says
+    /// what changed.
+    ///
+    /// Ctrl-G and `/mouse` both end up here, so the app flag, the terminal mode
+    /// and the message can never disagree: the flag is the single source of truth
+    /// and the terminal is only ever told what the app already believes.
+    pub(super) fn apply_mouse_capture(&mut self) {
+        let enabled = self.app.mouse_capture();
+        match self.terminal.set_mouse_capture(enabled) {
+            Ok(()) => self.info(if enabled {
+                "Mouse capture ON: wheel scroll and click-to-collapse work; Ctrl-G or /mouse off releases the mouse for text selection."
+            } else {
+                // The bypass matters: most terminals select natively while a
+                // modifier is held, which never collides with an editor binding.
+                // Inside tmux the harness's requests are proxied and tmux keeps
+                // the drag for its own copy-mode, so Shift is required there.
+                "Mouse capture OFF: drag to select and copy with the terminal; inside tmux hold Shift (tmux keeps the drag). /mouse on or Ctrl-G restores wheel/click handling."
+            }),
+            Err(error) => {
+                // Keep the UI flag in step with a terminal that refused the change.
+                self.app.set_mouse_capture(!enabled);
+                self.error(format!("Could not change mouse capture: {}", error));
+            }
+        }
+    }
+
+    /// Resolves a `/mouse [on|off]` argument against the current state and
+    /// applies it.
+    pub(super) fn set_mouse_capture(&mut self, request: ToggleArg) {
+        let desired = match request {
+            ToggleArg::Toggle => !self.app.mouse_capture(),
+            ToggleArg::On => true,
+            ToggleArg::Off => false,
+            ToggleArg::Invalid(value) => {
+                self.error(format!("Unknown value '{}'. Usage: /mouse [on|off]", value));
+                return;
+            }
+        };
+        self.app.set_mouse_capture(desired);
+        self.apply_mouse_capture();
+    }
+
+    fn toggle_stream(&mut self, request: ToggleArg) -> Result<CommandOutcome> {
+        if let Some(desired) = self.resolve_toggle(request, false, "/stream [on|off]")? {
+            self.set_flag(desired, false)?;
+        }
+        Ok(CommandOutcome::None)
+    }
+
+    fn toggle_thinking(&mut self, request: ToggleArg) -> Result<CommandOutcome> {
+        if let Some(desired) = self.resolve_toggle(request, true, "/thinking [on|off]")? {
+            self.set_flag(desired, true)?;
+        }
+        Ok(CommandOutcome::None)
+    }
 }
 
 /// Outcome of handling a slash command in the TUI.

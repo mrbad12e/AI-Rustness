@@ -229,9 +229,8 @@ pub(super) async fn run_ui_turn(
         current_child: None,
     };
     let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
-    // A decision responder answers `decision_ask` on this turn's thread. It is
-    // cleared when the turn ends so a later non-interactive run does not
-    // inherit it.
+    // Answers `decision_ask` on this turn's thread; cleared at the end so a later
+    // non-interactive run does not inherit it.
     let decision_responder = TuiDecisionResponder::new(updates_tx.clone());
     let decision_tx = decision_responder.1.clone();
     decision::decision_api().set_responder(Some(decision_responder.0.clone()));
@@ -298,13 +297,10 @@ pub(super) async fn run_ui_turn(
                                     return Ok(TurnOutcome::Quit);
                                 }
                                 Some(Action::Interrupt) => {
-                                    // User pressed Esc while a turn is in flight.
-                                    // Request cancellation instead of dropping
-                                    // the future immediately: the turn stops at
-                                    // its next tool boundary and writes a
-                                    // normal `[tool error: …] cancelled before
-                                    // this tool ran` result for every tool
-                                    // call it did not run, so the transcript
+                                    // Esc cancels at a tool boundary rather than
+                                    // dropping the future: the turn writes a
+                                    // `cancelled before this tool ran` result for
+                                    // every call it did not run, so the transcript
                                     // stays replayable.
                                     if !cancelling {
                                         cancelling = true;
@@ -318,9 +314,8 @@ pub(super) async fn run_ui_turn(
                                     }
                                 }
                                 Some(Action::Steer(text)) => {
-                                    // Enter while busy: hand the text to the
-                                    // running turn so the model reads it at the
-                                    // next step instead of after the answer.
+                                    // Enter while busy steers the running turn
+                                    // instead of starting a second one.
                                     if steering.push(&text) {
                                         app.apply(Update::Info(
                                             "Steering: this message is read at the model's next step. Esc interrupts the turn entirely."
@@ -338,9 +333,8 @@ pub(super) async fn run_ui_turn(
                                 Some(Action::Decide(n)) => {
                                     let _ = decision_tx.send(n);
                                     // Drop the modal as soon as the answer is on
-                                    // its way: otherwise it stays on screen while
-                                    // the tool thread wakes and the model reads the
-                                    // answer, which looks like nothing happened.
+                                    // its way, or it sits on screen while the tool
+                                    // thread wakes and reads it.
                                     app.clear_decision_prompt();
                                     dirty = true;
                                 }
@@ -364,12 +358,9 @@ pub(super) async fn run_ui_turn(
                         }
                     }
                 }
-                // A long tool call sends nothing while it runs: a `cargo build`
-                // can take minutes between the `tool_call` update and its
-                // result, so a turn that only repainted on changes left the
-                // status line frozen — spinner and all — for the whole command.
-                // Repainting while the turn is in flight keeps the spinner
-                // turning; the per-entry wrap cache makes a 30 fps frame cheap.
+                // A long tool call sends nothing while it runs, so a turn that
+                // repainted only on changes froze the status line for the whole
+                // command. The per-entry wrap cache makes a 30 fps frame cheap.
                 if app.busy() {
                     dirty = true;
                 }
@@ -694,9 +685,6 @@ pub(super) async fn run_ui_review(
         current_child: None,
     };
     let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
-    // A decision responder answers `decision_ask` on this turn's thread. It is
-    // cleared when the turn ends so a later non-interactive run does not
-    // inherit it.
     let decision_responder = TuiDecisionResponder::new(updates_tx.clone());
     let decision_tx = decision_responder.1.clone();
     decision::decision_api().set_responder(Some(decision_responder.0.clone()));
