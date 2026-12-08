@@ -44,6 +44,15 @@ pub(super) fn reset_todos_for(session: &Session, app: &mut App) {
     app.set_todos(Todos::default());
 }
 
+/// Drop the previous session's background jobs.
+///
+/// TODO items are in-memory process state, so a `/new`, a session switch, or a
+/// provider switch would otherwise keep showing the old session's groups. The
+/// tools are already scoped by session id; this is the display half.
+pub(super) fn reset_background_jobs_for(session: &Session) {
+    tools::clear_background_session(&session.id);
+}
+
 /// Point the pane at `session` without clearing (startup, or an agent that
 /// updated the current session instead of creating a new one).
 pub(super) fn adopt_todos_for(session: &Session, app: &mut App) {
@@ -111,10 +120,11 @@ pub(super) fn switch_session(
     })?;
     // Memory is re-read for the session being loaded: a switch re-applies the
     // process's current memory instead of dropping the generated block.
-    let (launch_dir, memory) = crate::prompt_parts(store);
+    let (launch_dir, memory, handoff) = crate::prompt_parts(store);
     let parts = chat::PromptParts {
         launch_dir: &launch_dir,
         memory: &memory,
+        handoff: &handoff,
     };
     let (loaded_history, loaded_seq) = history_from_session(&loaded, &messages, &parts)?;
 
@@ -131,10 +141,14 @@ pub(super) fn switch_session(
     // The TODO list belongs to the session that created it; a switch starts a
     // new group instead of inheriting (or showing) the previous plan.
     reset_todos_for(session, app);
+    // Background jobs are scoped the same way; a switch must not leave the
+    // previous session's jobs answering polls in this one.
+    reset_background_jobs_for(session);
     // The working directory may differ between sessions, so the `@` palette's
     // file list is rebuilt rather than kept from the previous session.
     set_mention_entries(app);
     seed_history(app, history);
+    push_compacted_boundary(store, session, app);
     app.apply(Update::Info(format!(
         "Switched to session {} ({} messages).",
         crate::short_session_id(&session.id),
@@ -227,10 +241,11 @@ pub(super) fn rewind_chat(
 ) -> Result<()> {
     store.rewind_session(&session.id, seq)?;
     let loaded = store.load_session(&session.id)?;
-    let (launch_dir, memory) = crate::prompt_parts(store);
+    let (launch_dir, memory, handoff) = crate::prompt_parts(store);
     let parts = chat::PromptParts {
         launch_dir: &launch_dir,
         memory: &memory,
+        handoff: &handoff,
     };
     let (rewound, seq_after) =
         history_from_session(&loaded.session, &loaded.messages, &parts)?;
@@ -271,4 +286,102 @@ pub(super) fn seed_history(app: &mut App, history: &[ChatMessage]) {
             _ => {}
         }
     }
+}
+
+/// First line of a folded message, clipped, for the expanded view.
+fn stub(text: &str, max: usize) -> String {
+    let flattened = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flattened.chars().count() <= max {
+        return flattened;
+    }
+    let mut clipped: String = flattened.chars().take(max).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// Inserts a compacted-context boundary row for the span the session's summary
+/// covers, so the reader can expand it to see what compaction folded away.
+///
+/// The summary and the boundary are read from the session row, not from the
+/// caller's `Session` value: `/compact` and the auto-compaction path both call
+/// `store.save_compaction`, which takes the id rather than a `&mut Session`, so
+/// the in-memory copy is stale at exactly the moment this runs.
+///
+/// The raw folded rows are read on demand. A read failure is cosmetic only — it
+/// warns and leaves the transcript alone rather than failing the switch.
+///
+/// If the transcript already has a compacted boundary (a previous compaction on
+/// an earlier span, or this same one), it is replaced in place instead of
+/// stacking a second boundary: one summary covers one span, and the newest
+/// summary supersedes the older one.
+pub(crate) fn push_compacted_boundary(store: &Store, session: &Session, app: &mut App) {
+    let (summary, compacted_until) = match store.compaction_state(&session.id) {
+        Ok(Some(state)) => state,
+        Ok(None) => return,
+        Err(error) => {
+            app.apply(Update::Warning(format!(
+                "Could not read compaction state for session {}: {error}",
+                crate::short_session_id(&session.id)
+            )));
+            return;
+        }
+    };
+    if summary.is_empty() || compacted_until < 0 {
+        return;
+    }
+    let folded = match store.compacted_messages(&session.id) {
+        Ok(messages) => messages,
+        Err(error) => {
+            app.apply(Update::Warning(format!(
+                "Could not read compacted context for session {}: {error}",
+                crate::short_session_id(&session.id)
+            )));
+            return;
+        }
+    };
+    // The expanded row is the *summary*, which is what the model was given and
+    // therefore what the reader needs to check. The raw folded rows are shown
+    // after it, but only as stubs: replaying the tool output here is what made
+    // the row unusable as a summary, and the full text is still in the DB if it
+    // is ever needed.
+    let mut body = format!("What the model was given instead of these turns:\n{summary}\n");
+    let mut chars = body.chars().count();
+    const MAX_CHARS: usize = 20_000;
+    const STUB_CHARS: usize = 160;
+    for message in &folded {
+        let content = message.content.clone().unwrap_or_default();
+        let line = match message.role.as_str() {
+            "user" => format!("USER: {}\n", stub(&content, STUB_CHARS)),
+            "assistant" => {
+                if content.trim().is_empty() {
+                    "ASSISTANT: [tool call only]\n".to_string()
+                } else {
+                    format!("ASSISTANT: {}\n", stub(&content, STUB_CHARS))
+                }
+            }
+            "tool" => {
+                let name = message.tool_name.as_deref().unwrap_or("tool");
+                format!("TOOL ({name}): {}…\n", stub(&content, STUB_CHARS / 2))
+            }
+            other => format!("{other}: {}\n", stub(&content, STUB_CHARS)),
+        };
+        if chars + line.chars().count() > MAX_CHARS {
+            body.push_str("… (truncated)\n");
+            break;
+        }
+        body.push_str(&line);
+        chars += line.chars().count();
+    }
+    // One summary covers one span, so a new one supersedes the old boundary
+    // rather than stacking a second: after a re-compaction the reader must not
+    // be shown a stale span alongside the current one.
+    let replace_index = app
+        .entries_mut()
+        .iter()
+        .rposition(|entry| entry.compacted.is_some());
+    if let Some(index) = replace_index {
+        app.set_compacted(index, folded.len(), body);
+        return;
+    }
+    app.push_compacted(folded.len(), body);
 }

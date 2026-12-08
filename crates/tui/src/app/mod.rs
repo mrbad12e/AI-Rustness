@@ -122,6 +122,9 @@ pub struct App {
     /// the entry it came from, so mouse clicks can toggle collapse on thinking
     /// entries. Populated by the renderer after the scroll offset is applied.
     pub(crate) row_to_entry: Vec<usize>,
+    /// Text of the last [`Update::InfoBlock`] pushed, so the next block from the
+    /// same source can replace it instead of stacking another copy.
+    last_info_block: Option<String>,
 }
 
 impl App {
@@ -173,6 +176,7 @@ impl App {
             panel_layout: PanelLayout::default(),
             todos: Todos::default(),
             decisions: Decisions::default(),
+            last_info_block: None,
         }
     }
 

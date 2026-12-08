@@ -151,5 +151,5 @@ pub fn decision_api() -> &'static DecisionApi {
 }
 
 #[cfg(test)]
-#[path = "../test/decisions.rs"]
+#[path = "../test/decisions/mod.rs"]
 mod tests;

@@ -1,4 +1,3 @@
-mod schedule;
 mod subagent;
 
 use std::env;
@@ -293,128 +292,104 @@ fn install_mcp() {
     mcp::install(mcp::McpHub::from_configs(servers, loaded.warnings));
 }
 
+/// Loads `.agents/config.toml` (project, then global) and applies what is
+/// process-wide.
+///
+/// Everything else the file sets is read where it is needed — the price table by
+/// `/cost`, the options by session creation — because those are per-call values. The
+/// disabled-tool list is different: it has to be in place before the first turn
+/// builds its tool list, so it is installed here.
+///
+/// A warning goes to stderr rather than stopping the run: a committed project config
+/// is shared code, and a typo in it must not make the harness unusable for everyone
+/// who checks the repository out.
+fn install_project_config() -> app::project::Loaded {
+    let home = home_dir().ok();
+    let loaded = app::project::load(std::path::Path::new(&chat::launch_dir()), home.as_deref());
+    for warning in &loaded.warnings {
+        eprintln!("! {warning}");
+    }
+    if tools::set_disabled_tools(loaded.config.disabled_tools.clone()) {
+        let disabled = &loaded.config.disabled_tools;
+        if !disabled.is_empty() {
+            eprintln!(
+                "config: {} tool(s) disabled by .agents/config.toml ({})",
+                disabled.len(),
+                disabled.join(", ")
+            );
+        }
+    }
+    // The compaction thresholds are process-wide for the same reason: the gauge,
+    // the level and the compaction itself must all consult one set.
+    let thresholds = app::project::thresholds(&loaded.config);
+    if thresholds != context::Thresholds::default() && context::set_thresholds(thresholds) {
+        eprintln!(
+            "config: compacting at {}% (critical {}%), keeping {} recent messages",
+            thresholds.warn_percent, thresholds.critical_percent, thresholds.keep_recent
+        );
+    } else {
+        // Even when the file says nothing, install the defaults: `thresholds()` then
+        // has a value from startup rather than from the first caller to ask.
+        context::set_thresholds(thresholds);
+    }
+    // The response cache TTL is process-wide: the cache is a single in-memory
+    // store, so the TTL must be set once at startup rather than per session.
+    chat::cache::apply_ttl_from_env(loaded.config.cache_ttl_secs);
+    if let Some(ttl) = chat::cache::ttl() {
+        eprintln!("config: response caching enabled (TTL {}s)", ttl.as_secs());
+    }
+    loaded
+}
+
 /// Resolve a schedule by exact name (names are unique), for the management flags.
 fn find_schedule(store: &Store, name: &str) -> Result<store::Schedule, Box<dyn Error>> {
-    let schedules = store.list_schedules()?;
-    schedules
-        .into_iter()
-        .find(|schedule| schedule.name == name)
-        .ok_or_else(|| format!("no schedule named '{name}'; run --schedules to list them").into())
+    Ok(app::schedule::find(store, name)?)
 }
 
 /// Build a schedule from the CLI flags.
 ///
 /// Defaults are the safe ones: `propose` mode and the built-in dream pass, which
 /// cannot modify the working tree. `apply` mode with no rules is refused by the
-/// store, and this function does not paper over that error.
-/// Read and validate a permission rule set from a file.
-///
-/// Re-serializes the parsed rules instead of storing the file verbatim: that
-/// guarantees the stored JSON deserializes back into the same
-/// [`permissions::Rule`] values later, so a typo cannot create a job whose rules
-/// silently fail to apply at run time (which would leave it running under the
-/// policy default — the behaviour this check exists to prevent).
-fn load_rule_file(path: &std::path::Path) -> Result<String, Box<dyn Error>> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("reading rules from {}: {error}", path.display()))?;
-    let rules = store::validate_rules(&text).map_err(|error| {
-        format!(
-            "invalid rule set in {}: {error}\n\
-             Expected a JSON array of {{\"kind\": ..., \"pattern\": ..., \"allow\": bool}} \
-             objects, where kind is one of ReadFile, WriteFile, RunCommand, Network.",
-            path.display()
-        )
-    })?;
-    Ok(serde_json::to_string(&rules)?)
-}
-
-
+/// shared creation path, and this function does not paper over that error.
 fn create_schedule(
     store: &Store,
     cli: &Cli,
     name: &str,
 ) -> Result<store::Schedule, Box<dyn Error>> {
-    let mode = store::Mode::parse(cli.schedule_mode.as_deref().unwrap_or("propose"))?;
-    let every_minutes = cli.schedule_every.unwrap_or(24 * 60);
-    let (kind, task) = match &cli.schedule_task {
-        Some(task) => (store::Kind::Task, task.clone()),
-        None => (
-            store::Kind::Dream,
-            "Curate old notes into long-term memory.".to_string(),
-        ),
+    // Read and validate the rule file here, and hand the *re-serialized* form to
+    // `app::schedule::create`: the store re-parses it, so a typo cannot create a job
+    // whose rules silently fail to apply at run time (which would leave it running
+    // under the policy default — the behaviour this check exists to prevent). The
+    // reader already names the path and the accepted kinds, so its error is passed
+    // through unchanged rather than wrapped a second time.
+    let rules_json = match cli.schedule_rules.as_deref() {
+        Some(path) => Some(app::schedule::load_rule_file(path)?),
+        None => None,
     };
-    // An `apply` job can change the working tree with nobody watching, so it must
-    // carry an explicit rule set. There is deliberately no implicit default: a
-    // permissive fallback here is the one thing this feature must not do.
-    let rules_json = match (mode, cli.schedule_rules.as_deref()) {
-        (store::Mode::Apply, Some(path)) => load_rule_file(path)?,
-        (store::Mode::Apply, None) => {
-            return Err(
-                "--schedule-mode apply needs --schedule-rules <PATH>: an unattended job that \
-                 can change the working tree must say exactly what it may do. Use the default \
-                 'propose' mode if you only want suggestions."
-                    .into(),
-            );
-        }
-        (store::Mode::Propose, Some(_)) => {
-            // Not an error: rules are unused in propose mode. Say so rather than
-            // silently ignoring the flag.
-            eprintln!(
-                "note: --schedule-rules is ignored in 'propose' mode; only 'apply' jobs \
-                 consult their rule set"
-            );
-            "[]".to_string()
-        }
-        (store::Mode::Propose, None) => "[]".to_string(),
-    };
-    let schedule = store.add_schedule(&store::NewSchedule {
-        name,
-        task: &task,
-        kind,
-        mode,
-        cwd: &chat::launch_dir(),
-        every_minutes,
-        rules_json: &rules_json,
-        first_run_in_minutes: 0,
-    })?;
-    Ok(schedule)
+    let created = app::schedule::create(
+        store,
+        &app::schedule::NewJob {
+            name,
+            task: cli.schedule_task.as_deref(),
+            mode: cli.schedule_mode.as_deref(),
+            every_minutes: cli.schedule_every,
+            rules_json: rules_json.as_deref(),
+            cwd: &chat::launch_dir(),
+        },
+    )?;
+    // `create` reports what it ignored rather than printing, so the flags and the
+    // slash command describe the same job the same way.
+    for warning in &created.warnings {
+        eprintln!("note: {warning}");
+    }
+    Ok(created.schedule)
 }
 
 fn print_schedules(store: &Store) -> Result<(), Box<dyn Error>> {
-    let schedules = store.list_schedules()?;
-    if schedules.is_empty() {
-        println!(
-            "No scheduled jobs. Add one with --schedule-add <NAME>: the default is the dream \
-             pass, propose-only, running daily."
-        );
-        return Ok(());
-    }
-    for schedule in schedules {
-        println!(
-            "{:<24} {:<8} {:<9} every {:>5}m  next {}  {}",
-            schedule.name,
-            schedule.kind.as_str(),
-            schedule.mode.as_str(),
-            schedule.every_minutes,
-            schedule.next_run_at,
-            if schedule.enabled { "enabled" } else { "disabled" }
-        );
-        if !schedule.is_safe_unattended() {
-            println!("    warning: apply mode with no permission rules");
-        }
-        for run in store.list_runs(&schedule.id, 3)? {
-            let detail = if !run.error.is_empty() {
-                run.error.replace('\n', " ")
-            } else {
-                run.summary.replace('\n', " ")
-            };
-            println!(
-                "    {} {:<9} {}",
-                run.started_at,
-                run.status,
-                clip(&detail, 90)
-            );
-        }
+    // The same formatter `/schedule list` uses: a job that reads as safe in one and
+    // unsafe in the other would be worse than no listing at all.
+    for line in app::schedule::report_lines(store)? {
+        println!("{line}");
     }
     Ok(())
 }
@@ -425,16 +400,28 @@ async fn run_due_schedules(
     store: &mut Store,
 ) -> Result<(), Box<dyn Error>> {
     let now = store.now_iso()?;
-    let due = store.due_schedules(&now)?;
-    if due.is_empty() {
+    if store.due_schedules(&now)?.is_empty() {
         return Ok(());
     }
+    let api_key = active_api_key()?;
+    let outcomes = repl::schedule::run_due_schedules(client, store, &api_key).await?;
+    for line in repl::schedule::summarize(&outcomes) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// The key for whichever provider the last session used.
+///
+/// Shared by `--run-schedules` and `--prompt`, which both run without a session row
+/// to read it from.
+fn active_api_key() -> Result<String, Box<dyn Error>> {
     let active = config::load_active()
         .map_err(|error| format!("reading the last-used model: {error}"))?
         .ok_or_else(|| {
             "no last-used model is recorded; run the harness once interactively first".to_string()
         })?;
-    let api_key = load_config()?
+    load_config()?
         .get(&active.provider)
         .map(|provider| provider.key.clone())
         .ok_or_else(|| {
@@ -442,16 +429,8 @@ async fn run_due_schedules(
                 "provider '{}' is not in ~/.agents/config.json",
                 active.provider
             )
-        })?;
-    let mut outcomes = Vec::new();
-    for schedule in due {
-        let outcome = crate::schedule::run_schedule(client, store, &schedule, &api_key).await;
-        outcomes.push((schedule, outcome));
-    }
-    for line in crate::schedule::summarize(&outcomes) {
-        println!("{line}");
-    }
-    Ok(())
+            .into()
+        })
 }
 fn print_sessions(store: &Store) -> Result<(), Box<dyn Error>> {
     // Sub-agent child sessions are deliberately not listed: they are evidence a
@@ -582,72 +561,90 @@ struct NewTarget {
     context_window: Option<usize>,
 }
 
-/// Resolves the provider/model for a new session, preferring `active.json` so
-/// startup is non-interactive once a model has been used.
+/// Resolves the provider/model for a new session.
+///
+/// Precedence, highest first: `--provider`, the project config's `model`/`provider`,
+/// `active.json`, then the interactive menus. The config sits *above* `active.json`
+/// on purpose — a repository that pins a model must get it for a new session even
+/// though some other model was used last, which is what makes a committed preference
+/// mean anything. `--choose` clears all of them, because it is an explicit request to
+/// be asked.
 async fn choose_new_target(
     client: &Client,
     cfg: &AgentsConfig,
     cli: &Cli,
+    project: &app::project::ProjectConfig,
 ) -> Result<NewTarget, Box<dyn Error>> {
+    // The pair the config names: `(provider, model)`, either of which may be absent.
+    // Resolved separately because a file may pin only the provider (keep whatever
+    // model, on that endpoint) or only the model (find its provider).
+    let (config_provider, config_model) = if cli.choose {
+        (None, None)
+    } else {
+        (project.provider.clone(), project.model.clone())
+    };
     let active = if cli.choose { None } else { load_active()? };
 
-    let explicit_provider = match &cli.provider {
-        Some(name) => {
-            let provider = cfg.get(name).ok_or_else(|| {
-                format!(
-                    "provider '{}' is not in ~/.agents/config.json; run with --choose to add it",
-                    name
-                )
-            })?;
-            let saved_model = active
-                .as_ref()
-                .filter(|active| active.provider == *name)
-                .map(|active| active.model.clone());
-            Some((
-                name.clone(),
-                provider.base_url.clone(),
-                provider.key.clone(),
-                saved_model,
-            ))
-        }
-        None => None,
+    // Whichever provider wins, the model has to be the one belonging to it: a
+    // config model pinned under a `--provider` flag would otherwise be requested
+    // from an endpoint that has never heard of it.
+    let chosen_provider = match (&cli.provider, &config_provider) {
+        (Some(name), _) => Some(name.clone()),
+        (None, Some(name)) => Some(name.clone()),
+        (None, None) => active
+            .as_ref()
+            .map(|active| active.provider.clone())
+            .filter(|name| cfg.contains_key(name)),
     };
 
-    let (provider, base_url, api_key, active_model) =
-        if let Some((provider, base_url, api_key, saved_model)) = explicit_provider {
-            (provider, base_url, api_key, saved_model)
-        } else if let Some(active) = active
-            .as_ref()
-            .filter(|active| cfg.contains_key(&active.provider))
-        {
-            let provider = &cfg[&active.provider];
-            (
-                active.provider.clone(),
-                provider.base_url.clone(),
-                provider.key.clone(),
-                Some(active.model.clone()),
-            )
-        } else {
-            let (provider, base_url, api_key) = choose_provider(cfg)?;
-            (provider, base_url, api_key, None)
-        };
-
-    let (model, context_window) = if let Some(model) =
-        active_model.filter(|model| !model.is_empty())
-    {
-        println!(
-            "Using saved model '{}' from provider '{}' (--choose to pick another).",
-            model, provider
-        );
-        let window = lookup_context_window(client, &base_url, &api_key, &model).await;
-        (model, window)
-    } else {
+    let Some(provider_name) = chosen_provider else {
+        let (provider, base_url, api_key) = choose_provider(cfg)?;
         let chosen = choose_model(client, &base_url, &api_key).await?;
-        (chosen.id, chosen.context_window)
+        return Ok(NewTarget {
+            provider,
+            base_url,
+            api_key,
+            model: chosen.id,
+            context_window: chosen.context_window,
+        });
+    };
+
+    let provider = cfg.get(&provider_name).ok_or_else(|| {
+        format!(
+            "provider '{}' is not in ~/.agents/config.json; run with --choose to add it",
+            provider_name
+        )
+    })?;
+    let base_url = provider.base_url.clone();
+    let api_key = provider.key.clone();
+
+    // The model: the config wins, then the last-used model *on this provider* (a
+    // model saved for a different provider is not a preference here), then a menu.
+    let model = config_model.or_else(|| {
+        active
+            .as_ref()
+            .filter(|active| active.provider == provider_name)
+            .map(|active| active.model.clone())
+            .filter(|model| !model.is_empty())
+    });
+
+    let (model, context_window) = match model {
+        Some(model) => {
+            println!(
+                "Using model '{}' from provider '{}' (--choose to pick another).",
+                model, provider_name
+            );
+            let window = lookup_context_window(client, &base_url, &api_key, &model).await;
+            (model, window)
+        }
+        None => {
+            let chosen = choose_model(client, &base_url, &api_key).await?;
+            (chosen.id, chosen.context_window)
+        }
     };
 
     Ok(NewTarget {
-        provider,
+        provider: provider_name,
         base_url,
         api_key,
         model,
@@ -699,6 +696,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // and a warning, never a partial load — `command`+`args` is arbitrary code
     // execution at connect time, so half a config must not look available.
     install_mcp();
+
+    // The project/global config is read before any session exists: `disabled_tools`
+    // has to be in place before the first turn builds its tool list, and the rest of
+    // it (prices, model preference, retry budgets) is read where it is needed.
+    let project_config = install_project_config();
 
     if cli.list {
         print_sessions(&store)?;
@@ -764,6 +766,52 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let cfg = load_config()?;
 
+    // Resolve the fallback chain from the project config and the credentials.
+    // Each entry names a provider in `~/.agents/credential/config.json` and
+    // optionally a model; an unknown provider is warned and skipped, so one
+    // typo does not disable the whole chain.
+    {
+        let mut resolved = Vec::new();
+        for entry in &project_config.config.fallback {
+            let Some(cred) = cfg.get(&entry.provider) else {
+                eprintln!(
+                    "config: fallback provider '{}' is not in ~/.agents/config.json; skipped",
+                    entry.provider
+                );
+                continue;
+            };
+            let model = entry
+                .model
+                .clone()
+                .unwrap_or_else(|| project_config.config.model.clone().unwrap_or_default());
+            if model.is_empty() {
+                eprintln!(
+                    "config: fallback provider '{}' has no model (and no project model is set); skipped",
+                    entry.provider
+                );
+                continue;
+            }
+            resolved.push(chat::FallbackTarget {
+                provider: entry.provider.clone(),
+                base_url: cred.base_url.clone(),
+                model,
+                api_key: cred.key.clone(),
+            });
+        }
+        if !resolved.is_empty() {
+            let names: Vec<String> = resolved
+                .iter()
+                .map(|f| format!("{}:{}", f.provider, f.model))
+                .collect();
+            eprintln!(
+                "config: {} fallback provider(s) configured ({})",
+                resolved.len(),
+                names.join(", ")
+            );
+        }
+        chat::set_fallbacks(resolved);
+    }
+
     if let Some(target) = cli.resume.as_deref() {
         let mut loaded = store.load_session(target)?;
         let provider = loaded.session.provider.clone();
@@ -823,10 +871,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
             &loaded.session.model,
         );
 
-        let (launch, memory) = prompt_parts(&store);
+        let (launch, memory, handoff) = prompt_parts(&store);
         let parts = chat::PromptParts {
             launch_dir: &launch,
             memory: &memory,
+            handoff: &handoff,
         };
         let (mut history, mut next_seq) =
             history_from_session(&loaded.session, &loaded.messages, &parts)?;
@@ -875,16 +924,51 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let mut target = choose_new_target(&client, &cfg, &cli).await?;
+    let mut target = choose_new_target(&client, &cfg, &cli, &project_config.config).await?;
 
     let system_prompt = system_prompt();
-    let options = SessionOptions {
-        thinking: cli.thinking.unwrap_or(true),
-        stream: cli.stream.unwrap_or(true),
+    // Flags beat the config, which beats the built-in default. A field the config
+    // does not name is left at `SessionOptions::default()`, so a project that sets
+    // only `model` does not silently reset thinking or streaming.
+    let project = &project_config.config;
+    let mut options = SessionOptions {
+        thinking: cli.thinking.or(project.thinking).unwrap_or(true),
+        stream: cli.stream.or(project.stream).unwrap_or(true),
+        tool_choice: project
+            .tool_choice
+            .clone()
+            .unwrap_or_else(|| SessionOptions::default().tool_choice),
         ..Default::default()
     };
+    // Assigned rather than folded into the struct literal above because the fields
+    // are `#[serde(skip)]` and carry their own defaults; taking the config's value
+    // only when it is present keeps that default visible.
+    if let Some(attempts) = project.retry_attempts {
+        options.retry_attempts = attempts;
+    }
+    if let Some(wait) = project.retry_max_wait_secs {
+        options.retry_max_wait_secs = wait;
+    }
+    if let Some(timeout) = project.request_timeout_secs {
+        options.request_timeout_secs = timeout;
+    }
+    // The in-memory value has to agree with what a resume will read back, so the
+    // env overrides are applied before it is serialized — otherwise the first turn
+    // and the second would use different budgets.
+    let options = options.with_retry_overrides_from_env();
     let options_json = options.to_json();
     let cwd = env::current_dir()?.canonicalize()?.display().to_string();
+    // A model whose provider reports no context window gets one from the config, if
+    // it names that model: without it the gauge and the compaction thresholds have
+    // only the conservative 512k fallback to work from.
+    let context_window = target
+        .context_window
+        .or_else(|| app::project::context_windows(project).get(&target.model).copied());
+    // The project's rules are prepended to the default profile, so a project's deny
+    // is checked first — the ordering a first-match-wins policy requires.
+    let project_rules = app::project::permission_rules(project)?;
+    let mut rules = project_rules;
+    rules.extend(permissions::default_session_rules(&cwd));
     let mut session = store.create_session(NewSession {
         provider: &target.provider,
         base_url: &target.base_url,
@@ -892,10 +976,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         cwd: &cwd,
         system_prompt: &system_prompt,
         options_json: &options_json,
-        context_window: target.context_window.map_or(0, |window| window as i64),
+        context_window: context_window.map_or(0, |window| window as i64),
         // The builder profile: project reads, asks before writes, shell replacements
         // denied, web tools allowed for the leader.
-        permissions: &permissions::default_session_rules(&cwd),
+        permissions: &rules,
         ..NewSession::default()
     })?;
     remember_active(&target.provider, &target.base_url, &target.model);
@@ -906,10 +990,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         session.id, short_id
     );
 
-    let (launch, memory) = prompt_parts(&store);
+    let (launch, memory, handoff) = prompt_parts(&store);
     let parts = chat::PromptParts {
         launch_dir: &launch,
         memory: &memory,
+        handoff: &handoff,
     };
     let mut history = initial_history(&session, &parts);
     let mut next_seq = 1;

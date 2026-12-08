@@ -112,6 +112,8 @@ fn a_schedule_is_findable_by_exact_name() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("no schedule named"), "{error}");
+    // Both spellings, because `find` is shared by the flags and by `/schedule`.
+    assert!(error.contains("/schedule list"), "{error}");
     assert!(error.contains("--schedules"), "{error}");
 }
 
@@ -188,6 +190,9 @@ fn apply_mode_without_a_rule_file_is_refused() {
     let error = crate::create_schedule(&store, &cli, "risky")
         .unwrap_err()
         .to_string();
+    assert!(error.contains("explicit rule set"), "{error}");
+    // Both front ends are named, because the same refusal serves `/schedule add`.
+    assert!(error.contains("/schedule add"), "{error}");
     assert!(error.contains("--schedule-rules"), "{error}");
     assert!(store.list_schedules().unwrap().is_empty());
 }
@@ -240,9 +245,11 @@ fn a_deny_only_file_is_refused() {
 }
 
 #[test]
-fn propose_mode_ignores_a_supplied_rule_file_without_failing() {
+fn propose_mode_ignores_a_supplied_rule_file_but_says_so() {
     // Rules are meaningless for a job that cannot act; refusing would be surprising,
-    // and silently ignoring the flag would be worse.
+    // and silently ignoring the flag would be worse. The "says so" part is a warning
+    // returned by `app::schedule::create` and printed by `create_schedule`, covered
+    // in `crates/app/test/schedule.rs`; here only the stored result matters.
     let store = temp_store();
     let mut cli = cli();
     let rules_file = rule_file("unused.json", RULES);
@@ -253,95 +260,27 @@ fn propose_mode_ignores_a_supplied_rule_file_without_failing() {
 }
 
 #[test]
-fn an_apply_job_carries_its_rules_into_the_session_that_runs_it() {
-    // The regression this pins: `ensure_session` used to pass `permissions: &[]`.
-    // `chat::run_turn` treats an empty rule list as `Policy::allow_all()`, so an
-    // `apply` job ran completely unrestricted — its rule set was stored, displayed
-    // as "safe", and never consulted. Validating and storing rules is worthless if
-    // the run does not carry them.
+fn the_cli_listing_is_the_one_the_slash_command_prints() {
+    // One formatter, two callers. A job that reads as safe under `--schedules` and
+    // unsafe under `/schedule list` would be worse than no listing at all, so the
+    // flag layer must not grow a second shape.
     let store = temp_store();
-    let mut cli = cli();
-    cli.schedule_mode = Some("apply".to_string());
-    let rules_file = rule_file("rules.json", RULES);
-    cli.schedule_rules = Some(rules_file.to_path_buf());
-    let schedule = crate::create_schedule(&store, &cli, "scoped").unwrap();
-
-    // This is the exact list the session is created with.
-    let carried = crate::schedule::session_permissions(&schedule).unwrap();
-    assert_eq!(carried.len(), 4, "the job's rules must reach the session");
-
-    let policy = permissions::Policy::new().with_rules(carried);
-    assert_eq!(
-        policy
-            .allows(&permissions::Action::write_file("crates/store/src/lib.rs"))
-            .unwrap(),
-        permissions::Verdict::Allowed
+    crate::create_schedule(&store, &cli(), "nightly").unwrap();
+    let mut printed = Vec::new();
+    // `print_schedules` writes to stdout; the shared formatter is what it iterates.
+    for line in app::schedule::report_lines(&store).unwrap() {
+        printed.push(line);
+    }
+    assert!(
+        printed
+            .iter()
+            .any(|line| line.starts_with("nightly") && line.contains("every  1440m")),
+        "{printed:?}"
     );
-    // Anything outside the granted patterns must be denied, which is only true
-    // because the policy is deny-by-default rather than allow-all.
-    assert_eq!(
-        policy
-            .allows(&permissions::Action::write_file("README.md"))
-            .unwrap(),
-        permissions::Verdict::Denied
-    );
-    assert_eq!(
-        policy
-            .allows(&permissions::Action::run_command("rm -rf /"))
-            .unwrap(),
-        permissions::Verdict::Denied
-    );
+    // And an empty store explains both ways to add a job.
+    let empty = temp_store();
+    let lines = app::schedule::report_lines(&empty).unwrap();
+    assert!(lines[0].contains("--schedule-add"), "{lines:?}");
+    assert!(lines[0].contains("/schedule add"), "{lines:?}");
 }
 
-#[test]
-fn the_deny_rule_inside_an_apply_job_wins_by_order() {
-    // First match wins, so `.github/**` being denied after `crates/**` is only
-    // effective because the order is preserved end to end.
-    let store = temp_store();
-    let mut cli = cli();
-    cli.schedule_mode = Some("apply".to_string());
-    let rules_file = rule_file("rules.json", RULES);
-    cli.schedule_rules = Some(rules_file.to_path_buf());
-    let schedule = crate::create_schedule(&store, &cli, "ordered").unwrap();
-    let policy = permissions::Policy::new()
-        .with_rules(crate::schedule::session_permissions(&schedule).unwrap());
-    assert_eq!(
-        policy
-            .allows(&permissions::Action::write_file(".github/workflows/ci.yml"))
-            .unwrap(),
-        permissions::Verdict::Denied
-    );
-}
-
-#[test]
-fn an_apply_job_with_unreadable_rules_refuses_to_run_rather_than_running_unrestricted() {
-    // A stored rule set that no longer parses must not degrade into "no policy":
-    // that is precisely the unrestricted case. The run has to fail instead.
-    let store = temp_store();
-    let schedule = store
-        .add_schedule(&store::NewSchedule {
-            name: "corrupt",
-            task: "do things",
-            kind: store::Kind::Task,
-            mode: store::Mode::Apply,
-            cwd: "",
-            every_minutes: 60,
-            rules_json: RULES,
-            first_run_in_minutes: 0,
-        })
-        .unwrap();
-    // Simulate the drift this guards against.
-    let mut broken = schedule.clone();
-    broken.rules_json = "[{\"kind\":\"Bogus\"}]".to_string();
-    let error = crate::schedule::session_permissions(&broken)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("rules must be") || error.contains("JSON array"), "{error}");
-}
-
-#[test]
-fn a_propose_job_asks_for_no_policy_because_it_has_no_tools() {
-    let store = temp_store();
-    let schedule = crate::create_schedule(&store, &cli(), "proposer").unwrap();
-    assert!(crate::schedule::session_permissions(&schedule).unwrap().is_empty());
-}

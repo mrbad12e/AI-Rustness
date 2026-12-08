@@ -101,6 +101,19 @@ pub(super) fn handle_command(
     match command {
         Command::Compact => return Ok(CommandOutcome::Compact),
         Command::Dream => return Ok(CommandOutcome::Dream),
+        // A bare `/memorize` is a usage error, not a silent pass: the task is what
+        // the gather stage searches for.
+        Command::Memorize(task) => {
+            if task.trim().is_empty() {
+                app.apply(Update::Error(
+                    "Usage: /memorize <task> — for example /memorize \"the bwrap sandbox fix\"."
+                        .to_string(),
+                ));
+            } else {
+                return Ok(CommandOutcome::Memorize(task));
+            }
+        }
+        Command::Clear => return Ok(CommandOutcome::Clear),
         Command::Memory(action) => return Ok(CommandOutcome::Memory(action)),
         Command::Rewind => open_rewind(store, &session.id, app),
         Command::Init => {
@@ -115,6 +128,9 @@ pub(super) fn handle_command(
                 ))),
             }
         }
+        Command::Doctor => return Ok(CommandOutcome::Doctor),
+        Command::Export(request) => return Ok(CommandOutcome::Export(request)),
+        Command::Import(path) => return Ok(CommandOutcome::Import(path)),
         Command::Review(path) => return Ok(CommandOutcome::Review(path)),
         Command::Loop(request) => {
             if request.task.trim().is_empty() {
@@ -256,6 +272,10 @@ pub(super) fn handle_command(
         Command::Provider => return Ok(CommandOutcome::Provider),
         Command::Models => return Ok(CommandOutcome::Models),
         Command::Mcp(action) => return Ok(CommandOutcome::Mcp(action)),
+        Command::Schedule(action) => {
+            return Ok(CommandOutcome::Schedule(action));
+        }
+        Command::Cost(action) => return Ok(CommandOutcome::Cost(action)),
         Command::Decide(n) => return Ok(CommandOutcome::Decide(n)),
         Command::Unknown(name) => {
             app.apply(Update::Error(format!(
@@ -275,11 +295,25 @@ pub(super) enum CommandOutcome {
     Compact,
     /// Curate notes into memory; the caller owns the model request.
     Dream,
+    /// Consolidate and prune memory against this session's work; the caller owns
+    /// the model request and the confirmation prompt.
+    Memorize(String),
+    /// Write `HANDOFF.md` and start a fresh session; the caller owns the turn and
+    /// the reset.
+    Clear,
     /// Show or prune curated memory; the caller owns the store.
     Memory(commands::MemoryAction),
     New,
     /// Activate an agent; carries the agent name.
     AgentActivated(String),
+    /// Run the local diagnostics plus the model probe; the caller owns the
+    /// client and prints the report as one replacing block.
+    Doctor,
+    /// Write this transcript to a file; carries the parsed request.
+    Export(commands::ExportRequest),
+    /// Start a new session from an exported transcript and adopt it; carries the
+    /// file path.
+    Import(PathBuf),
     /// Show the provider menu and switch when the user picks one.
     Provider,
     /// List the current provider's models.
@@ -297,6 +331,12 @@ pub(super) enum CommandOutcome {
     /// Discover or install an MCP server from the Official MCP Registry; the
     /// caller owns the registry client and manifest directory.
     Mcp(commands::McpAction),
+    /// List, create, run, or inspect scheduled jobs; the caller owns the store and
+    /// the model request `run` needs.
+    Schedule(commands::ScheduleAction),
+    /// Report token usage and its estimated cost; the caller owns the store and
+    /// reads the price table from the project config.
+    Cost(commands::CostAction),
     /// Answer the pending decision by its number; the caller calls
     /// `decision::decision_api().answer_by_number(n)`.
     Decide(usize),

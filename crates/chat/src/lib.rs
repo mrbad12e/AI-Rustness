@@ -16,6 +16,7 @@
 //! - `turn`: the tool-calling loop.
 //! - `wire`: request/response JSON shapes.
 
+pub mod cache;
 mod cancel;
 mod complete;
 mod history;
@@ -29,7 +30,7 @@ mod wire;
 
 pub use chat_protocol::{
     ChatMessage, ChatObserver, FunctionCall, SessionOptions, SubagentEvent, SubagentInfo,
-    ThinkingKwargs, ToolCall,
+    ThinkingKwargs, TokenUsage, ToolCall, UsageTotals,
 };
 pub use cancel::CancelToken;
 pub use complete::complete;
@@ -45,7 +46,7 @@ pub use subagent::{
     set_subagent_host,
 };
 pub use tools::SubagentScope;
-pub use turn::{ApprovalFlow, Steering, run_turn, run_turn_with};
+pub use turn::{ApprovalFlow, FallbackTarget, Steering, fallbacks, run_turn, run_turn_with, set_fallbacks};
 
 #[cfg(test)]
 pub(crate) use stream::apply_stream_line;
@@ -114,13 +115,13 @@ pub fn system_prompt() -> String {
 }
 
 #[cfg(test)]
-#[path = "../test/subagent.rs"]
+#[path = "../test/subagent/mod.rs"]
 mod subagent_tests;
 
 #[cfg(test)]
-#[path = "../test/cancel.rs"]
+#[path = "../test/cancel/mod.rs"]
 mod cancel_tests;
 
 #[cfg(test)]
-#[path = "../test/chat.rs"]
+#[path = "../test/chat/mod.rs"]
 mod tests;

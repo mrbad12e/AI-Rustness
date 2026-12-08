@@ -45,6 +45,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "curate old notes into memory (one model request)",
     },
     CommandSpec {
+        name: "/memorize",
+        arguments: "<task>",
+        description: "consolidate and prune memory against this session's work (one model request)",
+    },
+    CommandSpec {
+        name: "/clear",
+        arguments: "",
+        description: "write HANDOFF.md for the next session, then start fresh",
+    },
+    CommandSpec {
         name: "/rewind",
         arguments: "",
         description: "jump back to an earlier turn in the TUI",
@@ -80,6 +90,21 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "create AGENTS.md with project instructions",
     },
     CommandSpec {
+        name: "/doctor",
+        arguments: "",
+        description: "check the sandbox, providers, database, MCP manifests, and model reachability",
+    },
+    CommandSpec {
+        name: "/export",
+        arguments: "[json|markdown] [<path>]",
+        description: "save this transcript to a file (JSON is lossless, Markdown is readable)",
+    },
+    CommandSpec {
+        name: "/import",
+        arguments: "<path>",
+        description: "start a new session from an exported transcript",
+    },
+    CommandSpec {
         name: "/review",
         arguments: "[path]",
         description: "review code in the given path (or the current directory)",
@@ -103,6 +128,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "/mcp",
         arguments: "<search|inspect|add|list|remove> <name>",
         description: "discover and install MCP servers from the Official MCP Registry",
+    },
+    CommandSpec {
+        name: "/schedule",
+        arguments: "[list|add <name> [mode=.. every=.. task=\"..\" rules=<path>]|remove|enable|disable|run|log <name>]",
+        description: "list, create, run, or inspect scheduled jobs (added by --schedule-add)",
+    },
+    CommandSpec {
+        name: "/cost",
+        arguments: "[total|prices]",
+        description: "show tokens spent this session (or in the database) and their estimated cost",
     },
     CommandSpec {
         name: "/new",
@@ -174,6 +209,65 @@ pub const MCP_SUBCOMMANDS: &[SubcommandSpec] = &[
     },
 ];
 
+/// The `/schedule` verbs, in the order the command's own usage message names them.
+///
+/// The argument form is `key=value` rather than bare positionals because a job has
+/// four optional settings and only one of them (`task`) is free text: `every=30`
+/// cannot be mistaken for a task, while `add nightly 30` can.
+pub const SCHEDULE_SUBCOMMANDS: &[SubcommandSpec] = &[
+    SubcommandSpec {
+        name: "list",
+        arguments: "",
+        description: "show every job, its next run, and its last three runs",
+    },
+    SubcommandSpec {
+        name: "add",
+        arguments: "<name> [mode=propose|apply] [every=<minutes>] [task=\"...\"] [rules=<path>]",
+        description: "create a job (defaults: the dream pass, propose-only, daily)",
+    },
+    SubcommandSpec {
+        name: "remove",
+        arguments: "<name>",
+        description: "delete a job and its run history",
+    },
+    SubcommandSpec {
+        name: "enable",
+        arguments: "<name>",
+        description: "allow a job to run again",
+    },
+    SubcommandSpec {
+        name: "disable",
+        arguments: "<name>",
+        description: "stop a job from being due; its history is kept",
+    },
+    SubcommandSpec {
+        name: "run",
+        arguments: "<name>",
+        description: "run a job now, whether or not it is due (needs the model)",
+    },
+    SubcommandSpec {
+        name: "log",
+        arguments: "<name> [<runs>]",
+        description: "show every recorded run with its full summary or proposal",
+    },
+];
+
+/// The `/cost` verbs. Three, because they answer three different questions: what
+/// did this conversation cost, what has this database cost, and what rates is the
+/// arithmetic using.
+pub const COST_SUBCOMMANDS: &[SubcommandSpec] = &[
+    SubcommandSpec {
+        name: "total",
+        arguments: "",
+        description: "every request recorded in this database, not just this session",
+    },
+    SubcommandSpec {
+        name: "prices",
+        arguments: "",
+        description: "the price table in effect and which config files supplied it",
+    },
+];
+
 /// The subcommands the input palette offers after `command`.
 ///
 /// A command without a fixed verb set returns an empty slice, so the palette
@@ -181,6 +275,8 @@ pub const MCP_SUBCOMMANDS: &[SubcommandSpec] = &[
 pub fn subcommands(command: &str) -> &'static [SubcommandSpec] {
     match command {
         "/mcp" => MCP_SUBCOMMANDS,
+        "/schedule" => SCHEDULE_SUBCOMMANDS,
+        "/cost" => COST_SUBCOMMANDS,
         _ => &[],
     }
 }
@@ -257,6 +353,331 @@ pub enum MemoryAction {
     Path,
 }
 
+/// The two `/export` formats.
+///
+/// The type lives in `commands` because parsing decides it: a format word
+/// (`/export json`) or the path's extension (`/export out.json`) both select it,
+/// and the front end must not re-derive that decision. `app::transcript` uses this
+/// same enum, so the writer and the parser cannot disagree about what `.md` means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Markdown,
+    Json,
+}
+
+impl ExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Markdown => "md",
+            ExportFormat::Json => "json",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportFormat::Markdown => "Markdown",
+            ExportFormat::Json => "JSON",
+        }
+    }
+
+    /// Recognises a format word: `/export json`, `/export markdown`.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "json" => Some(ExportFormat::Json),
+            "md" | "markdown" | "text" | "txt" => Some(ExportFormat::Markdown),
+            _ => None,
+        }
+    }
+
+    /// Infers the format from a path's extension, so `/export out.json` means
+    /// JSON without a format word.
+    pub fn from_path(path: &std::path::Path) -> Option<Self> {
+        match path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("json") => Some(ExportFormat::Json),
+            Some("md" | "markdown" | "txt") => Some(ExportFormat::Markdown),
+            _ => None,
+        }
+    }
+}
+
+/// One `/export` request. The path is the rest of the line, so it may contain
+/// spaces; `None` means "a default name in the launch directory".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportRequest {
+    pub format: ExportFormat,
+    pub path: Option<PathBuf>,
+}
+
+/// What `/schedule` should do. Parsed here so the REPL and the TUI share the
+/// verbs and the argument rules; the store and the model request stay with the
+/// caller.
+///
+/// Deliberately not a "run this job" toy: `Run` carries only the name, and the
+/// caller resolves it, because running a job is the same operation `--run-schedules`
+/// performs and there must be exactly one implementation of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleAction {
+    List,
+    /// Create a job. The rules file is read by the caller (it needs the filesystem
+    /// and `store::validate_rules`), so this carries the path, not the text.
+    Add {
+        name: String,
+        mode: Option<String>,
+        every_minutes: Option<i64>,
+        task: Option<String>,
+        rules_path: Option<PathBuf>,
+    },
+    Remove(String),
+    Enable(String),
+    Disable(String),
+    /// Run a job now, ignoring whether it is due. Carries the job name.
+    Run(String),
+    /// Show a job's recorded runs; `limit` is how many.
+    Log { name: String, limit: usize },
+    /// A verb this version does not know, with the text the user typed.
+    Unknown(String),
+}
+
+/// How many runs `/schedule log` prints when the user does not say.
+pub const DEFAULT_SCHEDULE_LOG_RUNS: usize = 10;
+
+/// Parses the text after `/schedule`.
+///
+/// The name is the first bare word; everything after it is `key=value` pairs, and a
+/// `task=` value may be quoted so it can contain spaces. A malformed pair is an
+/// error rather than being ignored: a user who typed `every=30m` expects to be told
+/// it is not a number of minutes, not to get a daily job.
+fn parse_schedule_action(rest: &str) -> ScheduleAction {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return ScheduleAction::List;
+    }
+    let (verb, tail) = match rest.split_once(char::is_whitespace) {
+        Some((verb, tail)) => (verb, tail.trim()),
+        None => (rest, ""),
+    };
+    let mut words = tail.split_whitespace();
+    let name = || {
+        words
+            .clone()
+            .next()
+            .map(|word| word.to_string())
+            .unwrap_or_default()
+    };
+    match verb {
+        "list" => ScheduleAction::List,
+        "add" => parse_schedule_add(tail),
+        "remove" => named(tail).map_or_else(
+            || ScheduleAction::Unknown("usage: /schedule remove <name>".to_string()),
+            ScheduleAction::Remove,
+        ),
+        "enable" => named(tail).map_or_else(
+            || ScheduleAction::Unknown("usage: /schedule enable <name>".to_string()),
+            ScheduleAction::Enable,
+        ),
+        "disable" => named(tail).map_or_else(
+            || ScheduleAction::Unknown("usage: /schedule disable <name>".to_string()),
+            ScheduleAction::Disable,
+        ),
+        "run" => named(tail).map_or_else(
+            || {
+                ScheduleAction::Unknown(
+                    "usage: /schedule run <name> — run a job now, whether or not it is due"
+                        .to_string(),
+                )
+            },
+            ScheduleAction::Run,
+        ),
+        "log" => match name() {
+            name if name.is_empty() => {
+                ScheduleAction::Unknown("usage: /schedule log <name> [<runs>]".to_string())
+            }
+            name => {
+                let limit = words
+                    .nth(1)
+                    .and_then(|word| word.parse::<usize>().ok())
+                    .unwrap_or(DEFAULT_SCHEDULE_LOG_RUNS)
+                    .clamp(1, 100);
+                ScheduleAction::Log { name, limit }
+            }
+        },
+        _ => ScheduleAction::Unknown(format!(
+            "unknown /schedule command '{}'. Try /schedule list, add, remove, enable, \
+             disable, run, or log.",
+            verb
+        )),
+    }
+}
+
+/// The name after a verb that takes only a name.
+fn named(tail: &str) -> Option<String> {
+    let name = tail.split_whitespace().next()?.to_string();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+/// Parses `add <name> [key=value]...`.
+fn parse_schedule_add(tail: &str) -> ScheduleAction {
+    let Some((name, rest)) = tail.split_once(char::is_whitespace) else {
+        return if tail.trim().is_empty() {
+            usage_add()
+        } else {
+            ScheduleAction::Add {
+                name: tail.trim().to_string(),
+                mode: None,
+                every_minutes: None,
+                task: None,
+                rules_path: None,
+            }
+        };
+    };
+    let name = name.trim().to_string();
+    let mut mode = None;
+    let mut every_minutes = None;
+    let mut task = None;
+    let mut rules_path = None;
+    let Some(settings) = pairs(rest.trim()) else {
+        return ScheduleAction::Unknown(format!(
+            "unbalanced quotes in '{}'. Close the value, as in task=\"review the diff\"",
+            rest.trim()
+        ));
+    };
+    for pair in settings {
+        let Some((key, value)) = pair.split_once('=') else {
+            return ScheduleAction::Unknown(format!(
+                "'{}' is not a setting. Use key=value: mode=propose, every=1440, \
+                 task=\"...\", rules=/path/to/rules.json",
+                pair
+            ));
+        };
+        let value = unquote(value.trim());
+        match key.trim() {
+            "mode" => mode = Some(value),
+            "every" => match value.parse::<i64>() {
+                Ok(minutes) => every_minutes = Some(minutes),
+                Err(_) => {
+                    return ScheduleAction::Unknown(format!(
+                        "every={} is not a number of minutes; write every=30 for half hourly",
+                        value
+                    ));
+                }
+            },
+            "task" => task = Some(value),
+            "rules" => rules_path = Some(PathBuf::from(value)),
+            other => {
+                return ScheduleAction::Unknown(format!(
+                    "unknown setting '{}'; /schedule add understands mode, every, task, \
+                     and rules",
+                    other
+                ));
+            }
+        }
+    }
+    ScheduleAction::Add {
+        name,
+        mode,
+        every_minutes,
+        task,
+        rules_path,
+    }
+}
+
+fn usage_add() -> ScheduleAction {
+    ScheduleAction::Unknown(
+        "usage: /schedule add <name> [mode=propose|apply] [every=<minutes>] \
+         [task=\"...\"] [rules=<path>]. The default is the dream pass, propose-only, \
+         daily."
+            .to_string(),
+    )
+}
+
+/// Splits `key=value` settings, keeping a quoted value such as `task="review it"`
+/// together.
+///
+/// Returns `None` when a quote is never closed. That is deliberate: silently
+/// dropping the unterminated remainder would create a job whose task is the first
+/// half of what the user wrote, and the user would only find out when it ran.
+fn pairs(text: &str) -> Option<Vec<String>> {
+    let mut pairs = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for character in text.chars() {
+        match quote {
+            Some(open) => {
+                current.push(character);
+                if character == open {
+                    quote = None;
+                }
+            }
+            None if character == '"' || character == '\'' => {
+                quote = Some(character);
+                current.push(character);
+            }
+            None if character.is_whitespace() => {
+                if !current.is_empty() {
+                    pairs.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(character),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if !current.is_empty() {
+        pairs.push(current);
+    }
+    Some(pairs)
+}
+
+/// Strips one layer of matching quotes, so `task="review it"` stores `review it`.
+fn unquote(value: &str) -> String {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 {
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if (first == b'"' || first == b'\'') && first == last {
+            return value[1..value.len() - 1].to_string();
+        }
+    }
+    value.to_string()
+}
+
+/// What `/cost` should do. Parsed here so both front ends agree on the verbs and
+/// so an unknown one is a usage message rather than a silently narrower report.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CostAction {
+    /// This session's recorded requests.
+    #[default]
+    Session,
+    /// Every request in this database.
+    Total,
+    /// The price table in effect, and where it came from.
+    Prices,
+    /// A verb this version does not know, with the text the user typed.
+    Unknown(String),
+}
+
+/// Parses the text after `/cost`.
+///
+/// Bare `/cost` is the session, because that is the number a user wants while
+/// working; `total` is the database, which is the number a quota makes urgent.
+fn parse_cost_action(rest: &str) -> CostAction {
+    match rest.trim() {
+        "" | "session" | "here" => CostAction::Session,
+        "total" | "all" | "database" | "db" => CostAction::Total,
+        "price" | "prices" | "rates" => CostAction::Prices,
+        other => CostAction::Unknown(format!(
+            "unknown /cost command '{}'. Try /cost, /cost total, or /cost prices.",
+            other
+        )),
+    }
+}
+
 /// What `/mcp` should do. Parsed here so the REPL and the TUI share the rules
 /// without either owning the registry client or the manifest directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,8 +704,18 @@ pub enum Command {
     Compact,
     Memory(MemoryAction),
     Dream,
+    /// `/memorize <task>` — consolidate and prune memory against this session.
+    Memorize(String),
+    /// `/clear` — write `HANDOFF.md`, then start a fresh session.
+    Clear,
     Rewind,
     Init,
+    /// `/doctor` — run the local diagnostics plus the model probe.
+    Doctor,
+    /// `/export [json|markdown] [<path>]` — write this transcript somewhere.
+    Export(ExportRequest),
+    /// `/import <path>` — load an exported transcript into a new session.
+    Import(PathBuf),
     Review(Option<String>),
     Loop(LoopRequest),
     Stream(ToggleArg),
@@ -297,6 +728,14 @@ pub enum Command {
     Skill(SkillSubcommand),
     Agent(AgentSubcommand),
     Mcp(McpAction),
+    /// `/schedule [list|add|remove|enable|disable|run|log]` — manage the jobs
+    /// `--schedule-add` defines. Carries the parsed action only; the store and the
+    /// model request stay with the caller.
+    Schedule(ScheduleAction),
+    /// `/cost [total|prices]` — what this session (or this database) has spent.
+    /// Carries the parsed scope only; the store and the price table stay with the
+    /// caller.
+    Cost(CostAction),
     /// `/decide <n>` — answer the pending question with option `n` (0 = show it).
     Decide(usize),
     New,
@@ -338,6 +777,13 @@ pub enum Handled {
     /// Curate stale notes into memory; the caller owns the model request and the
     /// store, `commands` owns only the parsing.
     Dream,
+    /// Consolidate and prune memory against this session's work. Carries the task
+    /// text verbatim (it may contain spaces), because it decides which terms the
+    /// gather stage searches for.
+    Memorize(String),
+    /// Write `HANDOFF.md` and start a fresh session. The caller owns the turn that
+    /// revises the file and the session reset, because both need its chat client.
+    Clear,
     /// Show or prune curated memory; the caller owns the store.
     Memory(MemoryAction),
     New,
@@ -356,6 +802,15 @@ pub enum Handled {
     Models,
     /// Initialize project instructions in the current directory.
     Init,
+    /// Run the local diagnostics and the model reachability probe; the caller
+    /// owns the HTTP client and the provider key.
+    Doctor,
+    /// Write this transcript to a file; the caller owns the live history and the
+    /// launch directory.
+    Export(ExportRequest),
+    /// Start a new session from an exported transcript; the caller owns the
+    /// store, the current provider, and adopting the new session.
+    Import(PathBuf),
     /// Review code at the given path; the caller owns the HTTP client and reads
     /// the target files, then sends a review request to the model.
     Review(Option<String>),
@@ -369,6 +824,12 @@ pub enum Handled {
     /// Discover or install an MCP server from the Official MCP Registry; the
     /// caller owns `reqwest` and the manifest directory.
     Mcp(McpAction),
+    /// List, create, run, or inspect scheduled jobs; the caller owns the store and
+    /// the model request a run needs.
+    Schedule(ScheduleAction),
+    /// Report token usage and its estimated cost; the caller owns the store and
+    /// reads the price table from the project config.
+    Cost(CostAction),
     /// Answer the pending decision: `n` is the 1-based option number, and
     /// `0`/`None` means "show what is waiting". The caller owns the decision
     /// store and calls `decision::decision_api()`.
@@ -386,6 +847,10 @@ impl Command {
         let command = match name {
             "/compact" => Command::Compact,
             "/dream" => Command::Dream,
+            // The rest of the line is the task, kept verbatim: it becomes a prompt
+            // and a model reads the line breaks.
+            "/memorize" => Command::Memorize(input[name.len()..].trim().to_string()),
+            "/clear" => Command::Clear,
             "/memory" => {
                 // The body of `/memory edit` may contain spaces, so the rest of the
                 // line is passed through unsplit instead of taking one word.
@@ -399,6 +864,10 @@ impl Command {
             }
             "/rewind" => Command::Rewind,
             "/init" => Command::Init,
+            "/doctor" => Command::Doctor,
+            // The whole remainder: a path may contain spaces.
+            "/export" => Command::Export(parse_export(&input[name.len()..])),
+            "/import" => Command::Import(PathBuf::from(input[name.len()..].trim())),
             "/review" => Command::Review(parts.next().map(|p| p.to_string())),
             "/loop" => Command::Loop(parse_loop(input[name.len()..].trim_start())),
             "/stream" => Command::Stream(parse_toggle(parts.next())),
@@ -414,6 +883,9 @@ impl Command {
             "/provider" => Command::Provider,
             "/models" => Command::Models,
             "/mcp" => Command::Mcp(parse_mcp(parts)),
+            // The whole remainder, unsplit: `task="review the diff"` contains spaces.
+            "/schedule" => Command::Schedule(parse_schedule_action(&input[name.len()..])),
+            "/cost" => Command::Cost(parse_cost_action(&input[name.len()..])),
             "/agents" => Command::Agent(parse_agent(parts)),
             "/decide" => Command::Decide(parse_decide(parts)),
             other => Command::Unknown(other.to_string()),
@@ -795,6 +1267,42 @@ fn parse_decide(mut parts: std::str::SplitWhitespace<'_>) -> usize {
     }
 }
 
+/// Parses `/export [json|markdown] [<path>]`.
+///
+/// The first word is a format only when it is exactly a known format word;
+/// otherwise the whole remainder is the path, which is what makes
+/// `/export my notes.md` work. A path's extension chooses the format when no
+/// word does, and Markdown is the default so a bare `/export` writes something a
+/// human can read.
+fn parse_export(rest: &str) -> ExportRequest {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return ExportRequest {
+            format: ExportFormat::Markdown,
+            path: None,
+        };
+    }
+    let (first, tail) = match rest.split_once(char::is_whitespace) {
+        Some((first, tail)) => (first, tail.trim()),
+        None => (rest, ""),
+    };
+    if let Some(format) = ExportFormat::parse(first) {
+        return ExportRequest {
+            format,
+            path: if tail.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(tail))
+            },
+        };
+    }
+    let path = PathBuf::from(rest);
+    ExportRequest {
+        format: ExportFormat::from_path(&path).unwrap_or(ExportFormat::Markdown),
+        path: Some(path),
+    }
+}
+
 /// Parses `/loop`'s arguments. The first word is an iteration cap only when it
 /// is a bare number, so a task whose first word merely contains digits ("3x
 /// flaky tests ...") is still a task rather than a truncated prompt.
@@ -1101,9 +1609,10 @@ pub fn skills_text(skills: &[SkillInfo]) -> String {
 /// `None` when there are no skills or the directory cannot be read, so the block
 /// is simply omitted rather than telling a child to look at nothing.
 ///
-/// The leader reaches skills through `/skill:<name> <task>`, which the *binary*
-/// runs; a child cannot run that command, so naming the files is the only way to
-/// hand it one. Used for `SubagentTarget::skills`.
+/// The leader reaches skills through `@skill:<name> <task>` (which the turn path
+/// runs) or `/skill:<name> <task>` (which the *binary* runs); a child can do
+/// neither, so naming the files is the only way to hand it one. Used for
+/// `SubagentTarget::skills`.
 pub fn skills_hint() -> Option<String> {
     let skills = list_skills().ok()?;
     if skills.is_empty() {
@@ -1228,12 +1737,38 @@ pub fn handle(
     match Command::parse(input) {
         Some(Command::Compact) => Ok(Handled::Compact),
         Some(Command::Dream) => Ok(Handled::Dream),
+        // A bare `/memorize` is a usage error rather than a silent pass: the task
+        // is what the gather stage searches for, so without one the command would
+        // be `/dream` with a different name and a worse candidate list.
+        Some(Command::Memorize(task)) => {
+            if task.trim().is_empty() {
+                println!(
+                    "Usage: /memorize <task> — for example /memorize \"the bwrap sandbox fix\"."
+                );
+                Ok(Handled::Done)
+            } else {
+                Ok(Handled::Memorize(task))
+            }
+        }
+        Some(Command::Clear) => Ok(Handled::Clear),
         Some(Command::Memory(action)) => Ok(Handled::Memory(action)),
         Some(Command::Rewind) => {
             println!("Rewind is available in the TUI (/rewind).");
             Ok(Handled::Done)
         }
         Some(Command::Init) => Ok(Handled::Init),
+        Some(Command::Doctor) => Ok(Handled::Doctor),
+        Some(Command::Export(request)) => Ok(Handled::Export(request)),
+        Some(Command::Import(path)) => {
+            if path.as_os_str().is_empty() {
+                println!(
+                    "Usage: /import <path> — load a transcript written by /export into a new session."
+                );
+                Ok(Handled::Done)
+            } else {
+                Ok(Handled::Import(path))
+            }
+        }
         Some(Command::Stream(ToggleArg::Toggle)) => {
             let desired = !options.stream;
             set_stream(desired, options, store, session)?;
@@ -1317,6 +1852,8 @@ pub fn handle(
         }
         Some(Command::Agent(agent)) => handle_agent(agent),
         Some(Command::Mcp(action)) => Ok(Handled::Mcp(action)),
+        Some(Command::Schedule(action)) => Ok(Handled::Schedule(action)),
+        Some(Command::Cost(action)) => Ok(Handled::Cost(action)),
         Some(Command::New) => {
             println!("Starting a new conversation session.");
             Ok(Handled::New)
@@ -1455,5 +1992,5 @@ fn agent_name(subcommand: &AgentSubcommand) -> Option<&str> {
 }
 
 #[cfg(test)]
-#[path = "../test/commands.rs"]
+#[path = "../test/commands/mod.rs"]
 mod tests;

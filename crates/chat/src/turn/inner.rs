@@ -17,8 +17,15 @@ pub(super) async fn run_turn_inner<'a>(
     counter: Option<StepCounter>,
 ) -> Result<TurnReport> {
     let mut counter = counter;
-    let clean_base = session.base_url.trim_end_matches('/');
-    let chat_url = format!("{}/chat/completions", clean_base);
+    // The active API key: starts as the caller's key and is reassigned when a
+    // fallback switch changes the provider. A local `String` rather than a
+    // reborrow of the parameter, because the parameter is `&str` and the
+    // fallback's key lives in the `FallbackTarget`.
+    let mut active_api_key = api_key.to_string();
+    // Which fallback entry to try next. Advanced when the current provider
+    // exhausts its retries on a transient failure; reset is not needed because
+    // a successful request never reaches the fallback code.
+    let mut fallback_index: usize = 0;
 
     // The root session id of this turn: a child's `parent_id` is the leader's id,
     // and delegation is at most one level deep, so the whole delegation tree shares
@@ -55,6 +62,14 @@ pub(super) async fn run_turn_inner<'a>(
     // and only a `dyn`-free borrow stops that — the restore has to happen in the
     // delegation frame, which is where the parent's value is still known.
     tools::sandbox::set_access_grants(turn_grants(session));
+    // The subset of those that outlives the turn: the session row and the user's
+    // project approvals, but *not* a one-turn `y` answer. `background_exec` reads
+    // this to refuse a job whose sandbox would keep a temporary grant alive for
+    // as long as it runs (bwrap fixes its mounts at `exec`).
+    tools::sandbox::set_persistent_grants(merge_grants(
+        &session.sandbox_grants,
+        &user_approvals(session).access,
+    ));
 
     // Built once, at the turn boundary. `api_tools` is never rebuilt between
     // rounds: mutating the tool array mid-turn invalidates the provider's prompt
@@ -130,6 +145,11 @@ pub(super) async fn run_turn_inner<'a>(
             observer.steering(&text);
         }
 
+        // Recomputed each iteration because a fallback switch changes
+        // `session.base_url` and therefore the endpoint.
+        let clean_base = session.base_url.trim_end_matches('/');
+        let chat_url = format!("{}/chat/completions", clean_base);
+
         let payload = ChatRequest {
             model: session.model.clone(),
             messages: history.clone(),
@@ -149,8 +169,8 @@ pub(super) async fn run_turn_inner<'a>(
         let (msg, streamed) = match Box::pin(send_request(
             || {
                 let mut request = client.post(&chat_url).json(&payload);
-                if !api_key.is_empty() {
-                    request = request.bearer_auth(api_key);
+                if !active_api_key.is_empty() {
+                    request = request.bearer_auth(&active_api_key);
                 }
                 request
             },
@@ -164,6 +184,43 @@ pub(super) async fn run_turn_inner<'a>(
         {
                 Ok(result) => result,
                 Err(error) => {
+                    // A transient failure may be recoverable by switching to a
+                    // fallback provider. Only retryable failures (429, 5xx,
+                    // connection, timeout) are worth trying — a bad key or a
+                    // wrong model on the next provider would not help.
+                    let fallbacks = super::fallbacks();
+                    if error.is_retryable() && fallback_index < fallbacks.len() {
+                        let next = &fallbacks[fallback_index];
+                        fallback_index += 1;
+                        observer.info(&format!(
+                            "provider '{}' failed ({}), switching to fallback '{}' (model '{}')",
+                            session.provider,
+                            error.message("chat request"),
+                            next.provider,
+                            next.model,
+                        ));
+                        // Update the session in memory and in the store, so a
+                        // resume keeps the provider it ended on.
+                        session.provider = next.provider.clone();
+                        session.base_url = next.base_url.clone();
+                        session.model = next.model.clone();
+                        active_api_key = next.api_key.clone();
+                        if let Err(err) = store.update_provider(
+                            &session.id,
+                            &session.provider,
+                            &session.base_url,
+                            &session.model,
+                        ) {
+                            observer.warning(&format!(
+                                "could not persist fallback switch: {err:#}"
+                            ));
+                        }
+                        // Retry the request with the new provider. The next
+                        // iteration of the loop rebuilds the payload (which
+                        // reads `session.model`) and the chat URL (which reads
+                        // `session.base_url`).
+                        continue 'tool_round;
+                    }
                     // Keep the reason for the caller: `observer.error` is the
                     // only thing the *user* sees, and it writes no message row,
                     // so a delegation would otherwise lose the cause entirely.
@@ -180,6 +237,28 @@ pub(super) async fn run_turn_inner<'a>(
                     break 'tool_round;
                 }
             };
+
+        // The provider's own numbers for this request, recorded before anything
+        // else is done with the reply. Every tool round is another request, and a
+        // request that produced only tool calls still cost what it cost. A
+        // provider that sent no `usage` is skipped rather than written as zero:
+        // "unknown" and "free" are different answers to `/cost`, and a zero row
+        // would count the request while contributing nothing to the total.
+        //
+        // Written here rather than reported to the caller because this loop is the
+        // only place that sees every request, and it already holds the `Store`; a
+        // failed write must not kill the turn, so it is a warning.
+        if let Some(usage) = streamed.usage.filter(|usage| usage.is_reported())
+            && let Err(error) = store.record_usage(
+                &session.id,
+                store::RequestKind::Chat,
+                &session.model,
+                usage.input,
+                usage.output,
+            )
+        {
+            observer.warning(&format!("could not record token usage: {error:#}"));
+        }
 
         // Streaming already forwarded reasoning deltas; only non-streamed
         // reasoning needs the complete block reported here.
@@ -366,8 +445,12 @@ pub(super) async fn run_turn_inner<'a>(
                 DenialCause::Programs(&denied_programs)
             };
             // What the approver is shown, and what a session approval grants.
+            // A network grant has no path, so it is shown as the network target
+            // it is; `read_file ""` would name no directory at all.
             let display_action = access_grant.as_ref().map(|grant| {
-                if grant.write {
+                if grant.network {
+                    Action::network("access")
+                } else if grant.write {
                     Action::write_file(&grant.path)
                 } else {
                     Action::read_file(&grant.path)
@@ -652,9 +735,11 @@ pub(super) async fn run_turn_inner<'a>(
                 let owner = todo_owner.clone();
                 let label = todo_label.clone();
                 match tokio::task::spawn_blocking(move || {
-                    tools::with_decision_owner(Some(&owner), Some(&label), || {
-                        tools::with_todo_owner(Some(&owner), Some(&label), || {
-                            tools::with_note_scope(Some(&run), || execute_tool(&name, &args))
+                    tools::with_background_owner(Some(&owner), || {
+                        tools::with_decision_owner(Some(&owner), Some(&label), || {
+                            tools::with_todo_owner(Some(&owner), Some(&label), || {
+                                tools::with_note_scope(Some(&run), || execute_tool(&name, &args))
+                            })
                         })
                     })
                 })
@@ -689,13 +774,19 @@ pub(super) async fn run_turn_inner<'a>(
                 && !is_error
                 && let Some(grant) = &access_grant
             {
-                match session
-                    .sandbox_grants
-                    .iter_mut()
-                    .find(|existing| existing.path == grant.path)
-                {
-                    Some(existing) => existing.write |= grant.write,
-                    None => session.sandbox_grants.push(grant.clone()),
+                if grant.network {
+                    if !session.sandbox_grants.iter().any(|existing| existing.network) {
+                        session.sandbox_grants.push(grant.clone());
+                    }
+                } else {
+                    match session
+                        .sandbox_grants
+                        .iter_mut()
+                        .find(|existing| existing.path == grant.path)
+                    {
+                        Some(existing) => existing.write |= grant.write,
+                        None => session.sandbox_grants.push(grant.clone()),
+                    }
                 }
                 if let Err(error) =
                     store.update_sandbox_grants(&session.id, &session.sandbox_grants)

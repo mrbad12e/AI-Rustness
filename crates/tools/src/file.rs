@@ -1,25 +1,183 @@
 use super::*;
 
 pub(super) fn read_file(path: &str) -> Result<String, String> {
-	fs::read_to_string(path).map_err(|e| format!("read_file({}): {}", path, e))
+	check_file_size(path, "read_file")?;
+	let content = fs::read_to_string(path).map_err(|e| format!("read_file({}): {}", path, e))?;
+	let total = content.lines().count();
+	if total == 0 {
+		return Ok(format!("{}: (empty)", path));
+	}
+	Ok(render_file_lines(path, &content, total))
 }
 
 pub(super) fn read_lines(path: &str, start: usize, end: Option<usize>) -> Result<String, String> {
+	check_file_size(path, "read_lines")?;
 	let content = fs::read_to_string(path).map_err(|e| format!("read_lines({}): {}", path, e))?;
-	let all: Vec<&str> = content.lines().collect();
-	if all.is_empty() {
+	let total = content.lines().count();
+	if total == 0 {
 		return Ok(format!("{}: (empty)", path));
 	}
 
-	let total = all.len();
-	let start = start.max(1).min(total);
-	let end = end.unwrap_or(total).clamp(start, total);
-
-	let mut out = String::new();
-	for (offset, line) in all[start - 1..end].iter().enumerate() {
-		out.push_str(&format!("{}: {}\n", start + offset, line));
+	let start = start.max(1);
+	// Clamping a too-large `start` down to the last line would silently return
+	// the wrong part of the file; naming the miss lets the model correct it.
+	if start > total {
+		return Ok(format!(
+			"{}: start {} is past the end of the file ({} lines)",
+			path, start, total
+		));
 	}
-	Ok(out)
+	let end = end.unwrap_or(total).clamp(start, total);
+	Ok(render_numbered_lines(&content, start, end, total))
+}
+
+/// `read_file`'s plain-text rendering.
+///
+/// The body stays unnumbered: it is what the model copies into `str_replace`,
+/// and stripping numbers from every snippet is exactly the kind of avoidable
+/// mistake line numbers in the read path would introduce.
+///
+/// The whole file is returned whenever it fits in the tool-output envelope, so
+/// `read_file` does not page a 30 kB file or stop at an arbitrary line count.
+/// Only a file larger than [`READ_MAX_CHARS`] is paged, and then the footer
+/// names the total and the `read_lines` start that continues it. A single line
+/// larger than the whole envelope is shown clipped with a note pointing at
+/// `grep`, since no `start` can make it fit a tool result.
+fn render_file_lines(path: &str, content: &str, total: usize) -> String {
+	let mut out = String::new();
+	let mut chars = 0usize;
+	let mut shown = 0usize;
+	let mut clipped = false;
+	// `split_inclusive` keeps each line's own terminator, so a CRLF file comes
+	// back with CRLF intact. `lines()` would strip the `\r`, and the model would
+	// then copy an LF snippet that `str_replace` cannot match against a CRLF file.
+	for line in content.split_inclusive('\n') {
+		let line_chars = line.chars().count();
+		let room = READ_MAX_CHARS.saturating_sub(chars);
+		if line_chars > room {
+			// Only the first line can be too large to render at all; show the
+			// prefix so a minified file still gives the model something to work
+			// with, and say the line was clipped.
+			if shown == 0 && room > 2 {
+				out.extend(line.chars().take(room - 2));
+				out.push('…');
+				out.push('\n');
+				shown = 1;
+				clipped = true;
+			}
+			break;
+		}
+		out.push_str(line);
+		chars += line_chars;
+		shown += 1;
+	}
+
+	if shown == total && !clipped {
+		return out;
+	}
+	let mut footer = format!(
+		"\n[read_file: {} has {} lines; showing lines 1-{}",
+		path, total, shown
+	);
+	if clipped {
+		footer.push_str(&format!(" (line {} is clipped)", shown));
+	}
+	if shown < total {
+		footer.push_str(&format!(
+			"; call read_lines with start={} for the rest",
+			shown + 1
+		));
+	} else if clipped {
+		footer.push_str(
+			"; this line alone exceeds the read budget, so use grep to find offsets or bash to inspect it",
+		);
+	}
+	footer.push(']');
+	out.push_str(&footer);
+	out
+}
+
+/// `read_lines`'s `N: text` rendering, with the same envelope budget.
+///
+/// Every returned line is complete, so it can be copied into `str_replace`
+/// without stripping a partial line first; the footer names the next `start`
+/// when the range did not fit. A single requested line larger than the whole
+/// envelope is the one exception: it is shown clipped with a `grep` note.
+fn render_numbered_lines(content: &str, start: usize, end: usize, total: usize) -> String {
+	let mut out = String::new();
+	let mut chars = 0usize;
+	let mut last = start - 1;
+	let mut clipped = false;
+	for (offset, line) in content
+		.lines()
+		.skip(start - 1)
+		.take(end - start + 1)
+		.enumerate()
+	{
+		let number = start + offset;
+		let prefix = format!("{}: ", number);
+		let prefix_chars = prefix.chars().count();
+		let line_chars = line.chars().count();
+		let cost = prefix_chars + line_chars + 1;
+		if chars + cost > READ_MAX_CHARS {
+			// A first line bigger than the whole budget still gets a prefix, so
+			// the model learns why the range is otherwise empty.
+			let room = READ_MAX_CHARS.saturating_sub(chars + prefix_chars + 2);
+			if offset == 0 && room > 0 {
+				out.push_str(&prefix);
+				out.extend(line.chars().take(room));
+				out.push('…');
+				out.push('\n');
+				last = number;
+				clipped = true;
+			}
+			break;
+		}
+		out.push_str(&prefix);
+		out.push_str(line);
+		out.push('\n');
+		chars += cost;
+		last = number;
+	}
+
+	if last >= end && !clipped {
+		return out;
+	}
+	let mut footer = format!(
+		"\n[read_lines: showing lines {}-{} of {} lines",
+		start, last, total
+	);
+	if clipped {
+		footer.push_str(&format!(
+			"; line {} is longer than the read budget, so use grep to find offsets or bash to inspect it",
+			last
+		));
+	} else if last < end {
+		footer.push_str(&format!(
+			"; call again with start={} for the rest",
+			last + 1
+		));
+	}
+	footer.push(']');
+	out.push_str(&footer);
+	out
+}
+
+/// Refuses to read a file larger than [`MAX_READ_FILE_BYTES`]. The entire file
+/// is loaded into memory before the output is clipped, so a multi-hundred-MB
+/// file would spike RSS and risk an OOM kill — often of the user's editor,
+/// not the harness. The model is told to use `bash` (`head`/`tail`/`sed`) or
+/// `grep` instead.
+fn check_file_size(path: &str, tool: &str) -> Result<(), String> {
+	let meta = fs::metadata(path).map_err(|e| format!("{}({}): {}", tool, path, e))?;
+	if meta.len() > MAX_READ_FILE_BYTES {
+		return Err(format!(
+			"{}({}): file is too large ({} bytes; max {} bytes). \
+			 Use bash with head/tail/sed to read a portion, or grep to search for specific content.",
+			tool, path, meta.len(), MAX_READ_FILE_BYTES
+		));
+	}
+	Ok(())
 }
 
 pub(super) fn str_replace(
@@ -28,6 +186,7 @@ pub(super) fn str_replace(
 	new_str: &str,
 	replace_all: bool,
 ) -> Result<String, String> {
+	check_file_size(path, "str_replace")?;
 	let content = fs::read_to_string(path).map_err(|e| format!("str_replace read({}): {}", path, e))?;
 	if old_str.is_empty() {
 		return Err(format!(

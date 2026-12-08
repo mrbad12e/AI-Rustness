@@ -24,6 +24,49 @@ impl App {
         }
     }
 
+    /// Pushes a compacted-context boundary entry at the end of the current
+    /// transcript (the focused child's, or the session's own).
+    ///
+    /// The entry is collapsed by default: the renderer draws a single
+    /// placeholder marker built from `CompactedSpan::rows` instead of the
+    /// entry's text, and clicking the row (through the existing
+    /// `Action::ToggleCollapse`) expands it to show `text` — the preformatted
+    /// summary plus the raw folded rows. `text` must already contain everything
+    /// the expanded view needs; `push_compacted` only stores it verbatim.
+    pub fn push_compacted(&mut self, rows: usize, text: impl Into<String>) {
+        let mut entry = Entry::new(Role::Info, text);
+        entry.collapsed = true;
+        entry.compacted = Some(CompactedSpan { rows });
+        // Preformatted so the expanded view renders the raw transcript as-is,
+        // without Markdown re-wrapping that would mangle the row prefixes.
+        entry.blocks = markdown::preformatted(&entry.text);
+        self.push_entry(entry);
+    }
+
+    /// Rewrites the compacted boundary at `index` after a newer compaction
+    /// superseded it: the folded-row count drives the collapsed marker, and the
+    /// text carries the new summary plus its span.
+    ///
+    /// The layout cache is keyed by width and the tool toggle only, so changing
+    /// either field has to invalidate it explicitly.
+    pub fn set_compacted(&mut self, index: usize, rows: usize, text: impl Into<String>) {
+        let text = text.into();
+        let Some(entry) = self.transcript_entries_mut().get_mut(index) else {
+            return;
+        };
+        if entry.compacted.is_none() {
+            // Not a boundary any more (the transcript was cleared or a rewind
+            // rewrote it): leave it alone rather than turn an ordinary row into
+            // a collapsible one.
+            return;
+        }
+        entry.compacted = Some(CompactedSpan { rows });
+        entry.text = text;
+        entry.blocks = markdown::preformatted(&entry.text);
+        entry.invalidate_layout();
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     /// The buffer new entries go to: the running child's transcript, or the
     /// session's own when no delegation is in flight.
     pub(super) fn target_entries(&mut self) -> &mut Vec<Entry> {
@@ -31,6 +74,29 @@ impl App {
             Some(id) => self.child_entries.entry(id).or_default(),
             None => &mut self.entries,
         }
+    }
+
+    /// Pushes an info block, replacing the previous one this method pushed.
+    ///
+    /// The replacement only happens while the old block is still the last
+    /// transcript row: once anything else was written (a message, a tool
+    /// result, another command's output) the old block is part of what the user
+    /// was reading, so a repeat appends a fresh one below it.
+    pub(super) fn push_info_block(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        let supersedes_previous = self
+            .entries
+            .last()
+            .is_some_and(|last| {
+                last.role == Role::Info
+                    && self.last_info_block.as_deref() == Some(last.text.as_str())
+            });
+        if supersedes_previous {
+            self.entries.pop();
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.last_info_block = Some(text.clone());
+        self.push(Role::Info, text);
     }
 
     pub(super) fn append_stream(&mut self, role: Role, text: &str) {
@@ -168,6 +234,7 @@ impl App {
                 let text = self.routed_text(&text);
                 self.push(Role::Info, text);
             }
+            Update::InfoBlock(text) => self.push_info_block(text),
             Update::Attribution(text) => {
                 self.current_owner = Some(text);
                 self.revision = self.revision.wrapping_add(1);

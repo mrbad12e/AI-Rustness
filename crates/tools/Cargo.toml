@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+agents = { path = "../agents" }
 glob.workspace = true
 permissions = { path = "../permissions" }
 reqwest = { workspace = true, features = ["blocking"] }
@@ -12,3 +13,12 @@ serde_json.workspace = true
 store = { path = "../store" }
 todo = { path = "../todo" }
 decision = { path = "../decision" }
+
+# The Landlock backend (Linux only): unprivileged, self-imposed filesystem and
+# network restrictions for hosts where `bwrap` is not installed. See
+# `docs/sandbox.md`.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+# One informational syscall in `sandbox.rs`: the Landlock ABI level, which the
+# crate hides on purpose and `/doctor` reports.
+libc = "0.2.186"

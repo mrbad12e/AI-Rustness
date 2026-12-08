@@ -164,20 +164,42 @@ impl Store {
 
 	fn list_sessions_where(&self, limit: usize, roots_only: bool) -> Result<Vec<SessionSummary>> {
 		let filter = if roots_only {
-			"WHERE s.parent_id = ''"
+			"AND parent_id = ''"
 		} else {
 			""
 		};
+		// Two deliberate choices, both about cost on a large database:
+		//
+		// 1. LIMIT applies to sessions *before* any message row is counted. The
+		//    old query joined every message in the database, grouped, then
+		//    sorted and limited, so opening `/sessions` did work proportional to
+		//    the whole transcript history. Counting inside the outer SELECT now
+		//    touches only the sessions actually returned.
+		// 2. A session with no non-system message is not a conversation: it is
+		//    a row created for a provider switch or an aborted start, and it used
+		//    to appear as "0 msgs" at the top of the picker. `EXISTS` stops at the
+		//    first real message, and both it and the count are served by
+		//    `idx_messages_session_role` (migration 010).
+		//
+		// The count includes messages folded into a compaction summary. It is a
+		// size indicator for the picker, not "messages currently in the context
+		// window", and a fully compacted session must not look empty.
 		let sql = format!(
 			"SELECT s.id, s.title, s.updated_at, s.model, s.parent_id,
-			        COALESCE(SUM(CASE WHEN m.role <> 'system' AND m.seq > s.compacted_until
-			                          THEN 1 ELSE 0 END), 0)
-			 FROM sessions s
-			 LEFT JOIN messages m ON m.session_id = s.id
-			 {filter}
-			 GROUP BY s.id
-			 ORDER BY s.updated_at DESC, s.id DESC
-			 LIMIT ?1"
+			        (SELECT COUNT(*) FROM messages m
+			          WHERE m.session_id = s.id AND m.role <> 'system')
+			 FROM (
+			     SELECT id, title, updated_at, model, parent_id
+			     FROM sessions
+			     WHERE EXISTS (
+			         SELECT 1 FROM messages m
+			         WHERE m.session_id = sessions.id AND m.role <> 'system'
+			     )
+			     {filter}
+			     ORDER BY updated_at DESC, id DESC
+			     LIMIT ?1
+			 ) s
+			 ORDER BY s.updated_at DESC, s.id DESC"
 		);
 		let mut stmt = self.conn.prepare(&sql)?;
 		let rows = stmt.query_map(params![limit as i64], |row| {
@@ -228,6 +250,29 @@ impl Store {
 			params![system_prompt, session_id],
 		)?;
 		tx.commit()?;
+		Ok(())
+	}
+
+	/// Updates the session's provider, base URL, and model, so a fallback switch
+	/// persists and a resumed session keeps the provider it ended on. Returns
+	/// an error if the session does not exist.
+	pub fn update_provider(
+		&mut self,
+		session_id: &str,
+		provider: &str,
+		base_url: &str,
+		model: &str,
+	) -> Result<()> {
+		let changed = self.conn.execute(
+			"UPDATE sessions
+			 SET provider = ?1, base_url = ?2, model = ?3,
+			     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+			 WHERE id = ?4",
+			params![provider, base_url, model, session_id],
+		)?;
+		if changed == 0 {
+			bail!("session {} not found", session_id);
+		}
 		Ok(())
 	}
 

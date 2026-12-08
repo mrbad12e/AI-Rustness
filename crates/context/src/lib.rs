@@ -9,7 +9,7 @@
 use std::future::Future;
 
 use anyhow::{anyhow, Result};
-use chat_protocol::ChatMessage;
+use chat_protocol::{ChatMessage, ToolCall};
 
 /// Messages kept verbatim after a compaction; everything older becomes summary.
 pub const DEFAULT_KEEP_RECENT: usize = 8;
@@ -27,19 +27,99 @@ pub const WARN_PERCENT: usize = 80;
 /// Usage at or above this percentage is critical; `/compact` should run now.
 pub const CRITICAL_PERCENT: usize = 95;
 
+/// How full is too full, and how much to keep when compacting.
+///
+/// A value type rather than three constants at the point of use, because a project
+/// can override them (`[compaction]` in `.agents/config.toml`) and every reader —
+/// the gauge, the level, the compaction call — must consult the *same* set. Three
+/// copies of "80" is how a warning fires at a threshold the compaction does not
+/// agree with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Thresholds {
+    pub warn_percent: usize,
+    pub critical_percent: usize,
+    /// Messages kept verbatim; everything older becomes the summary.
+    pub keep_recent: usize,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self {
+            warn_percent: WARN_PERCENT,
+            critical_percent: CRITICAL_PERCENT,
+            keep_recent: DEFAULT_KEEP_RECENT,
+        }
+    }
+}
+
+impl Thresholds {
+    /// The levels actually used, pulled back into something coherent.
+    ///
+    /// A crossing pair (`warn >= critical`) would make the warning level
+    /// unreachable or the critical level fire first, so it is repaired here rather
+    /// than in the config loader: a caller that sets them from a flag or a test has
+    /// to get the same repair. `keep_recent` of zero would summarize the very
+    /// message the model is answering, so it is floored at one.
+    pub fn sanitized(self) -> Self {
+        let critical = self.critical_percent.clamp(1, 100);
+        let warn = self.warn_percent.min(critical.saturating_sub(1));
+        Self {
+            warn_percent: warn,
+            critical_percent: critical,
+            keep_recent: self.keep_recent.max(1),
+        }
+    }
+}
+
+/// The thresholds in effect for this process.
+///
+/// Process-wide rather than threaded through every call, following the same
+/// `OnceLock` pattern as `tools::set_memory_roots` and `tools::set_disabled_tools`:
+/// the value comes from one config read at startup, it never changes during a run,
+/// and the alternative is an extra parameter on a dozen call sites that all only
+/// ever pass the same thing. Only the first call takes effect, so one test cannot
+/// redirect another mid-run.
+static THRESHOLDS: std::sync::OnceLock<Thresholds> = std::sync::OnceLock::new();
+
+/// Install the compaction thresholds. Only the first call has an effect.
+pub fn set_thresholds(thresholds: Thresholds) -> bool {
+    THRESHOLDS.set(thresholds.sanitized()).is_ok()
+}
+
+/// The thresholds in effect: the configured ones, or the defaults.
+pub fn thresholds() -> Thresholds {
+    THRESHOLDS.get().copied().unwrap_or_default().sanitized()
+}
+
 /// Roughly four characters per token, the usual English/code estimate.
 const CHARS_PER_TOKEN: usize = 4;
 /// Input budget for a single summarization request (keeps one request inside
 /// most context windows even when the whole transcript is much larger).
 const SUMMARY_INPUT_CHARS: usize = 48_000;
 /// Per-message clip inside a summarization transcript.
-const MESSAGE_CHARS: usize = 8_000;
+///
+/// Deliberately small: one long tool result used to be able to spend the whole
+/// input budget on text the summary will not contain anyway. The summarizer
+/// needs to know *what* was tried, not to read the output again.
+const MESSAGE_CHARS: usize = 2_000;
 
-pub const SUMMARY_SYSTEM_PROMPT: &str = "You compress conversation history into a condensed file-list summary so a coding assistant can continue from the summary alone.\n\nReply WITHOUT any prose or explanations. Format:\n- FILE: <path> (one per line for each key file)\n- CMD: <command> (only if a notable command was run)\n- DECISION: <brief description> (only if a decision was made)\n- ERROR: <brief description> (only if an error occurred)\n\nExample:\n- FILE: crates/todo/src/lib.rs\n- CMD: cargo test\n- DECISION: added todo_add tool\n\nKeep it strictly to the format above. No introductions, no apologies, no apologies.";
+/// Clip for one tool call argument or result, which is rendered as a single
+/// line of the form `- bash: cargo test → ok`.
+const TOOL_CHARS: usize = 240;
+
+/// Most file paths carried over as observed facts.
+const MAX_FILES: usize = 12;
+/// Most commands carried over as observed facts.
+const MAX_COMMANDS: usize = 8;
+
+pub const SUMMARY_SYSTEM_PROMPT: &str = "You compress a coding-assistant conversation into a short brief that the assistant can continue from. Keep only what it needs to keep working: what the user wants, what was decided, and what is left.\n\nReply with ONLY the lines below, and leave a line out entirely when it does not apply. No prose, no headings, no preamble.\n- GOAL: <what the user is trying to achieve, one sentence>\n- DONE: <something now finished, one line each, at most 3>\n- NEXT: <something still outstanding, one line each, at most 3>\n- DECISION: <a choice made and why, one line each, at most 3>\n- BLOCKER: <an unresolved error or open question, one line each, at most 2>\n\nRules: keep each line under 100 characters. Drop anything the user did not ask for, any description of how a tool works, and any restatement of the transcript. Files and commands are collected separately, so do not list them yourself.";
 
 /// Output cap for one summarization request, sent as `max_output_tokens`.
-/// Summaries are prose, so a small budget keeps the request cheap and bounded.
-pub const SUMMARY_MAX_OUTPUT_TOKENS: usize = 131072;
+///
+/// A two-page brief is plenty; the previous 131_072-token cap let one summary
+/// grow larger than the history it was replacing, which defeated the point of
+/// compacting.
+pub const SUMMARY_MAX_OUTPUT_TOKENS: usize = 2_048;
 
 /// Result of a successful compaction.
 #[derive(Debug, Clone)]
@@ -90,10 +170,17 @@ impl ContextUsage {
     }
 
     pub fn level(&self) -> ContextLevel {
+        self.level_with(thresholds())
+    }
+
+    /// The level against explicit thresholds, so a caller that has them in hand
+    /// does not have to install them process-wide first.
+    pub fn level_with(&self, thresholds: Thresholds) -> ContextLevel {
+        let thresholds = thresholds.sanitized();
         let percent = self.percent();
-        if percent >= CRITICAL_PERCENT {
+        if percent >= thresholds.critical_percent {
             ContextLevel::Critical
-        } else if percent >= WARN_PERCENT {
+        } else if percent >= thresholds.warn_percent {
             ContextLevel::Warning
         } else {
             ContextLevel::Normal
@@ -200,13 +287,21 @@ pub fn plan(
     Some((history[..split].to_vec(), history[split..].to_vec()))
 }
 
+/// Hard cap on a stored summary.
+///
+/// The output-token cap bounds the model's reply, but a gateway that ignores
+/// `max_output_tokens` would otherwise let a "summary" be larger than the
+/// history it replaced. Truncating here keeps a bad provider from undoing the
+/// compaction it was asked to perform.
+pub const SUMMARY_MAX_CHARS: usize = 8_000;
+
 /// Canonical summary message inserted into history (and replayed on resume).
 pub fn summary_message(summary: &str) -> ChatMessage {
     ChatMessage {
         role: "system".to_string(),
         content: Some(format!(
             "Summary of the conversation so far (older messages were compacted):\n{}",
-            summary.trim()
+            clip(summary.trim(), SUMMARY_MAX_CHARS)
         )),
         tool_call_id: None,
         tool_calls: None,
@@ -277,10 +372,40 @@ pub fn summary_request(previous: Option<&str>, messages: &[ChatMessage]) -> Vec<
 }
 
 /// Renders messages as plain text for the summarizer.
+///
+/// Each tool result is folded into the call that produced it, so one tool round
+/// costs one line instead of two multi-KB blocks:
+///
+/// ```text
+/// ASSISTANT: I'll look at the parser.
+/// - read_file: {"path": "src/parse.rs"} → 812 lines, the recursive descent parser
+/// ```
 pub fn transcript(messages: &[ChatMessage]) -> String {
+    // Results are looked up by call id, because a `tool` row does not say which
+    // call it answers.
+    let results = messages
+        .iter()
+        .filter(|message| message.role == "tool")
+        .filter_map(|message| {
+            message.tool_call_id.as_deref().map(|id| {
+                (
+                    id,
+                    clip_line(message.content.as_deref().unwrap_or(""), TOOL_CHARS),
+                )
+            })
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+
     let mut out = String::new();
     for message in messages {
-        let line = render_message(message);
+        // The system prompt is this session's standing instructions (persona,
+        // launch directory, memory). It is not part of the conversation and it
+        // is sent again on every turn, so summarizing it wastes budget and
+        // invites the summary to restate instructions back at the model.
+        if message.role == "system" || message.role == "tool" {
+            continue;
+        }
+        let line = render_message(message, &results);
         if !line.trim().is_empty() {
             out.push_str(&line);
             out.push('\n');
@@ -289,25 +414,147 @@ pub fn transcript(messages: &[ChatMessage]) -> String {
     out
 }
 
-fn render_message(message: &ChatMessage) -> String {
+/// One transcript line per message, with any tool results folded into the
+/// assistant call that produced them.
+fn render_message(
+    message: &ChatMessage,
+    results: &std::collections::HashMap<&str, String>,
+) -> String {
     let content = clip(message.content.as_deref().unwrap_or(""), MESSAGE_CHARS);
     match message.role.as_str() {
         "user" => format!("USER: {}", content),
         "assistant" => {
-            let mut rendered = format!("ASSISTANT: {}", content);
+            let mut rendered = if content.trim().is_empty() {
+                "ASSISTANT:".to_string()
+            } else {
+                format!("ASSISTANT: {}", content)
+            };
             if let Some(calls) = &message.tool_calls {
                 for call in calls {
                     rendered.push_str(&format!(
-                        "\n[tool call: {}({})]",
+                        "\n- {}: {}",
                         call.function.name,
-                        clip(&call.function.arguments, 500)
+                        tool_label(call)
                     ));
+                    if let Some(result) = results.get(call.id.as_str()) {
+                        let result = result.trim();
+                        if !result.is_empty() {
+                            rendered.push_str(&format!(" → {result}"));
+                        }
+                    }
                 }
             }
             rendered
         }
-        "tool" => format!("TOOL RESULT: {}", content),
         other => format!("{}: {}", other.to_uppercase(), content),
+    }
+}
+
+/// What to show for one tool call in the summarizer transcript.
+///
+/// A `subagent` call's arguments are the *child's* instruction plus the prompt
+/// the child read. None of that is context the parent has to carry forward, and
+/// including it was what made summaries balloon: one delegated run could add a
+/// whole prompt to every later compaction. Only the delegation itself is worth
+/// recording.
+fn tool_label(call: &ToolCall) -> String {
+    if call.function.name == "subagent" {
+        let agent = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+            .ok()
+            .and_then(|arguments| {
+                arguments
+                    .get("agent")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "sub-agent".to_string());
+        return format!("delegated to {agent}");
+    }
+    clip_line(&call.function.arguments, TOOL_CHARS)
+}
+
+/// Appends the files and commands recorded so far to a summary, in one line
+/// each, so they survive compaction without the model spending lines on them.
+///
+/// These are observed facts: a path is here because a tool opened or wrote it,
+/// and a command is here because a shell tool ran it, so they cannot be
+/// hallucinated or silently dropped. Appending them to the stored text (rather
+/// than asking the model to repeat them) also means the TUI's expanded view and
+/// the model see the same summary.
+pub fn with_facts(summary: &str, messages: &[ChatMessage]) -> String {
+    let facts = fact_lines(messages);
+    if facts.is_empty() {
+        summary.to_string()
+    } else if summary.trim().is_empty() {
+        facts.trim_end().to_string()
+    } else {
+        format!("{}\n{}", summary.trim(), facts.trim_end())
+    }
+}
+
+/// The files this chunk touched and the commands it ran, so the model does not
+/// have to spend summary lines on them.
+///
+/// These are observed facts, not model judgement: a path appears because a tool
+/// opened or wrote it, and a command appears because the shell or a program tool
+/// ran it. Extracted mechanically so they cannot be hallucinated, dropped, or
+/// reformatted differently on every compaction.
+fn fact_lines(messages: &[ChatMessage]) -> String {
+    let mut files: Vec<String> = Vec::new();
+    let mut commands: Vec<String> = Vec::new();
+    for message in messages {
+        let Some(calls) = &message.tool_calls else {
+            continue;
+        };
+        for call in calls {
+            let name = call.function.name.as_str();
+            let Ok(arguments) = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+            else {
+                continue;
+            };
+            let field = |key: &str| {
+                arguments
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(|value| clip_line(value.trim(), TOOL_CHARS))
+                    .filter(|value| !value.is_empty())
+            };
+            match name {
+                "read_file" | "write_file" | "edit_file" | "str_replace" => {
+                    if let Some(path) = field("path") {
+                        push_unique(&mut files, path, MAX_FILES);
+                    }
+                }
+                "bash" => {
+                    if let Some(command) = field("command") {
+                        push_unique(&mut commands, command, MAX_COMMANDS);
+                    }
+                }
+                // A delegated task is the child's own instruction, not something
+                // the parent has to remember.
+                "subagent" => {}
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = String::new();
+    if !files.is_empty() {
+        out.push_str("FILES TOUCHED: ");
+        out.push_str(&files.join(", "));
+        out.push('\n');
+    }
+    if !commands.is_empty() {
+        out.push_str("COMMANDS RUN: ");
+        out.push_str(&commands.join("; "));
+        out.push('\n');
+    }
+    out
+}
+
+fn push_unique(items: &mut Vec<String>, value: String, max: usize) {
+    if items.len() < max && !items.contains(&value) {
+        items.push(value);
     }
 }
 
@@ -320,14 +567,32 @@ fn clip(text: &str, max: usize) -> String {
     clipped
 }
 
+/// Collapses a multi-line value into one line, then clips it.
+///
+/// Tool arguments and results are multi-line by nature; leaving the newlines in
+/// would turn one call into a block of transcript and break the "one line per
+/// tool round" shape the summarizer is told to expect.
+fn clip_line(text: &str, max: usize) -> String {
+    let flattened = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    clip(&flattened, max)
+}
+
 /// Groups messages into summarization requests under the input budget.
+///
+/// Sizes are measured with the same rendering [`transcript`] uses, so a chunk
+/// cannot overflow the budget because its tool results were counted twice.
 fn chunks(messages: &[ChatMessage]) -> Vec<Vec<ChatMessage>> {
+    let empty = std::collections::HashMap::new();
     let mut chunks = Vec::new();
     let mut current: Vec<ChatMessage> = Vec::new();
     let mut size = 0;
 
     for message in messages {
-        let length = render_message(message).chars().count() + 1;
+        let length = if message.role == "tool" {
+            0
+        } else {
+            render_message(message, &empty).chars().count() + 1
+        };
         if !current.is_empty() && size + length > SUMMARY_INPUT_CHARS {
             chunks.push(std::mem::take(&mut current));
             size = 0;
@@ -373,7 +638,9 @@ where
         if summary.is_empty() {
             return Err(anyhow!("the summarizer returned an empty summary"));
         }
-        carried = Some(summary);
+        // The facts accumulate across chunks: the last chunk only knows the
+        // files it saw, but the summary has to cover the whole span.
+        carried = Some(with_facts(&summary, &history[..split]));
     }
     let summary = carried.ok_or_else(|| anyhow!("nothing to summarize"))?;
 

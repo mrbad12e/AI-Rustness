@@ -115,12 +115,24 @@ goes back to the model as tool output, so it should read as an explanation.
 
 | Tool | Arguments | Notes |
 | --- | --- | --- |
-| `read_file` | `path` | UTF-8 only; whole file (then clipped at 40k chars) |
+| `read_file` | `path` | UTF-8 only; the whole file, paged only above ~39k chars |
 | `read_lines` | `path`, `start`, `end` | 1-based, inclusive; prefers over `sed -n`/`head`/`tail` |
 
-`read_lines` clamps rather than failing: `start` is forced into
-`1..=total`, then `end` into `start..=total`. Output is `N: line` per line. An
+Both reads share one budget, `READ_MAX_CHARS` (39k) — just under the global
+clip, because hitting that clip drops the middle of the result without saying
+what was missed. `read_file` assembles the whole file and returns it **with no
+page or footer** when it fits, so a normal file takes one call; only a file
+larger than the envelope is paged, and then the footer names the range shown,
+the total line count, and the `start` that continues it. A single line larger
+than the entire envelope is shown clipped with a `grep` pointer, since no
+`start` can make it fit. `read_lines` returns complete numbered lines and names
+the next `start` when the range did not fit. `read_file`'s body is unnumbered so
+it can be copied into `str_replace`; `read_lines` prints `N: line` per line. An
 empty file returns `"<path>: (empty)"`.
+
+`read_lines` clamps `end` into `start..=total`, but a `start` past the end is
+reported (`start N is past the end of the file (M lines)`) rather than silently
+clamped to the last line, which used to return the wrong part of the file.
 
 ### Writing
 
@@ -184,7 +196,9 @@ out: `rg --line-number --no-heading --color never --with-filename -- <pattern>
 <path>`, and falls back to `grep -r -n -I` when `rg` is missing *or* exits 127.
 Exit code 1 means "no matches" and is reported as `No matches found.` rather
 than an error — which is why it uses `run_output()` and interprets the status
-itself.
+itself. Each match line is clipped to `GREP_LINE_MAX_CHARS` (400) so one
+generated or minified line cannot crowd out the others, and when `max_results`
+truncates the list the footer says `showing N of M matching lines`.
 
 ### Shell
 
@@ -192,16 +206,94 @@ itself.
 | --- | --- | --- |
 | `bash` | `command` | `bash -c <command>`, fresh shell per call |
 
-It goes through `sandbox::run_command` and therefore through the sandbox
-described below:
+It goes through `sandbox::run_command_with_timeout` and therefore through the
+sandbox described below:
 
-- **300 s** cap (`COMMAND_TIMEOUT`), enforced on the process group;
+- **300 s** default cap (`COMMAND_TIMEOUT`), enforced on the process group. The
+  model can override it per call with `timeout_secs`, clamped to 1–3600 s
+  (`command_timeout`), so a long build does not need a harness change;
 - **stdin closed**, so a tool can never consume the harness's terminal input;
 - output clipped at 40k chars.
 
 The `bash` description is written for the model and carries most of the
 operational advice: `cd` does not persist between calls, redirect both streams
-for background processes, use the file tools for files.
+for a backgrounded child, use the file tools for files.
+
+A command killed by its own timeout reports the last 2 000 chars of **stdout and
+stderr** and names the recovery (a resumable tool, a larger `timeout_secs`, or
+`background_exec`). It used to report stderr only, so a model that logged
+progress to stdout got a bare "timed out" and nothing to diagnose.
+
+### Background jobs
+
+| Tool | Arguments | Notes |
+| --- | --- | --- |
+| `background_exec` | `command`, `log` | starts a job that outlives the call; same sandbox as `bash` |
+| `background_poll` | `id` (optional) | state, elapsed, log path, output since the last poll; no id lists the session's jobs |
+| `background_kill` | `id` | `SIGKILL` to the process group, plus the output so far |
+
+`bash` is bounded at 300 s (3600 s at most), which leaves a command whose
+duration cannot be estimated — a huge `rsync`, a `pg_dump`, a full test sweep —
+with nowhere to go. These three tools add that, and change as little as
+possible:
+
+- **the child is spawned by `SandboxedCommand`**, so `background_exec` cannot
+  drift from `bash`: same bwrap argv, same `SANDBOX_ENV` allowlist, same home
+  mask, same `--unshare-net`. "Unbounded" buys time, not visibility. This is the
+  one property to preserve in any future edit; the check is that `spawn_output`
+  is the *only* spawn path;
+- **`--die-with-parent` now names the harness.** The registry owns the child, so
+  the tool call can return while the command keeps running, and nothing a job
+  starts can outlive the harness. (A model cannot detach on its own: `nohup … &`
+  and `setsid` both die with the sandbox, which the `bash` description no longer
+  claims otherwise — it asks only for the redirection, which is still what keeps
+  `DRAIN_GRACE` from delaying the result);
+- **the job is inspected as a command**, on both axes: `Action::tool(name)` and
+  `Action::run_command(command)`. `action_for_tool` and `command_for_tool` each
+  carry a `background_exec` arm, so `deny_command("sed")` applies to a job
+  exactly as it applies to `bash`. Dropping either arm has no visible symptom —
+  the deny would simply stop firing — which is why
+  `chat::turn::policy`'s test asserts both tools produce the same verdict;
+- **only persistent grants may back a job.** bwrap fixes its mounts at `exec`,
+  so a directory granted with a one-turn `y` would stay in the job's namespace
+  for the job's whole life — the user answered "this turn only" and would get an
+  hour. `run_turn` publishes `turn_grants(session)` as the *installed* set and
+  `merge_grants(session.sandbox_grants, user_approvals)` as the *persistent* one
+  (`set_persistent_grants`); `background_exec` refuses and names the fix
+  (`request_access` for session/project access, or a foreground `bash`) when a
+  directory is only in the first;
+- **45 minutes max** (`BACKGROUND_TTL`), killed on the poll that notices it. The
+  report tells the model to hand the command and the log path to the user
+  instead, because a job that long is a human's decision;
+- **four concurrent** per session (`MAX_BACKGROUND_JOBS`); bwrap sets no memory
+  or CPU ceiling of its own, so a model that could start sixteen builds (as the
+  TUI's `crates/shells` allows a human to) would be a way to exhaust the machine;
+- **the log is required and must end in `.log`/`.txt`.** A poll reports only the
+  last 2 000 chars per stream, so the full output has to be somewhere durable
+  that `read_file` can reach. The tool description says so, and the refusal for a
+  bad path repeats the `>> path 2>&1` form;
+- **leader-only.** The family is in `SUBAGENT_EXCLUDED_TOOLS`: a child runs
+  inside the leader's turn and reports back when it returns, so a job it left
+  would have nobody to poll it and would still be holding the parent's grants.
+  It is in `LOCAL_TOOLS`, never `WEB_TOOLS`, so a `repo` child could not pair a
+  poll with a fetch even if the exclusion were lifted;
+- **session-scoped** by `with_background_owner` (the `with_todo_owner` shape),
+  cleared by `clear_background_session` on the TUI's `/new` and session switch.
+  One session's id is not addressable from another.
+
+`background_poll` is the clock: there is no monitor thread. `reap` runs at the
+top of every `background_*` call, so an exit is noticed by the poll that reads it
+— and the reap deliberately does not drain the buffers, so the final output is
+still reported once instead of being discarded by the call that observed the
+exit.
+
+> **Not reused: `crates/shells`.** It is the right shape (`start`/`poll`/`kill`,
+> bounded tail, outlives the turn) but it is deliberately unsandboxed — "these
+> are the user's own commands" — so a model tool built on it would hand a job
+> every credential bwrap hides. The poll/tail *code* is the pattern; `start()` is
+> the trap.
+
+### `request_access` and directory grants
 
 > **There used to be an `execute` tool** taking `program` + `args` and running it
 > without a shell. It was removed because it bought nothing: the sandbox and the
@@ -216,7 +308,8 @@ for background processes, use the file tools for files.
 
 | Tool | Arguments | Notes |
 | --- | --- | --- |
-| `request_access` | `path`, `access` (`"read"` default, or `"write"`) | asks the user, installs a grant |
+| `request_access` | `path`, `access` (`"read"` default, or `"write"`) | asks the user, installs a directory grant |
+| `request_access` | `network: true` | asks the user, lets sandboxed commands reach the network |
 
 This is the only tool that **forces a user approval even on an unrestricted
 session** — the request *is* the consent question. Validation lives in
@@ -234,6 +327,11 @@ duplicating) and the tool returns:
 > `read+write access to <path> is granted; bash can use it now. A one-turn
 > approval ends with this turn, a session approval is kept on resume, and a
 > project approval is kept for every session in this directory.`
+
+A network grant has no path and installs no mount: it stops
+`SandboxedCommand::new` from adding `--unshare-net`, under the same one-turn /
+session / project lifetime as a directory grant. It is all-or-nothing — a
+`bwrap` namespace is fixed at `exec` — so there is no per-host variant.
 
 The full lifecycle — where grants are stored, how they are bound, `covers()` —
 is in [`permissions.md`](permissions.md#directory-grants). The short version is
@@ -253,9 +351,9 @@ Both use `reqwest::blocking` with `user_agent("my-rust-harness/0.1.0")`, and bot
 are **denied** by the default profile.
 
 These do **not** go through the sandbox — they are the harness's own HTTP
-client, which is why `bash` cannot reach the network while `web_fetch` can. The
-distinction is worth being precise about: `--unshare-net` confines the *command*,
-not the process.
+client, which is why a `bash` call without a network grant cannot reach the
+network while `web_fetch` can. The distinction is worth being precise about:
+`--unshare-net` confines the *command*, not the process.
 
 `web_search` parses the HTML with hand-rolled string scanning
 (`extract_duckduckgo_results` → `extract_attr` → `strip_tags`), not an HTML
@@ -385,18 +483,25 @@ platform sandbox when one is available.
 ```rust
 pub struct SandboxedCommand {
     command: Command,
-    sandboxed: bool,
     timeout: Duration,
+    limits: ResourceLimits,
+    masked_home: Vec<String>,
+    masked_runtime: Vec<String>,
 }
 ```
 
+There is no unsandboxed variant — see "Neither available" below.
+
 ### Platform profiles
 
-**Linux — bubblewrap** (`bwrap`, used if found on `PATH`):
+**Linux — bubblewrap** (`bwrap`, used if found on `PATH`), optionally preceded by
+`prlimit` when a resource ceiling is configured:
 
 ```
---die-with-parent --new-session --unshare-net
---ro-bind / /            read-only root
+prlimit --as=<bytes> [--cpu=<secs>] [--nproc=<n>] --   only when limited
+--die-with-parent --new-session [--unshare-net unless a network grant]
+--tmpfs /                the root is a whitelist, not a read-only host
+--ro-bind /usr /usr ...  system tree read-only
 --dev /dev  --proc /proc
 --bind /tmp /tmp         host /tmp writable
 --bind <project> <project>
@@ -404,10 +509,16 @@ pub struct SandboxedCommand {
 --chdir <project> -- <command> <args>
 ```
 
-`--ro-bind / /` makes the *host* `/tmp` read-only too, which breaks
-`cargo test`, `mktemp`, and anything that expects a scratch dir. Binding `/tmp`
-back through read-write is what keeps normal work possible — and the files land
-in the real `/tmp`, so the file tools and `Ctrl-B` can see them.
+Resource ceilings are `RLIMIT_AS` (on by default, 8 GiB), `RLIMIT_CPU` and
+`RLIMIT_NPROC` (both off), set by `HARNESS_SANDBOX_MEMORY_MB`,
+`HARNESS_SANDBOX_CPU_SECS` and `HARNESS_SANDBOX_MAX_PROCS`; `0` disables a
+dimension. A configured ceiling that cannot be applied refuses the command
+instead of running it unbounded. Details: [`sandbox.md`](sandbox.md#resource-limits).
+
+`--tmpfs /` makes the host `/tmp` absent, and the root is read-only, so `/tmp` is
+bound through read-write: that keeps `cargo test`, `mktemp` and anything that
+expects a scratch dir working, and the files land in the real `/tmp`, so the file
+tools and `Ctrl-B` can see them.
 
 **macOS — seatbelt** (`sandbox-exec -p <profile>`), roughly:
 
@@ -418,15 +529,18 @@ in the real `/tmp`, so the file tools and `Ctrl-B` can see them.
 (allow file-write* (subpath "<project>"))
 (deny file-write* (subpath "<project>/.git"))
 (allow file-write* (subpath "<grant>"))   per write grant
-(deny network*)
+(deny network*)           (allow network* when a network grant is installed)
 ```
 
 Note the asymmetry: on macOS every read is allowed, so read grants need no
 profile line at all. On both platforms `.git` is protected from writes.
 
-**Neither available** → a plain `Command` with `is_sandboxed() == false`. The
-tool still runs; the confinement is gone. Anything that depends on the sandbox
-for correctness should check `is_sandboxed()` (the tests do) or skip.
+**Neither available** → `SandboxedCommand::new` returns an error and nothing
+runs. There is deliberately no unsandboxed fallback: a plain spawn would hand a
+granted interpreter the real `$HOME`, the network, and every inherited secret,
+and it would do so silently. The type cannot represent an unsandboxed command,
+so there is no `is_sandboxed()` to check — callers either get a confined command
+or an error, and the sandbox tests skip on an error.
 
 ### Running is bounded
 
@@ -438,9 +552,10 @@ for correctness should check `is_sandboxed()` (the tests do) or skip.
   exited. Here the reader threads get `DRAIN_GRACE` (250 ms) after the child
   exits and then whatever arrived is returned.
 - the child is polled every 10 ms (`POLL_INTERVAL`);
-- at `COMMAND_TIMEOUT` (300 s) the **process group** is killed
-  (`kill -KILL -<pid>`, then `child.kill()`), and the call returns a
-  `TimedOut` error carrying the last 2,000 characters of stderr;
+- at the command's timeout (default `COMMAND_TIMEOUT`, 300 s; `bash` may set
+  1–3600 s per call) the **process group** is killed (`kill -KILL -<pid>`, then
+  `child.kill()`), and the call returns a `TimedOut` error carrying the last
+  2,000 characters of stderr;
 - `stdin` is always `Stdio::null()`.
 
 Two entry points, different exit-code semantics:
@@ -451,7 +566,8 @@ Two entry points, different exit-code semantics:
 | `run_output()` | returned as-is in `Output.status` |
 
 `grep` needs the second: exit 1 means "no matches", which is a normal result.
-`with_timeout` overrides the cap — it exists so tests do not wait 300 s.
+`with_timeout` overrides the cap: `bash` uses it for the model's `timeout_secs`,
+and tests use it so they do not wait 300 s.
 
 ## The three process-wide knobs
 

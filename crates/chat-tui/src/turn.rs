@@ -364,6 +364,15 @@ pub(super) async fn run_ui_turn(
                         }
                     }
                 }
+                // A long tool call sends nothing while it runs: a `cargo build`
+                // can take minutes between the `tool_call` update and its
+                // result, so a turn that only repainted on changes left the
+                // status line frozen — spinner and all — for the whole command.
+                // Repainting while the turn is in flight keeps the spinner
+                // turning; the per-entry wrap cache makes a 30 fps frame cheap.
+                if app.busy() {
+                    dirty = true;
+                }
                 if dirty {
                     app.tick();
                     terminal.draw(app)?;

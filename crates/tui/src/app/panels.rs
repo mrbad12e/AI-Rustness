@@ -53,6 +53,9 @@ impl App {
             Role::ToolCall | Role::Tool if entry.tool_preview_name().is_some() => {
                 entry.expanded = !entry.expanded;
             }
+            Role::Info if entry.compacted.is_some() => {
+                entry.collapsed = !entry.collapsed;
+            }
             _ => return,
         }
         // The cached lines describe the previous collapse/expand state.
@@ -92,6 +95,8 @@ impl App {
         self.todos_section = PanelSectionState::default();
         self.subagents_section = PanelSectionState::default();
         self.panel_layout = PanelLayout::default();
+        // The transcript was wiped, so there is no block left to replace.
+        self.last_info_block = None;
     }
 
     /// A sub-agent run started. Replaces any row with the same id, otherwise

@@ -56,6 +56,16 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		Rule::ask_tool("str_replace"),
 		Rule::ask_tool("write_file"),
 		Rule::allow_tool("bash"),
+		// Background jobs are `bash` with a longer clock, not a new capability:
+		// the same command axis (`Action::run_command`) inspects the job, and the
+		// child is spawned through the same sandbox. Asking first would mean a
+		// `--prompt` run could never use them at all, since it has no approver and
+		// fails closed — which is how they were discovered to be missing here.
+		// `background_poll`/`background_kill` only read or reap a job this session
+		// already started.
+		Rule::allow_tool("background_exec"),
+		Rule::allow_tool("background_poll"),
+		Rule::allow_tool("background_kill"),
 		Rule::allow_tool("todo_add"),
 		Rule::allow_tool("todo_list"),
 		Rule::allow_tool("todo_toggle"),
@@ -76,9 +86,14 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		// what this session may touch. Asking first made every delegation open a
 		// prompt, which is exactly what a user delegating work to avoid.
 		Rule::allow_tool("subagent"),
+		// Listing agents is read-only discovery of personas; it touches no
+		// project file, so it does not warrant the blanket `ask_tool("*")`
+		// prompt below.
+		Rule::allow_tool("list_subagents"),
 		// Web research is part of the leader's work: an external scouter or
 		// scraper has nothing to do if the session cannot fetch a page. Only the
-		// harness's HTTP tools get this; `bash` is still `--unshare-net`.
+		// harness's HTTP tools get this; `bash` is still sandboxed, with no
+		// network unless the session approved one.
 		Rule::allow_tool("web_fetch"),
 		Rule::allow_tool("web_search"),
 		// A future tool has to be named; do not let it inherit "allow".

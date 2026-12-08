@@ -46,6 +46,45 @@ pub use state::*;
 pub(crate) use policy::*;
 use inner::*;
 
+/// A resolved fallback target: a provider endpoint, model, and API key to
+/// switch to when the primary provider fails after exhausting its retries.
+///
+/// Built by the caller (main.rs / repl) from the project config's `[[fallback]]`
+/// entries and the credentials map, so the turn loop does not need to know
+/// about the credential file format.
+#[derive(Debug, Clone)]
+pub struct FallbackTarget {
+    /// Provider name, for display and for persisting the switch on the session.
+    pub provider: String,
+    /// The provider's base URL (e.g. `https://api.openai.com/v1`).
+    pub base_url: String,
+    /// The model to request on this provider.
+    pub model: String,
+    /// The API key for this provider.
+    pub api_key: String,
+}
+
+/// Process-wide fallback chain, set once at startup by the binary.
+///
+/// The same pattern as `tools::set_knowledge_db`: the binary resolves the
+/// fallback entries from the project config and the credentials map, then
+/// installs them here. The turn loop reads them when a provider fails.
+/// A sub-agent inherits the parent's fallbacks (they are process-wide), but
+/// the child's own provider is not in the chain — a child that fails falls
+/// through to the same fallbacks the parent would have tried.
+static FALLBACKS: std::sync::OnceLock<Vec<FallbackTarget>> = std::sync::OnceLock::new();
+
+/// Installs the fallback chain for this process. The first call wins; a
+/// second call is a no-op (the same pattern as `tools::set_knowledge_db`).
+pub fn set_fallbacks(fallbacks: Vec<FallbackTarget>) {
+    let _ = FALLBACKS.set(fallbacks);
+}
+
+/// Returns the installed fallback chain, or an empty slice if none was set.
+pub fn fallbacks() -> &'static [FallbackTarget] {
+    FALLBACKS.get().map_or(&[], |v| v.as_slice())
+}
+
 /// Runs one user turn: sends the current history, executes any tool calls, and
 /// appends every assistant/tool message to both `history` and the store.
 ///
@@ -79,8 +118,14 @@ pub async fn run_turn(
     steering: &Steering,
     cancel: &CancelToken,
 ) -> Result<TurnReport> {
-    let mut available: Vec<String> =
-        tools().iter().map(|spec| spec.name.to_string()).collect();
+    let mut available: Vec<String> = tools()
+        .iter()
+        .map(|spec| spec.name.to_string())
+        // A project's config can switch a tool off outright. Filtered here rather
+        // than denied per call: a removed tool is never requested, a denied one
+        // costs a request and reads as an error in the transcript.
+        .filter(|name| !tools::is_tool_disabled(name))
+        .collect();
     // MCP aliases join the offered set at the turn boundary. A sub-agent never
     // reaches here: `run_turn_with` is its entry point and its list comes from
     // `subagent_tools_scoped`, which yields `&'static str` built-in names only.
@@ -95,7 +140,10 @@ pub async fn run_turn(
         }
         for spec in hub.tools() {
             let name = spec.name.to_string();
-            if !available.contains(&name) {
+            // The disabled check applies to `mcp__` aliases too: a project that
+            // switched off a server's tool should not get it back just because the
+            // name arrived from the hub rather than from the static list.
+            if !available.contains(&name) && !tools::is_tool_disabled(&name) {
                 available.push(name);
             }
         }

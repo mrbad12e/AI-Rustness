@@ -1,7 +1,7 @@
 //! Database handle and connection setup.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use rusqlite::Connection;
@@ -12,6 +12,9 @@ use crate::migrate::migrate;
 /// `messages`; this module only handles opening, pragmas, and migrations.
 pub struct Store {
 	pub(crate) conn: Connection,
+	/// The file behind this connection, kept so `/doctor` can name it without
+	/// the caller repeating the path it opened the store with.
+	path: PathBuf,
 }
 
 impl Store {
@@ -37,20 +40,39 @@ impl Store {
 		enable_wal(&conn).with_context(|| {
 			format!("enabling WAL mode on {}", path.display())
 		})?;
-		Self::init(conn)
+		Self::init(conn, path.to_path_buf())
 	}
 
 	#[cfg(test)]
 	pub fn open_in_memory() -> Result<Self> {
-		Self::init(Connection::open_in_memory()?)
+		Self::init(Connection::open_in_memory()?, PathBuf::from(":memory:"))
 	}
 
-	fn init(mut conn: Connection) -> Result<Self> {
+	fn init(mut conn: Connection, path: PathBuf) -> Result<Self> {
 		conn.pragma_update(None, "foreign_keys", "ON")?;
 		conn.pragma_update(None, "synchronous", "NORMAL")?;
 		conn.pragma_update(None, "busy_timeout", 5000)?;
 		migrate(&mut conn)?;
-		Ok(Self { conn })
+		Ok(Self { conn, path })
+	}
+
+	/// The file backing this database (`:memory:` for an in-memory store).
+	pub fn path(&self) -> &Path {
+		&self.path
+	}
+
+	/// Proves the database can take a write lock, without changing anything.
+	///
+	/// `/doctor` needs to report a read-only mount or a full disk *before* a turn
+	/// fails on it. `BEGIN IMMEDIATE` takes SQLite's reserved lock (so a
+	/// `SQLITE_READONLY`/`SQLITE_FULL` surfaces here) and the immediate `ROLLBACK`
+	/// leaves no trace. A plain `SELECT` would prove nothing: the read path can
+	/// work perfectly on a database that cannot be written.
+	pub fn verify_writable(&self) -> Result<()> {
+		self.conn
+			.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
+			.context("checking database writability")?;
+		Ok(())
 	}
 }
 

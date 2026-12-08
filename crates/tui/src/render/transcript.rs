@@ -196,6 +196,11 @@ fn hidden_thinking(
         entry_indices.push(entry_index);
         return true;
     }
+    if entry.compacted.is_some() && entry.collapsed {
+        lines.push(collapsed_compacted_line(entry));
+        entry_indices.push(entry_index);
+        return true;
+    }
     false
 }
 
@@ -389,6 +394,20 @@ fn collapsed_thinking_line() -> RenderedLine {
         spans: vec![Span::new(
             "\u{2502} (thinking collapsed \u{2014} click to expand)".to_string(),
             role_style(Role::Thinking),
+        )],
+    }
+}
+
+/// The single row drawn in place of a collapsed compacted context span. The
+/// entry carries the folded-row count in `CompactedSpan::rows`.
+fn collapsed_compacted_line(entry: &Entry) -> RenderedLine {
+    let rows = entry.compacted.as_ref().map_or(0, |span| span.rows);
+    RenderedLine {
+        spans: vec![Span::new(
+            format!(
+                "\u{2502} ({rows} messages compacted \u{2014} click to expand)"
+            ),
+            role_style(Role::Info),
         )],
     }
 }

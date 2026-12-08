@@ -2,17 +2,20 @@
 
 use std::time::Duration;
 
-use chat_protocol::{ChatObserver, SessionOptions, ToolCall, FunctionCall};
+use chat_protocol::{ChatObserver, SessionOptions, TokenUsage, ToolCall, FunctionCall};
 
 use crate::cancel::CancelToken;
 use crate::retry::{retry_after_seconds, wait_before_retry, Failure};
 use crate::wire::{ChatResponse, ChatResponseMessage, StreamChunk};
 
-/// Which blocks were already delivered through streaming deltas.
+/// Which blocks were already delivered through streaming deltas, and what the
+/// provider said the request cost.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct StreamedOutput {
     pub(crate) assistant: bool,
     pub(crate) reasoning: bool,
+    /// Provider-reported tokens, or `None` when it sent no `usage` object.
+    pub(crate) usage: Option<TokenUsage>,
 }
 
 /// Render the full std::error::Error chain, including source errors.
@@ -321,7 +324,13 @@ async fn read_response(
         .next()
         .map(|choice| choice.message)
         .ok_or_else(|| Failure::malformed("response has no choice"))?;
-    Ok((message, StreamedOutput::default()))
+    Ok((
+        message,
+        StreamedOutput {
+            usage: parsed.usage.map(|usage| usage.to_usage()),
+            ..StreamedOutput::default()
+        },
+    ))
 }
 
 /// Reads a whole (non-streamed) body under the same silence bound.
@@ -364,6 +373,10 @@ async fn read_stream(
     let mut tool_calls: Vec<ToolCall> = Vec::new();
     let mut streamed = false;
     let mut saw_reasoning = false;
+    // Streaming providers report the counts once, in a final chunk with an empty
+    // `choices` array. Kept across chunks because that chunk may arrive before or
+    // after the last delta.
+    let mut usage: Option<TokenUsage> = None;
 
     loop {
         let next = read_with_timeout(attempt_timeout, response.chunk())
@@ -401,6 +414,7 @@ async fn read_stream(
                 &mut tool_calls,
                 &mut streamed,
                 &mut saw_reasoning,
+                &mut usage,
                 observer,
             )
             // A chunk that will not parse is the provider's fault and retrying the
@@ -421,6 +435,7 @@ async fn read_stream(
             &mut tool_calls,
             &mut streamed,
             &mut saw_reasoning,
+            &mut usage,
             observer,
         )
         .map_err(|detail| Failure::malformed(detail))?;
@@ -455,11 +470,17 @@ async fn read_stream(
         StreamedOutput {
             assistant: streamed,
             reasoning: saw_reasoning,
+            usage,
         },
     ))
 }
 
 /// Apply a single SSE line from the stream.
+///
+/// `usage` is an in/out slot because the counts usually arrive in their own
+/// final chunk, after the deltas: taking it by `&mut` means a caller reads one
+/// value at the end instead of having to remember whether the last chunk it saw
+/// carried them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_stream_line(
     line: &str,
@@ -469,6 +490,7 @@ pub(crate) fn apply_stream_line(
     tool_calls: &mut Vec<ToolCall>,
     streamed: &mut bool,
     saw_reasoning: &mut bool,
+    usage: &mut Option<TokenUsage>,
     observer: &mut dyn ChatObserver,
 ) -> Result<(), String> {
     if line.is_empty() || line.starts_with(':') {
@@ -493,6 +515,16 @@ pub(crate) fn apply_stream_line(
         // Convert it to a string description
         let error_str = format_value(&error);
         return Err(format!("Stream returned an error: {}", error_str));
+    }
+
+    // Keep the last reported counts. A provider that sends them per chunk (some
+    // gateways repeat a running total) must not have them summed, which is why
+    // this replaces rather than merges.
+    if let Some(reported) = chunk.usage {
+        let reported = reported.to_usage();
+        if reported.is_reported() {
+            *usage = Some(reported);
+        }
     }
 
     for choice in chunk.choices {

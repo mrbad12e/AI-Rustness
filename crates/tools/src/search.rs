@@ -240,14 +240,28 @@ pub(super) fn run_output(program: &str, args: &[String]) -> io::Result<Output> {
 	command.run_output()
 }
 
+/// Clips one over-long match line. Path prefix and match text share the line,
+/// so this is a flat limit rather than a column-aware one.
+pub(super) fn clip_match_line(line: &str) -> String {
+	if line.chars().count() <= GREP_LINE_MAX_CHARS {
+		return line.to_string();
+	}
+	let mut text: String = line.chars().take(GREP_LINE_MAX_CHARS).collect();
+	text.push('…');
+	text
+}
+
 pub(super) fn format_search_output(output: &Output, max_results: usize) -> Result<String, String> {
 	let stdout = String::from_utf8_lossy(&output.stdout);
 	let stderr = String::from_utf8_lossy(&output.stderr);
 
 	match output.status.code() {
 		Some(0) => {
-			let mut lines: Vec<&str> = stdout.lines().collect();
-			let truncated = lines.len() > max_results;
+			// Count every match before truncating, so the footer can say how
+			// much was withheld instead of only that something was.
+			let mut lines: Vec<String> = stdout.lines().map(clip_match_line).collect();
+			let total = lines.len();
+			let truncated = total > max_results;
 			if truncated {
 				lines.truncate(max_results);
 			}
@@ -257,8 +271,8 @@ pub(super) fn format_search_output(output: &Output, max_results: usize) -> Resul
 			}
 			if truncated {
 				result.push_str(&format!(
-					"... truncated at {} matching lines\n",
-					max_results
+					"... showing {} of {} matching lines; raise max_results for more\n",
+					max_results, total
 				));
 			}
 			Ok(result)

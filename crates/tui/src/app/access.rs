@@ -317,23 +317,25 @@ impl App {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Records the scroll limit the last frame could use for `section`.
+    ///
+    /// A section whose rows wrap (the TODO list) has more rows than items, so
+    /// its limit cannot be derived from the item count: the renderer knows the
+    /// real row count and reports it here. The stored offset is clamped as a
+    /// side effect, so a shrunken list cannot keep a scroll position past its
+    /// end.
+    pub(crate) fn set_panel_max_scroll(&mut self, section: PanelSection, max_scroll: usize) {
+        let state = self.panel_section_state(section);
+        state.max_scroll = max_scroll;
+        state.scroll = state.scroll.min(max_scroll);
+    }
+
     /// Scrolls one docked section by `delta` rows, clamped to its content.
     /// Collapsed sections ignore the wheel instead of hiding more content.
     pub(crate) fn scroll_panel_section(&mut self, section: PanelSection, delta: isize) {
         let max = match section {
-            PanelSection::Todos => {
-                // Group headers are scrollable rows too, so a grouped list is
-                // longer than its item count.
-                let owners = self
-                    .todos
-                    .items
-                    .iter()
-                    .map(|item| item.owner.as_str())
-                    .collect::<std::collections::HashSet<_>>()
-                    .len();
-                let headers = if owners > 1 { owners } else { 0 };
-                self.todos.items.len() + headers
-            }
+            // The renderer reports the exact limit for a wrapped list.
+            PanelSection::Todos => self.todos_section.max_scroll,
             PanelSection::Subagents => self.subagents.len().saturating_mul(2),
             PanelSection::Decisions => {
                 let count = self
@@ -349,8 +351,7 @@ impl App {
         if state.collapsed {
             return;
         }
-        state.scroll = (state.scroll as isize + delta).clamp(0, max.saturating_sub(1) as isize)
-            as usize;
+        state.scroll = (state.scroll as isize + delta).clamp(0, max as isize) as usize;
     }
 
     /// Whether any sub-agent row is still running.
@@ -739,11 +740,18 @@ impl App {
         // The token runs to the cursor; a quoted token also consumed the opening
         // quote, which `start` points at.
         let end = self.cursor;
-        let text = if quoted || target.contains(' ') {
+        let mut text = if quoted || target.contains(' ') {
             format!("@\"{}\"", target)
         } else {
             format!("@{}", target)
         };
+        // A skill mention is an invocation and needs a task after it (`@skill:swarm
+        // <task>`), so a completed skill gets a trailing space the same way a
+        // slash command with arguments does. A path or an MCP server does not: a
+        // path may still be extended, and an `@mcp:` mention takes no argument.
+        if target.starts_with("skill:") {
+            text.push(' ');
+        }
         self.replace_range(start, end, &text);
         // Completing closes the palette (the next Enter sends the message), the
         // same way a completed command name stops matching itself. Editing the

@@ -30,5 +30,5 @@ pub use render::{Cursor, RenderedLine, cached_wrapped_lines, draw, wrapped_lines
 pub use terminal::Terminal;
 
 #[cfg(test)]
-#[path = "../test/tui.rs"]
+#[path = "../test/tui/mod.rs"]
 mod tests;

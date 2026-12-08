@@ -29,6 +29,25 @@ run a deny-listed program (`ls`, `sed`, …) if a granted interpreter launches i
 that is a policy-nudge bypass, not an escape — the child is confined by the same
 root.
 
+## Platform support
+
+| Target | Backend | Resource limits |
+| --- | --- | --- |
+| Linux | `bwrap`, preceded by `prlimit` when a ceiling is set | yes |
+| Linux, opt-in | Landlock (`HARNESS_SANDBOX_BACKEND=landlock`) | yes |
+| macOS | `sandbox-exec` (seatbelt) | no |
+| anything else (for example Windows) | **refused** | n/a |
+
+Which Linux backend a command gets is decided once, by `choose_backend`, and
+`availability()` goes through the same function, so `/doctor` cannot promise a
+shell the next `bash` call refuses.
+
+A missing backend is fatal, never a fallback. `bash` and `background_exec` both go
+through `SandboxedCommand::new`, and an unsandboxed command would hand a granted
+interpreter the real `$HOME`, the network and every inherited secret — silently.
+So on a target with no backend every call returns an error naming the platforms
+that do work; the type itself cannot represent an unconfined command.
+
 ## Two boundaries
 
 ```
@@ -82,8 +101,10 @@ survive the `/tmp` bind, so it gets an explicit `--tmpfs`.
 
 - `--die-with-parent --new-session` — the command cannot outlive the harness,
   and the timeout can kill its whole process tree.
-- `--unshare-net` — no network namespace, so `cargo fetch`, `curl`, and a
-  Python `socket` call all fail with "Network is unreachable".
+- `--unshare-net` — added unless the session holds a network grant (see
+  [The network](#the-network)). Without it there is no network namespace, so
+  `cargo fetch`, `curl`, and a Python `socket` call all fail with "Network is
+  unreachable".
 - `--unshare-pid` — the command gets its own PID namespace. `/proc` then lists
   only the sandbox, so the harness process's `/proc/<pid>/environ` (which holds
   provider tokens and session sockets) is not readable.
@@ -100,6 +121,109 @@ for a source-installed `git` such as `<prefix>/bin/git`, which reads
 run `git --version` and fail `git status`. Programs that are *not* on the
 allow-list (a custom `bun`, `java`, `node`, `pip`) are not bound — grant their
 directory with `request_access` if a task needs them.
+
+## The Landlock backend (opt-in)
+
+Landlock is an unprivileged Linux LSM: a process restricts *itself*, and every
+child it starts inherits the restriction. The backend exists for hosts where
+`bwrap` cannot be installed — distributions that disable unprivileged user
+namespaces, containers without the helper, hardened kernels.
+
+It is **opt-in** and never chosen silently:
+
+| `HARNESS_SANDBOX_BACKEND` | Result |
+| --- | --- |
+| unset / `auto` (default) | `bwrap`, or **refuse** when it is missing |
+| `bwrap` | `bwrap`, or refuse |
+| `landlock` | Landlock, even when `bwrap` is installed (otherwise the switch could not be tried) |
+| anything else | an error naming the accepted values |
+
+An explicit `landlock` request needs kernel Landlock ABI 4 (Linux 6.7) or newer,
+because ABI 1–3 cannot deny the network; on such a kernel the request is refused
+rather than quietly confining less.
+
+The rules are the same shape as the bwrap mounts — the system tree read-only, the
+project and `/tmp` read-write, `~/.agents/skills`, `CARGO_HOME` and `RUSTUP_HOME`
+read-only, every `request_access` grant (read or read-write), the network denied
+unless the session granted it — imposed in the child between `fork` and `exec`.
+A ruleset that is not *fully enforced* aborts the exec, so the command never runs
+unconfined.
+
+### How it is narrower than bwrap
+
+This is the honest list, and the reason for the opt-in:
+
+| Property | `bwrap` | Landlock |
+| --- | --- | --- |
+| `$HOME` | removed from the namespace — does not exist | **exists but unreadable** (`EACCES`); `stat` still answers |
+| `/proc` | new PID namespace; harness `/proc/<pid>/environ` invisible | not granted, so unreadable — but there is **no PID namespace** |
+| paths outside the rules | absent | visible to `stat`, unreadable |
+| `/tmp/.X11-unix` | masked | **reachable** (`/tmp` is granted; Landlock has no deny rule) |
+| read-only grant inside a writable path | narrows it (deepest mount wins) | **cannot narrow** (rules are a union) |
+| process tree on timeout | `--die-with-parent` | process group only; a `SIGKILL` of the harness can orphan children |
+| network | always denied unless granted | TCP denied (ABI 4+); **UDP is not confined by ABI below 10** |
+
+`masked_home()` still reports the home directory, with the "no rule covers it"
+meaning rather than "removed from the namespace". `/tmp/.X11-unix` is
+deliberately *not* reported (see [`PLATFORM.md`](../PLATFORM.md) Task 2 for why
+this needs user namespaces before it can match bwrap).
+
+## Resource limits
+
+`bwrap` bounds *time* (through the harness's timeout) and nothing else: a
+runaway `cargo build`, a JS build, or a `yes | head` mistake could exhaust the
+host's memory or fork-bomb the account. Every Linux command therefore runs under
+a `prlimit` ceiling applied **before** `bwrap`:
+
+```
+prlimit --as=<bytes> [--cpu=<secs>] [--nproc=<n>] -- bwrap <argv>
+```
+
+`prlimit` execs the next program, so the PID, the process group and
+`--die-with-parent` are unchanged: bwrap still owns the sandbox. `RLIMIT_*` is
+inherited across `exec`, so every process the command starts carries the ceiling
+and none of them can raise it.
+
+| Dimension | Limit | Default | Override |
+| --- | --- | --- | --- |
+| address space | `RLIMIT_AS` | **8 GiB** | `HARNESS_SANDBOX_MEMORY_MB` |
+| CPU seconds | `RLIMIT_CPU` | off | `HARNESS_SANDBOX_CPU_SECS` |
+| processes | `RLIMIT_NPROC` | off | `HARNESS_SANDBOX_MAX_PROCS` |
+
+`0` disables a dimension, and an unparseable value keeps the default: a typo
+must not quietly remove a ceiling. The defaults are what they are because each
+dimension has a way of biting the wrong user:
+
+- `RLIMIT_AS` is virtual address space, not resident memory. The JVM, Go's
+  runtime and some allocators reserve far more than they touch, so the ceiling
+  is generous — lower it if you know your builds' footprint.
+- `RLIMIT_CPU` counts CPU seconds summed across every thread, so a 16-core build
+  burns it 16x faster than a single-threaded one. Off, because a low default
+  kills legitimate work.
+- `RLIMIT_NPROC` counts per **uid**, not per sandbox, so the user's other
+  processes count against it. A value low enough to stop a fork bomb can also
+  stop the desktop session from starting its next app.
+
+Two rules keep the limit honest:
+
+- **A ceiling that cannot be applied refuses the command.** If `prlimit` is not
+  installed while any dimension is set — memory is set by default — `new`
+  returns an error instead of running unbounded. Install util-linux or set
+  `HARNESS_SANDBOX_MEMORY_MB=0`.
+- **A resource kill is not a timeout.** `SandboxedCommand::run` names a signal
+  exit as a signal, so the model is not told to raise `timeout_secs` for a
+  command a ceiling killed.
+
+`/doctor` prints the effective values, for example:
+
+```
+sandbox  [ok]  bubblewrap is available (/usr/bin/bwrap); 8192 MiB address space,
+              no CPU limit, no process limit via /usr/bin/prlimit
+```
+
+**macOS applies no resource limits.** `sandbox-exec` has no `prlimit`, and
+`RLIMIT_AS` is not reliably enforced there, so `limits()` reports none rather
+than claiming a ceiling the platform ignores.
 
 ## The environment is an allowlist
 
@@ -161,9 +285,9 @@ program". The policy cannot see the child, so a denied `ls` still runs under
 
 What changed is the blast radius. The child is still inside the whitelist root:
 it cannot read `$HOME`, `/run`, another checkout, or the harness environment, it
-cannot write outside the project/`/tmp`/grant, and it cannot use the network. A
-deny-list bypass is now an efficiency and audit concern, not a credential
-escape.
+cannot write outside the project/`/tmp`/grant, and it has no network unless the
+session approved one. A deny-list bypass is now an efficiency and audit concern,
+not a credential escape.
 
 Full interception would need seccomp or a per-program sandbox profile. That is
 out of scope here and is the honest remaining limitation.
@@ -190,6 +314,25 @@ For anything outside the project and `/tmp`, the intended path is the model's
 `--prompt` and schedules use `DenyApprover`, so they can never approve a
 directory request — they fail closed.
 
+## The network
+
+The sandbox has no network unless the session granted it. The model asks for one
+with `request_access` and no path:
+
+```json
+{ "network": true }
+```
+
+It goes through the same approval and storage path as a directory grant — one
+turn, session, or project — so a resumed session keeps what it was approved for.
+The grant installs no mount; it simply stops `SandboxedCommand::new` from adding
+`--unshare-net` (and turns the macOS seatbelt `(deny network*)` into an allow).
+
+This is all-or-nothing and deliberately so: `bwrap` creates the namespace at
+`exec`, so there is no per-host or per-port rule to install. Grant the network
+when a build must fetch dependencies, and remember that every program in that
+command can then reach anything the host can.
+
 ## Decision guide
 
 - Read or edit a file in the project → **built-in tool** (`read_file`,
@@ -202,6 +345,8 @@ directory request — they fail closed.
 - Write outside the project → **`request_access` (write)**, then either.
 - A toolchain outside `/usr`/`CARGO_HOME`/`RUSTUP_HOME` → grant its directory
   with `request_access`, or run it outside the sandbox.
+- A command that must reach the network → **`request_access` (`network: true`)**,
+  then `bash`.
 
 ## What is not protected
 
@@ -213,7 +358,8 @@ directory request — they fail closed.
   that use the harness's network, not the sandbox's. A sub-agent in the `repo`
   lane gets them removed.
 - **macOS.** `sandbox-exec` gets the environment allowlist, but the seatbelt
-  profile still allows all reads; the whitelist root is Linux/bwrap only.
+  profile still allows all reads; the whitelist root and the resource limits are
+  Linux/bwrap only.
 - **A compromised `bwrap` or kernel.** The sandbox is only as strong as the
   namespace primitives it uses.
 
@@ -227,6 +373,10 @@ directory request — they fail closed.
 | home mask | `mask_home` |
 | runtime/X11 masks | `mask_runtime_sockets` |
 | grants | `access_grants`, `ordered_grants`, `grant_directory` |
+| resource limits | `ResourceLimits`, `resolve_prlimit`, `prlimit_args` |
+| no-backend refusal | `SandboxedCommand::new`, `availability`, `PLATFORM_UNSUPPORTED` |
+| backend choice | `Backend`, `choose_backend`, `resolve_backend` |
+| Landlock | `landlock_ruleset`, `attach_landlock`, `landlock_abi` |
 | policy | `crates/permissions/src/rules/defaults.rs` |
 | grant-to-policy bridge | `crates/chat/src/turn/policy.rs` — `policy_for_session` |
 | tests | `crates/tools/test/tools.rs` (sandbox section) |

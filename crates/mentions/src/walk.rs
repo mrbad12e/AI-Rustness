@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::expand::AgentInfo;
+use crate::expand::{AgentInfo, SkillInfo};
 use crate::suggest::{MentionEntry, MentionKind};
 
 /// Directories never walked: build output, VCS data, and dependency trees.
@@ -32,13 +32,27 @@ const MAX_FILE_BYTES: u64 = 512 * 1024;
 /// startup or a refresh noticeable.
 pub const DEFAULT_WALK_LIMIT: usize = 2_000;
 
-/// Builds the palette's initial entry list: every agent, then up to `limit`
-/// files and directories under `base`.
-pub fn collect_entries(base: &Path, agents: &[AgentInfo], limit: usize) -> Vec<MentionEntry> {
+/// Builds the palette's initial entry list: every agent, then every skill, then
+/// up to `limit` files and directories under `base`.
+///
+/// Skills sit between the two for the same reason agents lead: both are short,
+/// deliberate lists the user cannot find by guessing a path, while the walked
+/// tree is long and deprioritised.
+pub fn collect_entries(
+    base: &Path,
+    agents: &[AgentInfo],
+    skills: &[SkillInfo],
+    limit: usize,
+) -> Vec<MentionEntry> {
     let mut entries: Vec<MentionEntry> = agents
         .iter()
         .map(|agent| MentionEntry::agent(&agent.name, &agent.description))
         .collect();
+    entries.extend(
+        skills
+            .iter()
+            .map(|skill| MentionEntry::skill(&skill.name, &skill.description)),
+    );
     entries.extend(walk(base, limit));
     entries
 }

@@ -2,7 +2,7 @@
 
 pub mod sandbox;
 
-use crate::sandbox::{run_command, SandboxedCommand};
+use crate::sandbox::SandboxedCommand;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs;
@@ -15,6 +15,7 @@ use decision::{decision_api, DecisionApi, Waited};
 use todo::{todo_api, TodoApi, TodoFilter};
 
 mod decisions;
+mod disabled;
 mod dispatch;
 mod file;
 mod knowledge;
@@ -23,6 +24,7 @@ mod search;
 mod spec;
 mod todos;
 mod web;
+mod background;
 
 pub(crate) use decisions::*;
 pub(crate) use file::*;
@@ -39,14 +41,21 @@ pub use dispatch::execute_tool;
 /// can apply the same limit to `tools/call` output without reaching into
 /// `dispatch` internals.
 pub use dispatch::clip_tool_output;
+pub use dispatch::render_subagent_list;
 pub use knowledge::{set_knowledge_db, with_note_scope};
 pub use memory::set_memory_roots;
+pub use disabled::{disabled_tools, is_tool_disabled, set_disabled_tools};
 pub use spec::{
-	subagent_tools, subagent_tools_scoped, tools, SubagentScope, ToolSpec, SUBAGENT_EXCLUDED_TOOLS,
+	subagent_tools, subagent_tools_scoped, subagent_tools_with, tools, SubagentScope, ToolSpec,
+	SUBAGENT_EXCLUDED_TOOLS,
 };
 pub use todos::with_todo_owner;
 pub use decisions::with_decision_owner;
+pub use background::{
+	clear_session as clear_background_session, session_ids as background_session_ids,
+	with_background_owner, BACKGROUND_TTL, MAX_BACKGROUND_JOBS,
+};
 
 #[cfg(test)]
-#[path = "../test/tools.rs"]
+#[path = "../test/tools/mod.rs"]
 mod tests;

@@ -1,7 +1,22 @@
 use super::*;
 
+use agents;
+
 /// Execute a registered tool by name with JSON arguments, returning a string result.
+///
+/// A tool the project's config switched off is refused here as well as removed from
+/// the offered list. Two checks, deliberately: the list is built once per turn from
+/// the process-wide set, so a call that arrives with the name anyway — a stale
+/// transcript replayed after a config change, an MCP alias resolving late — must
+/// still be refused rather than run.
 pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
+	if is_tool_disabled(name) {
+		return Err(format!(
+			"{} is disabled by this project's .agents/config.toml (disabled_tools), so \
+			 it cannot run here",
+			name
+		));
+	}
 	let result = match name {
 		"read_file" => {
 			let path = args
@@ -95,13 +110,52 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 				.get("command")
 				.and_then(Value::as_str)
 				.ok_or("bash: missing 'command' argument")?;
-			run_command("bash", &["-c", command]).map_err(|e| e.to_string())
+			// A long build or test run is the common case for wanting more than
+			// the default; the model decides per call, and `command_timeout`
+			// keeps the value bounded so a typo cannot stall a turn for hours.
+			let timeout = sandbox::command_timeout(positive_usize(&args["timeout_secs"]));
+			sandbox::run_command_with_timeout("bash", &["-c", command], timeout)
+				.map_err(|e| e.to_string())
+		}
+		"background_exec" => {
+			let command = args
+				.get("command")
+				.and_then(Value::as_str)
+				.ok_or("background_exec: missing 'command' argument")?;
+			let log = args
+				.get("log")
+				.and_then(Value::as_str)
+				.ok_or("background_exec: missing 'log' argument")?;
+			background::start(command, log)
+				.map(|id| background::started_message(&id, log.trim()))
+		}
+		"background_poll" => {
+			let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+			background::poll(id)
+		}
+		"background_kill" => {
+			let id = args
+				.get("id")
+				.and_then(Value::as_str)
+				.ok_or("background_kill: missing 'id' argument")?;
+			background::kill(id)
 		}
 		"request_access" => {
+			// A network grant has no path, so it is checked first: the same
+			// tool asks for either a directory or the namespace, and a model
+			// that asked for the network must never be told its 'path' is
+			// missing.
+			if args.get("network").and_then(Value::as_bool).unwrap_or(false) {
+				sandbox::add_access_grant(permissions::AccessGrant::network());
+				return Ok("network access is granted; commands run from this session can reach the network now. \
+				A one-turn approval ends with this turn, a session approval is kept on resume, and a \
+				project approval is kept for every session in this directory."
+					.to_string());
+			}
 			let path = args
 				.get("path")
 				.and_then(Value::as_str)
-				.ok_or("request_access: missing 'path' argument")?;
+				.ok_or("request_access: missing 'path' argument (pass network: true to ask for network access instead)")?;
 			let access = args.get("access").and_then(Value::as_str).unwrap_or("read");
 			let write = match access {
 				"read" => false,
@@ -229,11 +283,41 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 			let limit = positive_usize(&args["limit"]).unwrap_or(10);
 			memory_search(query, limit)
 		}
+		"list_subagents" => agents::AgentStore::open()
+			.and_then(|store| store.list())
+			.map(|agents| render_subagent_list(&agents))
+			.map_err(|e| format!("list_subagents: {e}")),
 		_ => Err(format!("unknown tool: {}", name)),
 	};
 	result
 		.map(clip_tool_output)
 		.map_err(clip_tool_output)
+}
+
+/// Renders the installed agents as the `list_subagents` result.
+///
+/// Split out from the dispatch arm so the exact wording — including the
+/// empty-install case and the `-` placeholders for an agent with no preferred
+/// model or provider — is testable without a filesystem: `agents::Agent` can be
+/// built in memory, while `AgentStore::open()` needs `$HOME`.
+pub fn render_subagent_list(agents: &[agents::Agent]) -> String {
+	if agents.is_empty() {
+		return "No sub-agents installed.".to_string();
+	}
+	let mut lines = String::from(
+		"Sub-agents installed for this harness (newest first). Delegate with the \
+		 `subagent` tool's `agent` argument:\n",
+	);
+	for agent in agents {
+		lines.push_str(&format!(
+			"- {} — {} (model: {}, provider: {})\n",
+			agent.name,
+			agent.description,
+			agent.model.as_deref().unwrap_or("-"),
+			agent.provider.as_deref().unwrap_or("-"),
+		));
+	}
+	lines
 }
 
 /// Keeps a single result from exhausting the context window. The head and tail

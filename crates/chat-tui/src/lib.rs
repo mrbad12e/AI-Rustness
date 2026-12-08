@@ -4,6 +4,7 @@
 //! the `chat` crate (HTTP/tool loop). The chat loop runs concurrently with the
 //! event loop so the UI stays responsive while a request is in flight.
 
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
@@ -30,6 +31,7 @@ use app::mentions;
 use app::models::fetch_models_timeout;
 use app::{clip, prompt_parts, remember_active, short_session_id};
 use repl::{activate_agent, compact_history, run_once_report, window_suffix};
+use repl::{apply_memorize, plan_memorize};
 
 mod slash;
 mod observer;
@@ -37,6 +39,7 @@ mod provider;
 mod session;
 mod turn;
 mod mcp_flow;
+mod clear;
 
 use slash::*;
 use observer::*;
@@ -44,12 +47,46 @@ use provider::*;
 use session::*;
 use turn::*;
 use mcp_flow::*;
+use clear::*;
+
+/// Show a `/schedule` report in the transcript.
+///
+/// The lines come from `app::schedule`, which is the same formatter `--schedules`
+/// prints, so the two cannot diverge. The first line becomes the block's title row
+/// (the listing's header, or a run's outcome) and the rest are indented under it, so
+/// a report reads as one unit rather than as N unrelated transcript rows.
+///
+/// `InfoBlock` is the *replacing* update — deliberately: repeated `/schedule list`
+/// used to stack an equally tall report each time. A confirmation (`add`, `enable`,
+/// `remove`) must not come through here, because replacing it would erase the
+/// listing the user is comparing against; those are plain `Update::Info` and
+/// therefore append.
+pub fn push_schedule_report(app: &mut App, lines: &[String]) {
+    let Some((head, rest)) = lines.split_first() else {
+        return;
+    };
+    let mut text = head.clone();
+    for line in rest {
+        text.push('\n');
+        if line.starts_with("    ") {
+            text.push_str(line.trim_start());
+        } else {
+            text.push_str("  ");
+            text.push_str(line);
+        }
+    }
+    app.apply(Update::InfoBlock(text));
+}
 
 pub use observer::TuiApprover;
 
 #[cfg(test)]
 #[path = "../test/approver.rs"]
 mod approver_tests;
+
+#[cfg(test)]
+#[path = "../test/schedule_report.rs"]
+mod schedule_report_tests;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_chat(
@@ -109,6 +146,9 @@ pub async fn run_chat(
     // one; a child's list appears as its own group instead of merging in.
     adopt_todos_for(&session, &mut app);
     seed_history(&mut app, &history);
+    // A resumed session may already carry a compaction summary; show the span it
+    // replaced, or the reader has no way to look at what was folded away.
+    push_compacted_boundary(store, &session, &mut app);
     let mut context_alert = context::ContextAlert::default();
     if auto_compact_on_threshold(
         client,
@@ -138,6 +178,9 @@ pub async fn run_chat(
     let mut mcp_flow: Option<McpFlow> = None;
     let mut pending_skill_remove: Option<String> = None;
     let mut pending_skill_edit: Option<String> = None;
+    // A `/memorize` plan waiting for the user to type `y`. The memory handle is
+    // captured with the plan so applying it cannot pick up a different project.
+    let mut pending_memorize: Option<(app::memorize::Plan, store::MemoryStore)> = None;
     // Steering messages typed while a turn is running. They are delivered into
     // that turn; failed turns hand their undelivered text back here.
     let mut steer_queue: Vec<String> = Vec::new();
@@ -253,6 +296,11 @@ pub async fn run_chat(
                         // wipe it and seed the restored messages from scratch.
                         app.reset(session_title(&session));
                         seed_history(&mut app, &history);
+                        // A rewind may have kept the compaction (it only clears
+                        // the summary when the rewind goes back past the
+                        // boundary), so re-derive the boundary row for the span
+                        // that still stands.
+                        push_compacted_boundary(store, &session, &mut app);
                         // Rewinding is not a threshold crossing: update the gauge
                         // and seed the alert without warning or auto-compacting.
                         context_alert = context::ContextAlert::default();
@@ -352,7 +400,23 @@ pub async fn run_chat(
                 dirty = true;
                 continue;
             }
-            if let Some(name) = pending_skill_remove.take() {
+            if let Some((plan, memory)) = pending_memorize.take() {
+                if text.trim().eq_ignore_ascii_case("y") {
+                    match apply_memorize(store, &memory, &plan) {
+                        Ok(applied) => {
+                            for line in app::memorize::report_lines(&applied) {
+                                app.apply(Update::Info(line));
+                            }
+                        }
+                        Err(error) => app.apply(Update::Error(format!(
+                            "Could not apply the memory plan: {:#}",
+                            error
+                        ))),
+                    }
+                } else {
+                    app.apply(Update::Info("Memory plan discarded; nothing was changed.".to_string()));
+                }
+            } else if let Some(name) = pending_skill_remove.take() {
                 if text.trim().eq_ignore_ascii_case("y") {
                     match commands::remove_skill(&name) {
                         Ok(true) => app.apply(Update::Info(format!("Skill '{}' removed.", name))),
@@ -386,9 +450,10 @@ pub async fn run_chat(
                 .await?;
                 if session.id != previous_session_id {
                     // The chosen model may report a different context window,
-                    // and the new session gets its own TODO list.
+                    // and the new session gets its own TODO list and jobs.
                     context_alert = context::ContextAlert::default();
                     reset_todos_for(&session, &mut app);
+                    reset_background_jobs_for(&session);
                 }
             } else if is_exit(&text) {
                 break;
@@ -428,6 +493,10 @@ pub async fn run_chat(
                             &mut context_alert,
                             session_context_window(&session),
                         );
+                        // The transcript just gained a compacted span; show a
+                        // boundary row so the reader can expand it to see what
+                        // was folded. `session` reflects the compaction now.
+                        push_compacted_boundary(store, &session, &mut app);
                     }
                     CommandOutcome::Memory(action) => {
                         let memory = store::MemoryStore::new(chat::launch_dir());
@@ -513,7 +582,8 @@ pub async fn run_chat(
                             tx: updates_tx.clone(),
                             current_child: None,
                         };
-                        match crate::dream::run_dream(
+                        let mut usage = None;
+                        let dreamed = crate::dream::run_dream(
                             client,
                             &session,
                             &api_key,
@@ -521,9 +591,17 @@ pub async fn run_chat(
                             &chat::launch_dir(),
                             0,
                             &mut observer,
+                            &mut usage,
                         )
-                        .await
-                        {
+                        .await;
+                        repl::record_usage(
+                            store,
+                            &session,
+                            store::RequestKind::Dream,
+                            usage,
+                            &mut observer,
+                        );
+                        match dreamed {
                             Ok(report) => {
                                 for line in crate::dream::report_lines(&report) {
                                     app.apply(Update::Info(line));
@@ -534,6 +612,156 @@ pub async fn run_chat(
                                 error
                             ))),
                         }
+                    }
+                    CommandOutcome::Clear => {
+                        // The handoff is written by the model in an ordinary
+                        // turn: `str_replace` there is gated by this session's
+                        // `ask_tool("str_replace")` rule, so the user approves each
+                        // section edit in the permission panel. That is the whole
+                        // safety story — a single blind whole-file write of the only
+                        // record of a session is exactly where a mistake is
+                        // unrecoverable — so the reset below happens only after the
+                        // file has been read back and checked.
+                        let launch_dir = chat::launch_dir();
+                        match app::handoff::clear_prepare(&launch_dir) {
+                            Ok((existing, seeded)) => {
+                                if seeded {
+                                    app.apply(Update::Info(
+                                        "Seeded HANDOFF.md with the section template; the model \
+                                         will fill it in with edits you approve."
+                                            .to_string(),
+                                    ));
+                                }
+                                let prompt = app::handoff::clear_prompt(&existing, seeded);
+                                cancel.reset();
+                                let quit = run_ui_turn(
+                                    client,
+                                    &mut session,
+                                    &api_key,
+                                    &options,
+                                    &mut history,
+                                    &mut next_seq,
+                                    store,
+                                    Submission::Composed {
+                                        prompt: &prompt,
+                                        display: "/clear — writing HANDOFF.md",
+                                    },
+                                    &steering,
+                                    &cancel,
+                                    &updates_tx,
+                                    &events,
+                                    &updates,
+                                    &mut app,
+                                    &mut terminal,
+                                )
+                                .await?;
+                                if matches!(quit, TurnOutcome::Quit) {
+                                    break;
+                                }
+                                // Verification, not trust: "the model said it
+                                // wrote the file" is not evidence, and resetting
+                                // on an unusable handoff would destroy the session
+                                // it describes.
+                                match app::handoff::clear_finish(
+                                    &launch_dir,
+                                    &app::handoff::fact_sections(&history),
+                                ) {
+                                    Ok(outcome) => {
+                                        app.apply(Update::Info(format!(
+                                            "Handoff written to {} ({} chars{}).",
+                                            outcome.path,
+                                            outcome.chars,
+                                            if outcome.facts_appended {
+                                                ", with the files and commands appended"
+                                            } else {
+                                                ""
+                                            }
+                                        )));
+                                        reset_after_clear(
+                                            store,
+                                            &mut session,
+                                            &mut app,
+                                            &mut api_key,
+                                            &mut options,
+                                            &mut history,
+                                            &mut next_seq,
+                                        )?;
+                                        push_compacted_boundary(store, &session, &mut app);
+                                        context_alert = context::ContextAlert::default();
+                                        refresh_context_usage(
+                                            &mut app,
+                                            &history,
+                                            &mut context_alert,
+                                            session_context_window(&session),
+                                        );
+                                    }
+                                    Err(error) => app.apply(Update::Error(format!(
+                                        "The handoff is not usable yet, so this session was kept: \
+                                         {:#}",
+                                        error
+                                    ))),
+                                }
+                            }
+                            Err(error) => app.apply(Update::Error(format!(
+                                "Could not prepare HANDOFF.md: {:#}",
+                                error
+                            ))),
+                        }
+                        dirty = true;
+                    }
+                    CommandOutcome::Memorize(task) => {
+                        // Two stages, because the TUI cannot block on stdin for a
+                        // confirmation: the plan is shown now, and the `y` is taken
+                        // from the input line by the `pending_memorize` branch.
+                        let mut observer = TuiObserver {
+                            tx: updates_tx.clone(),
+                            current_child: None,
+                        };
+                        match plan_memorize(
+                            client,
+                            &session,
+                            &api_key,
+                            store,
+                            &history,
+                            &task,
+                            &mut observer,
+                        )
+                        .await
+                        {
+                            Ok((plan, orientation)) => {
+                                let memory = store::MemoryStore::new(chat::launch_dir());
+                                let lines = app::memorize::plan_lines(&plan, &orientation);
+                                if plan
+                                    .verdicts
+                                    .iter()
+                                    .all(|verdict| matches!(
+                                        verdict,
+                                        app::memorize::Verdict::Keep { .. }
+                                    ))
+                                {
+                                    for line in lines {
+                                        app.apply(Update::Info(line));
+                                    }
+                                    app.apply(Update::Info(
+                                        "Nothing to change; memory was left as it is.".to_string(),
+                                    ));
+                                } else {
+                                    for line in lines {
+                                        app.apply(Update::Info(line));
+                                    }
+                                    app.apply(Update::Info(
+                                        "Type 'y' to apply this plan, anything else to cancel."
+                                            .to_string(),
+                                    ));
+                                    pending_memorize = Some((plan, memory));
+                                }
+                            }
+                            Err(error) => app.apply(Update::Error(format!(
+                                "Memorizing failed: {:#}",
+                                error
+                            ))),
+                        }
+                        dirty = true;
                     }
                     CommandOutcome::New => {
                         // Create a new session and reset the TUI state.
@@ -558,12 +786,14 @@ pub async fn run_chat(
                         // A new session gets a new TODO owner; do not carry the
                         // previous plan into it.
                         reset_todos_for(&session, &mut app);
-                        let (launch_dir, memory) = crate::prompt_parts(store);
+                        reset_background_jobs_for(&session);
+                        let (launch_dir, memory, handoff) = crate::prompt_parts(store);
                         history = initial_history(
                             &session,
                             &chat::PromptParts {
                                 launch_dir: &launch_dir,
                                 memory: &memory,
+                                handoff: &handoff,
                             },
                         );
                         next_seq = 1;
@@ -598,11 +828,17 @@ pub async fn run_chat(
                                 app.set_thinking(options.thinking);
                                 app.set_stream(options.stream);
                                 seed_history(&mut app, &history);
+                                // Activating an agent either starts a fresh
+                                // session or keeps this one, whose history may
+                                // still carry a compaction summary: the new
+                                // transcript has to show its span again.
+                                push_compacted_boundary(store, &session, &mut app);
                                 // An agent with a different provider/model
                                 // starts a new session, which also gets its own
                                 // TODO owner.
                                 if session.id != previous_session_id {
                                     reset_todos_for(&session, &mut app);
+                                    reset_background_jobs_for(&session);
                                 }
                                 // A new session may have a different window;
                                 // reseed the gauge without auto-compacting.
@@ -626,6 +862,113 @@ pub async fn run_chat(
                     }
                     CommandOutcome::Models => {
                         show_models_tui(client, &session, &api_key, &mut app).await;
+                    }
+                    CommandOutcome::Doctor => {
+                        // A dead provider is the one slow check (bounded inside
+                        // `fetch_models_timeout`), so say the UI is working and
+                        // repaint before blocking the event loop on the network.
+                        app.apply(Update::Busy(true));
+                        terminal.draw(&mut app)?;
+                        let checks =
+                            app::doctor::run(client, store, &session, &api_key).await;
+                        app.apply(Update::Busy(false));
+                        // One replacing block: a second `/doctor` should replace
+                        // the previous report instead of stacking another five
+                        // rows above the conversation.
+                        app.apply(Update::InfoBlock(
+                            app::doctor::report_lines(&checks).join("\n"),
+                        ));
+                        dirty = true;
+                    }
+                    CommandOutcome::Export(request) => {
+                        let dir = PathBuf::from(chat::launch_dir());
+                        match app::transcript::export(
+                            &session,
+                            &history,
+                            request.format,
+                            request.path.as_deref(),
+                            &dir,
+                        ) {
+                            Ok(outcome) => app.apply(Update::Info(format!(
+                                "Exported {} message(s) as {} to {} ({} chars).",
+                                outcome.messages,
+                                outcome.format.label(),
+                                outcome.path.display(),
+                                outcome.chars
+                            ))),
+                            Err(error) => app.apply(Update::Error(format!(
+                                "Could not export the transcript: {:#}",
+                                error
+                            ))),
+                        }
+                        dirty = true;
+                    }
+                    CommandOutcome::Import(path) => {
+                        match app::transcript::import(
+                            store,
+                            &session,
+                            &options.to_json(),
+                            &path,
+                        ) {
+                            Ok(outcome) => {
+                                for warning in &outcome.warnings {
+                                    app.apply(Update::Warning(warning.clone()));
+                                }
+                                // Adopt through `switch_session`, the same path
+                                // the picker uses: it reloads the stored rows,
+                                // rebuilds the history, resets the TODOs and the
+                                // background jobs, and reseeds the screen, so an
+                                // imported session is indistinguishable from one
+                                // opened from `/sessions`.
+                                match switch_session(
+                                    store,
+                                    &outcome.session.id,
+                                    &mut app,
+                                    &mut session,
+                                    &mut api_key,
+                                    &mut options,
+                                    &mut history,
+                                    &mut next_seq,
+                                ) {
+                                    Ok(()) => {
+                                        context_alert = context::ContextAlert::default();
+                                        app.apply(Update::Info(format!(
+                                            "Imported {} message(s) into session {}.",
+                                            outcome.messages,
+                                            short_session_id(&session.id)
+                                        )));
+                                        if auto_compact_on_threshold(
+                                            client,
+                                            &session,
+                                            &api_key,
+                                            store,
+                                            &mut history,
+                                            next_seq,
+                                            &updates_tx,
+                                            &events,
+                                            &updates,
+                                            &mut app,
+                                            &mut terminal,
+                                            &mut context_alert,
+                                        )
+                                        .await?
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(error) => app.apply(Update::Error(format!(
+                                        "Imported the transcript but could not open the new session: {:#}",
+                                        error
+                                    ))),
+                                }
+                            }
+                            Err(error) => app.apply(Update::Error(format!(
+                                "Could not import {}: {:#}",
+                                path.display(),
+                                error
+                            ))),
+                        }
+                        dirty = true;
                     }
                     CommandOutcome::Review(path) => {
                         let quit = run_ui_review(
@@ -793,10 +1136,12 @@ pub async fn run_chat(
                                     _ => unreachable!(),
                                 };
                                 match result {
+                                    // One block that supersedes the previous one:
+                                    // running `/mcp search foo` a few times used
+                                    // to stack an equally tall report each time
+                                    // and push the conversation off screen.
                                     Ok(text) => {
-                                        for line in text.lines() {
-                                            app.apply(Update::Info(line.to_string()));
-                                        }
+                                        app.apply(Update::InfoBlock(text.trim_end().to_string()))
                                     }
                                     Err(error) => {
                                         app.apply(Update::Error(format!("mcp error: {error}")));
@@ -822,6 +1167,59 @@ pub async fn run_chat(
                             },
                             McpAction::Unknown(message) => app.apply(Update::Info(message)),
                         }
+                    }
+                    CommandOutcome::Schedule(action) => {
+                        // `run` is the only verb that needs the model, and it goes
+                        // through `repl::schedule::run_named` — the same function
+                        // `--run-schedules` and the REPL use — so a manual run and
+                        // a due run are one operation with one safety story.
+                        //
+                        // Reports (`list`, `log`, a run's outcome) go through
+                        // `InfoBlock`, which *replaces* the previous block, so a
+                        // repeated `/schedule list` does not stack an equally tall
+                        // report each time. A confirmation (`add`, `enable`,
+                        // `remove`) goes through `Info`, which appends: replacing it
+                        // would wipe the listing the user is comparing against, and
+                        // `/schedule log` right after `/schedule run` used to
+                        // disappear that way.
+                        match repl::schedule::handle(store, &action, &chat::launch_dir()) {
+                            Ok(repl::schedule::Action::Lines(lines)) => {
+                                push_schedule_report(&mut app, &lines);
+                            }
+                            Ok(repl::schedule::Action::Run(name)) => {
+                                // A job can take minutes (a dream pass is one model
+                                // request, an apply job is a whole turn), and this
+                                // arm owns `store` for as long as it awaits, so the
+                                // event loop cannot run. Say so before blocking:
+                                // the status line's busy marker is the only feedback
+                                // available until it returns.
+                                app.apply(Update::Info(format!(
+                                    "Running '{}' (this waits for the model)…",
+                                    name
+                                )));
+                                app.apply(Update::Busy(true));
+                                terminal.draw(&mut app)?;
+                                let result = repl::schedule::run_named(
+                                    client,
+                                    store,
+                                    &name,
+                                    &api_key,
+                                )
+                                .await;
+                                app.apply(Update::Busy(false));
+                                match result {
+                                    Ok(lines) => push_schedule_report(&mut app, &lines),
+                                    Err(error) => app.apply(Update::Error(format!(
+                                        "Running '{}' failed: {:#}",
+                                        name, error
+                                    ))),
+                                }
+                            }
+                            Err(error) => {
+                                app.apply(Update::Error(format!("{:#}", error)))
+                            }
+                        }
+                        dirty = true;
                     }
                     CommandOutcome::Decide(n) => {
                         // Phase 2 answers through the same path the panel uses:
@@ -866,6 +1264,26 @@ pub async fn run_chat(
                                 "Could not read decisions: {error:#}"
                             ))),
                         }
+                    }
+                CommandOutcome::Cost(action) => {
+                        // A report, so `InfoBlock`: a repeated `/cost` must replace
+                        // the previous block rather than stack an equally tall one,
+                        // exactly like `/schedule list`.
+                        let home = std::env::var_os("HOME").map(PathBuf::from);
+                        match app::cost_report::report(
+                            store,
+                            &action,
+                            Some(&session.id),
+                            &chat::launch_dir(),
+                            home.as_deref(),
+                        ) {
+                            Ok(lines) => push_schedule_report(&mut app, &lines),
+                            Err(error) => app.apply(Update::Error(format!(
+                                "Could not report cost: {:#}",
+                                error
+                            ))),
+                        }
+                        dirty = true;
                     }
                 }
             } else {
@@ -972,6 +1390,10 @@ pub async fn run_chat(
                         &api_key,
                         &history,
                         &chat::CancelToken::default(),
+                        // Nobody asked for this request and it has no session to
+                        // bill, so the counts are dropped rather than attributed
+                        // to whichever session happened to open the form.
+                        &mut None,
                     )
                     .await;
                     let _ = tx.send(result);

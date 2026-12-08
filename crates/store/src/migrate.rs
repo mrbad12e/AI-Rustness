@@ -13,6 +13,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
 	(7, include_str!("migrations/007_schedule.sql")),
 	(8, include_str!("migrations/008_sandbox_grants.sql")),
 	(9, include_str!("migrations/009_subagents.sql")),
+	(10, include_str!("migrations/010_session_list_indexes.sql")),
+	(11, include_str!("migrations/011_token_usage.sql")),
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {

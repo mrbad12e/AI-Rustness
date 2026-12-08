@@ -27,12 +27,16 @@ impl ChatObserver for Silent {}
 /// `cancel` interrupts a wait between attempts. An interactive caller holds a
 /// token (`CancelToken::default()`); a background caller that already owns a
 /// token should pass it rather than invent one.
+///
+/// `usage` receives the provider's token counts when it reports them, so this
+/// path is not a free ride in `/cost`.
 pub async fn complete(
     client: &Client,
     session: &Session,
     api_key: &str,
     messages: &[ChatMessage],
     cancel: &CancelToken,
+    usage: &mut Option<chat_protocol::TokenUsage>,
 ) -> Result<String> {
     let options = SessionOptions::from_json(&session.options_json).with_retry_overrides_from_env();
     let chat_url = format!(
@@ -48,7 +52,17 @@ pub async fn complete(
         tool_choice: None,
     };
 
-    let (message, _) = send_request(
+    // Check the cache before sending. The key covers the model and the full
+    // message list, so identical requests return the cached response without
+    // hitting the API.
+    let messages_json = serde_json::to_string(messages).unwrap_or_default();
+    let key = crate::cache::cache_key(&session.model, &messages_json, "complete");
+    if let Some((cached, cached_usage)) = crate::cache::get(&key) {
+        *usage = cached_usage;
+        return Ok(cached);
+    }
+
+    let (message, streamed) = send_request(
         || {
             let mut request = client.post(&chat_url).json(&payload);
             if !api_key.is_empty() {
@@ -64,9 +78,15 @@ pub async fn complete(
     )
     .await
     .map_err(|failure| anyhow!(failure.message("chat request")))?;
-    message
+    *usage = streamed.usage;
+    let response = message
         .content
         .map(|content| content.trim().to_string())
         .filter(|content| !content.is_empty())
-        .ok_or_else(|| anyhow!("the model returned an empty response"))
+        .ok_or_else(|| anyhow!("the model returned an empty response"))?;
+
+    // Store the successful response in the cache for future identical requests.
+    crate::cache::insert(&key, &response, streamed.usage);
+
+    Ok(response)
 }

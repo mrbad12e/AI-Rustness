@@ -43,6 +43,12 @@ pub(crate) fn action_for_tool(tool_name: &str, args: &Value, resolve: bool) -> O
         "find_files" => Some(Action::read_file(path("base", "."))),
         "write_file" | "str_replace" => Some(Action::write_file(path("path", ""))),
         "bash" => Some(Action::run_command(arg("command"))),
+        // A background job runs the same command line through the same sandbox,
+        // so it is checked against the same program rules. Omitting this arm
+        // would leave `deny_command("sed")` intact for `bash` and silently
+        // unenforced for a job that starts faster, which is the one difference
+        // between the two the model cannot see.
+        "background_exec" => Some(Action::run_command(arg("command"))),
         "web_fetch" => Some(Action::network(arg("url"))),
         "web_search" => Some(Action::network(arg("query"))),
         // A directory request is answered by the user, not by the path policy;
@@ -96,6 +102,11 @@ pub(crate) fn command_for_tool(tool_name: &str, args: &Value) -> Option<String> 
     let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
     match tool_name {
         "bash" => Some(arg("command").to_string()),
+        // The shell policy reads the whole command line, so a job is inspected
+        // exactly like a foreground call: same programs, same deny rules. The
+        // omission this guards against has no visible symptom — a deny-listed
+        // program would simply stop being checked whenever `&` was in the way.
+        "background_exec" => Some(arg("command").to_string()),
         _ => None,
     }
 }
@@ -134,6 +145,11 @@ pub(crate) fn policy_for_session(session: &Session) -> Policy {
     rules.extend(vault_read);
     rules.extend(vault_write);
     for grant in tools::sandbox::access_grants() {
+        // A network grant is not a path: it changes the sandbox namespace, not
+        // the file policy, so it contributes no rule here.
+        if grant.network {
+            continue;
+        }
         let path = grant.path.trim_end_matches('/').to_string();
         rules.push(Rule::allow_read(path.clone()));
         rules.push(Rule::allow_read(format!("{path}/**")));
@@ -284,6 +300,9 @@ fn settings_cache() -> &'static Mutex<HashMap<String, Arc<CachedSettings>>> {
 /// malformed or the path does not exist. The tool reports those cases itself,
 /// so they must not produce a permission prompt.
 pub(crate) fn access_grant_for_args(args: &Value) -> Option<AccessGrant> {
+    if args.get("network").and_then(Value::as_bool).unwrap_or(false) {
+        return Some(AccessGrant::network());
+    }
     let path = args.get("path").and_then(Value::as_str)?;
     let write = match args
         .get("access")

@@ -2,9 +2,10 @@
 //! them into attachment blocks.
 //!
 //! Three kinds are supported: a file (`@src/main.rs`), a directory (`@src`), and
-//! an agent (`@reviewer`). The tokenizer, the suggestion ranking, and the block
-//! formats live here so the REPL, the `/review` command, and the TUI palette all
-//! agree on what a mention is and what it becomes.
+//! an agent (`@reviewer`). Two namespaced kinds are added on top of those: an MCP
+//! server (`@mcp:fs`) and a skill (`@skill:swarm`). The tokenizer, the suggestion
+//! ranking, and the block formats live here so the REPL, the `/review` command, and
+//! the TUI palette all agree on what a mention is and what it becomes.
 //!
 //! Expansion happens once, before the message is sent and persisted, so a
 //! resumed session replays exactly the content the model originally saw.
@@ -21,13 +22,13 @@ mod token;
 mod walk;
 
 pub use expand::{
-    AgentInfo, Expanded, McpInfo, ToolInfo, expand_mentions, expand_mentions_full,
-    expand_mentions_in, expand_mentions_with, is_mention_start,
+    AgentInfo, Expanded, McpInfo, SkillInfo, ToolInfo, expand_mentions, expand_mentions_all,
+    expand_mentions_full, expand_mentions_in, expand_mentions_with, is_mention_start,
 };
 pub use suggest::{MentionEntry, MentionKind, SUGGESTION_LIMIT, score, suggest};
 pub use token::{Mention, MentionQuery, mention_at, parse_mentions};
 pub use walk::{DEFAULT_WALK_LIMIT, collect_entries, walk};
 
 #[cfg(test)]
-#[path = "../test/mentions.rs"]
+#[path = "../test/mentions/mod.rs"]
 mod tests;

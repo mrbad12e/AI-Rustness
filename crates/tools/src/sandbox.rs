@@ -1,7 +1,5 @@
 use std::io::{self, Read};
-#[cfg(target_os = "macos")]
-use std::path::Path;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,10 +26,41 @@ fn lock_grants() -> std::sync::MutexGuard<'static, Vec<AccessGrant>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Directories that will still be granted after this turn ends: the session row
+/// plus the user's project-level `access` entries. Empty outside a turn.
+///
+/// A `bash` call may use a one-turn `y` approval because it finishes inside the
+/// turn that granted it. A background job outlives the turn, and bwrap fixes its
+/// mounts at `exec`, so a directory that is only in [`access_grants`] would stay
+/// in the job's namespace long after the user's "this turn only" answer expired.
+/// `background_exec` refuses such a job instead of widening an approval.
+static PERSISTENT_GRANTS: OnceLock<Mutex<Vec<AccessGrant>>> = OnceLock::new();
+
+fn persistent_grants_slot() -> &'static Mutex<Vec<AccessGrant>> {
+    PERSISTENT_GRANTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
 /// Replaces the active grant set. Called at the start of a turn so a resumed
 /// session only sees the directories recorded on its own row.
 pub fn set_access_grants(grants: Vec<AccessGrant>) {
     *lock_grants() = grants;
+}
+
+/// Replaces the set of grants that outlive the turn. See [`PERSISTENT_GRANTS`].
+pub fn set_persistent_grants(grants: Vec<AccessGrant>) {
+    *persistent_grants_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = grants;
+}
+
+/// The grants currently installed, and the subset of them that survives the end
+/// of this turn.
+pub fn access_grants_with_persistence() -> (Vec<AccessGrant>, Vec<AccessGrant>) {
+    let persistent = persistent_grants_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    (access_grants(), persistent)
 }
 
 /// The directories currently granted, in insertion order.
@@ -43,6 +72,12 @@ pub fn access_grants() -> Vec<AccessGrant> {
 /// duplicating it. Returns the resulting set.
 pub fn add_access_grant(grant: AccessGrant) -> Vec<AccessGrant> {
     let mut current = lock_grants();
+    if grant.network {
+        if !current.iter().any(|existing| existing.network) {
+            current.push(grant);
+        }
+        return current.clone();
+    }
     match current.iter_mut().find(|existing| existing.path == grant.path) {
         Some(existing) => existing.write |= grant.write,
         None => current.push(grant),
@@ -94,21 +129,40 @@ pub fn grant_directory(path: &str, write: bool) -> Result<AccessGrant, String> {
 
 /// Grants ordered widest-first, so a nested grant (a read-only hole inside a
 /// writable parent) is bound later and therefore wins. Paths that no longer
-/// exist are skipped rather than failing the whole command in bubblewrap.
+/// exist are skipped rather than failing the whole command in bubblewrap, and a
+/// network grant is not a mount at all.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn ordered_grants(grants: &[AccessGrant]) -> Vec<AccessGrant> {
     let mut ordered: Vec<AccessGrant> = grants
         .iter()
-        .filter(|grant| std::path::Path::new(&grant.path).exists())
+        .filter(|grant| !grant.network && std::path::Path::new(&grant.path).exists())
         .cloned()
         .collect();
     ordered.sort_by_key(|grant| grant.path.matches('/').count());
     ordered
 }
 
-/// Hard cap on a model-authored command. A command that outlives this is killed
-/// and reported as timed out instead of blocking the turn forever.
+/// Default cap on a model-authored command. A command that outlives this is
+/// killed and reported as timed out instead of blocking the turn forever. The
+/// model may override it per call through the `bash` tool's `timeout_secs`
+/// argument, up to [`MAX_COMMAND_TIMEOUT`].
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Ceiling for a model-chosen timeout. `timeout_secs` is untrusted input, and a
+/// runaway value would block the turn (and a sub-agent) for that long.
+pub const MAX_COMMAND_TIMEOUT: Duration = Duration::from_secs(3_600);
+
+/// Resolves the `bash` tool's `timeout_secs` argument.
+///
+/// `None` keeps the historical 300 s default, and anything outside
+/// 1..=3600 s is clamped rather than rejected: a model that asks for 0 still
+/// meant "run quickly", and the command loop treats zero as an immediate
+/// timeout.
+pub fn command_timeout(requested: Option<usize>) -> Duration {
+	let default = COMMAND_TIMEOUT.as_secs() as usize;
+	let ceiling = MAX_COMMAND_TIMEOUT.as_secs() as usize;
+	Duration::from_secs(requested.map_or(default, |secs| secs.clamp(1, ceiling)) as u64)
+}
 
 /// How long to keep reading after the command itself exits. A background child
 /// that inherited stdout can hold the pipe open, so this wait must be bounded
@@ -117,34 +171,243 @@ const DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// A command configured for sandboxed execution where the platform supports it.
-pub struct SandboxedCommand {
-    command: Command,
-    sandboxed: bool,
-    timeout: Duration,
-    /// Home entries this command cannot see because `mask_home` removed them.
-    ///
-    /// Kept so the trade-off stays visible at the call site instead of being an
-    /// undocumented side effect: a command run this way can read the repository
-    /// and `/tmp`, but not its own cache in `$HOME`.
-    masked_home: Vec<String>,
-    /// Runtime and socket paths hidden because they live outside `$HOME`, and
-    /// the home mask cannot reach them (`/run/user/<uid>`, `/tmp/.X11-unix`).
-    masked_runtime: Vec<String>,
+/// Hard cap on the stdout/stderr buffer per stream. The output is clipped to
+/// `MAX_TOOL_OUTPUT_CHARS` before the model sees it, but without this cap a
+/// command that produces gigabytes of output (e.g. `cat` on a large file,
+/// `find /`) would grow the buffer unboundedly in memory before the clip
+/// happens — spiking RSS and risking an OOM kill of the user's editor.
+/// 10 MB is generous for any output the model would usefully read; larger
+/// output should be written to a file and read with `read_lines`.
+const MAX_STREAM_BUFFER_BYTES: usize = 10 * 1024 * 1024;
+
+/// Ceilings applied to every sandboxed command. `0` disables a dimension.
+///
+/// Wall-clock time is bounded separately ([`COMMAND_TIMEOUT`]); these are the
+/// dimensions `bwrap` does not bound on its own. On Linux they are applied by
+/// `prlimit` *before* `bwrap`, so the kernel inherits them across `exec` into
+/// everything the command starts — they are not a promise the command can raise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceLimits {
+	/// `RLIMIT_AS`, in bytes: virtual address space, which is larger than the
+	/// memory a process actually touches. The JVM, Go's runtime and some
+	/// allocators reserve far more than they use, so the ceiling stays generous.
+	pub address_space_bytes: u64,
+	/// `RLIMIT_CPU`: CPU *seconds summed across every thread*, not wall time. Off
+	/// by default, because a 16-core build burns it 16x faster than a
+	/// single-threaded one and a low default would kill legitimate work.
+	pub cpu_seconds: u64,
+	/// `RLIMIT_NPROC`: processes, counted **per uid**, so the user's other
+	/// processes count against it too. Off by default: a value low enough to stop
+	/// a fork bomb can also stop the desktop session from starting the next app.
+	pub processes: u64,
 }
 
+/// Default `RLIMIT_AS` in MiB: 8 GiB. Generous on purpose — see
+/// [`ResourceLimits`] — and overridable through `HARNESS_SANDBOX_MEMORY_MB`.
+pub const DEFAULT_MEMORY_MB: u64 = 8 * 1024;
+
+impl Default for ResourceLimits {
+	fn default() -> Self {
+		Self::from_values(None, None, None)
+	}
+}
+
+impl ResourceLimits {
+	/// Reads `HARNESS_SANDBOX_MEMORY_MB`, `HARNESS_SANDBOX_CPU_SECS` and
+	/// `HARNESS_SANDBOX_MAX_PROCS`. `0` disables that dimension.
+	pub fn from_env() -> Self {
+		Self::from_values(
+			std::env::var("HARNESS_SANDBOX_MEMORY_MB").ok().as_deref(),
+			std::env::var("HARNESS_SANDBOX_CPU_SECS").ok().as_deref(),
+			std::env::var("HARNESS_SANDBOX_MAX_PROCS").ok().as_deref(),
+		)
+	}
+
+	/// The pure form of [`from_env`](Self::from_env), so the parsing is testable
+	/// without mutating process-wide state that other tests run alongside.
+	///
+	/// `None` keeps the default and an unparseable value also keeps it: a typo
+	/// must not silently *remove* a ceiling. Only an explicit `0` disables one.
+	pub(crate) fn from_values(
+		memory_mb: Option<&str>,
+		cpu_seconds: Option<&str>,
+		processes: Option<&str>,
+	) -> Self {
+		let memory_mb = parse_u64(memory_mb).unwrap_or(DEFAULT_MEMORY_MB);
+		Self {
+			address_space_bytes: memory_mb.saturating_mul(1024 * 1024),
+			cpu_seconds: parse_u64(cpu_seconds).unwrap_or(0),
+			processes: parse_u64(processes).unwrap_or(0),
+		}
+	}
+
+	/// Every dimension disabled. Used where the newer backend cannot enforce the
+	/// ceilings, so nothing reports a limit that is not applied.
+	pub fn none() -> Self {
+		Self {
+			address_space_bytes: 0,
+			cpu_seconds: 0,
+			processes: 0,
+		}
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.address_space_bytes == 0 && self.cpu_seconds == 0 && self.processes == 0
+	}
+
+	/// The `prlimit` flags, one per enabled dimension.
+	#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+	fn prlimit_args(&self) -> Vec<String> {
+		let mut args = Vec::new();
+		if self.address_space_bytes > 0 {
+			args.push(format!("--as={}", self.address_space_bytes));
+		}
+		if self.cpu_seconds > 0 {
+			args.push(format!("--cpu={}", self.cpu_seconds));
+		}
+		if self.processes > 0 {
+			args.push(format!("--nproc={}", self.processes));
+		}
+		args
+	}
+
+	/// One line for `/doctor`, so the effective ceiling is visible instead of
+	/// being something only the kernel knows.
+	pub fn describe(&self) -> String {
+		let memory = if self.address_space_bytes == 0 {
+			"no memory limit".to_string()
+		} else {
+			format!(
+				"{} MiB address space",
+				self.address_space_bytes / (1024 * 1024)
+			)
+		};
+		let cpu = if self.cpu_seconds == 0 {
+			"no CPU limit".to_string()
+		} else {
+			format!("{} CPU seconds", self.cpu_seconds)
+		};
+		let processes = if self.processes == 0 {
+			"no process limit".to_string()
+		} else {
+			format!("{} processes", self.processes)
+		};
+		format!("{memory}, {cpu}, {processes}")
+	}
+}
+
+fn parse_u64(value: Option<&str>) -> Option<u64> {
+	value?.trim().parse().ok()
+}
+
+/// A command configured for sandboxed execution.
+///
+/// There is deliberately no unsandboxed variant: [`new`](Self::new) returns an
+/// error when no backend can confine the command, so a value of this type always
+/// represents a command a real sandbox built.
+pub struct SandboxedCommand {
+	command: Command,
+	timeout: Duration,
+	/// The ceilings this command was built with; empty when none are enforced.
+	limits: ResourceLimits,
+	/// Home entries this command cannot see because `mask_home` removed them.
+	///
+	/// Kept so the trade-off stays visible at the call site instead of being an
+	/// undocumented side effect: a command run this way can read the repository
+	/// and `/tmp`, but not its own cache in `$HOME`.
+	masked_home: Vec<String>,
+	/// Runtime and socket paths hidden because they live outside `$HOME`, and
+	/// the home mask cannot reach them (`/run/user/<uid>`, `/tmp/.X11-unix`).
+	masked_runtime: Vec<String>,
+}
+
+/// Whether this host can actually run a sandboxed command, and with what.
+///
+/// `/doctor` reports this, and it deliberately uses the *same* lookup
+/// [`SandboxedCommand::new`] uses — including the resource-limit resolution — so
+/// a green check cannot promise a shell that the next `bash` call would refuse.
+/// The error text is the sentence the user needs, not a platform identifier.
+pub fn availability() -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let limits = ResourceLimits::from_env();
+        let backend = choose_backend().map_err(|error| error.to_string())?;
+        let prlimit = resolve_prlimit(&limits).map_err(|error| error.to_string())?;
+        let limits_line = match &prlimit {
+            Some(prlimit) => format!("{} via {}", limits.describe(), prlimit.display()),
+            None => "no resource limits".to_string(),
+        };
+        Ok(match backend {
+            Backend::Bwrap(path) => format!(
+                "bubblewrap is available ({}); {limits_line}",
+                path.display()
+            ),
+            Backend::Landlock { abi } => format!(
+                "landlock (ABI {abi}) is available; network denied for TCP, no PID namespace; \
+                 {limits_line}"
+            ),
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        check_macos_backend_override()?;
+        match find_in_path("sandbox-exec") {
+            Some(path) => Ok(format!(
+                "sandbox-exec is available ({}); resource limits are not applied on macOS",
+                path.display()
+            )),
+            None => {
+                Err("sandbox-exec is not installed; every bash call will be refused".to_string())
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Err(PLATFORM_UNSUPPORTED.to_string())
+    }
+}
+
+/// The one sentence every no-backend path returns. It names the platforms that
+/// do work, because "operation not supported" tells a user nothing they can act
+/// on — and this refusal must never be mistaken for a transient failure.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const PLATFORM_UNSUPPORTED: &str = "sandbox unavailable: this platform has no sandbox backend, so the command was not run; use Linux (bubblewrap) or macOS (sandbox-exec)";
+
 impl SandboxedCommand {
-    /// Builds a command with the current working directory as the writable project root.
+	/// Builds a command with the current working directory as the writable project root.
     pub fn new(command: impl AsRef<str>, args: &[impl AsRef<str>]) -> io::Result<Self> {
-        let project = std::env::current_dir()?.canonicalize()?;
+        Self::new_with_limits(command, args, ResourceLimits::from_env())
+    }
+
+    /// [`new`](Self::new) with explicit ceilings.
+    ///
+    /// `new` reads the environment once; a test — or a caller with its own
+    /// policy — passes them here instead of mutating process-wide variables that
+    /// every other concurrently running command would observe.
+    pub fn new_with_limits(
+        command: impl AsRef<str>,
+        args: &[impl AsRef<str>],
+        limits: ResourceLimits,
+    ) -> io::Result<Self> {
         let command = command.as_ref();
         let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+        // `sandbox-exec` cannot apply these, so only the Linux branch reads them.
+        #[cfg(not(target_os = "linux"))]
+        let _ = limits;
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let project = std::env::current_dir()?.canonicalize()?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = (command, &args);
 
         #[cfg(target_os = "macos")]
         {
+            check_macos_backend_override()
+                .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+            let grants = access_grants();
             let mut cmd = Command::new("sandbox-exec");
             cmd.arg("-p")
-                .arg(seatbelt_profile(&project, &access_grants()))
+                .arg(seatbelt_profile(&project, &grants))
                 .arg(command)
                 .args(&args);
             // The harness process carries provider keys and session sockets that
@@ -158,8 +421,11 @@ impl SandboxedCommand {
             }
             return Ok(Self {
                 command: cmd,
-                sandboxed: true,
                 timeout: COMMAND_TIMEOUT,
+                // Reported as empty on purpose: `sandbox-exec` has no `prlimit`,
+                // and claiming a ceiling the platform ignores is worse than no
+                // ceiling at all.
+                limits: ResourceLimits::none(),
                 masked_home: Vec::new(),
                 masked_runtime: Vec::new(),
             });
@@ -167,104 +433,144 @@ impl SandboxedCommand {
 
         #[cfg(target_os = "linux")]
         {
-            // Fail closed. Falling back to a plain spawn here would hand a
-            // granted interpreter the real `$HOME`, the network, and every
-            // inherited secret; the sandbox is the only read boundary the shell
-            // has, so "bwrap is missing" must stop the command, not silently
-            // widen it.
-            let Some(bwrap) = find_bwrap() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "sandbox unavailable: bubblewrap (bwrap) is not installed, so the command was not run; install bubblewrap or run the harness where it is available",
-                ));
+            // The backend is chosen once, here, so `/doctor` and this call cannot
+            // disagree about what is protecting the command. `choose_backend`
+            // fails closed: no usable backend means no command.
+            let backend = choose_backend()?;
+            let grants = access_grants();
+            // The ceiling is applied before the sandbox program, by the same kind
+            // of external util `kill_process_group` already shells out to.
+            // `prlimit` execs the next program, so the PID and the process group
+            // are unchanged and everything the command starts inherits the limit.
+            let prlimit = resolve_prlimit(&limits)?;
+            let program = match &backend {
+                Backend::Bwrap(bwrap) => bwrap.clone(),
+                Backend::Landlock { .. } => PathBuf::from(command),
             };
-            let mut cmd = Command::new(bwrap);
+            let mut cmd = match &prlimit {
+                Some(prlimit) => {
+                    let mut cmd = Command::new(prlimit);
+                    cmd.args(limits.prlimit_args()).arg("--").arg(&program);
+                    cmd
+                }
+                None => Command::new(&program),
+            };
             // The harness process itself carries provider tokens and session
             // sockets (`SSH_AUTH_SOCK`, `DBUS_*`, `KAGGLE_API_TOKEN`, ...). A
             // granted interpreter can read every inherited variable, so only
             // the allowlist reaches the command.
             apply_sandbox_env(&mut cmd);
-            // A whitelist root, not `--ro-bind / /`. The old read-only root
-            // left the whole filesystem readable, so a granted interpreter could
-            // read every world-readable path — other checkouts, `/mnt`, `/var` —
-            // even though the built-in file tools were scoped. Here `/` is a
-            // throwaway tmpfs and only the system tree, the project, `/tmp`, the
-            // toolchain caches, and explicit grants are mounted into it.
-            cmd.args([
-                "--die-with-parent",
-                "--new-session",
-                "--unshare-net",
-                // Own PID namespace: `/proc` then lists only the sandbox, so the
-                // harness process's `/proc/<pid>/environ` (tokens, sockets) is
-                // not readable from a command.
-                "--unshare-pid",
-            ])
-            .arg("--tmpfs")
-            .arg("/");
-            bind_system_roots(&mut cmd);
-            cmd.args(["--dev", "/dev"])
-                .args(["--proc", "/proc"])
-                // The host `/tmp` stays shared and writable so temp files behave
-                // like the host and are visible to the file tools and Ctrl-B.
-                .args(["--bind", "/tmp", "/tmp"])
-                .arg("--bind")
-                .arg(&project)
-                .arg(&project);
-            // Hide the private part of the home directory from every
-            // command.
-            //
-            // Even the whitelist root still has the home directory's re-bound
-            // entries, and no path rule can reach inside a shell command:
-            // `python3 -c 'open(...).read()'` (an allow-listed program) could
-            // read the API keys, and `cargo run` can run code that does the same.
-            // Only removing the home directory from the namespace closes that.
-            let masked_home = mask_home(&mut cmd, &project);
-            // Bind allow-listed program prefixes after the home mask so a
-            // toolchain installed under `$HOME` (a `~/.local/bin/git`) is not
-            // hidden by the `--tmpfs`.
-            bind_allowed_programs(&mut cmd);
-            // `/run` is absent from the whitelist root (which hides the
-            // ssh-agent and session bus); `/tmp` is bound, so the X11 socket
-            // directory needs an explicit mask. Report what is unreachable.
-            let masked_runtime = mask_runtime_sockets(&mut cmd);
-            // Session grants: directories the user approved through
-            // request_access. Applied after the whitelist root, the project
-            // bind, and the home mask, so they overlay all of them.
-            for grant in ordered_grants(&access_grants()) {
-                cmd.arg(if grant.write { "--bind" } else { "--ro-bind" })
-                    .arg(&grant.path)
-                    .arg(&grant.path);
-            }
-            cmd.arg("--chdir")
-                .arg(&project)
-                .arg("--")
-                .arg(command)
-                .args(&args);
+            let (masked_home, masked_runtime) = match &backend {
+                Backend::Bwrap(_) => {
+                    // A whitelist root, not `--ro-bind / /`. The old read-only
+                    // root left the whole filesystem readable, so a granted
+                    // interpreter could read every world-readable path — other
+                    // checkouts, `/mnt`, `/var` — even though the built-in file
+                    // tools were scoped. Here `/` is a throwaway tmpfs and only
+                    // the system tree, the project, `/tmp`, the toolchain caches,
+                    // and explicit grants are mounted into it.
+                    cmd.args(["--die-with-parent", "--new-session"])
+                        // Own PID namespace: `/proc` then lists only the sandbox,
+                        // so the harness process's `/proc/<pid>/environ` (tokens,
+                        // sockets) is not readable from a command.
+                        .arg("--unshare-pid");
+                    // The network is removed unless the session approved it
+                    // through `request_access`. It stays all-or-nothing: a
+                    // namespace is created at `exec`, so there is no per-host rule
+                    // to install here.
+                    if !grants.iter().any(|grant| grant.network) {
+                        cmd.arg("--unshare-net");
+                    }
+                    cmd.arg("--tmpfs").arg("/");
+                    bind_system_roots(&mut cmd);
+                    cmd.args(["--dev", "/dev"])
+                        .args(["--proc", "/proc"])
+                        // The host `/tmp` stays shared and writable so temp files
+                        // behave like the host and are visible to the file tools
+                        // and Ctrl-B.
+                        .args(["--bind", "/tmp", "/tmp"])
+                        .arg("--bind")
+                        .arg(&project)
+                        .arg(&project);
+                    // Hide the private part of the home directory from every
+                    // command.
+                    //
+                    // Even the whitelist root still has the home directory's
+                    // re-bound entries, and no path rule can reach inside a shell
+                    // command: `python3 -c 'open(...).read()'` (an allow-listed
+                    // program) could read the API keys, and `cargo run` can run
+                    // code that does the same. Only removing the home directory
+                    // from the namespace closes that.
+                    let masked_home = mask_home(&mut cmd, &project);
+                    // Bind allow-listed program prefixes after the home mask so a
+                    // toolchain installed under `$HOME` (a `~/.local/bin/git`) is
+                    // not hidden by the `--tmpfs`.
+                    bind_allowed_programs(&mut cmd);
+                    // `/run` is absent from the whitelist root (which hides the
+                    // ssh-agent and session bus); `/tmp` is bound, so the X11
+                    // socket directory needs an explicit mask. Report what is
+                    // unreachable.
+                    let masked_runtime = mask_runtime_sockets(&mut cmd);
+                    // Session grants: directories the user approved through
+                    // request_access. Applied after the whitelist root, the
+                    // project bind, and the home mask, so they overlay all of
+                    // them. A network grant has no mount and was handled above.
+                    for grant in ordered_grants(&grants) {
+                        cmd.arg(if grant.write { "--bind" } else { "--ro-bind" })
+                            .arg(&grant.path)
+                            .arg(&grant.path);
+                    }
+                    cmd.arg("--chdir")
+                        .arg(&project)
+                        .arg("--")
+                        .arg(command)
+                        .args(&args);
+                    (masked_home, masked_runtime)
+                }
+                Backend::Landlock { abi } => {
+                    // No namespaces and no mounts: the child restricts itself with
+                    // rules just before `exec`, and a path outside every rule is
+                    // simply inaccessible. The argv is the command's own, so the
+                    // wrapper stays command-agnostic.
+                    cmd.args(&args);
+                    // Own process group: without `--die-with-parent` this is the
+                    // only thing that lets a timeout kill the whole tree.
+                    {
+                        use std::os::unix::process::CommandExt;
+                        cmd.process_group(0);
+                    }
+                    let ruleset = landlock_ruleset(
+                        &project,
+                        &grants,
+                        grants.iter().any(|grant| grant.network),
+                        *abi,
+                    )?;
+                    // Fails closed: a restriction that does not apply aborts the
+                    // exec, so the command never starts unconfined.
+                    attach_landlock(&mut cmd, ruleset);
+                    (landlock_masked_home(), landlock_masked_runtime())
+                }
+            };
             return Ok(Self {
                 command: cmd,
-                sandboxed: true,
                 timeout: COMMAND_TIMEOUT,
+                limits,
                 masked_home,
                 masked_runtime,
             });
         }
 
-        #[allow(unreachable_code)]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let mut cmd = Command::new(command);
-            cmd.args(&args);
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                cmd.process_group(0);
-            }
-            Ok(Self {
-                command: cmd,
-                sandboxed: false,
-                timeout: COMMAND_TIMEOUT,
-                masked_home: Vec::new(),
-                masked_runtime: Vec::new(),
-            })
+            // The silent-widening bug this branch used to be: a plain
+            // `Command::new` with `sandboxed: false`. On a target without a
+            // backend that was the *implemented* behaviour, so every `bash` call
+            // ran with the real `$HOME`, the network, and the inherited
+            // environment while the docs said Windows was unsupported. Refuse.
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                PLATFORM_UNSUPPORTED,
+            ))
         }
     }
 
@@ -278,10 +584,7 @@ impl SandboxedCommand {
         if output.status.success() {
             Ok(stdout)
         } else {
-            Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("command exited with status {}: {}", output.status, stderr),
-            ))
+            Err(exit_error(output.status, &stderr))
         }
     }
 
@@ -302,6 +605,58 @@ impl SandboxedCommand {
     /// readers get a short grace period after the child exits and then the
     /// output so far is returned.
     pub fn run_output(&mut self) -> io::Result<Output> {
+        let mut spawned = self.spawn_output()?;
+        let (stdout, stderr, readers) = (
+            spawned.stdout.clone(),
+            spawned.stderr.clone(),
+            spawned.readers.clone(),
+        );
+
+        let deadline = Instant::now() + self.timeout;
+        let mut timed_out = false;
+        let status = loop {
+            if let Some(status) = spawned.child.try_wait()? {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                spawned.kill();
+                break spawned.child.wait().ok();
+            }
+            thread::sleep(POLL_INTERVAL);
+        };
+
+        // A child that backgrounded a process inheriting stdout leaves the
+        // reader blocked after the shell exits. Do not wait for it.
+        drain(&readers);
+
+        let stdout = take_buffer(&stdout);
+        let stderr = take_buffer(&stderr);
+
+        if timed_out {
+            return Err(self.timed_out_error(&stdout, &stderr));
+        }
+
+        let status = status.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Other, "command exited without a status")
+        })?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// Spawns the command with both streams piped to background readers, without
+    /// waiting for it.
+    ///
+    /// Split out of [`run_output`](Self::run_output) for `background_exec`, which
+    /// must return an id while the command keeps running: the registry owns the
+    /// child and drains the buffers later. This is deliberately the *same* spawn
+    /// path — same bwrap argv, same environment allowlist, same `--die-with-parent`
+    /// — because "the job is unbounded" must not buy it a wider view of the
+    /// machine than a bounded `bash` call gets.
+    pub fn spawn_output(&mut self) -> io::Result<SpawnedCommand> {
         self.command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -320,57 +675,43 @@ impl SandboxedCommand {
             readers.fetch_add(1, Ordering::SeqCst);
             read_in_background(pipe, Arc::clone(&stderr), Arc::clone(&readers));
         }
-
-        let deadline = Instant::now() + self.timeout;
-        let mut timed_out = false;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break Some(status);
-            }
-            if Instant::now() >= deadline {
-                timed_out = true;
-                kill_process_group(&mut child);
-                break child.wait().ok();
-            }
-            thread::sleep(POLL_INTERVAL);
-        };
-
-        // A child that backgrounded a process inheriting stdout leaves the
-        // reader blocked after the shell exits. Do not wait for it.
-        let drain_deadline = Instant::now() + DRAIN_GRACE;
-        while readers.load(Ordering::SeqCst) > 0 && Instant::now() < drain_deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-
-        let stdout = take_buffer(&stdout);
-        let stderr = take_buffer(&stderr);
-
-        if timed_out {
-            let mut message = format!(
-                "command timed out after {} and was killed",
-                describe_timeout(self.timeout)
-            );
-            let detail = String::from_utf8_lossy(&stderr);
-            let detail = detail.trim();
-            if !detail.is_empty() {
-                message.push_str(": ");
-                message.push_str(tail(detail, 2_000));
-            }
-            return Err(io::Error::new(io::ErrorKind::TimedOut, message));
-        }
-
-        let status = status.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "command exited without a status")
-        })?;
-        Ok(Output {
-            status,
+        Ok(SpawnedCommand {
+            child,
             stdout,
             stderr,
+            readers,
         })
     }
 
-    pub fn is_sandboxed(&self) -> bool {
-        self.sandboxed
+    /// The error a command killed by its own timeout produces.
+    ///
+    /// Both tails are reported, and stdout first: a killed command's buffered
+    /// stdout used to be discarded outright, so a model that logged progress to
+    /// stdout got a bare "timed out" with nothing to diagnose. The message also
+    /// names the recovery, because the model reads it at the moment it needs
+    /// that advice and not before.
+    fn timed_out_error(&self, stdout: &[u8], stderr: &[u8]) -> io::Error {
+        let mut message = format!(
+            "command timed out after {} and was killed. Nothing started by this call survives it: \
+             re-run a resumable command (`rsync --partial`, `cp -u`, `cargo build`) with a larger \
+             timeout_secs (max 3600), or bound each call with its own `timeout` and poll. For work \
+             whose duration you cannot estimate, use background_exec.",
+            describe_timeout(self.timeout)
+        );
+        push_tail(&mut message, "stdout", stdout);
+        push_tail(&mut message, "stderr", stderr);
+        io::Error::new(io::ErrorKind::TimedOut, message)
+    }
+
+    /// The prompt-visible timeout, for the registry's TTL bookkeeping.
+    pub fn configured_timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// The ceilings this command was built with. Empty when none are enforced
+    /// (macOS, or every dimension disabled).
+    pub fn limits(&self) -> ResourceLimits {
+        self.limits
     }
 
     /// Home entries this command could not see, because `mask_home` removed
@@ -406,7 +747,14 @@ fn read_in_background(
                 Ok(0) => break,
                 Ok(n) => {
                     if let Ok(mut buffer) = buffer.lock() {
-                        buffer.extend_from_slice(&chunk[..n]);
+                        // Stop reading once the buffer is full. The remaining
+                        // output is discarded — it would be clipped by
+                        // `clip_tool_output` anyway, and keeping it in memory
+                        // serves no purpose beyond risking an OOM kill.
+                        if buffer.len() < MAX_STREAM_BUFFER_BYTES {
+                            let room = MAX_STREAM_BUFFER_BYTES - buffer.len();
+                            buffer.extend_from_slice(&chunk[..n.min(room)]);
+                        }
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -415,6 +763,41 @@ fn read_in_background(
         }
         readers.fetch_sub(1, Ordering::SeqCst);
     });
+}
+
+/// A started command whose streams are being captured, owned by whoever will
+/// reap it — a tool call reading to completion, or the background registry.
+pub struct SpawnedCommand {
+    pub child: Child,
+    pub stdout: Arc<Mutex<Vec<u8>>>,
+    pub stderr: Arc<Mutex<Vec<u8>>>,
+    pub readers: Arc<AtomicUsize>,
+}
+
+impl SpawnedCommand {
+    /// Kills the whole process group and reaps the shell.
+    pub fn kill(&mut self) {
+        kill_process_group(&mut self.child);
+    }
+
+    /// Waits at most `DRAIN_GRACE` for the reader threads, then hands back what
+    /// each stream captured so far. Taking is destructive: the caller polls a
+    /// job, so the next call reports only what was written since this one.
+    pub fn take_output(&mut self) -> (String, String) {
+        drain(&self.readers);
+        let stdout = String::from_utf8_lossy(&take_buffer(&self.stdout)).to_string();
+        let stderr = String::from_utf8_lossy(&take_buffer(&self.stderr)).to_string();
+        (stdout, stderr)
+    }
+}
+
+/// Waits briefly for the reader threads. A backgrounded writer that inherited
+/// `stdout` holds the pipe open after its parent exits, so this must be bounded.
+fn drain(readers: &Arc<AtomicUsize>) {
+    let deadline = Instant::now() + DRAIN_GRACE;
+    while readers.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn take_buffer(buffer: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
@@ -443,8 +826,44 @@ fn tail(text: &str, max: usize) -> &str {
     &text[start..]
 }
 
+/// Appends a labelled tail of `bytes` to `message` when there is anything worth
+/// showing. Shared by the timeout error so a killed command reports both streams.
+fn push_tail(message: &mut String, label: &str, bytes: &[u8]) {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    message.push_str(&format!("\n\n[last 2000 chars of {label}]\n"));
+    message.push_str(tail(text, 2_000));
+}
+
+/// The error a command that ran to completion but failed produces.
+///
+/// A signal exit gets its own sentence. A resource ceiling (or the OOM killer)
+/// kills the process rather than letting it time out, and a bare
+/// `exit status: 1` left the model unable to tell "your command was too big"
+/// from "your command had a bug" — while a `SIGKILL` reported as a timeout would
+/// send it looking for a larger `timeout_secs` that cannot help.
+fn exit_error(status: std::process::ExitStatus, stderr: &str) -> io::Error {
+    let detail = match status.code() {
+        Some(code) => format!("command exited with status {code}"),
+        None => "command was killed by a signal before it finished. This is not a timeout; look \
+                 for a resource limit, the OOM killer, or an external kill"
+            .to_string(),
+    };
+    let stderr = stderr.trim();
+    let message = if stderr.is_empty() {
+        detail
+    } else {
+        format!("{detail}: {stderr}")
+    };
+    io::Error::new(io::ErrorKind::Other, message)
+}
+
 /// Kills the command's process group so background children do not survive a
-/// timeout. On Linux bwrap is a session leader (`--new-session`); the fallback
+/// timeout. On Linux bwrap is a session leader (`--new-session`), so the group
+/// id it was spawned with covers everything it started; the macOS `sandbox-exec`
 /// path opts into its own group in `SandboxedCommand::new`.
 fn kill_process_group(child: &mut Child) {
     #[cfg(unix)]
@@ -461,8 +880,18 @@ fn kill_process_group(child: &mut Child) {
 
 /// Convenience: build and run a sandboxed command, capturing its stdout.
 pub fn run_command(command: impl AsRef<str>, args: &[impl AsRef<str>]) -> io::Result<String> {
-    let mut cmd = SandboxedCommand::new(command, args)?;
-    cmd.run()
+    run_command_with_timeout(command, args, COMMAND_TIMEOUT)
+}
+
+/// Like [`run_command`], with an explicit cap. The `bash` tool uses this for a
+/// model-chosen timeout; everything else stays on the 300 s default.
+pub fn run_command_with_timeout(
+    command: impl AsRef<str>,
+    args: &[impl AsRef<str>],
+    timeout: Duration,
+) -> io::Result<String> {
+    let cmd = SandboxedCommand::new(command, args)?;
+    cmd.with_timeout(timeout).run()
 }
 
 #[cfg(target_os = "macos")]
@@ -478,13 +907,366 @@ fn seatbelt_profile(project: &Path, grants: &[AccessGrant]) -> String {
             escape_seatbelt(Path::new(&grant.path))
         ));
     }
-    profile.push_str("(deny network*)\n");
+    // Same rule as `--unshare-net`: the network is denied unless the session
+    // asked for it. The profile is `(deny default)`, so no line means denied,
+    // but the explicit deny keeps the intent readable in the profile text.
+    if grants.iter().any(|grant| grant.network) {
+        profile.push_str("(allow network*)\n");
+    } else {
+        profile.push_str("(deny network*)\n");
+    }
     profile
 }
 
 #[cfg(target_os = "macos")]
 fn escape_seatbelt(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\\\"")
+}
+
+/// Finds a program on `PATH`, then in the usual bin directories.
+///
+/// Shared because both backends and the Linux resource-limit wrapper need the
+/// same walk: a sandbox helper must be found even when the harness was started
+/// with a narrowed `PATH`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PATH") {
+        if let Some(found) = std::env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+        {
+            return Some(found);
+        }
+    }
+    [
+        PathBuf::from("/usr/bin").join(name),
+        PathBuf::from("/bin").join(name),
+        PathBuf::from("/usr/local/bin").join(name),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
+/// The `prlimit` wrapper for `limits`, or `None` when nothing is limited.
+///
+/// Fails closed. A ceiling the user asked for but the host cannot apply refuses
+/// the command rather than running it unbounded — silently dropping a limit is
+/// the same failure as silently dropping the sandbox, and here it would look
+/// exactly like a successful run.
+#[cfg(target_os = "linux")]
+fn resolve_prlimit(limits: &ResourceLimits) -> io::Result<Option<PathBuf>> {
+    if limits.is_empty() {
+        return Ok(None);
+    }
+    match find_in_path("prlimit") {
+        Some(path) => Ok(Some(path)),
+        None => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "sandbox unavailable: resource limits are configured ({}) but prlimit is not \
+                 installed, so the command was not run; install util-linux or disable the limits \
+                 (HARNESS_SANDBOX_MEMORY_MB=0)",
+                limits.describe()
+            ),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backend selection
+// ---------------------------------------------------------------------------
+
+/// Which confinement backend a Linux command will use.
+///
+/// The choice is made once per command by [`choose_backend`], so `/doctor` and
+/// `bash` cannot disagree about what is protecting the command. There is
+/// deliberately no third variant for "none": a host with no usable backend gets
+/// an error.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Backend {
+	/// `bwrap`: namespaces, a whitelist mount root and a PID namespace.
+	Bwrap(PathBuf),
+	/// Landlock: unprivileged, self-imposed rules with no namespace. `abi` is the
+	/// kernel's Landlock level, used only for the report and the network gate.
+	Landlock { abi: i32 },
+}
+
+/// The switch that opts into Landlock. `auto` (the default) never selects it:
+/// a backend that cannot hide `/proc` must be a deliberate choice, not something
+/// a missing `bwrap` falls into.
+#[cfg(target_os = "linux")]
+const BACKEND_ENV: &str = "HARNESS_SANDBOX_BACKEND";
+
+/// Picks the backend, and refuses rather than widening when it cannot.
+///
+/// `auto` prefers `bwrap`. `landlock` is an explicit opt-in that also wins over
+/// an installed `bwrap`, because otherwise the switch could not be tried on a
+/// host that has both — and an explicit request that is silently ignored is the
+/// same failure as a silent fallback.
+#[cfg(target_os = "linux")]
+fn choose_backend() -> io::Result<Backend> {
+	let requested = std::env::var(BACKEND_ENV).ok();
+	let requested = requested
+		.as_deref()
+		.map(str::trim)
+		.filter(|value| !value.is_empty());
+	resolve_backend(requested, find_bwrap(), landlock_abi())
+}
+
+/// The pure form of [`choose_backend`], so every rule below is testable without
+/// mutating process-wide state or uninstalling a program.
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_backend(
+	requested: Option<&str>,
+	bwrap: Option<PathBuf>,
+	landlock: Option<i32>,
+) -> io::Result<Backend> {
+	match requested.unwrap_or("auto") {
+		"auto" => bwrap.map(Backend::Bwrap).ok_or_else(bwrap_missing),
+		"bwrap" => bwrap.map(Backend::Bwrap).ok_or_else(bwrap_missing),
+		"landlock" => match landlock {
+			Some(abi) if abi >= 4 => Ok(Backend::Landlock { abi }),
+			Some(abi) => Err(io::Error::new(
+				io::ErrorKind::Unsupported,
+				format!(
+					"sandbox unavailable: {BACKEND_ENV}=landlock was requested, but this kernel's Landlock \
+					 ABI {abi} cannot confine the network (ABI 4, Linux 6.7, is the minimum), so the \
+					 command was not run; install bubblewrap or update the kernel"
+				),
+			)),
+			None => Err(io::Error::new(
+				io::ErrorKind::Unsupported,
+				format!(
+					"sandbox unavailable: {BACKEND_ENV}=landlock was requested, but this kernel does not \
+					 provide Landlock, so the command was not run; install bubblewrap, boot a kernel with \
+					 Landlock, or unset {BACKEND_ENV}"
+				),
+			)),
+		},
+		other => Err(io::Error::new(
+			io::ErrorKind::InvalidInput,
+			format!("unknown {BACKEND_ENV} '{other}'; use 'auto', 'bwrap' or 'landlock'"),
+		)),
+	}
+}
+
+#[cfg(target_os = "linux")]
+fn bwrap_missing() -> io::Error {
+	io::Error::new(
+		io::ErrorKind::NotFound,
+		"sandbox unavailable: bubblewrap (bwrap) is not installed, so the command was not run; \
+		 install bubblewrap, or set HARNESS_SANDBOX_BACKEND=landlock on a kernel with Landlock ABI 4 \
+		 or newer",
+	)
+}
+
+/// `HARNESS_SANDBOX_BACKEND` names a Linux backend only. On macOS an explicit
+/// request for one is an error rather than a silently ignored setting.
+#[cfg(target_os = "macos")]
+fn check_macos_backend_override() -> Result<(), String> {
+	let requested = std::env::var("HARNESS_SANDBOX_BACKEND").ok();
+	match requested
+		.as_deref()
+		.map(str::trim)
+		.filter(|value| !value.is_empty())
+	{
+		None | Some("auto" | "sandbox-exec") => Ok(()),
+		Some(other) => Err(format!(
+			"HARNESS_SANDBOX_BACKEND='{other}' is not supported on macOS; this host uses \
+			 sandbox-exec, and 'bwrap'/'landlock' are Linux-only"
+		)),
+	}
+}
+
+/// The Landlock ABI the running kernel reports, or `None` when Landlock is not
+/// built in or not enabled.
+///
+/// This is the module's one direct syscall, and it exists only because the
+/// `landlock` crate deliberately hides the number: there, behaviour is driven by
+/// the access rights a caller requests, not by a version, because rules that
+/// differ between kernels are how a sandbox becomes unpredictable. Here the
+/// number is used for the `/doctor` line and for the network gate (network rules
+/// do not exist before ABI 4), while every rule itself is expressed through the
+/// crate.
+#[cfg(target_os = "linux")]
+fn landlock_abi() -> Option<i32> {
+	const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+	// `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` returns
+	// the ABI level, or `-1` with EOPNOTSUPP/ENOSYS when Landlock is unavailable.
+	let abi = unsafe {
+		libc::syscall(
+			libc::SYS_landlock_create_ruleset,
+			std::ptr::null::<libc::c_void>(),
+			0usize,
+			LANDLOCK_CREATE_RULESET_VERSION,
+		)
+	};
+	(abi > 0).then_some(abi as i32)
+}
+
+/// Builds the ruleset the child will impose on itself.
+///
+/// Landlock is allow-only: a path that no rule covers is inaccessible, which is
+/// the same shape as bwrap's whitelist root. `HardRequirement` makes the kernel
+/// refuse the ruleset when it cannot enforce a requested right, so an older
+/// kernel fails the command instead of quietly sandboxing less.
+#[cfg(target_os = "linux")]
+fn landlock_ruleset(
+	project: &Path,
+	grants: &[AccessGrant],
+	network_allowed: bool,
+	abi: i32,
+) -> io::Result<landlock::RulesetCreated> {
+	use landlock::{
+		Access, AccessFs, AccessNet, ABI, CompatLevel, Compatible, Ruleset, RulesetAttr,
+	};
+
+	let abi = ABI::from(abi);
+	let read = AccessFs::from_read(abi);
+	let all = AccessFs::from_all(abi);
+
+	let mut ruleset = Ruleset::default()
+		.set_compatibility(CompatLevel::HardRequirement)
+		// Handle every right this ABI defines, so nothing is left outside the
+		// ruleset and therefore unconfined.
+		.handle_access(all)
+		.map_err(landlock_error)?;
+	if !network_allowed {
+		// A handled right with no rule is a denial. Network rights start at ABI 4,
+		// which `choose_backend` has already required.
+		ruleset = ruleset
+			.handle_access(AccessNet::from_all(ABI::V4))
+			.map_err(landlock_error)?;
+	}
+	let mut ruleset = ruleset.create().map_err(landlock_error)?;
+
+	// The system tree, read and execute only — the same skeleton bwrap mounts
+	// read-only. `/proc` is deliberately absent: a path outside every rule is
+	// inaccessible, and granting `/proc` would hand back
+	// `/proc/<harness-pid>/environ`, the leak `--unshare-pid` closes. Tools that
+	// need procfs therefore fail here, which is the narrower boundary rather than
+	// an oversight; see `docs/sandbox.md`.
+	for dir in ["/usr", "/etc", "/opt", "/sys"] {
+		let path = Path::new(dir);
+		if path.is_dir() {
+			ruleset = add_landlock_rule(ruleset, path, read)?;
+		}
+	}
+	// `/dev/null`, `/dev/urandom`, ... live here, and output redirection needs to
+	// open them for writing. `/dev/shm` is writable for the same reason bwrap's
+	// `/dev` is: a build that cannot use shared memory fails in confusing ways.
+	let dev = Path::new("/dev");
+	if dev.is_dir() {
+		ruleset = add_landlock_rule(ruleset, dev, read | AccessFs::WriteFile)?;
+	}
+	let shm = Path::new("/dev/shm");
+	if shm.is_dir() {
+		ruleset = add_landlock_rule(ruleset, shm, all)?;
+	}
+
+	// The launch project and `/tmp` are read-write, like the bwrap binds.
+	ruleset = add_landlock_rule(ruleset, project, all)?;
+	ruleset = add_landlock_rule(ruleset, Path::new("/tmp"), all)?;
+
+	// The read-only re-binds bwrap performs after masking the home directory.
+	if let Some(home) = std::env::home_dir() {
+		let cargo_home = std::env::var_os("CARGO_HOME")
+			.map(PathBuf::from)
+			.unwrap_or_else(|| home.join(".cargo"));
+		let rustup_home = std::env::var_os("RUSTUP_HOME")
+			.map(PathBuf::from)
+			.unwrap_or_else(|| home.join(".rustup"));
+		for path in [home.join(".agents/skills"), cargo_home, rustup_home] {
+			if path.is_dir() {
+				ruleset = add_landlock_rule(ruleset, &path, read)?;
+			}
+		}
+	}
+
+	// Session grants last. Landlock rules are a union, not a stack, so a read-only
+	// grant *inside* the writable project cannot narrow it — a semantic difference
+	// from bwrap's deepest-last mounts, and why a read grant here is a grant and
+	// never a revoke.
+	for grant in ordered_grants(grants) {
+		let access = if grant.write { all } else { read };
+		ruleset = add_landlock_rule(ruleset, Path::new(&grant.path), access)?;
+	}
+	Ok(ruleset)
+}
+
+#[cfg(target_os = "linux")]
+fn add_landlock_rule(
+	ruleset: landlock::RulesetCreated,
+	path: &Path,
+	access: landlock::BitFlags<landlock::AccessFs>,
+) -> io::Result<landlock::RulesetCreated> {
+	use landlock::{PathBeneath, PathFd, RulesetCreatedAttr};
+	let fd = PathFd::new(path).map_err(landlock_error)?;
+	ruleset
+		.add_rule(PathBeneath::new(fd, access))
+		.map_err(landlock_error)
+}
+
+fn landlock_error(error: impl std::fmt::Display) -> io::Error {
+	io::Error::new(io::ErrorKind::Other, format!("landlock: {error}"))
+}
+
+/// Applies the ruleset in the child, between `fork` and `exec`.
+///
+/// `pre_exec` runs there, and returning an error aborts the exec: that is the
+/// fail-closed property, since the command then never starts unrestricted. Only
+/// syscalls happen on the success path; the error path formats a message, which
+/// technically may allocate after a fork, and is accepted because the alternative
+/// is a silent unconfined child.
+#[cfg(target_os = "linux")]
+fn attach_landlock(cmd: &mut Command, ruleset: landlock::RulesetCreated) {
+	use landlock::RulesetStatus;
+	use std::os::unix::process::CommandExt;
+	let mut slot = Some(ruleset);
+	unsafe {
+		cmd.pre_exec(move || {
+			let Some(ruleset) = slot.take() else {
+				return Err(io::Error::new(
+					io::ErrorKind::Other,
+					"landlock: the ruleset was already applied",
+				));
+			};
+			let status = ruleset.restrict_self().map_err(landlock_error)?;
+			if status.ruleset != RulesetStatus::FullyEnforced {
+				return Err(landlock_error(format!(
+					"the ruleset was not fully enforced ({:?})",
+					status.ruleset
+				)));
+			}
+			Ok(())
+		});
+	}
+}
+
+/// The home directory is denied rather than removed under Landlock, but it is
+/// just as unreachable: no rule covers it. Reported with the same meaning the
+/// bwrap mask has — "this command cannot see it".
+#[cfg(target_os = "linux")]
+fn landlock_masked_home() -> Vec<String> {
+	std::env::home_dir()
+		.filter(|home| home.is_dir())
+		.map(|home| vec![home.display().to_string()])
+		.unwrap_or_default()
+}
+
+/// `/run` is not granted, so the ssh-agent and session bus are unreachable.
+///
+/// `/tmp/.X11-unix` is *not* reported: `/tmp` is granted read-write, so the X11
+/// socket stays reachable under this backend. Landlock has no deny rule to close
+/// it, which is one reason the backend is opt-in; see `docs/sandbox.md`.
+#[cfg(target_os = "linux")]
+fn landlock_masked_runtime() -> Vec<String> {
+	if Path::new("/run").is_dir() {
+		vec!["/run".to_string()]
+	} else {
+		Vec::new()
+	}
 }
 
 #[cfg(target_os = "linux")]
@@ -682,9 +1464,8 @@ fn apply_sandbox_env(cmd: &mut Command) {
 ///   `std::process::Command`), never by a sandboxed shell.
 /// - `--ro-bind <cargo home> …` and `--ro-bind <rustup home> …` put the build caches
 ///   back. Read-only on purpose: a sandboxed command must not be able to replace
-///   the toolchain binaries it runs, and `--unshare-net` means the registry
-///   cannot be populated from inside anyway. A build against an already-populated
-///   cache works (verified with `cargo check`).
+///   the toolchain binaries it runs. A build against an already-populated cache
+///   works (verified with `cargo check`).
 ///
 /// Paths are checked with `is_dir` before they are bound, because bubblewrap
 /// fails the whole command on a `--tmpfs`/`--bind` whose source is missing.
@@ -716,9 +1497,8 @@ fn mask_home(cmd: &mut Command, project: &Path) -> Vec<String> {
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".cargo"));
     // Read-only on purpose: a sandboxed command must not be able to replace the
-    // toolchain it runs, and `--unshare-net` means the registry cannot be
-    // populated from inside anyway. A build against an already-populated cache
-    // works (verified with `cargo check`).
+    // toolchain it runs. A build against an already-populated cache works
+    // (verified with `cargo check`).
     if cargo_home.is_dir() {
         cmd.arg("--ro-bind").arg(&cargo_home).arg(&cargo_home);
     }

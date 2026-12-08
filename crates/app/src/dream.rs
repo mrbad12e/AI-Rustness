@@ -36,6 +36,7 @@ pub async fn run_dream(
     project: &str,
     settle_hours: i64,
     observer: &mut dyn ChatObserver,
+    usage: &mut Option<chat::TokenUsage>,
 ) -> Result<DreamReport> {
     let cutoff = store
         .settle_cutoff_iso(settle_hours)
@@ -67,7 +68,7 @@ pub async fn run_dream(
 
     let prompt = store::build_prompt(&candidates);
     let input = format!("{}\n\n{}", store::DREAM_SYSTEM_PROMPT, prompt);
-    let reply = chat::complete_responses(client, session, api_key, &input)
+    let reply = chat::complete_responses(client, session, api_key, &input, usage)
         .await
         .context("requesting the curation pass")?;
 

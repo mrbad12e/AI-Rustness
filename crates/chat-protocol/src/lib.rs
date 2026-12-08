@@ -11,6 +11,75 @@ pub struct ThinkingKwargs {
     pub thinking: bool,
 }
 
+/// The provider's own token counts for one request.
+///
+/// These are *reported* numbers, not the four-characters-per-token estimate in
+/// `crates/context` that drives the context gauge. The two are deliberately
+/// separate: the estimate has to work before a request is sent, and this is only
+/// available after the provider answers, so using one for the other's job would
+/// either under-count the window or invent a bill.
+///
+/// `total` is not stored as a field because providers disagree about whether it
+/// includes reasoning tokens; it is summed from the parts instead, so a broken
+/// total cannot make the arithmetic in `/cost` disagree with its own components.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    /// Tokens the provider charged for the request (the whole history sent).
+    #[serde(default)]
+    pub input: u64,
+    /// Tokens it charged for the reply, reasoning included where the provider
+    /// counts it (OpenAI-compatible APIs do).
+    #[serde(default)]
+    pub output: u64,
+}
+
+impl TokenUsage {
+    pub fn new(input: u64, output: u64) -> Self {
+        Self { input, output }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.input.saturating_add(self.output)
+    }
+
+    /// Whether the provider actually reported anything.
+    ///
+    /// A gateway that omits `usage` must not be recorded as a free request: an
+    /// absent count and a count of zero mean different things to a cost report,
+    /// so the caller skips the row rather than writing a zero.
+    pub fn is_reported(&self) -> bool {
+        self.input > 0 || self.output > 0
+    }
+
+    pub fn merge(&mut self, other: TokenUsage) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+    }
+}
+
+/// Running totals for one session (or for the whole database, when summed).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsageTotals {
+    /// How many requests reported usage. Distinct from "messages", because one
+    /// turn is one or more requests (every tool round is another request), and
+    /// the count is what a per-request average needs.
+    pub requests: u64,
+    pub input: u64,
+    pub output: u64,
+}
+
+impl UsageTotals {
+    pub fn total(&self) -> u64 {
+        self.input.saturating_add(self.output)
+    }
+
+    pub fn add(&mut self, usage: TokenUsage) {
+        self.requests = self.requests.saturating_add(1);
+        self.input = self.input.saturating_add(usage.input);
+        self.output = self.output.saturating_add(usage.output);
+    }
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct ChatMessage {
     pub role: String,
