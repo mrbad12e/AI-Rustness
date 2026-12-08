@@ -4,46 +4,43 @@ use std::io::{self, Write};
 
 use crate::app::{Picker, PickerKind};
 
-use super::panel::draw_panel;
+use super::panel::Panel;
 
-/// Draws the picker list. `title`/`detail` are already formatted by the binary,
-/// so the UI crate stays ignorant of the store.
-pub(super) fn draw_picker(
-    out: &mut impl Write,
-    picker: &Picker,
-    width: usize,
-    bottom_row: usize,
-) -> io::Result<()> {
-    let rows: Vec<String> = picker
-        .items
-        .iter()
-        .map(|choice| {
-            let mut row = choice.title.clone();
-            if !choice.detail.is_empty() {
-                row.push_str("  ·  ");
-                row.push_str(&choice.detail);
-            }
-            row
-        })
-        .collect();
+impl Picker {
+    /// Draws the list. `title`/`detail` are already formatted by the binary, so
+    /// the UI crate stays ignorant of the store.
+    pub(super) fn draw(&self, out: &mut impl Write, width: usize, bottom_row: usize) -> io::Result<()> {
+        let rows: Vec<String> = self.items.iter().map(|choice| self.row_text(choice)).collect();
+        let name = match self.kind {
+            PickerKind::Sessions => "Sessions",
+            PickerKind::Rewind => "Rewind",
+        };
+        let empty = match self.kind {
+            PickerKind::Sessions => "No saved sessions yet.",
+            PickerKind::Rewind => "No earlier messages to rewind to.",
+        };
+        let title = if self.items.is_empty() {
+            format!(" {name} ")
+        } else {
+            format!(" {name} {}/{} ", self.selected + 1, self.items.len())
+        };
 
-    let (name, empty) = match picker.kind {
-        PickerKind::Sessions => ("Sessions", "No saved sessions yet."),
-        PickerKind::Rewind => ("Rewind", "No earlier messages to rewind to."),
-    };
-    let title = if picker.items.is_empty() {
-        format!(" {} ", name)
-    } else {
-        format!(" {} {}/{} ", name, picker.selected + 1, picker.items.len())
-    };
+        Panel::new(
+            &title,
+            &rows,
+            self.selected,
+            empty,
+            width,
+            bottom_row,
+        )
+        .draw(out)
+    }
 
-    draw_panel(
-        out,
-        &title,
-        &rows,
-        picker.selected,
-        empty,
-        width,
-        bottom_row,
-    )
+    fn row_text(&self, choice: &crate::app::SessionChoice) -> String {
+        if choice.detail.is_empty() {
+            choice.title.clone()
+        } else {
+            format!("{}  ·  {}", choice.title, choice.detail)
+        }
+    }
 }

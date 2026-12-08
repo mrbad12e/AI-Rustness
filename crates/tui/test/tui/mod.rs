@@ -166,8 +166,9 @@ fn decisions(items: &[(&str, &str, &str, bool)]) -> Decisions {
             question: question.to_string(),
             options: vec!["yes".to_string(), "no".to_string()],
             context: context.to_string(),
-            answer: if *answered { Some(0) } else { None },
-            answer_text: None,
+            // A free-text answer counts as answered, exactly as the pane counts it.
+            answer_text: if *answered { Some(String::new()) } else { None },
+            answer: None,
             owner: String::new(),
             owner_label: String::new(),
         })

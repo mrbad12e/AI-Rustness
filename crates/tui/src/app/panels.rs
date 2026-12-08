@@ -3,21 +3,16 @@ use super::*;
 impl App {
     pub fn set_busy(&mut self, busy: bool) {
         self.busy = busy;
-        // A turn starts and ends outside any child, so a route left over from a
-        // child that never reported a finish must not swallow the next turn.
+        // A route or prompt left over from a finished turn must not outlive it.
         self.route_child = None;
-        // A prompt belongs to the turn; a stale one must not outlive it.
         self.permission = None;
         if busy {
             self.answer_started = false;
             self.close_picker();
             self.scroll_to_bottom();
-            // A new turn is the user's own work; showing a finished child's
-            // transcript would hide the answer they just asked for.
             self.focused_child = None;
         } else {
-            // The turn ended: any sub-agent still running never reported a
-            // finish, so mark it interrupted.
+            // A child still running when the turn ended never reported a finish.
             for row in &mut self.subagents {
                 if matches!(row.status, SubagentStatus::Running) {
                     row.status = SubagentStatus::Interrupted;
@@ -34,9 +29,7 @@ impl App {
         self.stream = stream;
     }
 
-    /// Toggle collapse state of a thinking entry, or the preview/full state of
-    /// a `bash`/`execute` request or result row, at `index` in the transcript
-    /// currently on screen (the focused child's, or the session's).
+    /// Toggles collapse state at `index` in the transcript currently on screen.
     pub fn toggle_collapse(&mut self, index: usize) {
         let entry = match self.focused_child.clone() {
             Some(id) if self.child_entries.contains_key(&id) => self
@@ -58,7 +51,6 @@ impl App {
             }
             _ => return,
         }
-        // The cached lines describe the previous collapse/expand state.
         entry.invalidate_layout();
         self.revision = self.revision.wrapping_add(1);
     }
@@ -71,7 +63,6 @@ impl App {
         self.follow = true;
         self.picker = None;
         self.shells_panel = None;
-        // A new session is ambient again.
         self.todos = Todos::default();
         self.agent_form = None;
         self.permission = None;
@@ -80,30 +71,20 @@ impl App {
         self.command_dismissed = false;
         self.mention_selected = 0;
         self.mention_dismissed = false;
-        // A session switch must not leave a stale sub-agent owner stamping
-        // entries from the new session.
         self.current_owner = None;
-        // The sub-agent pane is per-session, like the TODOs, and its routed
-        // transcripts must not leak into the next session's view.
         self.subagents.clear();
         self.child_entries.clear();
         self.route_child = None;
         self.focused_child = None;
         self.subagent_hits.clear();
-        // A new session's panel starts expanded at the top; a collapsed or
-        // scrolled list belongs to the session the user was already reading.
         self.todos_section = PanelSectionState::default();
         self.subagents_section = PanelSectionState::default();
         self.panel_layout = PanelLayout::default();
-        // The transcript was wiped, so there is no block left to replace.
         self.last_info_block = None;
     }
 
-    /// A sub-agent run started. Replaces any row with the same id, otherwise
-    /// appends a `Running` row, dropping the oldest when over the cap.
+    /// A sub-agent run started, replacing any row with the same id.
     pub(super) fn subagents_started(&mut self, row: SubagentRow) {
-        // Everything the child writes from here on belongs to its own transcript
-        // until `subagents_finished` clears the route.
         self.route_child = Some(row.id.clone());
         if let Some(existing) = self.subagents.iter_mut().find(|r| r.id == row.id) {
             *existing = row;
@@ -120,8 +101,7 @@ impl App {
         self.subagents.push(row);
     }
 
-    /// A structured event for one child. Ignored for an unknown id; updates
-    /// `steps`/`last` on the matching row.
+    /// A structured event for one child, ignored for an unknown id.
     pub(super) fn subagents_event(&mut self, id: &str, event: SubagentEventView) {
         let Some(row) = self.subagents.iter_mut().find(|r| r.id == id) else {
             return;
@@ -140,10 +120,8 @@ impl App {
         }
     }
 
-    /// A child run finished. Sets the row's status and steps, and records the
-    /// stop reason so it can be drawn as the row's last line.
+    /// A child run finished, with its stop reason as the row's last line.
     pub(super) fn subagents_finished(&mut self, id: &str, steps: usize, stopped: Option<String>) {
-        // The parent's own output resumes from here.
         if self.route_child.as_deref() == Some(id) {
             self.route_child = None;
         }
@@ -156,18 +134,15 @@ impl App {
             }
         }
     }
-    /// Toggles tool output. Bumps `revision` so a scrolled reader keeps the
-    /// same lines on screen when the transcript grows under them.
+    /// Toggles tool output. The cache is keyed by the flag, so no entry needs
+    /// invalidating.
     pub(super) fn toggle_tool_output(&mut self) {
         self.show_tool_output = !self.show_tool_output;
-        // No invalidation needed: cached layouts are keyed by this flag, so each
-        // entry simply misses once and re-wraps on the next frame.
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// `Ctrl-B`: runs the input line in the background, so a long build does
-    /// not block the chat, or toggles the shells panel when the input is
-    /// empty. The panel opens on the shell just started.
+    /// `Ctrl-B`: runs the input line in the background, or toggles the shells
+    /// panel when the input is empty.
     pub(super) fn background(&mut self) {
         let command = self.input.trim().to_string();
         if command.is_empty() {
@@ -270,9 +245,8 @@ impl App {
                     None
                 }
                 KeyCode::Left | KeyCode::Char('h') => {
-                    // Back-navigation: return to Generate step so the prompt
-                    // can be re-edited. Seed the buffer with the current prompt
-                    // so it is edited rather than silently blanked.
+                    // Seed the buffer with the current prompt so the step edits
+                    // it rather than blanking it.
                     let prompt = self.agent_form.as_ref()?.system_prompt.clone();
                     let form = self.agent_form.as_mut()?;
                     form.step = AgentFormStep::Generate;
@@ -317,16 +291,13 @@ impl App {
                     let form = self.agent_form.as_mut()?;
                     form.allow_all = !form.allow_all;
                     if form.allow_all {
-                        // When "allow all" is selected, clear individual rules.
                         form.permissions.clear();
                     } else {
-                        // Restore defaults when leaving allow-all.
                         form.permissions = default_permissions();
                     }
                     None
                 }
                 KeyCode::Left | KeyCode::Char('h') => {
-                    // Back-navigation: return to Review.
                     let form = self.agent_form.as_mut()?;
                     form.step = AgentFormStep::Review;
                     None
@@ -334,26 +305,17 @@ impl App {
                 _ => None,
             },
             AgentFormStep::Done => match key.code {
-                KeyCode::Enter | KeyCode::Esc | KeyCode::Char(_) => {
-                    // Signal the caller to save the agent. The caller saves
-                    // the agent and clears the form; the Done screen stays
-                    // visible until the user presses a key.
-                    Some(Action::AgentFormDone)
-                }
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char(_) => Some(Action::AgentFormDone),
                 _ => None,
             },
         }
     }
 
-    /// Handles text-entry keys (name, description, model, provider, system prompt).
-    /// Returns `true` when the form was cancelled (Esc).
+    /// Text-entry keys for the form; `true` when it was cancelled (Esc).
     pub(super) fn handle_form_text_key(&mut self, key: KeyEvent) -> bool {
         match key.code {
             KeyCode::Esc => return true,
             KeyCode::Enter => {
-                // Shift+Enter (or Alt+Enter, which works in terminals without
-                // the kitty keyboard protocol) inserts a newline instead of
-                // advancing the step, for the multi-line form fields.
                 if key
                     .modifiers
                     .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
@@ -394,7 +356,6 @@ impl App {
                         self.clear_input();
                     }
                     AgentFormStep::Description => {
-                        // Description may be empty (unlike name/system prompt).
                         let form = self.agent_form.as_mut().unwrap();
                         form.description = text.clone();
                         form.step = AgentFormStep::Model;
@@ -475,8 +436,7 @@ impl App {
         });
     }
 
-    /// Opens the rewind list with the newest turn selected, since that is the
-    /// usual target.
+    /// Opens the rewind list with the newest turn selected.
     pub fn open_rewind(&mut self, items: Vec<SessionChoice>) {
         self.shells_panel = None;
         let selected = items.len().saturating_sub(1);

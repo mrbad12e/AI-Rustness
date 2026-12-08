@@ -110,15 +110,14 @@ impl App {
         self.follow = false;
     }
 
-    /// Stores the scroll offset after the renderer clamps it to the transcript,
-    /// so a following `Down` from the top moves one line instead of staying put.
+    /// Stores the scroll offset after the renderer clamps it, so a following `Down`
+    /// from the top moves one line instead of staying put.
     pub(crate) fn set_rendered_scroll(&mut self, scroll: usize) {
         self.scroll = scroll;
         self.follow = scroll == 0;
     }
 
-    /// Records what the renderer saw so it can detect transcript growth without
-    /// confusing it with a terminal resize.
+    /// Records what the renderer saw, so growth is not confused with a resize.
     pub(crate) fn set_render_state(&mut self, revision: u64, max_scroll: usize) {
         self.last_revision = revision;
         self.last_max_scroll = max_scroll;

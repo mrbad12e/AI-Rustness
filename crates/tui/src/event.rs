@@ -49,9 +49,8 @@ impl EventReader {
                     }
                     match event::poll(Duration::from_millis(100)) {
                         Ok(true) => {
-                            // Re-check before consuming: `poll` leaves the event
-                            // buffered, while `read` would take it away from the
-                            // external program that is about to start.
+                            // Re-check before consuming: a `read` would take the
+                            // event away from a program starting next.
                             if thread_pause.load(Ordering::Relaxed) {
                                 thread_paused.store(true, Ordering::Relaxed);
                                 continue;
@@ -104,7 +103,6 @@ impl EventReader {
 impl Drop for EventReader {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        // Unblock a paused reader so the join below cannot wait forever.
         self.resume();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();

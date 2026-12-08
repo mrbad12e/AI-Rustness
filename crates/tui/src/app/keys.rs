@@ -51,20 +51,16 @@ impl App {
         None
     }
 
-    /// Whether `event` can change what is on screen.
-    ///
-    /// Needed because the event loops repaint on any event: pointer *motion*
-    /// (`?1003h` tracking) and key releases produce events the UI ignores, so
-    /// treating them as changes repaints the whole transcript for nothing.
+    /// Whether `event` can change what is on screen. Pointer motion and key
+    /// releases produce events the UI ignores, and repainting for them costs a
+    /// full transcript relayout.
     pub fn event_changes_screen(&self, event: &Event) -> bool {
         match event {
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::Moved => false,
-                // Scrolling and clicks are only meaningful under capture.
                 _ => self.mouse_capture,
             },
             Event::Key(key) => key.kind != KeyEventKind::Release,
-            // Resize, paste, and focus changes all affect the layout or input.
             _ => true,
         }
     }
@@ -74,8 +70,6 @@ impl App {
             Event::Key(key) => self.handle_key(key),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Paste(text) => {
-                // The input supports multiple lines, so keep line breaks and
-                // only normalize Windows/Mac line endings.
                 let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
                 self.insert_str(&normalized);
                 None
@@ -85,8 +79,6 @@ impl App {
     }
 
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<Action> {
-        // With capture released, the terminal owns drag-select/copy and should
-        // not receive TUI scroll or click actions from stale queued events.
         if !self.mouse_capture {
             return None;
         }
@@ -94,9 +86,6 @@ impl App {
         let column = mouse.column as usize;
         let panel_section = self.panel_section_at(row, column);
 
-        // The wheel belongs to the docked column when the pointer is over it,
-        // so a long TODO list or delegation log can be read without losing the
-        // transcript's position.
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 if let Some(section) = panel_section {
@@ -118,16 +107,10 @@ impl App {
             _ => return None,
         }
 
-        // Don't toggle entries behind a picker, the shells panel, the agent
-        // form, or either autocomplete palette.
         if self.has_overlay() || self.command_menu().is_some() || self.mention_menu().is_some() {
             return None;
         }
 
-        // A click inside the docked column never reaches the transcript behind
-        // it: the section title collapses/expands that list, and a sub-agent
-        // row focuses that child's transcript (or returns to the session's when
-        // the same row is clicked again).
         if let Some(section) = panel_section {
             if self.panel_section_header_at(row, column) {
                 self.toggle_panel_section(section);
@@ -140,10 +123,7 @@ impl App {
             return None;
         }
 
-        // Row 0 is the title; transcript rows start at 1. `row_to_entry` holds
-        // only the rows currently visible, so this also works when scrolled and
-        // indexes whichever transcript is on screen (a focused child's or the
-        // session's own).
+        // Row 0 is the title; transcript rows start at 1.
         if row > 0 && row - 1 < self.row_to_entry.len() {
             let entry_index = self.row_to_entry[row - 1];
             if self
@@ -165,34 +145,17 @@ impl App {
         if (key.code == KeyCode::Char('c') && control) || key.code == KeyCode::Char('\u{3}') {
             return Some(Action::Quit);
         }
-        // Available even under a picker or form: releasing the mouse is a
-        // terminal-level operation, not an edit to the current screen.
         if key.code == KeyCode::Char('g') && control {
             self.mouse_capture = !self.mouse_capture;
             return Some(Action::ToggleMouseCapture);
         }
         if self.decision_prompt.is_some() {
-            // The turn is blocked on this prompt: it owns the keyboard until the
-            // model gets an answer. Up/Down move the selection over
-            // `0..=options.len()` — the last row is the extra "type my own
-            // answer" row — Enter submits the highlighted row, and Esc is
-            // deliberately ignored (dismissing strands the tool until its
-            // 300 s decision_ask timeout).
-            //
-            // Ordinary typed text is NOT swallowed: the input line stays usable
-            // so the user can type free text before moving to the extra row.
-            // Typed text alone never submits — only Enter on the extra row does
-            // (see below). Unhandled keys fall through to the normal input path
-            // below instead of returning.
-            //
-            // Up/Down only, deliberately: the vim aliases `j`/`k` used to move
-            // the selection, which made it impossible to type a free answer
-            // containing those letters ("keyword" typed as "eyword"). The input
-            // line wins every printable key while a prompt is open.
+            // The prompt owns the keyboard until the model gets an answer, so Esc
+            // is ignored: dismissing it strands the tool until its timeout. Only
+            // Up/Down move the selection — `j`/`k` used to, which made a free
+            // answer containing those letters impossible to type.
             let Some(prompt) = self.decision_prompt.as_ref() else { unreachable!() };
             let multiple = prompt.multiple;
-            // Multiple-select has no extra row: Enter submits the ticks (or the
-            // typed text), so the last selectable row is the final option.
             let last = if multiple {
                 prompt.options.len().saturating_sub(1)
             } else {
@@ -212,19 +175,9 @@ impl App {
                     return None;
                 }
                 KeyCode::Char(' ') if multiple && self.input.is_empty() => {
-                    // The checkbox key, live only while the input line is
-                    // empty. Consumed so the space does not land in the input
-                    // line, which would otherwise count as "typed something"
-                    // and clear the tick it just set.
-                    //
-                    // Once anything is typed this arm must not fire: a space is
-                    // part of the free-text answer then. Gating on `multiple`
-                    // alone made a typed answer impossible to finish — every
-                    // space toggled the row under the cursor and was swallowed
-                    // ("no solution" became "nosolution" plus a tick), and the
-                    // tick it just set made Enter take the ticks branch and
-                    // throw the typed text away. `Ctrl-U` clears the line and
-                    // brings ticking back.
+                    // Gated on an empty input line: a space in a typed answer is
+                    // part of the answer, and swallowing it also set a tick that
+                    // made Enter discard the text.
                     self.toggle_decision_tick();
                     return None;
                 }
@@ -234,9 +187,6 @@ impl App {
                         self.clear_input();
                         return Some(Action::DecideMulti(ticks));
                     }
-                    // Nothing ticked: a typed answer is the other way to submit.
-                    // Ticks and text are mutually exclusive, so this cannot
-                    // submit both.
                     let text = self.input.trim().to_string();
                     if text.is_empty() {
                         return None;
@@ -247,10 +197,6 @@ impl App {
                 KeyCode::Enter => {
                     let is_extra = self.decision_cursor == last;
                     if is_extra {
-                        // The extra row submits only what the user typed. An
-                        // empty input line means "I haven't typed anything yet":
-                        // keep the prompt open and let the hint row nudge the
-                        // user.
                         let text = self.input.trim().to_string();
                         if text.is_empty() {
                             return None;
@@ -258,12 +204,8 @@ impl App {
                         self.clear_input();
                         return Some(Action::DecideFree(text));
                     }
-                    // Typed text is never discarded: Enter with something on the
-                    // input line submits it as the answer. Before this, Enter
-                    // over an option row submitted that row and silently dropped
-                    // what the user had typed (a typed option number vanished
-                    // instead of answering), because the old `[1-9] pick`
-                    // hotkey — which did use the number — no longer exists.
+                    // Typed text wins over the highlighted row, so a typed
+                    // option number is never silently dropped.
                     let text = self.input.trim().to_string();
                     if !text.is_empty() {
                         self.clear_input();
@@ -272,19 +214,14 @@ impl App {
                     self.clear_input();
                     return Some(Action::Decide(self.decision_cursor));
                 }
-                KeyCode::Esc => {
-                    // Blocked: ignoring keeps the modal on screen until answered.
-                    return None;
-                }
+                KeyCode::Esc => return None,
                 _ => {
-                    // A printable key in a multiple prompt is the start of a
-                    // typed answer, which by the exclusive rule discards the
-                    // ticks. Do it before the key reaches the input line so the
-                    // two can never be submitted together.
+                    // A printable key starts a typed answer, which discards the
+                    // ticks so the two can never be submitted together.
                     if multiple && matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace) {
                         self.decision_ticks.clear();
                     }
-                } // fall through: ordinary text reaches the input line
+                }
             }
         }
         if self.permission.is_some() {
@@ -344,15 +281,11 @@ impl App {
                     self.mention_dismissed = true;
                     return None;
                 }
-                // Enter picks the highlighted mention instead of sending a
-                // half-typed `@src/ma` to the model. A second Enter, with the
-                // palette closed, submits the finished message.
                 KeyCode::Enter => {
                     if key
                         .modifiers
                         .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
                     {
-                        // Shift/Alt+Enter still inserts a newline.
                     } else {
                         if let Some(target) = chosen {
                             self.complete_mention(&target, start, quoted);
@@ -364,11 +297,7 @@ impl App {
             }
         }
 
-        // Copy what the menu needs before mutating the app, since the menu
-        // borrows the command list.
-        //
-        // A verb list takes precedence over the command names: when it is
-        // showing, the highlighted row is a word such as `add`, not `/mcp`.
+        // Copied before mutating the app, since the menu borrows the command list.
         let subcommand = self.subcommand_query().map(|(index, _)| index);
         let menu = self.command_menu().map(|menu| {
             (
@@ -406,18 +335,7 @@ impl App {
                     return None;
                 }
                 KeyCode::Enter => {
-                    // Enter runs the highlighted command directly. A command
-                    // whose hint requires an argument (such as /skill <name>)
-                    // is only completed with a trailing space when the user has
-                    // not started typing that argument (for example
-                    // `/skill:find-...`), so a partial skill name is not
-                    // silently replaced by the bare command.
                     if let Some((name, arguments)) = chosen {
-                        // In the verb list, Enter finishes the word rather than
-                        // running a half-typed one (`/mcp ad` must not become
-                        // `/mcp`), but a verb the user has typed in full and
-                        // that takes no argument is submitted: `/mcp list`
-                        // re-completing itself forever made it look stuck.
                         if let Some(index) = subcommand {
                             let typed = self.input.trim().to_string();
                             let completed = self
@@ -438,16 +356,11 @@ impl App {
                             return None;
                         }
                         let typed = self.input.trim().to_string();
-                        // Anything past the command name (such as
-                        // `/skill:find-…`) is an argument the user is typing;
-                        // Enter submits it instead of replacing it.
                         let argument_started = typed.len() > name.len();
                         if requires_argument(&arguments) && !argument_started {
                             self.complete_command(&name, &arguments);
                             return None;
                         }
-                        // A running turn blocks submission, just like the
-                        // normal input path.
                         if self.busy {
                             return None;
                         }
@@ -462,12 +375,9 @@ impl App {
         }
 
         match key.code {
-            // With a child's transcript on screen, Esc goes back to the session
-            // first; a second Esc reaches the turn. The sub-agent panel is a
-            // navigator, so this is the equivalent of closing it.
+            // Esc leaves a focused child's transcript before it reaches the turn.
             KeyCode::Esc if self.focused_child.is_some() => self.focus_main(),
-            // Esc must reach the turn: the docked pane is ambient, not a modal,
-            // so it must never swallow the interrupt key.
+            // The docked pane is ambient, so it must never swallow the interrupt.
             KeyCode::Esc if self.busy => return Some(Action::Interrupt),
             KeyCode::Char('b') if control => self.background(),
             KeyCode::Char('o') if control => self.toggle_tool_output(),
@@ -480,17 +390,13 @@ impl App {
                     .modifiers
                     .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
                 {
-                    // Shift+Enter inserts a newline for multi-line messages.
-                    // Alt+Enter is the fallback for terminals that do not
-                    // report modified Enter keys. This stays editable while a
-                    // turn is busy, matching the other editing keys.
+                    // Alt+Enter is the fallback where modified Enter is not reported.
                     self.insert_char('\n');
                     return None;
                 }
                 if self.busy {
-                    // A turn is already running: hand the text to it instead of
-                    // ignoring Enter, so the user can redirect the model without
-                    // waiting for it to finish.
+                    // Hand the text to the running turn so the model can be
+                    // redirected without waiting for it to finish.
                     let text = self.input.trim().to_string();
                     if text.is_empty() {
                         return None;

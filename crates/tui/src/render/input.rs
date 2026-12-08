@@ -15,39 +15,53 @@ pub(super) struct InputLayout {
     pub(super) positions: Vec<(usize, usize)>,
 }
 
-/// Splits `input` into rows at `width` display columns. A `\n` always starts a
-/// new row, including a trailing empty row when the input ends with one.
-pub(super) fn layout(input: &str, width: usize) -> InputLayout {
-    let width = width.max(1);
-    let mut rows = vec![String::new()];
-    let mut positions = Vec::with_capacity(input.chars().count() + 1);
-    let mut row = 0usize;
-    let mut col = 0usize;
+impl InputLayout {
+    /// Splits `input` into rows at `width` display columns. A `\n` always starts
+    /// a new row, including a trailing empty row when the input ends with one.
+    pub(super) fn new(input: &str, width: usize) -> Self {
+        let width = width.max(1);
+        let mut rows = vec![String::new()];
+        let mut positions = Vec::with_capacity(input.chars().count() + 1);
+        let mut row = 0usize;
+        let mut col = 0usize;
 
-    for ch in input.chars() {
+        for ch in input.chars() {
+            positions.push((row, col));
+            if ch == '\n' {
+                rows.push(String::new());
+                row += 1;
+                col = 0;
+                continue;
+            }
+
+            let char_width = char_width(ch);
+            if col > 0 && col + char_width > width {
+                rows.push(String::new());
+                row += 1;
+                col = 0;
+            }
+            rows[row].push(ch);
+            col += char_width;
+        }
         positions.push((row, col));
-        if ch == '\n' {
-            rows.push(String::new());
-            row += 1;
-            col = 0;
-            continue;
-        }
-
-        let char_width = char_width(ch);
-        if col > 0 && col + char_width > width {
-            rows.push(String::new());
-            row += 1;
-            col = 0;
-        }
-        rows[row].push(ch);
-        col += char_width;
+        Self { rows, positions }
     }
-    positions.push((row, col));
 
-    InputLayout { rows, positions }
+    /// The rows drawn when only `max_rows` fit, which is the window that follows
+    /// the cursor once the input is taller than the screen.
+    pub(super) fn window(&self, cursor: usize, max_rows: usize) -> (usize, usize, (usize, usize)) {
+        let max_rows = max_rows.max(1).min(self.rows.len());
+        let cursor = cursor.min(self.positions.len().saturating_sub(1));
+        let (cursor_row, cursor_column) = self.positions[cursor];
+        let start = cursor_row
+            .saturating_sub(max_rows.saturating_sub(1))
+            .min(self.rows.len().saturating_sub(max_rows));
+        let end = (start + max_rows).min(self.rows.len());
+        (start, end, (cursor_row, cursor_column))
+    }
 }
 
-/// Draws the chat input, wrapping long / multi-line text across multiple rows
+/// Draws the chat input, wrapping long or multi-line text across multiple rows
 /// starting at `start_y`. At most `max_rows` rows are shown; when the input is
 /// taller, the viewport follows the cursor. Returns the cursor position.
 pub(super) fn draw_input(
@@ -59,15 +73,9 @@ pub(super) fn draw_input(
 ) -> io::Result<Cursor> {
     let prefix_width = text_width(INPUT_PREFIX);
     let available = width.saturating_sub(prefix_width + 1).max(1);
-    let layout = layout(app.input(), available);
-
-    let max_rows = max_rows.max(1).min(layout.rows.len());
-    let cursor = app.cursor().min(layout.positions.len().saturating_sub(1));
-    let (cursor_row, cursor_column) = layout.positions[cursor];
-    let start = cursor_row
-        .saturating_sub(max_rows.saturating_sub(1))
-        .min(layout.rows.len().saturating_sub(max_rows));
-    let end = (start + max_rows).min(layout.rows.len());
+    let layout = InputLayout::new(app.input(), available);
+    let (start, end, (cursor_row, cursor_column)) =
+        layout.window(app.cursor(), max_rows.max(1));
 
     let mut last_cursor = Cursor::visible(0, start_y as u16);
     for (index, row_text) in layout.rows[start..end].iter().enumerate() {
@@ -101,6 +109,5 @@ pub(super) fn draw_input(
             last_cursor = Cursor::visible(x, row as u16);
         }
     }
-
     Ok(last_cursor)
 }

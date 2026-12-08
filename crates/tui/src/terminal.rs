@@ -35,12 +35,8 @@ impl Terminal {
             let _ = disable_raw_mode();
             return Err(error);
         }
-        // Mouse reporting is enabled by the project's own sequence rather than
-        // crossterm's, which additionally requests any-motion tracking.
+        // Not crossterm's: its sequence also requests any-motion tracking.
         mouse_capture_sequence(&mut out, true)?;
-        // Make modified keys (notably Shift+Enter) distinguishable from their
-        // unmodified counterparts. Terminals that do not implement the kitty
-        // keyboard protocol ignore this, and Alt+Enter remains as a fallback.
         #[cfg(not(windows))]
         {
             let _ = execute!(
@@ -64,16 +60,14 @@ impl Terminal {
     }
 
     /// Enables or disables terminal mouse reporting. Disabling it hands drag
-    /// selection and the terminal's copy shortcut back to the emulator, which is
-    /// how Ctrl-G lets the user select transcript text.
+    /// selection back to the emulator, which is how Ctrl-G selects transcript text.
     pub fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
         mouse_capture_sequence(&mut self.out, enabled)?;
         io::Write::flush(&mut self.out)
     }
 
-    /// Runs an interactive external command (such as an editor) by handing the
-    /// terminal back to it, then restores the TUI. Without this, `vi` would run
-    /// against raw mode and the alternate screen and draw over the transcript.
+    /// Runs an interactive external command by handing the terminal back to it,
+    /// then restores the TUI.
     pub fn run_external(&mut self, command: &mut std::process::Command) -> io::Result<bool> {
         restore_sequence(&mut self.out);
         io::Write::flush(&mut self.out)?;
@@ -81,7 +75,6 @@ impl Terminal {
 
         let success = command.status().map(|status| status.success());
 
-        // Re-enter no matter how the command ended, so the TUI keeps drawing.
         enable_raw_mode()?;
         execute!(self.out, EnterAlternateScreen, EnableBracketedPaste)?;
         mouse_capture_sequence(&mut self.out, true)?;
@@ -105,39 +98,22 @@ impl Drop for Terminal {
     }
 }
 
-/// Writes the escape sequences that enable or disable mouse reporting.
-///
-/// Only button and wheel events are requested: `?1000h` (press/release) plus
-/// `?1002h` (drag) and `?1006h` (SGR coordinates). Crossterm's
-/// `EnableMouseCapture` additionally turns on `?1003h` — *any-motion* tracking —
-/// which makes the terminal report every pointer movement. The TUI has no use
-/// for motion (click-to-collapse and the wheel both need buttons), and every
-/// such event used to force a full transcript relayout, so simply moving the
-/// mouse across the window pegged the UI on a long session.
-///
-/// Keeping this separate from [`Terminal`] lets tests inspect the exact modes
-/// without a real terminal.
+/// Mouse reporting modes, deliberately not crossterm's `EnableMouseCapture`:
+/// that also turns on `?1003h` any-motion tracking, and every motion event used
+/// to force a full transcript relayout.
 pub(crate) fn mouse_capture_sequence(
     out: &mut impl io::Write,
     enabled: bool,
 ) -> io::Result<()> {
     if enabled {
-        // The order matches crossterm's, minus `?1003h` and the RXVT-only `?1015h`
-        // (SGR `?1006h` supersedes it).
         execute!(out, Print("\x1b[?1000h\x1b[?1002h\x1b[?1006h"))
     } else {
         execute!(out, DisableMouseCapture)
     }
 }
 
-/// Writes the escape sequences that undo [`Terminal::enter`].
-///
-/// `DisableMouseCapture` matters: `EnableMouseCapture` turns on any-motion
-/// tracking (`?1003h`) plus SGR coordinates (`?1006h`), so leaving it enabled
-/// makes the terminal report every pointer movement. After cooked mode comes
-/// back the shell echoes those reports as literal `35;x;yM` text. Keeping the
-/// sequence in its own function lets the enter error path reuse it and lets a
-/// test inspect it without a real terminal.
+/// Undoes [`Terminal::enter`]. `DisableMouseCapture` matters: left on, the shell
+/// echoes pointer reports as literal `35;x;yM` text once cooked mode is back.
 pub(crate) fn restore_sequence(out: &mut impl io::Write) {
     #[cfg(not(windows))]
     let _ = execute!(out, PopKeyboardEnhancementFlags);
