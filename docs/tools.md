@@ -483,18 +483,25 @@ platform sandbox when one is available.
 ```rust
 pub struct SandboxedCommand {
     command: Command,
-    sandboxed: bool,
     timeout: Duration,
+    limits: ResourceLimits,
+    masked_home: Vec<String>,
+    masked_runtime: Vec<String>,
 }
 ```
 
+There is no unsandboxed variant — see "Neither available" below.
+
 ### Platform profiles
 
-**Linux — bubblewrap** (`bwrap`, used if found on `PATH`):
+**Linux — bubblewrap** (`bwrap`, used if found on `PATH`), optionally preceded by
+`prlimit` when a resource ceiling is configured:
 
 ```
+prlimit --as=<bytes> [--cpu=<secs>] [--nproc=<n>] --   only when limited
 --die-with-parent --new-session [--unshare-net unless a network grant]
---ro-bind / /            read-only root
+--tmpfs /                the root is a whitelist, not a read-only host
+--ro-bind /usr /usr ...  system tree read-only
 --dev /dev  --proc /proc
 --bind /tmp /tmp         host /tmp writable
 --bind <project> <project>
@@ -502,10 +509,16 @@ pub struct SandboxedCommand {
 --chdir <project> -- <command> <args>
 ```
 
-`--ro-bind / /` makes the *host* `/tmp` read-only too, which breaks
-`cargo test`, `mktemp`, and anything that expects a scratch dir. Binding `/tmp`
-back through read-write is what keeps normal work possible — and the files land
-in the real `/tmp`, so the file tools and `Ctrl-B` can see them.
+Resource ceilings are `RLIMIT_AS` (on by default, 8 GiB), `RLIMIT_CPU` and
+`RLIMIT_NPROC` (both off), set by `HARNESS_SANDBOX_MEMORY_MB`,
+`HARNESS_SANDBOX_CPU_SECS` and `HARNESS_SANDBOX_MAX_PROCS`; `0` disables a
+dimension. A configured ceiling that cannot be applied refuses the command
+instead of running it unbounded. Details: [`sandbox.md`](sandbox.md#resource-limits).
+
+`--tmpfs /` makes the host `/tmp` absent, and the root is read-only, so `/tmp` is
+bound through read-write: that keeps `cargo test`, `mktemp` and anything that
+expects a scratch dir working, and the files land in the real `/tmp`, so the file
+tools and `Ctrl-B` can see them.
 
 **macOS — seatbelt** (`sandbox-exec -p <profile>`), roughly:
 
@@ -522,9 +535,12 @@ in the real `/tmp`, so the file tools and `Ctrl-B` can see them.
 Note the asymmetry: on macOS every read is allowed, so read grants need no
 profile line at all. On both platforms `.git` is protected from writes.
 
-**Neither available** → a plain `Command` with `is_sandboxed() == false`. The
-tool still runs; the confinement is gone. Anything that depends on the sandbox
-for correctness should check `is_sandboxed()` (the tests do) or skip.
+**Neither available** → `SandboxedCommand::new` returns an error and nothing
+runs. There is deliberately no unsandboxed fallback: a plain spawn would hand a
+granted interpreter the real `$HOME`, the network, and every inherited secret,
+and it would do so silently. The type cannot represent an unsandboxed command,
+so there is no `is_sandboxed()` to check — callers either get a confined command
+or an error, and the sandbox tests skip on an error.
 
 ### Running is bounded
 
