@@ -230,6 +230,24 @@ pub(super) fn draw_todos_pane(
     Ok(())
 }
 
+/// Every row `draw_todos_pane` would draw for the list: title, progress row
+/// and the grouped/wrapped item rows. The column layout needs the true count
+/// because owner headers and wrapped titles make it taller than the item count.
+pub(super) fn todos_pane_height(app: &App, width: usize) -> usize {
+    let collapsed = app.todos_pane_collapsed();
+    let todos = app.todos();
+    if todos.total > 0 {
+        let mut rows = 1; // title
+        if !collapsed {
+            rows += 1; // progress bar
+            rows += content_lines(todos, width).len();
+        }
+        rows
+    } else {
+        0
+    }
+}
+
 /// Every row the pane draws for the list, in display order.
 ///
 /// Owner headers come first for a grouped list, then each item's title wrapped

@@ -15,7 +15,7 @@ use crossterm::style::{
 use crossterm::terminal::{Clear, ClearType};
 
 use crate::app::{
-    App, ContextLevel, PanelLayout, PanelSection, PanelSectionLayout, PickerKind,
+    App, ContextLevel, PanelLayout, PanelSection, PanelSectionLayout, PickerKind, SubagentStatus,
 };
 use crate::markdown::{Span, Style};
 
@@ -43,7 +43,7 @@ use permission::draw_permission;
 use picker::draw_picker;
 use shells::draw_shells;
 use subagents::{draw_subagents_pane, subagents_status};
-use todos::{draw_todos_pane, todos_status};
+use todos::{draw_todos_pane, todos_pane_height, todos_status};
 pub use transcript::{cached_wrapped_lines, wrapped_lines};
 use wrap::{clip_to_width, spans_width, text_width};
 
@@ -297,79 +297,86 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
         let pane_bottom = status_y.saturating_sub(1);
         let pane_rows = pane_bottom.saturating_sub(pane_top).saturating_add(1);
 
-        // Natural heights: title + progress bar + every item row for TODOs. A
-        // collapsed section is just its title.
+        // Natural heights: what each section really needs to draw everything it
+        // has, and the least it can draw and still be worth showing. A
+        // collapsed section is just its title. `todo_natural` counts what
+        // `draw_todos_pane` really produces: title, progress row, owner headers
+        // and wrapped titles.
         let todo_collapsed = app.todos_pane_collapsed();
         let subagent_collapsed = app.subagents_pane_collapsed();
         let decisions_collapsed = app.decisions_pane_collapsed();
-        let todo_item_count = app.todos().items.len();
         let decisions_item_count = app.decisions().items.iter().filter(|i| i.answer.is_none()).count();
-        let todo_natural = if todo_collapsed {
-            SECTION_TITLE
+        let todo_natural = if todo_wants {
+            todos_pane_height(app, pane_width.saturating_sub(2))
         } else {
-            SECTION_TITLE + 1 + todo_item_count
+            0
+        };
+        let todo_min = if todo_wants {
+            if todo_collapsed {
+                SECTION_TITLE
+            } else {
+                2
+            }
+        } else {
+            0
         };
         let decisions_natural = if decisions_collapsed {
             SECTION_TITLE
         } else {
             SECTION_TITLE + 1 + decisions_item_count
         };
-        let todo_min = if todo_collapsed { SECTION_TITLE } else { 2 };
-        let decisions_min = if decisions_collapsed { SECTION_TITLE } else { 2 };
-        let subagent_min = if subagent_collapsed {
+        let decisions_min = if decisions_wants {
+            if decisions_collapsed {
+                SECTION_TITLE
+            } else {
+                2
+            }
+        } else {
+            0
+        };
+        // Natural height for the sub-agent section: one header line per row
+        // (glyph + agent + steps), plus a detail line when the last event is
+        // non-empty or the row is still running (it draws `starting…`). This
+        // mirrors draw_subagents_pane in render/subagents.rs, which emits two
+        // lines per row in those cases — so the section needs that many rows
+        // to show every agent instead of collapsing to "… N more".
+        let subagent_natural = if subagent_collapsed {
             SECTION_TITLE
         } else {
-            SUBAGENT_MIN_ROWS
+            SECTION_TITLE
+                + app
+                    .subagents()
+                    .iter()
+                    .map(|row| {
+                        1 + usize::from(
+                            !row.last.is_empty() || matches!(row.status, SubagentStatus::Running),
+                        )
+                    })
+                    .sum::<usize>()
+        };
+        let subagent_min = if subagent_wants {
+            if subagent_collapsed {
+                SECTION_TITLE
+            } else {
+                SUBAGENT_MIN_ROWS
+            }
+        } else {
+            0
         };
 
         // Split the column between the sections, in priority order: sub-agents
         // win over TODOs win over decisions, since a live delegation is live
-        // state and pending decisions are ambient state.
-        let todo_wants = todo_wants && pane_rows >= todo_min;
-        let decisions_wants = decisions_wants && pane_rows >= decisions_min;
-        let subagent_wants = subagent_wants && pane_rows >= subagent_min;
-
-        let mut remaining = pane_rows;
-        let mut todo_rows = 0;
-        let mut decisions_rows = 0;
-        let mut subagent_rows = 0;
-
-        let want_count = [todo_wants, subagent_wants, decisions_wants]
-            .iter()
-            .filter(|&&w| w)
-            .count();
-
-        if want_count <= 1 {
-            // A lone section takes the whole column (historical behaviour).
-            if subagent_wants {
-                subagent_rows = remaining;
-            } else if todo_wants {
-                todo_rows = remaining;
-            } else if decisions_wants {
-                decisions_rows = remaining;
-            }
-        } else {
-            // Sub-agents first, then TODOs, then decisions if anything remains.
-            if subagent_wants {
-                subagent_rows = subagent_min.min(remaining);
-                remaining = remaining.saturating_sub(subagent_rows);
-            }
-            if todo_wants {
-                todo_rows = todo_natural.min(remaining);
-                remaining = remaining.saturating_sub(todo_rows);
-            }
-            if decisions_wants && remaining >= decisions_min {
-                decisions_rows = decisions_natural.min(remaining);
-            }
-            // Rows nobody else claimed belong to the plan. `todo_natural` counts
-            // one row per item, but a grouped list adds an owner header per
-            // group and a wrapped title adds a row per line — so without this
-            // the pane clipped its items behind "… N more" while a dozen rows
-            // of the column sat empty.
-            if todo_rows > 0 {
-                todo_rows += remaining.saturating_sub(decisions_rows);
-            }
-        }
+        // state and pending decisions are ambient state. Each shown section
+        // costs a divider row, charged out of `pane_rows` here instead of being
+        // drawn outside the budget.
+        let (todo_rows, subagent_rows, decisions_rows) = split_column(
+            [
+                (subagent_wants, subagent_min, subagent_natural, subagent_collapsed),
+                (todo_wants, todo_min, todo_natural, todo_collapsed),
+                (decisions_wants, decisions_min, decisions_natural, decisions_collapsed),
+            ],
+            pane_rows,
+        );
 
         let mut row = pane_top;
 
@@ -392,16 +399,14 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
             row = decisions_bottom.saturating_add(1);
         }
 
-        // Divider rule between sections when both are visible.
+        // Divider rule between sections when both are visible. The pane
+        // content spans body_width+1 ..= body_width+pane_width and the │
+        // separator sits at body_width, so ├ replaces │ on the divider row
+        // and ─ runs across the whole pane. draw_text_at clips to width and
+        // never pads, so nothing spills past the pane edge.
         if decisions_rows > 0 && (todo_rows > 0 || subagent_rows > 0) {
-            draw_text_at(
-                out,
-                body_width + 2,
-                row,
-                pane_width.saturating_sub(2),
-                separator,
-                "├─",
-            )?;
+            let rule = format!("├{}", "─".repeat(pane_width));
+            draw_text_at(out, body_width, row, pane_width + 1, separator, &rule)?;
             row = row.saturating_add(1);
         }
 
@@ -426,14 +431,8 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
 
         // Divider rule between sections when both are visible.
         if todo_rows > 0 && subagent_rows > 0 {
-            draw_text_at(
-                out,
-                body_width + 2,
-                row,
-                pane_width.saturating_sub(2),
-                separator,
-                "├─",
-            )?;
+            let rule = format!("├{}", "─".repeat(pane_width));
+            draw_text_at(out, body_width, row, pane_width + 1, separator, &rule)?;
             row = row.saturating_add(1);
         }
 
@@ -497,6 +496,146 @@ pub fn draw(out: &mut impl Write, app: &mut App, width: u16, height: u16) -> io:
     }
 
     draw_input(out, app, width, input_start_y, input_rows)
+}
+
+/// Splits the docked column's rows between the sections.
+///
+/// Sections are offered the column in priority order (sub-agents, TODOs,
+/// decisions). Each one that is actually drawn costs a row for the divider
+/// above it, so that row comes out of the budget here rather than being drawn
+/// outside it. A section that cannot get its minimum is dropped (and its own
+/// divider is not charged). Any rows left once every shown section has its
+/// natural height are split evenly among the expanded shown sections, so the
+/// divider sits mid-column instead of the last section being pinned to the
+/// bottom.
+///
+/// `sections` is `[(wants, min_rows, natural, collapsed); 3]` in priority
+/// order (sub-agents, TODOs, decisions). The return is
+/// `(todo_rows, subagent_rows, decisions_rows)`.
+/// Unit-tested from `crates/tui/test/tui.rs`.
+pub(crate) fn split_column(
+    sections: [(bool, usize, usize, bool); 3],
+    pane_rows: usize,
+) -> (usize, usize, usize) {
+    // `shown` holds (section index, min_rows, natural, collapsed) for each
+    // section that actually fits, in priority order. Admission reserves both the
+    // divider and the minimum out of the running budget, so the minimums of the
+    // shown sections always collectively fit.
+    let mut shown: Vec<(usize, usize, usize, bool)> = Vec::new();
+    let mut remaining = pane_rows;
+
+    for (index, (wants, min_rows, natural, collapsed)) in sections.into_iter().enumerate() {
+        if !wants {
+            continue;
+        }
+        let divider = usize::from(!shown.is_empty());
+        let needed = min_rows.saturating_add(divider);
+        if remaining < needed {
+            continue;
+        }
+        remaining = remaining.saturating_sub(needed);
+        shown.push((index, min_rows, natural, collapsed));
+    }
+
+    if shown.is_empty() {
+        return (0, 0, 0);
+    }
+
+    // A lone section takes the whole column (historical behaviour).
+    if shown.len() == 1 {
+        let mut rows = [0usize; 3];
+        rows[shown[0].0] = pane_rows;
+        return (rows[1], rows[0], rows[2]);
+    }
+
+    // Every shown section already has its minimum reserved; `remaining` is the
+    // true leftover surplus (dividers and minimums are already paid for).
+    let mut rows: Vec<usize> = shown.iter().map(|(_, min, _, _)| *min).collect();
+    let mut surplus = remaining;
+    loop {
+        let expanded: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(i, row)| !shown[*i].3 && **row < shown[*i].2)
+            .map(|(i, _)| i)
+            .collect();
+        if expanded.is_empty() || surplus == 0 {
+            break;
+        }
+        let share = surplus / expanded.len();
+        if share == 0 {
+            // One row each, round-robin, until the surplus is gone or every
+            // expanded section has its natural height.
+            let mut given = 0;
+            for &i in &expanded {
+                if surplus == 0 {
+                    break;
+                }
+                if rows[i] < shown[i].2 {
+                    rows[i] += 1;
+                    surplus -= 1;
+                    given += 1;
+                }
+            }
+            if given == 0 {
+                break;
+            }
+        } else {
+            let mut given = 0;
+            for &i in &expanded {
+                let add = share.min(shown[i].2.saturating_sub(rows[i]));
+                if add > 0 {
+                    rows[i] += add;
+                    surplus -= add;
+                    given += 1;
+                }
+            }
+            if given == 0 {
+                break;
+            }
+        }
+    }
+
+    // Split whatever is left evenly among the expanded shown sections: base +
+    // one for the first `extra % count` of them. Collapsed sections keep their
+    // single title row.
+    if surplus > 0 {
+        let expanded: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !shown[*i].3)
+            .map(|(i, _)| i)
+            .collect();
+        if !expanded.is_empty() {
+            let base = surplus / expanded.len();
+            let extra = surplus % expanded.len();
+            for (offset, &i) in expanded.iter().enumerate() {
+                rows[i] += base + usize::from(offset < extra);
+            }
+        }
+    }
+
+    // Dividers sit between shown sections: `shown.len() - 1` of them.
+    debug_assert!(
+        rows.iter().sum::<usize>() + shown.len().saturating_sub(1) <= pane_rows,
+        "section rows plus dividers must not exceed the column: {rows:?} + {} <= {pane_rows}",
+        shown.len().saturating_sub(1)
+    );
+
+    // Map back to (todo_rows, subagent_rows, decisions_rows): shown is in
+    // priority order (index 0 = sub-agents, 1 = TODOs, 2 = decisions).
+    let mut todo_rows = 0;
+    let mut subagent_rows = 0;
+    let mut decisions_rows = 0;
+    for ((index, _, _, _), row) in shown.iter().zip(rows.iter()) {
+        match *index {
+            0 => subagent_rows = *row,
+            1 => todo_rows = *row,
+            2 => decisions_rows = *row,
+            _ => {}
+        }
+    }
+    (todo_rows, subagent_rows, decisions_rows)
 }
 
 fn draw_text(
