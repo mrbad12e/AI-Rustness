@@ -8,6 +8,7 @@
 //! modules, and keeps `main` itself as only CLI wiring.
 
 pub mod config;
+pub mod doctor;
 pub mod dream;
 pub mod handoff;
 pub mod mcp_cmd;
@@ -17,6 +18,7 @@ pub mod mentions;
 pub mod models;
 pub mod prompt;
 pub mod schedule;
+pub mod transcript;
 
 use store::Store;
 
@@ -102,3 +104,11 @@ mod mcp_cmd_tests;
 #[cfg(test)]
 #[path = "../test/schedule.rs"]
 mod schedule_tests;
+
+#[cfg(test)]
+#[path = "../test/transcript.rs"]
+mod transcript_tests;
+
+#[cfg(test)]
+#[path = "../test/doctor.rs"]
+mod doctor_tests;

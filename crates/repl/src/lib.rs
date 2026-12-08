@@ -730,6 +730,79 @@ pub async fn run_chat(
                         Err(error) => println!("Could not initialize project: {}", error),
                     }
                 }
+                Handled::Doctor => {
+                    // The model probe is the only slow step and `run` bounds it;
+                    // the local checks are already complete when it starts.
+                    let checks =
+                        app::doctor::run(client, store, &current_session, api_key.as_str()).await;
+                    for line in app::doctor::report_lines(&checks) {
+                        PrintObserver::default().info(&line);
+                    }
+                }
+                Handled::Export(request) => {
+                    let dir = PathBuf::from(chat::launch_dir());
+                    match app::transcript::export(
+                        &current_session,
+                        &history,
+                        request.format,
+                        request.path.as_deref(),
+                        &dir,
+                    ) {
+                        Ok(outcome) => PrintObserver::default().info(&format!(
+                            "Exported {} message(s) as {} to {} ({} chars).",
+                            outcome.messages,
+                            outcome.format.label(),
+                            outcome.path.display(),
+                            outcome.chars
+                        )),
+                        Err(error) => PrintObserver::default()
+                            .error(&format!("Could not export the transcript: {:#}", error)),
+                    }
+                }
+                Handled::Import(path) => {
+                    match app::transcript::import(
+                        store,
+                        &current_session,
+                        &options.to_json(),
+                        &path,
+                    ) {
+                        Ok(outcome) => {
+                            for warning in &outcome.warnings {
+                                PrintObserver::default().warning(warning);
+                            }
+                            // Adopt the imported session the way /new adopts a
+                            // fresh one: reload it so history, seq numbering and
+                            // the stored prompt are the ones the next turn will
+                            // replay, rather than a hand-built copy.
+                            let loaded = store.load_session(&outcome.session.id)?;
+                            let (launch_dir, memory, handoff) = crate::prompt_parts(store);
+                            let parts = chat::PromptParts {
+                                launch_dir: &launch_dir,
+                                memory: &memory,
+                                handoff: &handoff,
+                            };
+                            let (loaded_history, loaded_seq) = chat::history_from_session(
+                                &loaded.session,
+                                &loaded.messages,
+                                &parts,
+                            )?;
+                            current_session = loaded.session;
+                            history = loaded_history;
+                            next_seq = loaded_seq;
+                            println!(
+                                "Imported {} message(s) into new session {} (resume with --resume {}).",
+                                outcome.messages,
+                                current_session.id,
+                                short_session_id(&current_session.id)
+                            );
+                        }
+                        Err(error) => PrintObserver::default().error(&format!(
+                            "Could not import {}: {:#}",
+                            path.display(),
+                            error
+                        )),
+                    }
+                }
                 Handled::Schedule(action) => {
                     let mut observer = PrintObserver::default();
                     // `run` is the one verb that needs the chat client, so it is

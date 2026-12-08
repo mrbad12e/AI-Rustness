@@ -4,6 +4,7 @@
 //! the `chat` crate (HTTP/tool loop). The chat loop runs concurrently with the
 //! event loop so the UI stays responsive while a request is in flight.
 
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
@@ -852,6 +853,113 @@ pub async fn run_chat(
                     }
                     CommandOutcome::Models => {
                         show_models_tui(client, &session, &api_key, &mut app).await;
+                    }
+                    CommandOutcome::Doctor => {
+                        // A dead provider is the one slow check (bounded inside
+                        // `fetch_models_timeout`), so say the UI is working and
+                        // repaint before blocking the event loop on the network.
+                        app.apply(Update::Busy(true));
+                        terminal.draw(&mut app)?;
+                        let checks =
+                            app::doctor::run(client, store, &session, &api_key).await;
+                        app.apply(Update::Busy(false));
+                        // One replacing block: a second `/doctor` should replace
+                        // the previous report instead of stacking another five
+                        // rows above the conversation.
+                        app.apply(Update::InfoBlock(
+                            app::doctor::report_lines(&checks).join("\n"),
+                        ));
+                        dirty = true;
+                    }
+                    CommandOutcome::Export(request) => {
+                        let dir = PathBuf::from(chat::launch_dir());
+                        match app::transcript::export(
+                            &session,
+                            &history,
+                            request.format,
+                            request.path.as_deref(),
+                            &dir,
+                        ) {
+                            Ok(outcome) => app.apply(Update::Info(format!(
+                                "Exported {} message(s) as {} to {} ({} chars).",
+                                outcome.messages,
+                                outcome.format.label(),
+                                outcome.path.display(),
+                                outcome.chars
+                            ))),
+                            Err(error) => app.apply(Update::Error(format!(
+                                "Could not export the transcript: {:#}",
+                                error
+                            ))),
+                        }
+                        dirty = true;
+                    }
+                    CommandOutcome::Import(path) => {
+                        match app::transcript::import(
+                            store,
+                            &session,
+                            &options.to_json(),
+                            &path,
+                        ) {
+                            Ok(outcome) => {
+                                for warning in &outcome.warnings {
+                                    app.apply(Update::Warning(warning.clone()));
+                                }
+                                // Adopt through `switch_session`, the same path
+                                // the picker uses: it reloads the stored rows,
+                                // rebuilds the history, resets the TODOs and the
+                                // background jobs, and reseeds the screen, so an
+                                // imported session is indistinguishable from one
+                                // opened from `/sessions`.
+                                match switch_session(
+                                    store,
+                                    &outcome.session.id,
+                                    &mut app,
+                                    &mut session,
+                                    &mut api_key,
+                                    &mut options,
+                                    &mut history,
+                                    &mut next_seq,
+                                ) {
+                                    Ok(()) => {
+                                        context_alert = context::ContextAlert::default();
+                                        app.apply(Update::Info(format!(
+                                            "Imported {} message(s) into session {}.",
+                                            outcome.messages,
+                                            short_session_id(&session.id)
+                                        )));
+                                        if auto_compact_on_threshold(
+                                            client,
+                                            &session,
+                                            &api_key,
+                                            store,
+                                            &mut history,
+                                            next_seq,
+                                            &updates_tx,
+                                            &events,
+                                            &updates,
+                                            &mut app,
+                                            &mut terminal,
+                                            &mut context_alert,
+                                        )
+                                        .await?
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(error) => app.apply(Update::Error(format!(
+                                        "Imported the transcript but could not open the new session: {:#}",
+                                        error
+                                    ))),
+                                }
+                            }
+                            Err(error) => app.apply(Update::Error(format!(
+                                "Could not import {}: {:#}",
+                                path.display(),
+                                error
+                            ))),
+                        }
+                        dirty = true;
                     }
                     CommandOutcome::Review(path) => {
                         let quit = run_ui_review(

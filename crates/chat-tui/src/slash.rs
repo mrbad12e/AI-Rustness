@@ -128,6 +128,9 @@ pub(super) fn handle_command(
                 ))),
             }
         }
+        Command::Doctor => return Ok(CommandOutcome::Doctor),
+        Command::Export(request) => return Ok(CommandOutcome::Export(request)),
+        Command::Import(path) => return Ok(CommandOutcome::Import(path)),
         Command::Review(path) => return Ok(CommandOutcome::Review(path)),
         Command::Loop(request) => {
             if request.task.trim().is_empty() {
@@ -302,6 +305,14 @@ pub(super) enum CommandOutcome {
     New,
     /// Activate an agent; carries the agent name.
     AgentActivated(String),
+    /// Run the local diagnostics plus the model probe; the caller owns the
+    /// client and prints the report as one replacing block.
+    Doctor,
+    /// Write this transcript to a file; carries the parsed request.
+    Export(commands::ExportRequest),
+    /// Start a new session from an exported transcript and adopt it; carries the
+    /// file path.
+    Import(PathBuf),
     /// Show the provider menu and switch when the user picks one.
     Provider,
     /// List the current provider's models.

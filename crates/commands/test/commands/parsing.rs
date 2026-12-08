@@ -140,6 +140,65 @@ fn parses_known_commands_and_toggle_values() {
         Some(Command::Memorize(String::new()))
     );
     assert_eq!(Command::parse("/clear"), Some(Command::Clear));
+    assert_eq!(Command::parse("/doctor"), Some(Command::Doctor));
+    // `[json|markdown]` is optional; a bare `/export` is a readable Markdown
+    // file in the launch directory.
+    assert_eq!(
+        Command::parse("/export"),
+        Some(Command::Export(ExportRequest {
+            format: ExportFormat::Markdown,
+            path: None,
+        }))
+    );
+    assert_eq!(
+        Command::parse("/export json"),
+        Some(Command::Export(ExportRequest {
+            format: ExportFormat::Json,
+            path: None,
+        }))
+    );
+    // The extension selects the format when no word does.
+    assert_eq!(
+        Command::parse("/export out.json"),
+        Some(Command::Export(ExportRequest {
+            format: ExportFormat::Json,
+            path: Some(PathBuf::from("out.json")),
+        }))
+    );
+    assert_eq!(
+        Command::parse("/export notes.md"),
+        Some(Command::Export(ExportRequest {
+            format: ExportFormat::Markdown,
+            path: Some(PathBuf::from("notes.md")),
+        }))
+    );
+    // A format word and a path together.
+    assert_eq!(
+        Command::parse("/export json out"),
+        Some(Command::Export(ExportRequest {
+            format: ExportFormat::Json,
+            path: Some(PathBuf::from("out")),
+        }))
+    );
+    // The rest of the line is the path, so spaces survive.
+    assert_eq!(
+        Command::parse("/export my notes.md"),
+        Some(Command::Export(ExportRequest {
+            format: ExportFormat::Markdown,
+            path: Some(PathBuf::from("my notes.md")),
+        }))
+    );
+    assert_eq!(
+        Command::parse("/import out.json"),
+        Some(Command::Import(PathBuf::from("out.json")))
+    );
+    assert_eq!(
+        Command::parse("/import my transcript.json"),
+        Some(Command::Import(PathBuf::from("my transcript.json")))
+    );
+    // A bare `/import` still parses, so `handle` prints the usage instead of the
+    // line looking like a prompt.
+    assert_eq!(Command::parse("/import"), Some(Command::Import(PathBuf::new())));
     assert_eq!(Command::parse("/new"), Some(Command::New));
     assert_eq!(Command::parse("/help"), Some(Command::Help));
     assert_eq!(Command::parse("/provider"), Some(Command::Provider));

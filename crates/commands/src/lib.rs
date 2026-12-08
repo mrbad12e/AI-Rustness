@@ -90,6 +90,21 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "create AGENTS.md with project instructions",
     },
     CommandSpec {
+        name: "/doctor",
+        arguments: "",
+        description: "check the sandbox, providers, database, MCP manifests, and model reachability",
+    },
+    CommandSpec {
+        name: "/export",
+        arguments: "[json|markdown] [<path>]",
+        description: "save this transcript to a file (JSON is lossless, Markdown is readable)",
+    },
+    CommandSpec {
+        name: "/import",
+        arguments: "<path>",
+        description: "start a new session from an exported transcript",
+    },
+    CommandSpec {
         name: "/review",
         arguments: "[path]",
         description: "review code in the given path (or the current directory)",
@@ -314,6 +329,66 @@ pub enum MemoryAction {
     /// taking the new body inline.
     EditFile(String),
     Path,
+}
+
+/// The two `/export` formats.
+///
+/// The type lives in `commands` because parsing decides it: a format word
+/// (`/export json`) or the path's extension (`/export out.json`) both select it,
+/// and the front end must not re-derive that decision. `app::transcript` uses this
+/// same enum, so the writer and the parser cannot disagree about what `.md` means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Markdown,
+    Json,
+}
+
+impl ExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Markdown => "md",
+            ExportFormat::Json => "json",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportFormat::Markdown => "Markdown",
+            ExportFormat::Json => "JSON",
+        }
+    }
+
+    /// Recognises a format word: `/export json`, `/export markdown`.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "json" => Some(ExportFormat::Json),
+            "md" | "markdown" | "text" | "txt" => Some(ExportFormat::Markdown),
+            _ => None,
+        }
+    }
+
+    /// Infers the format from a path's extension, so `/export out.json` means
+    /// JSON without a format word.
+    pub fn from_path(path: &std::path::Path) -> Option<Self> {
+        match path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("json") => Some(ExportFormat::Json),
+            Some("md" | "markdown" | "txt") => Some(ExportFormat::Markdown),
+            _ => None,
+        }
+    }
+}
+
+/// One `/export` request. The path is the rest of the line, so it may contain
+/// spaces; `None` means "a default name in the launch directory".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportRequest {
+    pub format: ExportFormat,
+    pub path: Option<PathBuf>,
 }
 
 /// What `/schedule` should do. Parsed here so the REPL and the TUI share the
@@ -582,6 +657,12 @@ pub enum Command {
     Clear,
     Rewind,
     Init,
+    /// `/doctor` — run the local diagnostics plus the model probe.
+    Doctor,
+    /// `/export [json|markdown] [<path>]` — write this transcript somewhere.
+    Export(ExportRequest),
+    /// `/import <path>` — load an exported transcript into a new session.
+    Import(PathBuf),
     Review(Option<String>),
     Loop(LoopRequest),
     Stream(ToggleArg),
@@ -664,6 +745,15 @@ pub enum Handled {
     Models,
     /// Initialize project instructions in the current directory.
     Init,
+    /// Run the local diagnostics and the model reachability probe; the caller
+    /// owns the HTTP client and the provider key.
+    Doctor,
+    /// Write this transcript to a file; the caller owns the live history and the
+    /// launch directory.
+    Export(ExportRequest),
+    /// Start a new session from an exported transcript; the caller owns the
+    /// store, the current provider, and adopting the new session.
+    Import(PathBuf),
     /// Review code at the given path; the caller owns the HTTP client and reads
     /// the target files, then sends a review request to the model.
     Review(Option<String>),
@@ -714,6 +804,10 @@ impl Command {
             }
             "/rewind" => Command::Rewind,
             "/init" => Command::Init,
+            "/doctor" => Command::Doctor,
+            // The whole remainder: a path may contain spaces.
+            "/export" => Command::Export(parse_export(&input[name.len()..])),
+            "/import" => Command::Import(PathBuf::from(input[name.len()..].trim())),
             "/review" => Command::Review(parts.next().map(|p| p.to_string())),
             "/loop" => Command::Loop(parse_loop(input[name.len()..].trim_start())),
             "/stream" => Command::Stream(parse_toggle(parts.next())),
@@ -1109,6 +1203,42 @@ fn parse_decide(mut parts: std::str::SplitWhitespace<'_>) -> usize {
     {
         Some(n) => n,
         None => 0,
+    }
+}
+
+/// Parses `/export [json|markdown] [<path>]`.
+///
+/// The first word is a format only when it is exactly a known format word;
+/// otherwise the whole remainder is the path, which is what makes
+/// `/export my notes.md` work. A path's extension chooses the format when no
+/// word does, and Markdown is the default so a bare `/export` writes something a
+/// human can read.
+fn parse_export(rest: &str) -> ExportRequest {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return ExportRequest {
+            format: ExportFormat::Markdown,
+            path: None,
+        };
+    }
+    let (first, tail) = match rest.split_once(char::is_whitespace) {
+        Some((first, tail)) => (first, tail.trim()),
+        None => (rest, ""),
+    };
+    if let Some(format) = ExportFormat::parse(first) {
+        return ExportRequest {
+            format,
+            path: if tail.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(tail))
+            },
+        };
+    }
+    let path = PathBuf::from(rest);
+    ExportRequest {
+        format: ExportFormat::from_path(&path).unwrap_or(ExportFormat::Markdown),
+        path: Some(path),
     }
 }
 
@@ -1566,6 +1696,18 @@ pub fn handle(
             Ok(Handled::Done)
         }
         Some(Command::Init) => Ok(Handled::Init),
+        Some(Command::Doctor) => Ok(Handled::Doctor),
+        Some(Command::Export(request)) => Ok(Handled::Export(request)),
+        Some(Command::Import(path)) => {
+            if path.as_os_str().is_empty() {
+                println!(
+                    "Usage: /import <path> — load a transcript written by /export into a new session."
+                );
+                Ok(Handled::Done)
+            } else {
+                Ok(Handled::Import(path))
+            }
+        }
         Some(Command::Stream(ToggleArg::Toggle)) => {
             let desired = !options.stream;
             set_stream(desired, options, store, session)?;

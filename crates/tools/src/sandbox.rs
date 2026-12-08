@@ -182,8 +182,38 @@ pub struct SandboxedCommand {
     masked_runtime: Vec<String>,
 }
 
+/// Whether this host can actually run a sandboxed command, and with what.
+///
+/// `/doctor` reports this, and it deliberately uses the *same* lookup
+/// [`SandboxedCommand::new`] uses: a green check must not promise a shell that
+/// the next `bash` call would then refuse. The error text is the sentence the
+/// user needs, not a platform identifier.
+pub fn availability() -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        match find_bwrap() {
+            Some(path) => Ok(format!("bubblewrap is available ({})", path.display())),
+            None => Err("bubblewrap (bwrap) is not installed; every bash call will be refused"
+                .to_string()),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match find_in_path("sandbox-exec") {
+            Some(path) => Ok(format!("sandbox-exec is available ({})", path.display())),
+            None => {
+                Err("sandbox-exec is not installed; every bash call will be refused".to_string())
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Err("this platform has no sandbox backend; bash calls cannot run".to_string())
+    }
+}
+
 impl SandboxedCommand {
-    /// Builds a command with the current working directory as the writable project root.
+	/// Builds a command with the current working directory as the writable project root.
     pub fn new(command: impl AsRef<str>, args: &[impl AsRef<str>]) -> io::Result<Self> {
         let project = std::env::current_dir()?.canonicalize()?;
         let command = command.as_ref();
@@ -627,6 +657,24 @@ fn seatbelt_profile(project: &Path, grants: &[AccessGrant]) -> String {
 #[cfg(target_os = "macos")]
 fn escape_seatbelt(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\\\"")
+}
+
+#[cfg(target_os = "macos")]
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PATH") {
+        if let Some(found) = std::env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+        {
+            return Some(found);
+        }
+    }
+    [
+        PathBuf::from("/usr/bin").join(name),
+        PathBuf::from("/usr/local/bin").join(name),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
 }
 
 #[cfg(target_os = "linux")]
