@@ -211,10 +211,24 @@ pub async fn run_once_report(
     for warning in &expanded.warnings {
         observer.warning(warning);
     }
-    let text = expanded.text;
+
+    // `@skill:<name> <task>` is an invocation, not a prompt: the expander removed
+    // the token and handed back the skill, so the turn runs under its instructions.
+    // Composing here rather than in each front end is what keeps the TUI and the
+    // REPL on the same behaviour — this is the one path every typed turn takes.
+    // A skill mention is expanded once: the block wraps the already-expanded task,
+    // so text inside a `SKILL.md` is never re-read as a mention.
+    let composed;
+    let text = if let Some(skill) = expanded.skills.first() {
+        composed = skill.prompt(&expanded.text);
+        observer.info(&format!("Running skill '{}' from {}", skill.name, skill.path));
+        composed.as_str()
+    } else {
+        expanded.text.as_str()
+    };
 
     submit_turn(
-        client, session, api_key, options, history, next_seq, store, &text, observer, approver,
+        client, session, api_key, options, history, next_seq, store, text, observer, approver,
         steering, cancel,
     )
     .await

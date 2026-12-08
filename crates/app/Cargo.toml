@@ -7,6 +7,7 @@ edition.workspace = true
 agents = { path = "../agents" }
 anyhow.workspace = true
 chat = { path = "../chat" }
+commands = { path = "../commands" }
 mcp = { path = "../mcp" }
 mentions = { path = "../mentions" }
 permissions = { path = "../permissions" }

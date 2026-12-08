@@ -1101,9 +1101,10 @@ pub fn skills_text(skills: &[SkillInfo]) -> String {
 /// `None` when there are no skills or the directory cannot be read, so the block
 /// is simply omitted rather than telling a child to look at nothing.
 ///
-/// The leader reaches skills through `/skill:<name> <task>`, which the *binary*
-/// runs; a child cannot run that command, so naming the files is the only way to
-/// hand it one. Used for `SubagentTarget::skills`.
+/// The leader reaches skills through `@skill:<name> <task>` (which the turn path
+/// runs) or `/skill:<name> <task>` (which the *binary* runs); a child can do
+/// neither, so naming the files is the only way to hand it one. Used for
+/// `SubagentTarget::skills`.
 pub fn skills_hint() -> Option<String> {
     let skills = list_skills().ok()?;
     if skills.is_empty() {

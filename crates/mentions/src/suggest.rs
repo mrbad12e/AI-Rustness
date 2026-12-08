@@ -19,6 +19,8 @@ pub enum MentionKind {
     Directory,
     /// An MCP server, addressed as `@mcp:<name>`.
     Mcp,
+    /// An installed skill, addressed as `@skill:<name>`.
+    Skill,
 }
 
 impl MentionKind {
@@ -29,6 +31,7 @@ impl MentionKind {
             MentionKind::File => "file",
             MentionKind::Directory => "dir",
             MentionKind::Mcp => "mcp",
+            MentionKind::Skill => "skill",
         }
     }
 }
@@ -80,13 +83,26 @@ impl MentionEntry {
             detail: detail.into(),
         }
     }
+
+    /// An installed skill, addressed as `@skill:<name>`.
+    ///
+    /// The `skill:` prefix is part of the target for the same reason as `mcp:`:
+    /// it is what the user types, and it keeps a skill from colliding with an
+    /// agent or a file that happens to share its name.
+    pub fn skill(name: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            target: format!("skill:{}", name.into()),
+            kind: MentionKind::Skill,
+            detail: detail.into(),
+        }
+    }
 }
 
 /// Ranks `entries` for the fragment typed at the cursor.
 ///
-/// Agents are listed first so `@` alone reveals the personas, then files and
-/// directories by score. The input order is the tie-breaker, keeping the list
-/// stable between frames.
+/// Agents are listed first so `@` alone reveals the personas, then skills, then
+/// files and directories by score. The input order is the tie-breaker, keeping
+/// the list stable between frames.
 pub fn suggest<'a>(query: &MentionQuery, entries: &'a [MentionEntry]) -> Vec<&'a MentionEntry> {
     let needle = query.target.to_ascii_lowercase();
     let mut scored: Vec<(i32, &MentionEntry)> = entries
@@ -95,7 +111,13 @@ pub fn suggest<'a>(query: &MentionQuery, entries: &'a [MentionEntry]) -> Vec<&'a
             score(&entry.target, &needle).map(|score| {
                 // A small, bounded nudge keeps agents above equal-scoring paths
                 // without letting a weak agent match beat a strong path match.
-                let bump = if entry.kind == MentionKind::Agent { 5 } else { 0 };
+                // Skills are nudged less: they are a short, deliberate list, but
+                // a persona is still the more common thing to reach for.
+                let bump = match entry.kind {
+                    MentionKind::Agent => 5,
+                    MentionKind::Skill => 3,
+                    _ => 0,
+                };
                 (score + bump, entry)
             })
         })

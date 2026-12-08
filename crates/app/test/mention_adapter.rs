@@ -58,10 +58,58 @@ fn palette_entries_include_agents_then_project_files() {
     fs::write(dir.join("main.rs"), "").unwrap();
     let agents = [AgentInfo::new("reviewer", "reviews code", "prompt")];
 
-    let entries = collect_entries(&dir, &agents, 100);
+    let entries = collect_entries(&dir, &agents, &[], 100);
 
     assert_eq!(entries[0].kind, mentions::MentionKind::Agent);
     assert!(entries.iter().any(|entry| entry.target == "main.rs"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_palette_offers_installed_skills_as_the_namespaced_form() {
+    // The palette row must be the `@skill:<name>` text itself, so selecting it
+    // does not require rewriting the token (the same rule `@mcp:` follows).
+    let dir = scratch_dir("palette-skills");
+    let skills = [SkillInfo::new(
+        "swarm",
+        "fan one task out to sub-agents",
+        "# Swarm",
+        "/skills/swarm/SKILL.md",
+    )];
+
+    let entries = collect_entries(&dir, &[], &skills, 100);
+
+    let skill = entries
+        .iter()
+        .find(|entry| entry.kind == mentions::MentionKind::Skill)
+        .expect("a skill row");
+    assert_eq!(skill.target, "skill:swarm");
+    assert_eq!(skill.detail, "fan one task out to sub-agents");
+    assert_eq!(mentions::MentionKind::Skill.label(), "skill");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_skill_mention_resolves_through_the_turn_path() {
+    // The regression this pins: the turn path is the only place every typed turn
+    // passes, so an `@skill:` resolved anywhere else would work in one front end
+    // and not the other.
+    let dir = scratch_dir("turn-skill");
+    let skills = [SkillInfo::new(
+        "swarm",
+        "",
+        "# Swarm\nSplit the work.",
+        "/skills/swarm/SKILL.md",
+    )];
+
+    let expanded = expand_mentions_all("@skill:swarm fix it", &dir, &[], &[], &skills);
+
+    assert_eq!(expanded.skills.len(), 1);
+    assert_eq!(expanded.text.trim(), "fix it");
+    let prompt = expanded.skills[0].prompt(&expanded.text);
+    assert!(prompt.contains("<skill name=\"swarm\" path=\"/skills/swarm/SKILL.md\">"));
+    assert!(prompt.contains("Split the work."));
+    assert!(prompt.contains("Task:\nfix it"));
     let _ = fs::remove_dir_all(&dir);
 }
 #[test]

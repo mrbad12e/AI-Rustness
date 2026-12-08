@@ -9,6 +9,11 @@
 //! `mentions` (which cannot see a session) nor in `crates/mcp` (which cannot see
 //! the session row), so the adapter is the seam: it connects the server, attaches
 //! what it listed, and prepends the resulting rules to the session.
+//!
+//! A third job is `@skill:<name>`. The skills directory lives in `commands`, which
+//! `mentions` does not depend on, so the adapter is again the seam: it loads the
+//! `SKILL.md`, seeds the palette with `@skill:` rows, and reports which skills a
+//! message invoked so the turn path can run the turn under one.
 
 use std::path::{Path, PathBuf};
 
@@ -16,8 +21,8 @@ use agents::AgentStore;
 use store::Session;
 
 pub use mentions::{
-    AgentInfo, Expanded, McpInfo, MentionEntry, ToolInfo, collect_entries, expand_mentions_full,
-    expand_mentions_with,
+    AgentInfo, Expanded, McpInfo, MentionEntry, SkillInfo, ToolInfo, collect_entries,
+    expand_mentions_all, expand_mentions_full, expand_mentions_with,
 };
 
 /// Expands mentions relative to `base`, resolving `@<name>` against the
@@ -34,6 +39,30 @@ pub fn expand_with_installed_agents(text: &str, base: &Path) -> Expanded {
 pub fn installed_agents() -> Vec<AgentInfo> {
     match AgentStore::open().and_then(|store| store.list()) {
         Ok(agents) => agents.iter().map(AgentInfo::from_agent).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The installed skills a mention may point at, as `@skill:<name>` palette rows.
+///
+/// Loaded from `commands` (which owns the skills directory and the name
+/// validation) rather than through a path here, so an invalid or unreadable
+/// `SKILL.md` is skipped in exactly one place for both front ends.
+pub fn installed_skills() -> Vec<SkillInfo> {
+    match commands::list_skills() {
+        Ok(skills) => skills
+            .into_iter()
+            .filter_map(|skill| {
+                let instructions = commands::read_skill(&skill.name).ok()?;
+                let path = commands::skill_path(&skill.name).ok()?;
+                Some(SkillInfo::new(
+                    skill.name,
+                    skill.description,
+                    instructions,
+                    path.display().to_string(),
+                ))
+            })
+            .collect(),
         Err(_) => Vec::new(),
     }
 }
@@ -62,10 +91,15 @@ pub fn configured_servers() -> Vec<MentionEntry> {
     }
 }
 
-/// Seeds the `@` palette: every installed agent, then every configured MCP
-/// server, then a bounded walk of the current project.
+/// Seeds the `@` palette: every installed agent, then every installed skill, then
+/// a bounded walk of the current project.
 pub fn palette_entries(base: &Path) -> Vec<MentionEntry> {
-    let mut entries = collect_entries(base, &installed_agents(), mentions::DEFAULT_WALK_LIMIT);
+    let mut entries = collect_entries(
+        base,
+        &installed_agents(),
+        &installed_skills(),
+        mentions::DEFAULT_WALK_LIMIT,
+    );
     // Servers go in front of the walked paths: `@mcp:` is a small, deliberate list
     // and should not be ranked below a thousand equally-plausible file paths.
     let mut servers = configured_servers();
@@ -162,7 +196,7 @@ pub async fn expand_and_activate(
         }
     }
 
-    let mut expanded = expand_mentions_full(text, base, &agents, &servers);
+    let mut expanded = expand_mentions_all(text, base, &agents, &servers, &installed_skills());
     // The activation lines travel with the expansion so the caller has one thing
     // to report instead of two independent channels.
     expanded.warnings.splice(0..0, messages);

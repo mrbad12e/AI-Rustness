@@ -740,11 +740,18 @@ impl App {
         // The token runs to the cursor; a quoted token also consumed the opening
         // quote, which `start` points at.
         let end = self.cursor;
-        let text = if quoted || target.contains(' ') {
+        let mut text = if quoted || target.contains(' ') {
             format!("@\"{}\"", target)
         } else {
             format!("@{}", target)
         };
+        // A skill mention is an invocation and needs a task after it (`@skill:swarm
+        // <task>`), so a completed skill gets a trailing space the same way a
+        // slash command with arguments does. A path or an MCP server does not: a
+        // path may still be extended, and an `@mcp:` mention takes no argument.
+        if target.starts_with("skill:") {
+            text.push(' ');
+        }
         self.replace_range(start, end, &text);
         // Completing closes the palette (the next Enter sends the message), the
         // same way a completed command name stops matching itself. Editing the

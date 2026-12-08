@@ -44,6 +44,75 @@ impl AgentInfo {
     }
 }
 
+/// An installed skill the tokenizer may resolve `@skill:<name>` to.
+///
+/// Like [`McpInfo`], this carries the already-read `SKILL.md` rather than a path:
+/// `mentions` deliberately does not depend on `commands` (where the skills
+/// directory and its name validation live), so the caller loads the skill and
+/// hands it over. Keeping the read out of here is also what lets the block be
+/// tested without touching a home directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillInfo {
+    pub name: String,
+    pub description: String,
+    /// The `SKILL.md` contents, front matter included.
+    pub instructions: String,
+    /// The absolute `SKILL.md` path, so the model can read sibling files a skill
+    /// ships with (scripts, references) and the user can see what was loaded.
+    pub path: String,
+}
+
+impl SkillInfo {
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        instructions: impl Into<String>,
+        path: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            instructions: instructions.into(),
+            path: path.into(),
+        }
+    }
+
+    /// The same skill with the text to work on replaced.
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = instructions.into();
+        self
+    }
+
+    /// The user message the model receives when this skill is mentioned.
+    ///
+    /// Kept deliberately close to `commands::SkillInvocation::prompt`, because the
+    /// two surfaces (`@skill:<name>` and `/skill:<name>`) must not teach the model
+    /// two different things about what a skill is. Ordered instructions-then-task
+    /// because the task is the last thing read, and scoped explicitly: a skill is
+    /// a *procedure*, not a permission grant, so it cannot override the session's
+    /// rules or the project's `AGENTS.md`.
+    pub fn prompt(&self, task: &str) -> String {
+        let mut out = format!(
+            "The user invoked the skill `{}` with the task below. Follow the skill's \
+             instructions while you do it: they describe how this kind of work is done here, so \
+             they take precedence over your general habits for it. They do not grant any \
+             capability — this session's permission rules and the project's AGENTS.md still \
+             apply, and a tool they suggest may still be denied.\n\n\
+             <skill name=\"{name}\" path=\"{path}\">\n",
+            self.name,
+            name = self.name,
+            path = self.path,
+        );
+        out.push_str(&defuse_block_close(&self.instructions, BLOCK_CLOSERS));
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("</skill>\n\nTask:\n");
+        out.push_str(task.trim());
+        out
+    }
+}
+
 /// One tool of an MCP server, as the model should see it in an attachment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolInfo {
@@ -109,6 +178,15 @@ pub struct Expanded {
     /// dependent on `agents` alone and makes the grant happen in one place, next
     /// to the session row it writes.
     pub mcp_servers: Vec<String>,
+    /// Skills this message invoked, in the order they were mentioned. Empty in the
+    /// common case of a message that names none.
+    ///
+    /// A skill mention is an *invocation*, not an attachment: the caller runs the
+    /// turn under the skill (see `SkillInfo::prompt`) instead of sending the text
+    /// as an ordinary prompt. Reported here so the turn path can decide that
+    /// without parsing the message a second time. The token itself is removed from
+    /// `text`, so what remains is the task.
+    pub skills: Vec<SkillInfo>,
 }
 
 /// Expands mentions relative to the current working directory, without agents.
@@ -135,22 +213,42 @@ pub fn expand_mentions_with(text: &str, base: &Path, agents: &[AgentInfo]) -> Ex
 
 /// Expands mentions with both an agent list and the configured MCP servers.
 ///
-/// `@mcp:<name>` is deliberately **not** resolved here: this function can only
+/// `@mcp:<name>` is deliberately **not** connected here: this function can only
 /// attach what it is given, so an unknown server warns and attaches nothing. The
 /// caller connects the server and adds its tools to the session; what the model
 /// reads from this block is the server's identity and the tools the caller just
 /// listed for it.
+///
+/// `@skill:<name>` is reported rather than attached, for the same reason: a skill
+/// mention is an invocation the caller has to run.
 pub fn expand_mentions_full(
     text: &str,
     base: &Path,
     agents: &[AgentInfo],
     servers: &[McpInfo],
 ) -> Expanded {
+    expand_mentions_all(text, base, agents, servers, &[])
+}
+
+/// Expands mentions with agents, MCP servers, and installed skills.
+///
+/// This is the one place a mention is turned into anything. Order inside the loop
+/// matters: the `mcp:` and `skill:` namespaces are handled before anything touches
+/// the filesystem, so `@skill:x` can never be mistaken for a file named
+/// `skill:x` and cannot depend on what the cwd happens to contain.
+pub fn expand_mentions_all(
+    text: &str,
+    base: &Path,
+    agents: &[AgentInfo],
+    servers: &[McpInfo],
+    skills: &[SkillInfo],
+) -> Expanded {
     let mut expanded = text.to_string();
     let mut warnings = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut remaining = MAX_TOTAL_BYTES;
     let mut mcp_servers: Vec<String> = Vec::new();
+    let mut invoked: Vec<SkillInfo> = Vec::new();
 
     for mention in parse_mentions(text) {
         // `mcp:<name>` is a namespace, never a path: handled before anything
@@ -175,6 +273,27 @@ pub fn expand_mentions_full(
             continue;
         }
 
+        // `skill:<name>` is the same shape of namespace. A skill is not attached:
+        // it *is* the instruction set for the turn. Its token is removed from the
+        // message instead, so what remains reads as the task the skill is run
+        // with, and the caller wraps that in the skill's instructions.
+        if let Some(name) = skill_target(&mention.target) {
+            if seen.insert(format!("skill:{name}")) {
+                match skills.iter().find(|skill| skill.name == name) {
+                    Some(skill) => {
+                        invoked.push(skill.clone());
+                        expanded = expanded.replacen(&mention.raw, "", 1);
+                    }
+                    None => warnings.push(format!(
+                        "no skill named '{name}' (from {}); see {}/<name>/SKILL.md or run /skill list",
+                        mention.raw,
+                        skill_directory_hint()
+                    )),
+                }
+            }
+            continue;
+        }
+
         if let Some(block) =
             resolve_mention(&mention, base, agents, &mut seen, &mut remaining, &mut warnings)
         {
@@ -187,6 +306,7 @@ pub fn expand_mentions_full(
         text: expanded,
         warnings,
         mcp_servers,
+        skills: invoked,
     }
 }
 
@@ -199,6 +319,23 @@ fn mcp_target(target: &str) -> Option<&str> {
         return None;
     }
     Some(name)
+}
+
+/// The skill name in a `skill:<name>` target, under the same rules as
+/// [`mcp_target`]: a namespace, never a path.
+fn skill_target(target: &str) -> Option<&str> {
+    let name = target.strip_prefix("skill:")?.trim_end_matches(':');
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some(name)
+}
+
+/// Where skills live, for the warning text. This crate cannot know the home
+/// directory (`commands::skill_dir` owns that), so the message names the layout
+/// instead of an absolute path that would be wrong when `HOME` is overridden.
+fn skill_directory_hint() -> &'static str {
+    "~/.agents/skills"
 }
 
 /// Renders `<mcp name="…">` for an activated server: enough for the model to know
@@ -490,7 +627,7 @@ fn defuse_block_close(text: &str, closing_tags: &[&str]) -> String {
 
 /// Every `</…>` that could end a block early, closed in one place so a new block
 /// kind cannot forget one.
-const BLOCK_CLOSERS: &[&str] = &["agent", "instructions", "file", "directory", "mcp"];
+const BLOCK_CLOSERS: &[&str] = &["agent", "instructions", "file", "directory", "mcp", "skill"];
 
 /// Whether `text` may start a mention at `index`. Exposed so callers highlight
 /// exactly what the tokenizer would expand.
