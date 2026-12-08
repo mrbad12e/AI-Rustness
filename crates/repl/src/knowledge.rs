@@ -88,7 +88,8 @@ pub async fn plan_memorize(
 ) -> Result<(memorize::Plan, memorize::Orientation)> {
     let memory = store::MemoryStore::new(chat::launch_dir());
     let (summary, transcript) = recent_context(session, history);
-    memorize::run_memorize(
+    let mut usage = None;
+    let planned = memorize::run_memorize(
         client,
         session,
         api_key,
@@ -98,8 +99,22 @@ pub async fn plan_memorize(
         &summary,
         &transcript,
         observer,
+        &mut usage,
     )
-    .await
+    .await;
+    // Recorded even when the pass fails its parse: the request was made and paid
+    // for, and a cost report that only counts successful passes would understate
+    // a repeated failure — which is exactly when a user looks at `/cost`.
+    if let Some(usage) = usage.filter(|usage| usage.is_reported()) {
+        store.record_usage(
+            &session.id,
+            store::RequestKind::Memorize,
+            &session.model,
+            usage.input,
+            usage.output,
+        )?;
+    }
+    planned
 }
 
 /// `/memorize`, stage 2: apply a plan the user approved.

@@ -87,6 +87,7 @@ mod launch_dir;
 mod stream_tests;
 mod steering;
 mod responses_tests;
+mod usage_tests;
 mod grants;
 mod settings;
 mod handoff;

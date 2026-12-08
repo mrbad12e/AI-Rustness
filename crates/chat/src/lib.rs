@@ -29,7 +29,7 @@ mod wire;
 
 pub use chat_protocol::{
     ChatMessage, ChatObserver, FunctionCall, SessionOptions, SubagentEvent, SubagentInfo,
-    ThinkingKwargs, ToolCall,
+    ThinkingKwargs, TokenUsage, ToolCall, UsageTotals,
 };
 pub use cancel::CancelToken;
 pub use complete::complete;

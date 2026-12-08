@@ -27,12 +27,16 @@ impl ChatObserver for Silent {}
 /// `cancel` interrupts a wait between attempts. An interactive caller holds a
 /// token (`CancelToken::default()`); a background caller that already owns a
 /// token should pass it rather than invent one.
+///
+/// `usage` receives the provider's token counts when it reports them, so this
+/// path is not a free ride in `/cost`.
 pub async fn complete(
     client: &Client,
     session: &Session,
     api_key: &str,
     messages: &[ChatMessage],
     cancel: &CancelToken,
+    usage: &mut Option<chat_protocol::TokenUsage>,
 ) -> Result<String> {
     let options = SessionOptions::from_json(&session.options_json).with_retry_overrides_from_env();
     let chat_url = format!(
@@ -48,7 +52,7 @@ pub async fn complete(
         tool_choice: None,
     };
 
-    let (message, _) = send_request(
+    let (message, streamed) = send_request(
         || {
             let mut request = client.post(&chat_url).json(&payload);
             if !api_key.is_empty() {
@@ -64,6 +68,7 @@ pub async fn complete(
     )
     .await
     .map_err(|failure| anyhow!(failure.message("chat request")))?;
+    *usage = streamed.usage;
     message
         .content
         .map(|content| content.trim().to_string())

@@ -15,6 +15,7 @@ use decision::{decision_api, DecisionApi, Waited};
 use todo::{todo_api, TodoApi, TodoFilter};
 
 mod decisions;
+mod disabled;
 mod dispatch;
 mod file;
 mod knowledge;
@@ -43,8 +44,10 @@ pub use dispatch::clip_tool_output;
 pub use dispatch::render_subagent_list;
 pub use knowledge::{set_knowledge_db, with_note_scope};
 pub use memory::set_memory_roots;
+pub use disabled::{disabled_tools, is_tool_disabled, set_disabled_tools};
 pub use spec::{
-	subagent_tools, subagent_tools_scoped, tools, SubagentScope, ToolSpec, SUBAGENT_EXCLUDED_TOOLS,
+	subagent_tools, subagent_tools_scoped, subagent_tools_with, tools, SubagentScope, ToolSpec,
+	SUBAGENT_EXCLUDED_TOOLS,
 };
 pub use todos::with_todo_owner;
 pub use decisions::with_decision_owner;

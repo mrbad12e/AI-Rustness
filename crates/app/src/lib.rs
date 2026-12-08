@@ -8,6 +8,8 @@
 //! modules, and keeps `main` itself as only CLI wiring.
 
 pub mod config;
+pub mod cost;
+pub mod cost_report;
 pub mod doctor;
 pub mod dream;
 pub mod handoff;
@@ -16,6 +18,7 @@ pub mod memory;
 pub mod memorize;
 pub mod mentions;
 pub mod models;
+pub mod project;
 pub mod prompt;
 pub mod schedule;
 pub mod transcript;
@@ -112,3 +115,14 @@ mod transcript_tests;
 #[cfg(test)]
 #[path = "../test/doctor.rs"]
 mod doctor_tests;
+
+// Both new modules keep their tests at the crate root rather than in their own
+// file, because each test needs a `Store` and a temp directory and the two helpers
+// would otherwise be duplicated.
+#[cfg(test)]
+#[path = "../test/cost_report.rs"]
+mod cost_report_tests;
+
+#[cfg(test)]
+#[path = "../test/project_config.rs"]
+mod project_tests;

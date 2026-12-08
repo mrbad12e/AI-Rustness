@@ -42,6 +42,31 @@ pub(crate) struct ChatChoice {
 #[derive(Deserialize)]
 pub(crate) struct ChatResponse {
     pub choices: Vec<ChatChoice>,
+    #[serde(default)]
+    pub usage: Option<UsageBody>,
+}
+
+/// The provider's `usage` object, in the OpenAI-compatible shape.
+///
+/// Only the two numbers a bill is computed from are read. `total_tokens` is
+/// deliberately ignored: providers disagree about whether it includes
+/// reasoning or cached tokens, and summing the two parts keeps `/cost`'s own
+/// arithmetic self-consistent.
+#[derive(Deserialize, Debug, Clone, Copy)]
+pub(crate) struct UsageBody {
+    #[serde(default)]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub completion_tokens: Option<u64>,
+}
+
+impl UsageBody {
+    pub(crate) fn to_usage(&self) -> chat_protocol::TokenUsage {
+        chat_protocol::TokenUsage::new(
+            self.prompt_tokens.unwrap_or(0),
+            self.completion_tokens.unwrap_or(0),
+        )
+    }
 }
 
 /// One `data:` payload from an OpenAI-compatible SSE stream.
@@ -51,6 +76,11 @@ pub(crate) struct StreamChunk {
     pub choices: Vec<StreamChoice>,
     #[serde(default)]
     pub error: Option<Value>,
+    /// Streaming providers send the counts in a final chunk (usually one with an
+    /// empty `choices` array), so the field is read on every chunk and kept when
+    /// present. A stream that never sends one simply reports no usage.
+    #[serde(default)]
+    pub usage: Option<UsageBody>,
 }
 
 #[derive(Deserialize)]

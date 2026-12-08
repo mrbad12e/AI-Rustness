@@ -275,6 +275,7 @@ pub(super) fn handle_command(
         Command::Schedule(action) => {
             return Ok(CommandOutcome::Schedule(action));
         }
+        Command::Cost(action) => return Ok(CommandOutcome::Cost(action)),
         Command::Decide(n) => return Ok(CommandOutcome::Decide(n)),
         Command::Unknown(name) => {
             app.apply(Update::Error(format!(
@@ -333,6 +334,9 @@ pub(super) enum CommandOutcome {
     /// List, create, run, or inspect scheduled jobs; the caller owns the store and
     /// the model request `run` needs.
     Schedule(commands::ScheduleAction),
+    /// Report token usage and its estimated cost; the caller owns the store and
+    /// reads the price table from the project config.
+    Cost(commands::CostAction),
     /// Answer the pending decision by its number; the caller calls
     /// `decision::decision_api().answer_by_number(n)`.
     Decide(usize),

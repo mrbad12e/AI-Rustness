@@ -244,6 +244,16 @@ pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
 /// Filtered from the same static spec list so a tool added later is inherited
 /// without a second registration, minus [`SUBAGENT_EXCLUDED_TOOLS`].
 pub fn subagent_tools(available: &[&str]) -> Vec<&'static str> {
+	subagent_tools_with(available, disabled_tools())
+}
+
+/// [`subagent_tools`] against an explicit disable list.
+///
+/// Split out so the filter is testable without mutating the process-wide set: a
+/// test that installed `bash` as disabled would break every unrelated test calling
+/// `execute_tool("bash", …)`, depending on thread ordering. The one place that
+/// decision is made at run time is `disabled_tools()` above.
+pub fn subagent_tools_with(available: &[&str], disabled: &[String]) -> Vec<&'static str> {
 	tools()
 		.iter()
 		.map(|spec| match &spec.name {
@@ -251,6 +261,11 @@ pub fn subagent_tools(available: &[&str]) -> Vec<&'static str> {
 			Cow::Owned(_) => unreachable!("built-in ToolSpec names are always &'static str"),
 		})
 		.filter(|name| !SUBAGENT_EXCLUDED_TOOLS.contains(name))
+		// A project's `disabled_tools` bounds a child as well as the leader. This
+		// cannot reuse `run_turn`'s filter: a child's list is derived from the
+		// static spec list, not from the parent's, so filtering only there would
+		// hand a delegated run the very tool the project switched off.
+		.filter(|name| !disabled.iter().any(|off| off == name))
 		.filter(|name| available.contains(name))
 		.collect()
 }

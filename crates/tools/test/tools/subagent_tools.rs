@@ -69,3 +69,36 @@ fn list_subagents_is_in_the_spec_list_and_excluded_from_subagents() {
 }
 
 
+/// A project's `disabled_tools` bounds a child as well as the leader.
+///
+/// A child's list is derived from the static spec list rather than from the
+/// parent's turn, so `run_turn`'s filter does not reach it — filtering only there
+/// would hand a delegated run the very tool the project switched off, which is the
+/// difference between "this project has no shell" and "the leader has no shell".
+///
+/// The disable list is passed explicitly rather than installed process-wide: a test
+/// that marked `bash` disabled would break every unrelated test calling
+/// `execute_tool("bash", …)`, depending on thread order. `subagent_tools` reads the
+/// installed set at run time, and the filter is the same code.
+#[test]
+fn a_project_can_disable_a_tool_for_subagents_too() {
+	let available = ["read_file", "bash", "grep"];
+	assert_eq!(
+		subagent_tools_with(&available, &[]),
+		vec!["read_file", "grep", "bash"],
+		"the spec order is kept, and all three are offered"
+	);
+	assert_eq!(
+		subagent_tools_with(&available, &["bash".to_string()]),
+		vec!["read_file", "grep"],
+		"a disabled tool is not offered to a child"
+	);
+	// An MCP alias is a name like any other, so a project can switch a server's
+	// tool off without a wildcard.
+	assert_eq!(
+		subagent_tools_with(&["mcp__fm__echo_upper"], &["mcp__fm__echo_upper".to_string()]),
+		Vec::<&str>::new()
+	);
+}
+
+

@@ -649,6 +649,7 @@ pub async fn run_memorize(
     summary: &str,
     transcript: &str,
     observer: &mut dyn ChatObserver,
+    usage: &mut Option<chat::TokenUsage>,
 ) -> Result<(Plan, Orientation)> {
     let orientation = orient(memory);
     let signal = gather(store, task, summary, transcript);
@@ -660,7 +661,7 @@ pub async fn run_memorize(
         orientation.budget
     ));
     let input = build_prompt(task, &orientation, &signal);
-    let reply = chat::complete_responses(client, session, api_key, &input)
+    let reply = chat::complete_responses(client, session, api_key, &input, usage)
         .await
         .context("requesting the consolidation plan")?;
     let plan = parse_plan(&reply, &orientation);

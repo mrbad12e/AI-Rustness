@@ -40,11 +40,18 @@ pub(crate) struct ResponsesRequest<'a> {
 /// that work outright rather than wait a moment for it. The policy is the chat
 /// turn's ([`crate::retry`]), including the session's attempt budget, and the
 /// body is rebuilt per attempt so a retry cannot re-send a consumed one.
+///
+/// `usage` receives the provider's token counts when it reports them. It is an
+/// out-parameter rather than a return value so every existing caller — which
+/// only wants the text — keeps its signature: the one-shot paths that would
+/// otherwise be free rides for `/cost` are precisely the ones a cost report is
+/// wrong without.
 pub async fn complete_responses(
     client: &Client,
     session: &Session,
     api_key: &str,
     input: &str,
+    usage: &mut Option<chat_protocol::TokenUsage>,
 ) -> Result<String> {
     let options = SessionOptions::from_json(&session.options_json).with_retry_overrides_from_env();
     let max_attempts = options.effective_retry_attempts();
@@ -149,10 +156,27 @@ pub async fn complete_responses(
             return Err(anyhow!(last_error.message("responses request")));
         }
 
-        return extract_text(&body);
+        return extract_text(&body).inspect(|_| {
+            // Only on success: a failed attempt is retried, and its usage (if the
+            // provider sent any) describes a request that produced nothing the
+            // user kept.
+            *usage = extract_usage(&body);
+        });
     }
 
     Err(anyhow!(last_error.message("responses request")))
+}
+
+/// Pulls the token counts out of a Responses API body, if it reported any.
+///
+/// The Responses API puts them in a top-level `usage` object with the same two
+/// keys as the chat-completions shape, so one reader serves both.
+pub(crate) fn extract_usage(body: &str) -> Option<chat_protocol::TokenUsage> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let usage = parsed.get("usage")?;
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let reported = chat_protocol::TokenUsage::new(count("input_tokens"), count("output_tokens"));
+    reported.is_reported().then_some(reported)
 }
 
 /// Pulls the assistant text out of a Responses API body.

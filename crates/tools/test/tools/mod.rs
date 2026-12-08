@@ -53,9 +53,25 @@ fn replace_all(path: &Path, old_str: &str, new_str: &str) -> Result<String, Stri
 /// The grant registry is process-wide (like the real turn loop's), so tests that
 /// install or clear grants must not overlap: one test's `set_access_grants(vec![])`
 /// would otherwise pull a directory out from under another test's command.
+///
+/// **`background_guard` is the same lock, and that is load-bearing.**
+/// `background::start` refuses to run when the installed grants include a one-turn
+/// one, because a job outlives the approval that started it. So a grant another
+/// test installed is not merely shared state to that test — it is a *refusal*:
+/// `background_kill_stops_a_running_job` failed roughly one run in five with a
+/// message about `/var/tmp/my-rust-harness-grant-<pid>`, a directory it never
+/// mentioned. Two mutexes over one registry do not serialize anything; there is
+/// one.
 fn grant_guard() -> std::sync::MutexGuard<'static, ()> {
 	static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 	LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A background job's registry is process-wide too — and it interacts with the
+/// grant registry above through `background::start`'s one-turn-grant refusal, so
+/// it takes the **same** lock rather than a second one. See `grant_guard`.
+fn background_guard() -> std::sync::MutexGuard<'static, ()> {
+	grant_guard()
 }
 
 /// The decision store and its listener are process-wide too, and that is
@@ -203,11 +219,6 @@ fn id_from_started(started: &str) -> String {
 		.find(|word| word.starts_with("bg") && word.chars().skip(2).all(|c| c.is_ascii_digit()))
 		.expect("the started message names the id")
 		.to_string()
-}
-
-fn background_guard() -> std::sync::MutexGuard<'static, ()> {
-	static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-	LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Polls until the job stops running, so a test never depends on how fast the

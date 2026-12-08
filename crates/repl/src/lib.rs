@@ -35,6 +35,7 @@ pub mod schedule;
 mod session;
 mod skill;
 mod turn;
+mod usage;
 
 pub use agent_cli::*;
 pub use knowledge::*;
@@ -45,6 +46,7 @@ use review::*;
 pub use session::*;
 use skill::*;
 use turn::{StdinApprover, StdinDecisionResponder};
+pub use usage::record_usage;
 
 async fn handle_mcp(action: commands::McpAction) -> Result<String, String> {
     match action {
@@ -379,7 +381,8 @@ pub async fn run_chat(
                 }
                 Handled::Dream => {
                     let mut observer = PrintObserver::default();
-                    match crate::dream::run_dream(
+                    let mut usage = None;
+                    let dreamed = crate::dream::run_dream(
                         client,
                         &current_session,
                         api_key.as_str(),
@@ -387,9 +390,11 @@ pub async fn run_chat(
                         &chat::launch_dir(),
                         0,
                         &mut observer,
+                        &mut usage,
                     )
-                    .await
-                    {
+                    .await;
+                    record_usage(store, &current_session, store::RequestKind::Dream, usage, &mut observer);
+                    match dreamed {
                         Ok(report) => {
                             for line in crate::dream::report_lines(&report) {
                                 observer.info(&line);
@@ -835,6 +840,24 @@ pub async fn run_chat(
                             }
                         }
                         Err(error) => observer.error(&format!("{error:#}")),
+                    }
+                }
+                Handled::Cost(action) => {
+                    let home = std::env::var_os("HOME").map(PathBuf::from);
+                    match app::cost_report::report(
+                        store,
+                        &action,
+                        Some(&current_session.id),
+                        &chat::launch_dir(),
+                        home.as_deref(),
+                    ) {
+                        Ok(lines) => {
+                            for line in lines {
+                                PrintObserver::default().info(&line);
+                            }
+                        }
+                        Err(error) => PrintObserver::default()
+                            .error(&format!("Could not report cost: {:#}", error)),
                     }
                 }
                 Handled::Mcp(action) => {

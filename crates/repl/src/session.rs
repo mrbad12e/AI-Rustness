@@ -13,9 +13,20 @@ pub async fn compact_history(
     // Compaction posts to the Responses API (`POST {base_url}/responses` with
     // `model`, `input`, and `max_output_tokens`), so the callback receives the
     // whole prompt as one string.
-    let outcome = match context::compact(history, context::DEFAULT_KEEP_RECENT, |input| {
+    //
+    // The provider's counts come back through a channel rather than a captured
+    // `&mut`: `context::compact` takes an `FnMut` returning a future, and a
+    // borrowed capture cannot escape the closure body. Several chunks means
+    // several requests, so every message is summed.
+    let (usage_tx, usage_rx) = std::sync::mpsc::channel();
+    let outcome = match context::compact(history, context::thresholds().keep_recent, |input| {
+        let usage_tx = usage_tx.clone();
         async move {
-            chat::complete_responses(client, session, api_key, &input).await
+            let mut usage = None;
+            let reply =
+                chat::complete_responses(client, session, api_key, &input, &mut usage).await;
+            let _ = usage_tx.send(usage);
+            reply
         }
     })
     .await
@@ -26,6 +37,21 @@ pub async fn compact_history(
             return Ok(());
         }
     };
+    // A compaction is one or more input-heavy requests with a short reply. They
+    // have no `messages` row of their own, so this table is the only record —
+    // without it the cheapest step of a long session looks like no cost at all.
+    for usage in usage_rx.try_iter().flatten() {
+        if !usage.is_reported() {
+            continue;
+        }
+        store.record_usage(
+            &session.id,
+            store::RequestKind::Compact,
+            &session.model,
+            usage.input,
+            usage.output,
+        )?;
+    }
     let Some(outcome) = outcome else {
         observer.info("Nothing to compact: there is no older user turn to summarize.");
         return Ok(());

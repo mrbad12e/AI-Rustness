@@ -15,6 +15,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
+toml = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 unicode-width = "0.2"
@@ -32,6 +33,7 @@ app = { path = "crates/app" }
 chat = { path = "crates/chat" }
 chat-tui = { path = "crates/chat-tui" }
 commands = { path = "crates/commands" }
+context = { path = "crates/context" }
 mcp = { path = "crates/mcp" }
 permissions = { path = "crates/permissions" }
 repl = { path = "crates/repl" }

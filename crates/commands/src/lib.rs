@@ -135,6 +135,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "list, create, run, or inspect scheduled jobs (added by --schedule-add)",
     },
     CommandSpec {
+        name: "/cost",
+        arguments: "[total|prices]",
+        description: "show tokens spent this session (or in the database) and their estimated cost",
+    },
+    CommandSpec {
         name: "/new",
         arguments: "",
         description: "start a fresh conversation session",
@@ -247,6 +252,22 @@ pub const SCHEDULE_SUBCOMMANDS: &[SubcommandSpec] = &[
     },
 ];
 
+/// The `/cost` verbs. Three, because they answer three different questions: what
+/// did this conversation cost, what has this database cost, and what rates is the
+/// arithmetic using.
+pub const COST_SUBCOMMANDS: &[SubcommandSpec] = &[
+    SubcommandSpec {
+        name: "total",
+        arguments: "",
+        description: "every request recorded in this database, not just this session",
+    },
+    SubcommandSpec {
+        name: "prices",
+        arguments: "",
+        description: "the price table in effect and which config files supplied it",
+    },
+];
+
 /// The subcommands the input palette offers after `command`.
 ///
 /// A command without a fixed verb set returns an empty slice, so the palette
@@ -255,6 +276,7 @@ pub fn subcommands(command: &str) -> &'static [SubcommandSpec] {
     match command {
         "/mcp" => MCP_SUBCOMMANDS,
         "/schedule" => SCHEDULE_SUBCOMMANDS,
+        "/cost" => COST_SUBCOMMANDS,
         _ => &[],
     }
 }
@@ -625,6 +647,37 @@ fn unquote(value: &str) -> String {
     value.to_string()
 }
 
+/// What `/cost` should do. Parsed here so both front ends agree on the verbs and
+/// so an unknown one is a usage message rather than a silently narrower report.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CostAction {
+    /// This session's recorded requests.
+    #[default]
+    Session,
+    /// Every request in this database.
+    Total,
+    /// The price table in effect, and where it came from.
+    Prices,
+    /// A verb this version does not know, with the text the user typed.
+    Unknown(String),
+}
+
+/// Parses the text after `/cost`.
+///
+/// Bare `/cost` is the session, because that is the number a user wants while
+/// working; `total` is the database, which is the number a quota makes urgent.
+fn parse_cost_action(rest: &str) -> CostAction {
+    match rest.trim() {
+        "" | "session" | "here" => CostAction::Session,
+        "total" | "all" | "database" | "db" => CostAction::Total,
+        "price" | "prices" | "rates" => CostAction::Prices,
+        other => CostAction::Unknown(format!(
+            "unknown /cost command '{}'. Try /cost, /cost total, or /cost prices.",
+            other
+        )),
+    }
+}
+
 /// What `/mcp` should do. Parsed here so the REPL and the TUI share the rules
 /// without either owning the registry client or the manifest directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -679,6 +732,10 @@ pub enum Command {
     /// `--schedule-add` defines. Carries the parsed action only; the store and the
     /// model request stay with the caller.
     Schedule(ScheduleAction),
+    /// `/cost [total|prices]` — what this session (or this database) has spent.
+    /// Carries the parsed scope only; the store and the price table stay with the
+    /// caller.
+    Cost(CostAction),
     /// `/decide <n>` — answer the pending question with option `n` (0 = show it).
     Decide(usize),
     New,
@@ -770,6 +827,9 @@ pub enum Handled {
     /// List, create, run, or inspect scheduled jobs; the caller owns the store and
     /// the model request a run needs.
     Schedule(ScheduleAction),
+    /// Report token usage and its estimated cost; the caller owns the store and
+    /// reads the price table from the project config.
+    Cost(CostAction),
     /// Answer the pending decision: `n` is the 1-based option number, and
     /// `0`/`None` means "show what is waiting". The caller owns the decision
     /// store and calls `decision::decision_api()`.
@@ -825,6 +885,7 @@ impl Command {
             "/mcp" => Command::Mcp(parse_mcp(parts)),
             // The whole remainder, unsplit: `task="review the diff"` contains spaces.
             "/schedule" => Command::Schedule(parse_schedule_action(&input[name.len()..])),
+            "/cost" => Command::Cost(parse_cost_action(&input[name.len()..])),
             "/agents" => Command::Agent(parse_agent(parts)),
             "/decide" => Command::Decide(parse_decide(parts)),
             other => Command::Unknown(other.to_string()),
@@ -1792,6 +1853,7 @@ pub fn handle(
         Some(Command::Agent(agent)) => handle_agent(agent),
         Some(Command::Mcp(action)) => Ok(Handled::Mcp(action)),
         Some(Command::Schedule(action)) => Ok(Handled::Schedule(action)),
+        Some(Command::Cost(action)) => Ok(Handled::Cost(action)),
         Some(Command::New) => {
             println!("Starting a new conversation session.");
             Ok(Handled::New)

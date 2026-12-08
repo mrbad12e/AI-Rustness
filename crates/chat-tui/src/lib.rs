@@ -582,7 +582,8 @@ pub async fn run_chat(
                             tx: updates_tx.clone(),
                             current_child: None,
                         };
-                        match crate::dream::run_dream(
+                        let mut usage = None;
+                        let dreamed = crate::dream::run_dream(
                             client,
                             &session,
                             &api_key,
@@ -590,9 +591,17 @@ pub async fn run_chat(
                             &chat::launch_dir(),
                             0,
                             &mut observer,
+                            &mut usage,
                         )
-                        .await
-                        {
+                        .await;
+                        repl::record_usage(
+                            store,
+                            &session,
+                            store::RequestKind::Dream,
+                            usage,
+                            &mut observer,
+                        );
+                        match dreamed {
                             Ok(report) => {
                                 for line in crate::dream::report_lines(&report) {
                                     app.apply(Update::Info(line));
@@ -1256,6 +1265,26 @@ pub async fn run_chat(
                             ))),
                         }
                     }
+                CommandOutcome::Cost(action) => {
+                        // A report, so `InfoBlock`: a repeated `/cost` must replace
+                        // the previous block rather than stack an equally tall one,
+                        // exactly like `/schedule list`.
+                        let home = std::env::var_os("HOME").map(PathBuf::from);
+                        match app::cost_report::report(
+                            store,
+                            &action,
+                            Some(&session.id),
+                            &chat::launch_dir(),
+                            home.as_deref(),
+                        ) {
+                            Ok(lines) => push_schedule_report(&mut app, &lines),
+                            Err(error) => app.apply(Update::Error(format!(
+                                "Could not report cost: {:#}",
+                                error
+                            ))),
+                        }
+                        dirty = true;
+                    }
                 }
             } else {
                 // Text queued after this submission was collected (for example
@@ -1361,6 +1390,10 @@ pub async fn run_chat(
                         &api_key,
                         &history,
                         &chat::CancelToken::default(),
+                        // Nobody asked for this request and it has no session to
+                        // bill, so the counts are dropped rather than attributed
+                        // to whichever session happened to open the form.
+                        &mut None,
                     )
                     .await;
                     let _ = tx.send(result);

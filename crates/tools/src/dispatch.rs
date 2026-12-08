@@ -3,7 +3,20 @@ use super::*;
 use agents;
 
 /// Execute a registered tool by name with JSON arguments, returning a string result.
+///
+/// A tool the project's config switched off is refused here as well as removed from
+/// the offered list. Two checks, deliberately: the list is built once per turn from
+/// the process-wide set, so a call that arrives with the name anyway — a stale
+/// transcript replayed after a config change, an MCP alias resolving late — must
+/// still be refused rather than run.
 pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
+	if is_tool_disabled(name) {
+		return Err(format!(
+			"{} is disabled by this project's .agents/config.toml (disabled_tools), so \
+			 it cannot run here",
+			name
+		));
+	}
 	let result = match name {
 		"read_file" => {
 			let path = args

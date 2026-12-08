@@ -132,6 +132,7 @@ async fn run_dream_job(
     *session_id = Some(session.id.clone());
     let project = project_dir(schedule);
     let mut observer = SilentObserver;
+    let mut usage = None;
     let report = app::dream::run_dream(
         client,
         &session,
@@ -140,8 +141,18 @@ async fn run_dream_job(
         &project,
         store::SETTLE_HOURS,
         &mut observer,
+        &mut usage,
     )
     .await?;
+    if let Some(usage) = usage.filter(|usage| usage.is_reported()) {
+        store.record_usage(
+            &session.id,
+            store::RequestKind::Schedule,
+            &session.model,
+            usage.input,
+            usage.output,
+        )?;
+    }
     Ok(RunOutcome {
         status: "ok",
         summary: format!(
@@ -168,6 +179,7 @@ async fn propose(
     *session_id = Some(session.id.clone());
     // `complete_responses` sends `{model, input, max_output_tokens}` and no `tools`
     // field at all, so this run cannot execute anything even if asked to.
+    let mut usage = None;
     let input = format!(
         "You are running as an unattended scheduled job named '{}'. This run may only \
          PROPOSE changes; nothing you write is applied automatically.\n\n\
@@ -178,9 +190,21 @@ async fn propose(
         schedule.name,
         schedule.task
     );
-    let reply = chat::complete_responses(client, &session, api_key, &input)
+    let reply = chat::complete_responses(client, &session, api_key, &input, &mut usage)
         .await
         .context("requesting the proposal")?;
+    // The run's tokens are part of what an unattended job costs, so they go in
+    // the same table as a conversational turn. Attributed to the session the job
+    // created, which is the one a human would `--resume` to see it.
+    if let Some(usage) = usage.filter(|usage| usage.is_reported()) {
+        store.record_usage(
+            &session.id,
+            store::RequestKind::Schedule,
+            &session.model,
+            usage.input,
+            usage.output,
+        )?;
+    }
     let proposal = reply.trim().to_string();
     if proposal.is_empty() {
         anyhow::bail!("the model returned an empty proposal");

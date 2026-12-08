@@ -27,6 +27,70 @@ pub const WARN_PERCENT: usize = 80;
 /// Usage at or above this percentage is critical; `/compact` should run now.
 pub const CRITICAL_PERCENT: usize = 95;
 
+/// How full is too full, and how much to keep when compacting.
+///
+/// A value type rather than three constants at the point of use, because a project
+/// can override them (`[compaction]` in `.agents/config.toml`) and every reader —
+/// the gauge, the level, the compaction call — must consult the *same* set. Three
+/// copies of "80" is how a warning fires at a threshold the compaction does not
+/// agree with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Thresholds {
+    pub warn_percent: usize,
+    pub critical_percent: usize,
+    /// Messages kept verbatim; everything older becomes the summary.
+    pub keep_recent: usize,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self {
+            warn_percent: WARN_PERCENT,
+            critical_percent: CRITICAL_PERCENT,
+            keep_recent: DEFAULT_KEEP_RECENT,
+        }
+    }
+}
+
+impl Thresholds {
+    /// The levels actually used, pulled back into something coherent.
+    ///
+    /// A crossing pair (`warn >= critical`) would make the warning level
+    /// unreachable or the critical level fire first, so it is repaired here rather
+    /// than in the config loader: a caller that sets them from a flag or a test has
+    /// to get the same repair. `keep_recent` of zero would summarize the very
+    /// message the model is answering, so it is floored at one.
+    pub fn sanitized(self) -> Self {
+        let critical = self.critical_percent.clamp(1, 100);
+        let warn = self.warn_percent.min(critical.saturating_sub(1));
+        Self {
+            warn_percent: warn,
+            critical_percent: critical,
+            keep_recent: self.keep_recent.max(1),
+        }
+    }
+}
+
+/// The thresholds in effect for this process.
+///
+/// Process-wide rather than threaded through every call, following the same
+/// `OnceLock` pattern as `tools::set_memory_roots` and `tools::set_disabled_tools`:
+/// the value comes from one config read at startup, it never changes during a run,
+/// and the alternative is an extra parameter on a dozen call sites that all only
+/// ever pass the same thing. Only the first call takes effect, so one test cannot
+/// redirect another mid-run.
+static THRESHOLDS: std::sync::OnceLock<Thresholds> = std::sync::OnceLock::new();
+
+/// Install the compaction thresholds. Only the first call has an effect.
+pub fn set_thresholds(thresholds: Thresholds) -> bool {
+    THRESHOLDS.set(thresholds.sanitized()).is_ok()
+}
+
+/// The thresholds in effect: the configured ones, or the defaults.
+pub fn thresholds() -> Thresholds {
+    THRESHOLDS.get().copied().unwrap_or_default().sanitized()
+}
+
 /// Roughly four characters per token, the usual English/code estimate.
 const CHARS_PER_TOKEN: usize = 4;
 /// Input budget for a single summarization request (keeps one request inside
@@ -106,10 +170,17 @@ impl ContextUsage {
     }
 
     pub fn level(&self) -> ContextLevel {
+        self.level_with(thresholds())
+    }
+
+    /// The level against explicit thresholds, so a caller that has them in hand
+    /// does not have to install them process-wide first.
+    pub fn level_with(&self, thresholds: Thresholds) -> ContextLevel {
+        let thresholds = thresholds.sanitized();
         let percent = self.percent();
-        if percent >= CRITICAL_PERCENT {
+        if percent >= thresholds.critical_percent {
             ContextLevel::Critical
-        } else if percent >= WARN_PERCENT {
+        } else if percent >= thresholds.warn_percent {
             ContextLevel::Warning
         } else {
             ContextLevel::Normal

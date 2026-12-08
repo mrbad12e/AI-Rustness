@@ -371,7 +371,7 @@ pub(super) fn refresh_context_usage(
     // Compaction needs an older user turn to summarize. A single-turn session
     // (for example one giant tool result) has nowhere to split, so promising to
     // compact would only produce a "nothing to compact" no-op.
-    if context::split_index(history, context::DEFAULT_KEEP_RECENT).is_none() {
+    if context::split_index(history, context::thresholds().keep_recent).is_none() {
         let headline = match level {
             context::ContextLevel::Critical => "Context is almost full",
             _ => "Context is getting full",
@@ -448,7 +448,7 @@ pub(super) async fn auto_compact_on_threshold(
         // otherwise go unmentioned: the alert is now latched at this level and
         // will not warn again, so the status-line gauge would be the only hint.
         if usage.level() != context::ContextLevel::Normal
-            && context::split_index(history, context::DEFAULT_KEEP_RECENT).is_some()
+            && context::split_index(history, context::thresholds().keep_recent).is_some()
         {
             let headline = match usage.level() {
                 context::ContextLevel::Critical => "Context is still almost full",

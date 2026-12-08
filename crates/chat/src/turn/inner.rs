@@ -189,6 +189,28 @@ pub(super) async fn run_turn_inner<'a>(
                 }
             };
 
+        // The provider's own numbers for this request, recorded before anything
+        // else is done with the reply. Every tool round is another request, and a
+        // request that produced only tool calls still cost what it cost. A
+        // provider that sent no `usage` is skipped rather than written as zero:
+        // "unknown" and "free" are different answers to `/cost`, and a zero row
+        // would count the request while contributing nothing to the total.
+        //
+        // Written here rather than reported to the caller because this loop is the
+        // only place that sees every request, and it already holds the `Store`; a
+        // failed write must not kill the turn, so it is a warning.
+        if let Some(usage) = streamed.usage.filter(|usage| usage.is_reported())
+            && let Err(error) = store.record_usage(
+                &session.id,
+                store::RequestKind::Chat,
+                &session.model,
+                usage.input,
+                usage.output,
+            )
+        {
+            observer.warning(&format!("could not record token usage: {error:#}"));
+        }
+
         // Streaming already forwarded reasoning deltas; only non-streamed
         // reasoning needs the complete block reported here.
         if !streamed.reasoning

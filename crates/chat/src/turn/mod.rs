@@ -79,8 +79,14 @@ pub async fn run_turn(
     steering: &Steering,
     cancel: &CancelToken,
 ) -> Result<TurnReport> {
-    let mut available: Vec<String> =
-        tools().iter().map(|spec| spec.name.to_string()).collect();
+    let mut available: Vec<String> = tools()
+        .iter()
+        .map(|spec| spec.name.to_string())
+        // A project's config can switch a tool off outright. Filtered here rather
+        // than denied per call: a removed tool is never requested, a denied one
+        // costs a request and reads as an error in the transcript.
+        .filter(|name| !tools::is_tool_disabled(name))
+        .collect();
     // MCP aliases join the offered set at the turn boundary. A sub-agent never
     // reaches here: `run_turn_with` is its entry point and its list comes from
     // `subagent_tools_scoped`, which yields `&'static str` built-in names only.
@@ -95,7 +101,10 @@ pub async fn run_turn(
         }
         for spec in hub.tools() {
             let name = spec.name.to_string();
-            if !available.contains(&name) {
+            // The disabled check applies to `mcp__` aliases too: a project that
+            // switched off a server's tool should not get it back just because the
+            // name arrived from the hub rather than from the static list.
+            if !available.contains(&name) && !tools::is_tool_disabled(&name) {
                 available.push(name);
             }
         }
