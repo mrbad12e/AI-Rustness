@@ -166,6 +166,15 @@ const DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// Hard cap on the stdout/stderr buffer per stream. The output is clipped to
+/// `MAX_TOOL_OUTPUT_CHARS` before the model sees it, but without this cap a
+/// command that produces gigabytes of output (e.g. `cat` on a large file,
+/// `find /`) would grow the buffer unboundedly in memory before the clip
+/// happens — spiking RSS and risking an OOM kill of the user's editor.
+/// 10 MB is generous for any output the model would usefully read; larger
+/// output should be written to a file and read with `read_lines`.
+const MAX_STREAM_BUFFER_BYTES: usize = 10 * 1024 * 1024;
+
 /// A command configured for sandboxed execution where the platform supports it.
 pub struct SandboxedCommand {
     command: Command,
@@ -521,7 +530,14 @@ fn read_in_background(
                 Ok(0) => break,
                 Ok(n) => {
                     if let Ok(mut buffer) = buffer.lock() {
-                        buffer.extend_from_slice(&chunk[..n]);
+                        // Stop reading once the buffer is full. The remaining
+                        // output is discarded — it would be clipped by
+                        // `clip_tool_output` anyway, and keeping it in memory
+                        // serves no purpose beyond risking an OOM kill.
+                        if buffer.len() < MAX_STREAM_BUFFER_BYTES {
+                            let room = MAX_STREAM_BUFFER_BYTES - buffer.len();
+                            buffer.extend_from_slice(&chunk[..n.min(room)]);
+                        }
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,

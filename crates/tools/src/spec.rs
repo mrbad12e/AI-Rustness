@@ -19,6 +19,16 @@ pub(super) const READ_MAX_CHARS: usize = 39_000;
 /// every other `grep` hit, so each match line is clipped individually.
 pub(super) const GREP_LINE_MAX_CHARS: usize = 400;
 
+/// Files larger than this are refused by `read_file`, `read_lines` and
+/// `str_replace`. The output is clipped to `READ_MAX_CHARS` anyway, but the
+/// entire file was previously loaded into memory before clipping — a 500 MB
+/// log or a multi-GB database dump would spike RSS and trigger the OOM killer
+/// on memory-constrained hosts (often killing the user's editor instead).
+/// 10 MB is generous for any text file the model would want to read whole;
+/// larger files should be sliced with `bash` (`head`/`tail`/`sed`) or searched
+/// with `grep`.
+pub(super) const MAX_READ_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
 /// Description of a tool that can be registered with a dispatcher.
 ///
 /// `name` and `description` are `Cow<'static, str>` so MCP-sourced tool specs

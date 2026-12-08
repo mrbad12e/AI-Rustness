@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) fn read_file(path: &str) -> Result<String, String> {
+	check_file_size(path, "read_file")?;
 	let content = fs::read_to_string(path).map_err(|e| format!("read_file({}): {}", path, e))?;
 	let total = content.lines().count();
 	if total == 0 {
@@ -10,6 +11,7 @@ pub(super) fn read_file(path: &str) -> Result<String, String> {
 }
 
 pub(super) fn read_lines(path: &str, start: usize, end: Option<usize>) -> Result<String, String> {
+	check_file_size(path, "read_lines")?;
 	let content = fs::read_to_string(path).map_err(|e| format!("read_lines({}): {}", path, e))?;
 	let total = content.lines().count();
 	if total == 0 {
@@ -161,12 +163,30 @@ fn render_numbered_lines(content: &str, start: usize, end: usize, total: usize) 
 	out
 }
 
+/// Refuses to read a file larger than [`MAX_READ_FILE_BYTES`]. The entire file
+/// is loaded into memory before the output is clipped, so a multi-hundred-MB
+/// file would spike RSS and risk an OOM kill — often of the user's editor,
+/// not the harness. The model is told to use `bash` (`head`/`tail`/`sed`) or
+/// `grep` instead.
+fn check_file_size(path: &str, tool: &str) -> Result<(), String> {
+	let meta = fs::metadata(path).map_err(|e| format!("{}({}): {}", tool, path, e))?;
+	if meta.len() > MAX_READ_FILE_BYTES {
+		return Err(format!(
+			"{}({}): file is too large ({} bytes; max {} bytes). \
+			 Use bash with head/tail/sed to read a portion, or grep to search for specific content.",
+			tool, path, meta.len(), MAX_READ_FILE_BYTES
+		));
+	}
+	Ok(())
+}
+
 pub(super) fn str_replace(
 	path: &str,
 	old_str: &str,
 	new_str: &str,
 	replace_all: bool,
 ) -> Result<String, String> {
+	check_file_size(path, "str_replace")?;
 	let content = fs::read_to_string(path).map_err(|e| format!("str_replace read({}): {}", path, e))?;
 	if old_str.is_empty() {
 		return Err(format!(
