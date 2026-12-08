@@ -68,6 +68,15 @@ pub async fn complete_responses(
         max_output_tokens: SUMMARY_MAX_OUTPUT_TOKENS,
     };
 
+    // Check the cache before sending. The key covers the model and the full
+    // input string, so identical compaction/dream/memorize requests return
+    // the cached response without hitting the API.
+    let key = crate::cache::cache_key(&session.model, input, "responses");
+    if let Some((cached, cached_usage)) = crate::cache::get(&key) {
+        *usage = cached_usage;
+        return Ok(cached);
+    }
+
     let mut last_error = Failure::Connection {
         detail: "responses request failed".to_string(),
     };
@@ -156,11 +165,14 @@ pub async fn complete_responses(
             return Err(anyhow!(last_error.message("responses request")));
         }
 
-        return extract_text(&body).inspect(|_| {
+        return extract_text(&body).inspect(|text| {
             // Only on success: a failed attempt is retried, and its usage (if the
             // provider sent any) describes a request that produced nothing the
             // user kept.
-            *usage = extract_usage(&body);
+            let response_usage = extract_usage(&body);
+            *usage = response_usage;
+            // Store the successful response in the cache for future identical requests.
+            crate::cache::insert(&key, text, response_usage);
         });
     }
 

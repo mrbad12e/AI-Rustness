@@ -16,6 +16,7 @@
 //! - `turn`: the tool-calling loop.
 //! - `wire`: request/response JSON shapes.
 
+pub mod cache;
 mod cancel;
 mod complete;
 mod history;

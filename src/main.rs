@@ -332,6 +332,12 @@ fn install_project_config() -> app::project::Loaded {
         // has a value from startup rather than from the first caller to ask.
         context::set_thresholds(thresholds);
     }
+    // The response cache TTL is process-wide: the cache is a single in-memory
+    // store, so the TTL must be set once at startup rather than per session.
+    chat::cache::apply_ttl_from_env(loaded.config.cache_ttl_secs);
+    if let Some(ttl) = chat::cache::ttl() {
+        eprintln!("config: response caching enabled (TTL {}s)", ttl.as_secs());
+    }
     loaded
 }
 

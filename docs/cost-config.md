@@ -123,6 +123,10 @@ retry_attempts        = 5
 retry_max_wait_secs   = 15
 request_timeout_secs  = 600
 
+# Cache identical non-streaming requests (like /compact, /dream) for 1 hour.
+# Zero (the default) disables caching. HARNESS_CACHE_TTL_SECS overrides this.
+cache_ttl_secs = 3600
+
 # Tools this project never offers the model.
 disabled_tools = ["web_search", "web_fetch"]
 
@@ -151,6 +155,40 @@ The config sits **above** `~/.agents/active.json` on purpose: a repository that 
 a model must get it for a new session even though some other model was used last,
 which is what makes a committed preference mean anything. `--provider` still wins,
 and `--choose` clears everything because it is an explicit request to be asked.
+
+### Request/response caching
+
+The `cache_ttl_secs` setting enables a process-wide in-memory cache for
+non-streaming, tool-less completions. When enabled, identical requests — such as
+`/compact` on unchanged history, `/dream` with the same notes, or agent
+system-prompt generation with the same input — return the cached response
+instantly without hitting the API.
+
+The cache is content-addressed: the key is a hash of the model and the full
+request payload (messages, tools, options), so a different request always gets a
+different key. Entries expire after the configured TTL. The cache is in-memory
+and does not survive restarts.
+
+**Scope:** Only `complete` and `complete_responses` use the cache. The main turn
+loop (`run_turn`) is not cached: each tool round changes the history, so exact
+matches are essentially impossible, and a cached tool-calling response would
+replay stale tool calls.
+
+**Configuration:**
+- `cache_ttl_secs = 3600` in `.agents/config.toml` enables caching with a 1-hour TTL
+- `HARNESS_CACHE_TTL_SECS=3600` environment variable overrides the config
+- Zero (the default) disables caching entirely
+
+**Example:**
+```toml
+# Cache identical /compact, /dream, and agent prompt requests for 1 hour
+cache_ttl_secs = 3600
+```
+
+A startup message confirms when caching is enabled:
+```
+config: response caching enabled (TTL 3600s)
+```
 
 ### The project's rules are prepended
 

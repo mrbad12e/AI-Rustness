@@ -97,6 +97,15 @@ pub struct ProjectConfig {
     /// escape hatch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context_window: Vec<ContextWindowSetting>,
+    /// Cache TTL for identical non-streaming requests, in seconds.
+    ///
+    /// When set to a positive value, repeated requests with the same model,
+    /// messages, and options (such as `/compact` on unchanged history, or
+    /// agent system-prompt generation with the same input) return the cached
+    /// response without hitting the API. Zero (the default) disables caching.
+    /// The `HARNESS_CACHE_TTL_SECS` environment variable overrides this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_ttl_secs: Option<u64>,
 }
 
 /// A permission rule as a config file spells it.
@@ -237,6 +246,9 @@ impl ProjectConfig {
                     None => self.context_window.push(entry),
                 }
             }
+        }
+        if other.cache_ttl_secs.is_some() {
+            self.cache_ttl_secs = other.cache_ttl_secs;
         }
     }
 }

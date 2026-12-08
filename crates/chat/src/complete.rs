@@ -52,6 +52,16 @@ pub async fn complete(
         tool_choice: None,
     };
 
+    // Check the cache before sending. The key covers the model and the full
+    // message list, so identical requests return the cached response without
+    // hitting the API.
+    let messages_json = serde_json::to_string(messages).unwrap_or_default();
+    let key = crate::cache::cache_key(&session.model, &messages_json, "complete");
+    if let Some((cached, cached_usage)) = crate::cache::get(&key) {
+        *usage = cached_usage;
+        return Ok(cached);
+    }
+
     let (message, streamed) = send_request(
         || {
             let mut request = client.post(&chat_url).json(&payload);
@@ -69,9 +79,14 @@ pub async fn complete(
     .await
     .map_err(|failure| anyhow!(failure.message("chat request")))?;
     *usage = streamed.usage;
-    message
+    let response = message
         .content
         .map(|content| content.trim().to_string())
         .filter(|content| !content.is_empty())
-        .ok_or_else(|| anyhow!("the model returned an empty response"))
+        .ok_or_else(|| anyhow!("the model returned an empty response"))?;
+
+    // Store the successful response in the cache for future identical requests.
+    crate::cache::insert(&key, &response, streamed.usage);
+
+    Ok(response)
 }
