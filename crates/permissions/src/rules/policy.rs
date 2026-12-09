@@ -26,7 +26,8 @@ impl Command {
 	/// forms. Obfuscation (`eval`, encoded strings, aliases) can still bypass it;
 	/// the sandbox remains the real boundary.
 	pub fn parse(text: &str, policy: &Policy) -> Self {
-		let sites = parse_program_sites(text)
+		let sites = CommandLine::parse(text)
+			.programs()
 			.into_iter()
 			.map(|(program, piped)| Invocation {
 				verdict: policy.program_verdict(&program),

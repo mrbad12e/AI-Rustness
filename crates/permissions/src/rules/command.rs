@@ -21,81 +21,103 @@ pub(super) fn is_output_filter(program: &str) -> bool {
 	)
 }
 
-/// Splits a shell command into the programs it invokes, each tagged with
-/// whether it sits downstream of a pipe.
+/// A shell command string, read the way the policy needs it.
 ///
-/// [`Command::parse`] is the policy-facing reading of the same string.
-pub fn parse_program_sites(command: &str) -> Vec<(String, bool)> {
-	// A heredoc body is data for the program, not shell syntax. Splitting it as
-	// commands made `python3 - <<'PY'` look like it invoked every identifier at
-	// the start of a script line (`tail = """` was read as `tail`).
-	let command = strip_heredocs(command);
-	let mut sites = Vec::new();
-	for (segment, piped) in split_segments(&command) {
-		let mut programs = Vec::new();
-		collect_programs(&segment, &mut programs, 0);
-		sites.extend(programs.into_iter().map(|program| (program, piped)));
+/// The split is a heuristic that backs a nudge, not a shell parser. It handles
+/// the common `a && b`, `a | b`, `a; b`, `sudo`, `env`, `xargs` and `sh -c`
+/// forms. Obfuscation (`eval`, encoded strings, aliases) can still bypass it;
+/// the sandbox remains the real boundary.
+#[derive(Debug, Clone)]
+pub struct CommandLine {
+	text: String,
+}
+
+impl CommandLine {
+	/// Reads `text`, stripping heredoc bodies first.
+	pub fn parse(text: &str) -> Self {
+		Self {
+			text: strip_heredocs(text),
+		}
 	}
-	sites
+
+	/// The command as written (after heredoc stripping).
+	pub fn text(&self) -> &str {
+		&self.text
+	}
+
+	/// The programs it invokes, each tagged with whether it sits downstream of a
+	/// pipe.
+	///
+	/// [`Command::parse`] is the policy-facing reading of the same string.
+	pub fn programs(&self) -> Vec<(String, bool)> {
+		let mut sites = Vec::new();
+		for (segment, piped) in self.segments() {
+			let mut programs = Vec::new();
+			collect_programs(&segment, &mut programs, 0);
+			sites.extend(programs.into_iter().map(|program| (program, piped)));
+		}
+		sites
+	}
+
+	/// The program names alone.
+	pub fn program_names(&self) -> Vec<String> {
+		self.programs().into_iter().map(|(program, _)| program).collect()
+	}
+
+	/// Splits the command into segments at `;`, `|`, `&`, newline, `(`, `)`.
+	fn segments(&self) -> Vec<(String, bool)> {
+		let mut segments = Vec::new();
+		let mut current = String::new();
+		let mut quote: Option<char> = None;
+		let mut escaped = false;
+		let mut piped = false;
+
+		for ch in self.text.chars() {
+			if escaped {
+				current.push(ch);
+				escaped = false;
+				continue;
+			}
+			if ch == '\\' && quote != Some('\'') {
+				current.push(ch);
+				escaped = true;
+				continue;
+			}
+			if let Some(active) = quote {
+				current.push(ch);
+				if ch == active {
+					quote = None;
+				}
+				continue;
+			}
+			if ch == '\'' || ch == '"' {
+				quote = Some(ch);
+				current.push(ch);
+				continue;
+			}
+			if matches!(ch, ';' | '|' | '&' | '\n' | '(' | ')') {
+				if !current.trim().is_empty() {
+					segments.push((std::mem::take(&mut current), piped));
+				}
+				piped = ch == '|';
+				continue;
+			}
+			current.push(ch);
+		}
+		if !current.trim().is_empty() {
+			segments.push((current, piped));
+		}
+		segments
+	}
 }
 
 /// Splits a shell command into the program names it invokes.
 pub fn parse_programs(command: &str) -> Vec<String> {
-	parse_program_sites(command)
-		.into_iter()
-		.map(|(program, _)| program)
-		.collect()
-}
-
-pub(super) fn split_segments(command: &str) -> Vec<(String, bool)> {
-	let mut segments = Vec::new();
-	let mut current = String::new();
-	let mut quote: Option<char> = None;
-	let mut escaped = false;
-	// Whether the segment being collected follows a pipe. The flag is set by
-	// the separator that *ended* the previous segment, not by this one.
-	let mut piped = false;
-
-	for ch in command.chars() {
-		if escaped {
-			current.push(ch);
-			escaped = false;
-			continue;
-		}
-		if ch == '\\' && quote != Some('\'') {
-			current.push(ch);
-			escaped = true;
-			continue;
-		}
-		if let Some(active) = quote {
-			current.push(ch);
-			if ch == active {
-				quote = None;
-			}
-			continue;
-		}
-		if ch == '\'' || ch == '"' {
-			quote = Some(ch);
-			current.push(ch);
-			continue;
-		}
-		if matches!(ch, ';' | '|' | '&' | '\n' | '(' | ')') {
-			if !current.trim().is_empty() {
-				segments.push((std::mem::take(&mut current), piped));
-			}
-			piped = ch == '|';
-			continue;
-		}
-		current.push(ch);
-	}
-	if !current.trim().is_empty() {
-		segments.push((current, piped));
-	}
-	segments
+	CommandLine::parse(command).program_names()
 }
 
 /// Removes `<<'EOF' … EOF` bodies, keeping the line that opens them.
-pub(super) fn strip_heredocs(command: &str) -> String {
+fn strip_heredocs(command: &str) -> String {
 	let mut out = String::with_capacity(command.len());
 	let mut lines = command.split('\n');
 	while let Some(line) = lines.next() {
@@ -114,7 +136,7 @@ pub(super) fn strip_heredocs(command: &str) -> String {
 }
 
 /// The closing delimiter of a heredoc opened on `line`, if there is one.
-pub(super) fn heredoc_delimiter(line: &str) -> Option<String> {
+fn heredoc_delimiter(line: &str) -> Option<String> {
 	let chars: Vec<char> = line.chars().collect();
 	let mut index = 0;
 	let mut quote: Option<char> = None;
@@ -178,7 +200,7 @@ pub(super) fn heredoc_delimiter(line: &str) -> Option<String> {
 	None
 }
 
-pub(super) fn collect_programs(segment: &str, out: &mut Vec<String>, depth: usize) {
+fn collect_programs(segment: &str, out: &mut Vec<String>, depth: usize) {
 	if depth > 4 {
 		return;
 	}
@@ -187,8 +209,6 @@ pub(super) fn collect_programs(segment: &str, out: &mut Vec<String>, depth: usiz
 
 	// Skip leading shell keywords and their syntax. Without this, `for`, `do`,
 	// and `done` are reported as programs and each one contributes its own ask.
-	// A construct's body is in a later segment, so `for`/`case`/`function` and
-	// their terminators have no program here at all.
 	loop {
 		while index < words.len() && looks_like_assignment(&words[index]) {
 			index += 1;
@@ -244,8 +264,7 @@ pub(super) fn collect_programs(segment: &str, out: &mut Vec<String>, depth: usiz
 		return;
 	}
 
-	// A bare number is a redirect target (`2>&1`), not a program: `&`, `|`, and
-	// `;` split those into their own segments.
+	// A bare number is a redirect target (`2>&1`), not a program.
 	if program.chars().all(|ch| ch.is_ascii_digit()) {
 		return;
 	}
@@ -254,10 +273,7 @@ pub(super) fn collect_programs(segment: &str, out: &mut Vec<String>, depth: usiz
 		out.push(program);
 		if let Some(position) = words.iter().position(|word| word == "-c") {
 			if let Some(script) = words.get(position + 1) {
-				// The inner pipelines keep their own split; the outer piped flag
-				// is applied by the caller, so dropping the inner one here only
-				// makes a filter inside `sh -c` stricter.
-				for (inner, _) in split_segments(script) {
+				for (inner, _) in CommandLine::parse(script).segments() {
 					collect_programs(&inner, out, depth + 1);
 				}
 			}
@@ -285,7 +301,7 @@ pub(super) fn collect_programs(segment: &str, out: &mut Vec<String>, depth: usiz
 	out.push(program);
 }
 
-pub(super) fn shell_words(segment: &str) -> Vec<String> {
+fn shell_words(segment: &str) -> Vec<String> {
 	let mut words = Vec::new();
 	let mut current = String::new();
 	let mut quote: Option<char> = None;
@@ -327,11 +343,11 @@ pub(super) fn shell_words(segment: &str) -> Vec<String> {
 	words
 }
 
-pub(super) fn basename(word: &str) -> String {
+fn basename(word: &str) -> String {
 	word.rsplit('/').next().unwrap_or(word).to_string()
 }
 
-pub(super) fn looks_like_assignment(word: &str) -> bool {
+fn looks_like_assignment(word: &str) -> bool {
 	let Some((name, _)) = word.split_once('=') else {
 		return false;
 	};

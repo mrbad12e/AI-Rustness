@@ -167,10 +167,7 @@ impl ApprovalRequest<'_> {
 			.actions
 			.iter()
 			.filter(|action| action.invokes_interpreter())
-			.map(|action| {
-				let first = action.target.split_whitespace().next().unwrap_or("");
-				first.rsplit('/').next().unwrap_or(first)
-			})
+			.map(|action| action.command_program())
 			.collect();
 		if culprits.is_empty() {
 			return None;
