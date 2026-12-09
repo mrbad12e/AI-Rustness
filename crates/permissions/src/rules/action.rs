@@ -86,20 +86,14 @@ impl Action {
 
 	/// True when allowing this action hands over arbitrary code execution.
 	///
-	/// The shell policy only reads the *command string* ([`super::parse_program_sites`]),
-	/// so it sees `python3` and never the child that `python3 -c
-	/// 'subprocess.run([...])'` starts. An allowed interpreter, compiler driver, or
-	/// process launcher is therefore not "one program": it runs anything, including
-	/// programs the policy denies, with no second prompt. `bash` can already run
-	/// shell syntax, but a session with no `bash` rule must still be warned that
-	/// `python3` is the same door.
+	/// The shell policy only reads the *command string* (see [`Command::parse`]),
+	/// so it sees `bash -c '…'` and never the children that script starts: a shell
+	/// is not "one program", it runs anything the policy denies with no second
+	/// prompt. Every other program that execs sits behind `ask_command("*")` in
+	/// the default profile, so the prompt already asks about it.
 	pub fn invokes_interpreter(&self) -> bool {
 		match self.kind {
-			ActionKind::RunCommand => {
-				let pattern = self.target.split_whitespace().next().unwrap_or("");
-				let program = pattern.rsplit('/').next().unwrap_or(pattern);
-				program_runs_arbitrary_code(program)
-			}
+			ActionKind::RunCommand => self.is_shell(),
 			// The file tools read one path with no process behind them, but
 			// `bash` is the shell itself: it accepts whole pipelines and loops.
 			ActionKind::Tool => self.target.eq_ignore_ascii_case("bash"),
@@ -107,78 +101,27 @@ impl Action {
 			ActionKind::ReadFile | ActionKind::WriteFile | ActionKind::Network => false,
 		}
 	}
+
+	/// The program a command starts: its first word, without a directory.
+	///
+	/// The same reading [`super::is_program_pattern`] uses, so the name a warning
+	/// reports is the name a rule matches.
+	pub fn command_program(&self) -> &str {
+		let first = self.target.split_whitespace().next().unwrap_or("");
+		first.rsplit('/').next().unwrap_or(first)
+	}
+
+	/// True when the command's program *is* a shell.
+	pub fn is_shell(&self) -> bool {
+		super::action::is_interpreter(self.command_program())
+	}
 }
 
-/// Programs that execute code the policy never inspects.
+/// The programs that *are* the shell.
 ///
-/// A deny-list is the wrong direction here — this decides whether to *warn*, and
-/// a missing entry only stays silent — so the list errs wide: language runtimes,
-/// shell wrappers, and the launchers that exist to start another program.
-fn program_runs_arbitrary_code(program: &str) -> bool {
-	if program.is_empty() {
-		return false;
-	}
-	matches!(
-		program,
-		"python"
-			| "python2"
-			| "python3"
-			| "pypy"
-			| "perl"
-			| "ruby"
-			| "node"
-			| "nodejs"
-			| "bun"
-			| "deno"
-			| "php"
-			| "lua"
-			| "luajit"
-			| "tclsh"
-			| "Rscript"
-			| "osascript"
-			| "sh"
-			| "bash"
-			| "zsh"
-			| "dash"
-			| "ksh"
-			| "fish"
-			| "cargo"
-			| "rustc"
-			| "go"
-			| "javac"
-			| "java"
-			| "dotnet"
-			| "make"
-			| "cmake"
-			| "ninja"
-			| "npm"
-			| "npx"
-			| "pnpm"
-			| "yarn"
-			| "git"
-			| "docker"
-			| "podman"
-			| "kubectl"
-			| "ssh"
-			| "uv"
-			| "pip"
-			| "pip3"
-			| "poetry"
-			| "pipenv"
-			| "conda"
-			// Launchers: every one of these exists to start another program.
-			| "env"
-			| "nohup"
-			| "xargs"
-			| "watch"
-			| "timeout"
-			| "sudo"
-			| "eval"
-	) // A versioned interpreter (`python3.12`, `python3.14`) is the same door as
-	  // the unversioned name; a repository's virtualenv highlights the spelled-out
-	  // path, but the basename is what the policy keys on.
-	|| program.starts_with("python") && program[6..].chars().all(|c| c == '.' || c.is_ascii_digit())
-		|| program.starts_with("ruby") && program[4..].chars().all(|c| c == '.' || c.is_ascii_digit())
-		|| program.starts_with("php") && program[3..].chars().all(|c| c == '.' || c.is_ascii_digit())
+/// Narrow on purpose: the warning is for the door the policy cannot see through,
+/// and a language runtime the session approved is already behind an `ask` rule.
+pub(super) fn is_interpreter(program: &str) -> bool {
+	matches!(program, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
 }
 

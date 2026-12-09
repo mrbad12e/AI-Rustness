@@ -19,6 +19,45 @@
 
 use std::path::{Component, Path, PathBuf};
 
+/// One path as the model asked for it, and the same path as the filesystem will
+/// use it.
+///
+/// Both forms are the point: the policy judges the raw target *and* the resolved
+/// one, so a caller needs both and cannot afford to lose either.
+#[derive(Debug, Clone)]
+pub struct PathTarget {
+	requested: String,
+	resolved: String,
+}
+
+impl PathTarget {
+	/// Expands `~`, folds `.`/`..`, makes the result absolute and canonicalizes
+	/// it. Nothing is created and no rule is consulted.
+	pub fn new(requested: &str) -> Self {
+		Self {
+			requested: requested.to_string(),
+			resolved: resolve(requested),
+		}
+	}
+
+	/// The path as it was asked for.
+	pub fn requested(&self) -> &str {
+		&self.requested
+	}
+
+	/// The path in the form the filesystem will actually use, for the policy to
+	/// judge.
+	pub fn resolved(&self) -> &str {
+		&self.resolved
+	}
+}
+
+impl std::fmt::Display for PathTarget {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.resolved)
+	}
+}
+
 /// Expands a leading `~` and folds `.`/`..`, without touching the filesystem.
 ///
 /// Only a leading `~` is special, and only as a whole first component: `~` and
@@ -69,6 +108,10 @@ pub fn expand_tilde(path: &str) -> String {
 /// ENOENT/EACCES the user would see, so there is nothing to approve, and
 /// inventing a target would be worse than the raw string.
 pub fn resolve_path(path: &str) -> String {
+    resolve(path)
+}
+
+fn resolve(path: &str) -> String {
     let expanded = expand_tilde(path);
     let absolute = absolutize(&expanded);
 

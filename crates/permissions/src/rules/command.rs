@@ -24,10 +24,7 @@ pub(super) fn is_output_filter(program: &str) -> bool {
 /// Splits a shell command into the programs it invokes, each tagged with
 /// whether it sits downstream of a pipe.
 ///
-/// This is a heuristic that backs a nudge, not a shell parser. It handles the
-/// common `a && b`, `a | b`, `a; b`, `sudo`, `env`, `xargs`, and `sh -c` forms.
-/// Obfuscation (`eval`, encoded strings, aliases) can still bypass it; the
-/// sandbox remains the real boundary.
+/// [`Command::parse`] is the policy-facing reading of the same string.
 pub fn parse_program_sites(command: &str) -> Vec<(String, bool)> {
 	// A heredoc body is data for the program, not shell syntax. Splitting it as
 	// commands made `python3 - <<'PY'` look like it invoked every identifier at
@@ -253,10 +250,7 @@ pub(super) fn collect_programs(segment: &str, out: &mut Vec<String>, depth: usiz
 		return;
 	}
 
-	if matches!(
-		program.as_str(),
-		"sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"
-	) {
+	if super::action::is_interpreter(&program) {
 		out.push(program);
 		if let Some(position) = words.iter().position(|word| word == "-c") {
 			if let Some(script) = words.get(position + 1) {

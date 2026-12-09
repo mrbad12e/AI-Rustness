@@ -213,12 +213,12 @@ fn project_approval_cache() -> &'static Mutex<HashMap<String, Vec<Rule>>> {
 /// two locks would only add a lock-order question.
 #[derive(Default)]
 struct CachedSettings {
-    project: permissions::LoadedSettings,
-    user: permissions::LoadedSettings,
+    project: permissions::Settings,
+    user: permissions::Settings,
 }
 
 /// The user's recorded approvals for this session's project directory.
-pub(crate) fn user_approvals(session: &Session) -> permissions::LoadedSettings {
+pub(crate) fn user_approvals(session: &Session) -> permissions::Settings {
     settings_for(&session.cwd).1
 }
 
@@ -253,12 +253,12 @@ pub(crate) fn merge_grants(
 }
 
 /// `<cwd>/.agents/settings.json` for this session's working directory.
-pub(crate) fn project_settings(session: &Session) -> permissions::LoadedSettings {
+pub(crate) fn project_settings(session: &Session) -> permissions::Settings {
     settings_for(&session.cwd).0
 }
 
 /// The project settings and the user's approvals, in that order.
-fn settings_for(cwd: &str) -> (permissions::LoadedSettings, permissions::LoadedSettings) {
+fn settings_for(cwd: &str) -> (permissions::Settings, permissions::Settings) {
     let cache = settings_cache();
     if let Some(cached) = cache
         .lock()
@@ -267,11 +267,11 @@ fn settings_for(cwd: &str) -> (permissions::LoadedSettings, permissions::LoadedS
     {
         return (cached.project.clone(), cached.user.clone());
     }
-    // Read outside the lock: `load_settings` touches the filesystem and the
-    // cache must not be held across I/O.
-    let dir = std::path::Path::new(cwd);
-    let project = permissions::load_settings(dir);
-    let user = permissions::load_user_approvals(dir);
+    // Read outside the lock: the files touch the filesystem, and the cache must
+    // not be held across I/O.
+    let files = permissions::ProjectSettings::new(std::path::Path::new(cwd));
+    let project = files.load_project();
+    let user = files.load_user();
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     let entry = guard.entry(cwd.to_string()).or_insert_with(|| {
         Arc::new(CachedSettings {

@@ -1,5 +1,87 @@
 use super::*;
 
+/// What one shell command turned out to be, in the reading the policy needs.
+#[derive(Debug, Clone)]
+pub struct Command {
+	text: String,
+	sites: Vec<Invocation>,
+}
+
+/// A program a command invokes, and the verdict its program rules give it.
+#[derive(Debug, Clone)]
+pub struct Invocation {
+	program: String,
+	/// Whether it sits downstream of a pipe, so a filter here may only be
+	/// trimming another program's output.
+	piped: bool,
+	verdict: Option<Verdict>,
+}
+
+impl Command {
+	/// Reads `text` the way the policy does: heredoc bodies stripped, then split
+	/// into the programs it invokes, each judged by `policy`.
+	///
+	/// The split is a heuristic that backs a nudge, not a shell parser. It handles
+	/// the common `a && b`, `a | b`, `a; b`, `sudo`, `env`, `xargs` and `sh -c`
+	/// forms. Obfuscation (`eval`, encoded strings, aliases) can still bypass it;
+	/// the sandbox remains the real boundary.
+	pub fn parse(text: &str, policy: &Policy) -> Self {
+		let sites = parse_program_sites(text)
+			.into_iter()
+			.map(|(program, piped)| Invocation {
+				verdict: policy.program_verdict(&program),
+				program,
+				piped,
+			})
+			.collect();
+		Self {
+			text: text.to_string(),
+			sites,
+		}
+	}
+
+	/// The command as written.
+	pub fn text(&self) -> &str {
+		&self.text
+	}
+
+	/// The programs it invokes, each with its verdict, in the order they appear.
+	pub fn invocations(&self) -> &[Invocation] {
+		&self.sites
+	}
+
+	/// A non-filter program that is allowed outright.
+	///
+	/// A downstream filter (`... | head`, `... | grep`) is trimming the output of a
+	/// program that is already allowed. Its read-replacement rule exists to stop a
+	/// *file read* through the shell, so it must not veto the pipeline:
+	/// `cargo build 2>&1 | tail -5` was denied because of `tail`. Requiring the
+	/// producer to be allowed outright is what keeps `cat x | grep y` and
+	/// `ls | head` denied.
+	pub fn has_allowed_producer(&self) -> bool {
+		self.sites.iter().any(|site| {
+			!site.piped && !is_output_filter(&site.program) && site.verdict == Some(Verdict::Allowed)
+		})
+	}
+}
+
+impl Invocation {
+	/// The program's name.
+	pub fn program(&self) -> &str {
+		&self.program
+	}
+
+	/// Whether the program sits downstream of a pipe.
+	pub fn is_piped(&self) -> bool {
+		self.piped
+	}
+
+	/// The verdict its program-level rules give, `None` when none match.
+	pub fn verdict(&self) -> Option<Verdict> {
+		self.verdict
+	}
+}
+
 /// The result of evaluating a shell command against a policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BashVerdict {
@@ -16,17 +98,6 @@ pub struct BashVerdict {
 	/// commands are denied in this session" is false when `cd` and `echo` in the
 	/// same session work fine.
 	pub denied: Vec<String>,
-}
-
-/// Combines two verdicts, with deny winning over ask and ask over allow.
-pub fn combine(left: Verdict, right: Verdict) -> Verdict {
-	if left == Verdict::Denied || right == Verdict::Denied {
-		Verdict::Denied
-	} else if left == Verdict::Ask || right == Verdict::Ask {
-		Verdict::Ask
-	} else {
-		Verdict::Allowed
-	}
 }
 
 /// A collection of rules. When no rule matches, `default` decides the verdict;
@@ -127,37 +198,22 @@ impl Policy {
 			}
 		}
 
-		let sites: Vec<(String, bool, Option<Verdict>)> = parse_program_sites(command)
-			.into_iter()
-			.map(|(program, piped)| {
-				let decision = self.program_verdict(&program);
-				(program, piped, decision)
-			})
-			.collect();
-
-		// A downstream filter (`... | head`, `... | grep`) is trimming the
-		// output of a program that is already allowed. Its read-replacement rule
-		// exists to stop a *file read* through the shell, so it must not veto the
-		// pipeline: `cargo build 2>&1 | tail -5` was denied because of `tail`.
-		// The producer has to be a non-filter program that is allowed outright,
-		// so `cat x | grep y` and `ls | head` keep their deny.
-		let producer_allowed = sites.iter().any(|(program, piped, decision)| {
-			!*piped && !is_output_filter(program) && *decision == Some(Verdict::Allowed)
-		});
-
-		for (program, piped, decision) in sites {
-			let Some(decision) = decision else { continue };
-			if piped && is_output_filter(&program) && producer_allowed {
+		let command = Command::parse(command, self);
+		let producer_allowed = command.has_allowed_producer();
+		for site in command.invocations() {
+			let Some(decision) = site.verdict() else { continue };
+			if site.is_piped() && is_output_filter(site.program()) && producer_allowed {
 				continue;
 			}
+			let program = site.program();
 			if decision == Verdict::Ask {
-				asks.push(Action::run_command(&program));
+				asks.push(Action::run_command(program));
 			}
-			if decision == Verdict::Denied && !denied.contains(&program) {
-				denied.push(program.clone());
+			if decision == Verdict::Denied && !denied.iter().any(|seen| seen == program) {
+				denied.push(program.to_string());
 			}
 			verdict = Some(match verdict {
-				Some(current) => combine(current, decision),
+				Some(current) => current.combine(decision),
 				None => decision,
 			});
 		}

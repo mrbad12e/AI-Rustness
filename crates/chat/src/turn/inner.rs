@@ -407,7 +407,7 @@ pub(super) async fn run_turn_inner<'a>(
                             }
                             _ => Verdict::Allowed,
                         };
-                        let verdict = combine(verdict, raw_verdict);
+                        let verdict = verdict.combine(raw_verdict);
                         if verdict == Verdict::Ask {
                             asked.push(action.clone());
                         }
@@ -420,7 +420,7 @@ pub(super) async fn run_turn_inner<'a>(
             // one that refused: a missing `bash` tool and a denied `ls` program
             // both arrive as a command-target denial otherwise. `combine` makes
             // either denial final, so testing `tool_verdict` alone is enough.
-            let mut verdict = combine(tool_verdict, target_verdict);
+            let mut verdict = tool_verdict.combine(target_verdict);
             let cause = if verdict != Verdict::Denied {
                 DenialCause::Target
             } else if tool_verdict == Verdict::Denied {
