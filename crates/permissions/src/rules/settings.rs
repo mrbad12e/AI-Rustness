@@ -1,50 +1,3 @@
-//! Project settings: `<cwd>/.agents/settings.json`.
-//!
-//! Some work genuinely needs a program the default profile does not allow — a
-//! `bun` project or a `java` build — and re-approving it in every session is the
-//! kind of friction that makes people reach for `--prompt`-off. This file lets a
-//! project remember those approvals.
-//!
-//! ## The rule this file lives by: a setting may only narrow
-//!
-//! A settings file sits in the working tree, so it arrives with a clone. Anything
-//! it can grant, a malicious repository can grant, and the model is the thing
-//! being allowed. That is not a hypothetical: a `.agents/settings.json` in a
-//! hostile repo would be one `git clone` away from `allow_read("**")` on the
-//! credential directory.
-//!
-//! So the repository's file can only narrow: `load_settings` applies `deny` and
-//! `ask`, and both are placed *after* the profile's own denies and grants. It
-//! accepts `allow` and `access` so the writer can read its own output, but ignores
-//! both with a warning. Widening is what the approval flow is for: a user
-//! answering "allow in this project" writes to the user's file under
-//! `~/.agents/projects/`, never to the repository.
-//!
-//! ## Shape
-//!
-//! The repository's file:
-//!
-//! ```json
-//! {
-//!   "deny": [ { "kind": "run_command", "pattern": "gradle" } ],
-//!   "ask":  [ { "kind": "run_command", "pattern": "bun" } ]
-//! }
-//! ```
-//!
-//! The user's file also carries the two granting forms:
-//!
-//! ```json
-//! {
-//!   "allow":  [ { "kind": "run_command", "pattern": "bun" } ],
-//!   "access": [ { "path": "/abs/dir", "write": true } ]
-//! }
-//! ```
-//!
-//! `kind` is one of `read_file`, `write_file`, `run_command`, `network`,
-//! `tool`; `pattern` is an ordinary rule glob. An `allow` or `access` entry in a
-//! *repository* file is read, ignored, and warned about: silently dropping it
-//! would leave the user believing a setting took effect.
-
 //! Project settings, in two files with two different authors.
 //!
 //! Some work genuinely needs a program the default profile does not allow — a
@@ -64,12 +17,17 @@
 //! That split is the whole reason the feature can work at all: a single file
 //! cannot both persist an approval and refuse to grant one. The earlier attempt
 //! did exactly that and had to choose, which is how the contradiction showed up.
+//!
+//! `kind` is one of `read_file`, `write_file`, `run_command`, `network`, `tool`;
+//! `pattern` is an ordinary rule glob. An `allow` or `access` entry in a
+//! *repository* file is read, ignored, and warned about: silently dropping it
+//! would leave the user believing a setting took effect.
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::rules::{AccessGrant, ActionKind, Rule};
+use crate::rules::{AccessGrant, ActionKind, Decision, Rule};
 
 /// What a project may say, and what it deliberately cannot say.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -82,29 +40,31 @@ pub struct Settings {
     pub ask: Vec<RuleSpec>,
     /// Approvals the *user* recorded by answering "allow for this project".
     ///
-    /// Present in the written document but not in what a *project* file
-    /// applies: a file that arrives with a clone must not be able to grant.
-    /// `load_settings` reads the key so the writer can append to its own output,
-    /// warns when a project file contains one, and never turns it into a rule.
-    /// [`record_allowance`] is the only function that writes it — from a user's
-    /// answer, which is the only thing that can authorize it.
+    /// Read so the writer can append to its own output, warned about when a
+    /// *project* file contains one, and never turned into a rule: only
+    /// [`record_allowance`] writes it, from a user's answer, which is the only
+    /// thing that can authorize it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<RuleSpec>,
-    /// Directory grants the *user* recorded by answering "allow for this
-    /// project" to `request_access`.
-    ///
-    /// A sandbox bind has no `Rule` representation, so it needs its own field.
-    /// As with `allow`, only the user's approval file may apply this; a
-    /// repository's `.agents/settings.json` may not widen the sandbox.
+    /// Directory grants the *user* recorded the same way. A sandbox bind has no
+    /// `Rule` representation, so it needs its own field, and only the user's
+    /// approvals file may apply it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub access: Vec<AccessGrant>,
 }
 
 /// One rule as written in a settings file.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RuleSpec {
     pub kind: ActionKind,
     pub pattern: String,
+}
+
+impl RuleSpec {
+    /// The rule this entry means, with the decision the file's key implies.
+    fn rule(&self, decision: Decision) -> Rule {
+        Rule::new(self.kind.clone(), &self.pattern, decision)
+    }
 }
 
 /// The result of reading a settings file: rules to apply plus anything the user
@@ -124,10 +84,10 @@ pub struct LoadedSettings {
 }
 
 impl LoadedSettings {
-    /// Rules in application order: denies first, then asks.
+    /// Rules in application order: allows, then denies, then asks.
     ///
-    /// Denies come first because the policy is first-match-wins and a deny should
-    /// win over an ask for the same target.
+    /// Denies come before asks because the policy is first-match-wins and a deny
+    /// should win over an ask for the same target.
     pub fn rules(&self) -> Vec<Rule> {
         self.allow
             .iter()
@@ -138,8 +98,8 @@ impl LoadedSettings {
     }
 
     /// True when the file contributed no *rules*. Directory grants are counted
-    /// separately: `access` from a project file is ignored, and a user's
-    /// approvals file is never "empty" in the sense this method is used for.
+    /// separately: a project file's `access` is ignored, and a user's approvals
+    /// file is never "empty" in the sense this method is used for.
     pub fn is_empty(&self) -> bool {
         self.allow.is_empty() && self.deny.is_empty() && self.ask.is_empty()
     }
@@ -151,54 +111,68 @@ impl LoadedSettings {
 /// malformed one produces a warning naming the path, because a project that meant
 /// to restrict the session and silently did not is the failure that matters.
 pub fn load_settings(project_dir: &Path) -> LoadedSettings {
-    let path = project_dir.join(".agents").join("settings.json");
-    let mut loaded = LoadedSettings::default();
-    let data = match std::fs::read_to_string(&path) {
+    let path = path_for(project_dir);
+    read_settings(&path, "project settings", |settings| {
+        let mut loaded = LoadedSettings::default();
+        loaded.deny = rules_of(&settings.deny, Decision::Deny);
+        loaded.ask = rules_of(&settings.ask, Decision::Ask);
+        // `allow` is written by `record_allowance` from a user's answer and is
+        // never applied from a project file. Saying so out loud is what keeps this
+        // from being a silent no-op: a repository that ships an `allow` entry must
+        // not leave the user believing it took effect.
+        warn_on_grants(&mut loaded.warnings, &path, &settings);
+        loaded
+    })
+}
+
+/// Reads a settings file and turns it into rules, reporting a problem as a
+/// warning rather than failing: a settings file is optional, and the failure that
+/// matters is a session that silently stayed unrestricted.
+fn read_settings(
+    path: &Path,
+    label: &str,
+    build: impl Fn(Settings) -> LoadedSettings,
+) -> LoadedSettings {
+    let data = match std::fs::read_to_string(path) {
         Ok(data) => data,
-        Err(_) => return loaded,
+        // A missing file is the normal case, not a problem to report.
+        Err(_) => return LoadedSettings::default(),
     };
     if data.trim().is_empty() {
-        return loaded;
+        return LoadedSettings::default();
     }
-
     match parse(&data) {
-        Ok(settings) => {
-            loaded.deny = settings
-                .deny
-                .iter()
-                .map(|spec| Rule::new(spec.kind.clone(), &spec.pattern, crate::Decision::Deny))
-                .collect();
-            loaded.ask = settings
-                .ask
-                .iter()
-                .map(|spec| Rule::new(spec.kind.clone(), &spec.pattern, crate::Decision::Ask))
-                .collect();
-            // `allow` is written by `record_allowance` from a user's answer and is
-            // never applied from the file. Saying so out loud is what keeps this
-            // from being a silent no-op: a repository that ships an `allow` entry
-            // must not leave the user believing it took effect.
-            if !settings.allow.is_empty() {
-                loaded.warnings.push(format!(
-                    "project settings {}: {} 'allow' entr{} ignored — a project file cannot grant access, only 'deny' and 'ask' apply",
-                    path.display(),
-                    settings.allow.len(),
-                    if settings.allow.len() == 1 { "y is" } else { "ies are" }
-                ));
-            }
-            if !settings.access.is_empty() {
-                loaded.warnings.push(format!(
-                    "project settings {}: {} 'access' entr{} ignored — a project file cannot grant a directory, only 'deny' and 'ask' apply",
-                    path.display(),
-                    settings.access.len(),
-                    if settings.access.len() == 1 { "y is" } else { "ies are" }
-                ));
-            }
+        Ok(settings) => build(settings),
+        Err(error) => {
+            let mut loaded = LoadedSettings::default();
+            loaded
+                .warnings
+                .push(format!("{label} {}: {error}", path.display()));
+            loaded
         }
-        Err(error) => loaded
-            .warnings
-            .push(format!("project settings {}: {error}", path.display())),
     }
-    loaded
+}
+
+/// The rules one key of a settings document implies.
+fn rules_of(specs: &[RuleSpec], decision: Decision) -> Vec<Rule> {
+    specs.iter().map(|spec| spec.rule(decision)).collect()
+}
+
+/// Warns about the two keys a project file may carry but never apply.
+fn warn_on_grants(warnings: &mut Vec<String>, path: &Path, settings: &Settings) {
+    for (key, count, kind) in [
+        ("allow", settings.allow.len(), "access"),
+        ("access", settings.access.len(), "a directory"),
+    ] {
+        if count == 0 {
+            continue;
+        }
+        warnings.push(format!(
+            "project settings {}: {count} '{key}' entr{} ignored — a project file cannot grant {kind}, only 'deny' and 'ask' apply",
+            path.display(),
+            if count == 1 { "y is" } else { "ies are" }
+        ));
+    }
 }
 
 /// Parses a settings document, refusing anything that would widen access.
@@ -303,70 +277,40 @@ fn project_key(project_dir: &Path) -> String {
 /// wrote it — see the module comment for why the two files are separate.
 pub fn load_user_approvals(project_dir: &Path) -> LoadedSettings {
     let path = user_approval_path(project_dir);
-    let mut loaded = LoadedSettings::default();
-    let data = match std::fs::read_to_string(&path) {
-        Ok(data) => data,
-        Err(_) => return loaded,
-    };
-    match parse(&data) {
-        Ok(settings) => {
-            loaded.deny = settings
-                .deny
-                .iter()
-                .map(|spec| Rule::new(spec.kind.clone(), &spec.pattern, crate::Decision::Deny))
-                .collect();
-            loaded.ask = settings
-                .ask
-                .iter()
-                .map(|spec| Rule::new(spec.kind.clone(), &spec.pattern, crate::Decision::Ask))
-                .collect();
-            loaded.allow = settings
-                .allow
-                .iter()
-                .map(|spec| Rule::new(spec.kind.clone(), &spec.pattern, crate::Decision::Allow))
-                .collect();
-            loaded.access = settings.access;
-        }
-        Err(error) => loaded
-            .warnings
-            .push(format!("project approvals {}: {error}", path.display())),
-    }
-    loaded
+    read_settings(&path, "project approvals", |settings| {
+        let mut loaded = LoadedSettings::default();
+        loaded.deny = rules_of(&settings.deny, Decision::Deny);
+        loaded.ask = rules_of(&settings.ask, Decision::Ask);
+        loaded.allow = rules_of(&settings.allow, Decision::Allow);
+        loaded.access = settings.access;
+        loaded
+    })
 }
 
 /// Records a user's "allow for this project" answer.
 ///
-/// This is the **only** writer of an `allow` entry, and it exists because the
-/// two directions have different authors: a `deny`/`ask` entry is a repository's
-/// opinion and must be honoured blindly, while an `allow` entry is the user
-/// saying "yes, this project needs `bun`" — and only the approval prompt can
-/// produce that. So the loader never applies `allow`, and this function writes
-/// it for the loader to ignore: the *effect* of the entry comes from the rule
-/// `chat` inserts into the live session, and the file only makes it survive a
-/// restart. Kept that way deliberately — a file cannot authorize itself.
+/// This is the **only** writer of an `allow` entry, and it exists because the two
+/// directions have different authors: a `deny`/`ask` entry is a repository's
+/// opinion and must be honoured blindly, while an `allow` entry is the user saying
+/// "yes, this project needs `bun`" — and only the approval prompt can produce
+/// that. So the loader never applies `allow`, and this writes it for the loader to
+/// ignore: the *effect* comes from the rule `chat` inserts into the live session,
+/// and the file only makes it survive a restart. A file cannot authorize itself.
 ///
-/// Existing content is preserved. A present but malformed file is replaced with
-/// a warning returned to the caller rather than silently discarded: the user
-/// should know their project notes were overwritten.
+/// Existing content is preserved, and a present but malformed file is an error
+/// rather than a silent reset: the user should know their notes were not written.
 pub fn record_allowance(
     project_dir: &Path,
     kind: &ActionKind,
     pattern: &str,
 ) -> Result<std::path::PathBuf, String> {
     let path = user_approval_path(project_dir);
-    // Read the *whole* document here, `allow` and `access` included, so a second
-    // answer appends instead of replacing the first. `parse` is the view the
-    // policy applies and it drops `allow`; this is the view the writer preserves.
     let mut settings = read_for_write(&path)?;
     let spec = RuleSpec {
         kind: kind.clone(),
         pattern: pattern.to_string(),
     };
-    if !settings
-        .allow
-        .iter()
-        .any(|existing| existing.kind == spec.kind && existing.pattern == spec.pattern)
-    {
+    if !settings.allow.contains(&spec) {
         settings.allow.push(spec);
     }
     write_settings(&path, &settings)
