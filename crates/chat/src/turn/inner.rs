@@ -1,3 +1,5 @@
+use chat_protocol::Role;
+
 use super::*;
 
 #[allow(clippy::too_many_arguments)]
@@ -134,12 +136,7 @@ pub(super) async fn run_turn_inner<'a>(
         let queued = steering.drain();
         if !queued.is_empty() {
             let text = queued.join("\n\n");
-            history.push(ChatMessage {
-                role: "user".to_string(),
-                content: Some(text.clone()),
-                tool_call_id: None,
-                tool_calls: None,
-            });
+            history.push(ChatMessage::new(Role::USER, text.clone()));
             store.append_message(&session.id, *next_seq, &NewMessage::user(&text))?;
             *next_seq += 1;
             observer.steering(&text);
@@ -279,16 +276,11 @@ pub(super) async fn run_turn_inner<'a>(
         } else {
             Some(serde_json::to_string(&msg.tool_calls)?)
         };
-        history.push(ChatMessage {
-            role: msg.role,
-            content: msg.content.clone(),
-            tool_call_id: None,
-            tool_calls: if msg.tool_calls.is_empty() {
-                None
-            } else {
-                Some(msg.tool_calls.clone())
-            },
-        });
+        history.push(ChatMessage::from_response(
+            msg.role.into(),
+            msg.content.clone(),
+            msg.tool_calls.clone(),
+        ));
         store.append_message(
             &session.id,
             *next_seq,
@@ -340,12 +332,7 @@ pub(super) async fn run_turn_inner<'a>(
                     &NewMessage::tool(&call.id, &call.function.name, &result_str, is_error),
                 )?;
                 *next_seq += 1;
-                history.push(ChatMessage {
-                    role: "tool".to_string(),
-                    content: Some(result_str),
-                    tool_call_id: Some(call.id),
-                    tool_calls: None,
-                });
+                history.push(ChatMessage::tool_result(call.id, result_str));
                 continue;
             }
 
@@ -420,7 +407,7 @@ pub(super) async fn run_turn_inner<'a>(
                             }
                             _ => Verdict::Allowed,
                         };
-                        let verdict = combine(verdict, raw_verdict);
+                        let verdict = verdict.combine(raw_verdict);
                         if verdict == Verdict::Ask {
                             asked.push(action.clone());
                         }
@@ -433,7 +420,7 @@ pub(super) async fn run_turn_inner<'a>(
             // one that refused: a missing `bash` tool and a denied `ls` program
             // both arrive as a command-target denial otherwise. `combine` makes
             // either denial final, so testing `tool_verdict` alone is enough.
-            let mut verdict = combine(tool_verdict, target_verdict);
+            let mut verdict = tool_verdict.combine(target_verdict);
             let cause = if verdict != Verdict::Denied {
                 DenialCause::Target
             } else if tool_verdict == Verdict::Denied {
@@ -663,12 +650,7 @@ pub(super) async fn run_turn_inner<'a>(
                         call.function.name
                     ));
                 }
-                history.push(ChatMessage {
-                    role: "tool".to_string(),
-                    content: Some(result_str),
-                    tool_call_id: Some(call.id),
-                    tool_calls: None,
-                });
+                history.push(ChatMessage::tool_result(call.id, result_str));
                 continue;
             }
 
@@ -823,12 +805,7 @@ pub(super) async fn run_turn_inner<'a>(
             )?;
             *next_seq += 1;
 
-            history.push(ChatMessage {
-                role: "tool".to_string(),
-                content: Some(result_str),
-                tool_call_id: Some(call.id),
-                tool_calls: None,
-            });
+            history.push(ChatMessage::tool_result(call.id, result_str));
         }
         // Loop again so the model sees the tool results.
     }

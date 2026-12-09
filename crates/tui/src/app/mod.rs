@@ -11,7 +11,7 @@ use crossterm::event::{
     MouseEventKind,
 };
 use permissions::{Approval, Decision, Rule};
-use shells::Shells;
+use shells::{Shells, State};
 use crate::markdown::{self, Block};
 use crate::render::RenderedLine;
 
@@ -20,10 +20,12 @@ mod input;
 mod keys;
 mod panels;
 mod stream;
+mod transcript_view;
 mod types;
 mod util;
 
 pub use types::*;
+use transcript_view::TranscriptView;
 use util::*;
 
 pub struct App {
@@ -32,19 +34,15 @@ pub struct App {
     input: String,
     /// Cursor position as a character index, not a byte offset.
     cursor: usize,
-    /// Lines scrolled up from the bottom of the transcript.
-    scroll: usize,
-    /// Whether new entries should keep the view pinned to the bottom.
-    follow: bool,
+    /// How the transcript view is placed: which lines it shows, and whether new
+    /// output should keep dragging it down.
+    pub(crate) view: TranscriptView,
     busy: bool,
-    /// Whether the current turn has started writing its answer. Reset when a
-    /// turn begins so "answer started" is precise even when the transcript
-    /// does not start with a user entry.
+    /// Whether the current turn has started writing its answer.
     answer_started: bool,
     thinking: bool,
     stream: bool,
-    /// Whether the terminal reports mouse events. Disabled temporarily with
-    /// Ctrl-G so native drag-select/copy works.
+    /// Whether the terminal reports mouse events; Ctrl-G releases it for copy.
     mouse_capture: bool,
     /// `None` until the first usage update; the status line then omits the gauge.
     context_usage: Option<ContextUsage>,
@@ -66,15 +64,13 @@ pub struct App {
     decision_prompt: Option<DecisionPrompt>,
     /// Cursor into the modal's numbered options; reset to 0 when a prompt opens.
     decision_cursor: usize,
-    /// Ticked option indices for a `multiple_ask` prompt, kept sorted so the
-    /// answer reads in option order however the user clicked.
+    /// Ticked option indices for a `multiple_ask` prompt, kept sorted.
     decision_ticks: std::collections::BTreeSet<usize>,
     tick: u64,
     picker: Option<Picker>,
     /// Commands available to the input autocomplete, set by the binary.
     commands: Vec<CommandEntry>,
-    /// Verbs each command accepts (`/mcp` → `search`, `inspect`, …), so the
-    /// palette can complete past the command name. Keyed by the command name.
+    /// Verbs each command accepts, so the palette can complete past the name.
     subcommands: Vec<(String, Vec<CommandEntry>)>,
     /// Installed skills offered after `/skill:` in the autocomplete.
     skills: Vec<CommandEntry>,
@@ -87,26 +83,15 @@ pub struct App {
     command_selected: usize,
     /// Set by Esc so the menu stays closed until the input is edited again.
     command_dismissed: bool,
-    /// Bumped whenever transcript content changes. The renderer uses this to
-    /// distinguish new output from a resize when anchoring a scrolled view.
-    revision: u64,
-    last_revision: u64,
-    last_max_scroll: usize,
-    /// The sub-agent whose streamed block is currently being written, if any.
-    /// Entries created while this is `Some` are stamped with it as their owner.
+    /// Entries created while this is `Some` are stamped with the child.
     current_owner: Option<String>,
-    /// Rows for delegated sub-agents, newest last, capped by
-    /// [`MAX_SUBAGENT_ROWS`] (oldest drops first).
+    /// Delegated sub-agents, newest last, capped by [`MAX_SUBAGENT_ROWS`].
     subagents: Vec<SubagentRow>,
-    /// Output produced by the child that is currently running, kept out of the
-    /// main transcript. The binary reports a child through `SubagentStarted`, so
-    /// everything written between that and `SubagentFinished` is the child's.
+    /// A running child's output, kept out of the main transcript.
     child_entries: HashMap<String, Vec<Entry>>,
-    /// The child whose output is currently being recorded, if any. `None` means
-    /// entries belong to the main session transcript.
+    /// The child whose output is being recorded, if any.
     route_child: Option<String>,
-    /// The child whose transcript the main panel is showing. `None` is the
-    /// session's own transcript; `Esc` or clicking the same row returns to it.
+    /// The child whose transcript the main panel is showing.
     focused_child: Option<String>,
     /// Clickable pane rows recorded by the renderer for the current frame.
     subagent_hits: Vec<SubagentHit>,
@@ -118,12 +103,11 @@ pub struct App {
     decisions_section: PanelSectionState,
     /// Row geometry of the docked column, recorded by the renderer each frame.
     panel_layout: PanelLayout,
-    /// Maps each visible transcript row (0 = the first row under the title) to
-    /// the entry it came from, so mouse clicks can toggle collapse on thinking
-    /// entries. Populated by the renderer after the scroll offset is applied.
+    /// Maps each visible transcript row to the entry it came from, so a click can
+    /// toggle collapse. Populated by the renderer after the scroll offset.
     pub(crate) row_to_entry: Vec<usize>,
-    /// Text of the last [`Update::InfoBlock`] pushed, so the next block from the
-    /// same source can replace it instead of stacking another copy.
+    /// Text of the last [`Update::InfoBlock`] pushed, so the next one from the
+    /// same source replaces it instead of stacking.
     last_info_block: Option<String>,
 }
 
@@ -134,8 +118,7 @@ impl App {
             entries: Vec::new(),
             input: String::new(),
             cursor: 0,
-            scroll: 0,
-            follow: true,
+            view: TranscriptView::new(),
             busy: false,
             answer_started: false,
             thinking: true,
@@ -160,9 +143,6 @@ impl App {
             mention_dismissed: false,
             command_selected: 0,
             command_dismissed: false,
-            revision: 0,
-            last_revision: 0,
-            last_max_scroll: 0,
             row_to_entry: Vec::new(),
             current_owner: None,
             subagents: Vec::new(),

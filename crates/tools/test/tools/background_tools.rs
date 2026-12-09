@@ -259,8 +259,14 @@ fn background_tools_are_registered_and_leader_only() {
 		// The description is where the model learns the log, the poll cadence and
 		// the limit, so a silent schema would make the feature unusable.
 		assert!(spec.description.contains("background"), "{name}: {}", spec.description);
-		assert!(LOCAL_TOOLS.contains(&name), "{name} belongs to the repo lane");
-		assert!(!WEB_TOOLS.contains(&name), "{name} must not be in the web lane");
+		assert!(
+			SubagentScope::Repo.keeps(&name),
+			"{name} belongs to the repo lane"
+		);
+		assert!(
+			!SubagentScope::Web.keeps(&name),
+			"{name} must not be in the web lane"
+		);
 		assert!(SUBAGENT_EXCLUDED_TOOLS.contains(&name), "{name} is leader-only");
 		assert!(!subagent_tools(&[name]).contains(&name), "{name} leaked to a child");
 	}

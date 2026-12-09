@@ -78,7 +78,7 @@ pub fn export(
 ) -> Result<ExportOutcome> {
     let messages: Vec<&ChatMessage> = history
         .iter()
-        .filter(|message| message.role != "system")
+        .filter(|message| !message.is_system())
         .collect();
     let text = match format {
         Format::Markdown => render_markdown(session, &messages),
@@ -393,7 +393,7 @@ fn render_json(session: &Session, messages: &[&ChatMessage]) -> Result<String> {
                 _ => (None, false),
             };
             JsonMessage {
-                role: message.role.clone(),
+                role: message.role.as_str().to_string(),
                 content: message.content.clone(),
                 tool_calls: message.tool_calls.clone(),
                 tool_call_id: message.tool_call_id.clone(),

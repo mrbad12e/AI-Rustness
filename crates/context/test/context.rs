@@ -1,24 +1,14 @@
 //! Unit tests for `context`.
 
 use super::*;
-use chat_protocol::{FunctionCall, ToolCall};
+use chat_protocol::{ChatMessage, Role, ToolCall};
 
 fn message(role: &str, content: &str) -> ChatMessage {
-    ChatMessage {
-        role: role.to_string(),
-        content: Some(content.to_string()),
-        tool_call_id: None,
-        tool_calls: None,
-    }
+    ChatMessage::new(Role::from(role), content)
 }
 
 fn tool_result(call_id: &str) -> ChatMessage {
-    ChatMessage {
-        role: "tool".to_string(),
-        content: Some("[tool result: read_file]\nok".to_string()),
-        tool_call_id: Some(call_id.to_string()),
-        tool_calls: None,
-    }
+    ChatMessage::tool_result(call_id, "[tool result: read_file]\nok")
 }
 
 fn conversation() -> Vec<ChatMessage> {
@@ -39,7 +29,7 @@ fn conversation() -> Vec<ChatMessage> {
 fn split_starts_at_a_user_turn_and_keeps_the_tail() {
     let history = conversation();
     let split = split_index(&history, 3).unwrap();
-    assert_eq!(history[split].role, "user");
+    assert_eq!(history[split].role, Role::USER);
     assert_eq!(history[split].content.as_deref(), Some("third question"));
     assert_eq!(history.len() - split, 4); // one whole turn at least
 }
@@ -55,7 +45,7 @@ fn split_never_separates_a_tool_result_from_its_call() {
     // The cut lands inside the tool round, so the split walks back to the user
     // message that opened it instead of orphaning the tool result.
     let split = split_index(&history, 3).unwrap();
-    assert_eq!(history[split].role, "user");
+    assert_eq!(history[split].role, Role::USER);
     assert_eq!(history[split].content.as_deref(), Some("fourth question"));
 }
 
@@ -95,19 +85,11 @@ fn summary_input_is_one_string_with_instructions_and_transcript() {
 fn summary_input_folds_tool_results_into_the_calls_that_made_them() {
     let history = vec![
         message("user", "look at the parser"),
-        ChatMessage {
-            role: "assistant".to_string(),
-            content: Some("Reading it now.".to_string()),
-            tool_call_id: None,
-            tool_calls: Some(vec![ToolCall {
-                id: "c1".to_string(),
-                type_field: "function".to_string(),
-                function: FunctionCall {
-                    name: "read_file".to_string(),
-                    arguments: r#"{"path":"src/parse.rs"}"#.to_string(),
-                },
-            }]),
-        },
+        ChatMessage::from_response(
+            Role::ASSISTANT,
+            Some("Reading it now.".to_string()),
+            vec![ToolCall::function("c1", "read_file", r#"{"path":"src/parse.rs"}"#)],
+        ),
         tool_result("c1"),
     ];
 
@@ -143,30 +125,18 @@ fn summary_input_folds_tool_results_into_the_calls_that_made_them() {
 fn summary_input_records_commands_and_skips_subagent_instructions() {
     let history = vec![
         message("user", "run the tests"),
-        ChatMessage {
-            role: "assistant".to_string(),
-            content: None,
-            tool_call_id: None,
-            tool_calls: Some(vec![
-                ToolCall {
-                    id: "c1".to_string(),
-                    type_field: "function".to_string(),
-                    function: FunctionCall {
-                        name: "bash".to_string(),
-                        arguments: r#"{"command":"cargo test -p store"}"#.to_string(),
-                    },
-                },
-                ToolCall {
-                    id: "c2".to_string(),
-                    type_field: "function".to_string(),
-                    function: FunctionCall {
-                        name: "subagent".to_string(),
-                        arguments: r#"{"task":"survey the store crate","agent":"explorer"}"#
-                            .to_string(),
-                    },
-                },
-            ]),
-        },
+        ChatMessage::from_response(
+            Role::ASSISTANT,
+            None,
+            vec![
+                ToolCall::function("c1", "bash", r#"{"command":"cargo test -p store"}"#),
+                ToolCall::function(
+                    "c2",
+                    "subagent",
+                    r#"{"task":"survey the store crate","agent":"explorer"}"#,
+                ),
+            ],
+        ),
         tool_result("c1"),
         tool_result("c2"),
     ];
@@ -192,7 +162,7 @@ fn summary_input_records_commands_and_skips_subagent_instructions() {
 fn summary_request_includes_previous_summary() {
     let request = summary_request(Some("earlier work"), &conversation());
     assert_eq!(request.len(), 2);
-    assert_eq!(request[0].role, "system");
+    assert_eq!(request[0].role, Role::SYSTEM);
     let prompt = request[1].content.as_deref().unwrap();
     assert!(prompt.contains("earlier work"));
     assert!(prompt.contains("USER: first question"));
@@ -205,7 +175,7 @@ fn apply_keeps_the_system_prompt_and_summary() {
     let compacted = apply(&history, "short summary", split);
 
     assert_eq!(compacted[0].content.as_deref(), Some("You are a test."));
-    assert_eq!(compacted[1].role, "system");
+    assert_eq!(compacted[1].role, Role::SYSTEM);
     assert!(
         compacted[1]
             .content
@@ -344,29 +314,14 @@ async fn compact_appends_the_files_and_commands_to_the_summary() {
     let history = vec![
         message("system", "You are a test."),
         message("user", "read the parser and run the tests"),
-        ChatMessage {
-            role: "assistant".to_string(),
-            content: None,
-            tool_call_id: None,
-            tool_calls: Some(vec![
-                ToolCall {
-                    id: "c1".to_string(),
-                    type_field: "function".to_string(),
-                    function: FunctionCall {
-                        name: "read_file".to_string(),
-                        arguments: r#"{"path":"src/parse.rs"}"#.to_string(),
-                    },
-                },
-                ToolCall {
-                    id: "c2".to_string(),
-                    type_field: "function".to_string(),
-                    function: FunctionCall {
-                        name: "bash".to_string(),
-                        arguments: r#"{"command":"cargo test -p store"}"#.to_string(),
-                    },
-                },
-            ]),
-        },
+        ChatMessage::from_response(
+            Role::ASSISTANT,
+            None,
+            vec![
+                ToolCall::function("c1", "read_file", r#"{"path":"src/parse.rs"}"#),
+                ToolCall::function("c2", "bash", r#"{"command":"cargo test -p store"}"#),
+            ],
+        ),
         tool_result("c1"),
         tool_result("c2"),
         message("user", "now summarize"),

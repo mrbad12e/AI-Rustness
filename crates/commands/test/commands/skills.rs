@@ -2,26 +2,30 @@ use super::*;
 
 #[test]
 fn skill_names_must_not_escape_the_skills_directory() {
+    let store = SkillStore::at(std::env::temp_dir());
     for bad in ["../etc", "a/b", "", "."] {
         assert!(
-            skill_path(bad).is_err(),
+            store.skill_path(bad).is_err(),
             "skill_path accepted unsafe name {bad:?}"
         );
     }
-    assert!(skill_path("find-skills").unwrap().ends_with("find-skills/SKILL.md"));
+    assert!(store
+        .skill_path("find-skills")
+        .unwrap()
+        .ends_with("find-skills/SKILL.md"));
 }
 
 
 #[test]
 fn skill_description_reads_front_matter() {
     let content = "---\nname: demo\ndescription: Does the thing\n---\n\n# Demo\n";
-    assert_eq!(skill_description(content), "Does the thing");
+    assert_eq!(SkillStore::skill_description(content), "Does the thing");
     assert_eq!(
-        skill_description("---\ndescription: \"Quoted thing\"\n---\n"),
+        SkillStore::skill_description("---\ndescription: \"Quoted thing\"\n---\n"),
         "Quoted thing"
     );
-    assert_eq!(skill_description("# no front matter\n"), "");
-    assert_eq!(skill_description("---\nname: demo\n---\n"), "");
+    assert_eq!(SkillStore::skill_description("# no front matter\n"), "");
+    assert_eq!(SkillStore::skill_description("---\nname: demo\n---\n"), "");
 }
 
 
@@ -97,7 +101,10 @@ fn the_transcript_line_names_the_skill_and_shortens_a_long_task() {
 fn a_missing_skill_is_an_error_before_any_turn_could_run() {
     // The resolution happens in `commands`, so a typo costs no model request and
     // the message names the fix rather than failing inside a turn.
-    let error = resolve_invocation("no-such-skill-anywhere", "do the thing").unwrap_err();
+    let error = SkillStore::default()
+        .unwrap()
+        .resolve_invocation("no-such-skill-anywhere", "do the thing")
+        .unwrap_err();
     assert!(error.contains("No skill named"), "{error}");
     assert!(error.contains("/skill list"), "{error}");
 }
@@ -105,9 +112,10 @@ fn a_missing_skill_is_an_error_before_any_turn_could_run() {
 
 #[test]
 fn skills_text_handles_an_empty_list() {
-    let text = skills_text(&[]);
+    let store = SkillStore::at(std::env::temp_dir());
+    let text = store.list_text(&[]);
     assert!(text.contains("No skills installed"), "{text}");
-    let text = skills_text(&[SkillInfo {
+    let text = store.list_text(&[SkillInfo {
         name: "find-skills".to_string(),
         description: "Discovers skills".to_string(),
     }]);

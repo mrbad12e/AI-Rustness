@@ -134,9 +134,9 @@ pub fn bounded_rules(parent: &[Rule], agent: &[Rule], cwd: &str) -> Vec<Rule> {
     // placement has to be reasoned about. Adding it here, after the twin pass,
     // means it is a single absolute read rule and gives the child no relative
     // reach at all.
-    let (read_scope, write_scope) = permissions::scoped_path_rules(cwd);
-    let read_scope = with_relative_scope(read_scope);
-    let write_scope = with_relative_scope(write_scope);
+    let scope = permissions::scoped_path_rules(cwd);
+    let read_scope = with_relative_scope(scope.read);
+    let write_scope = with_relative_scope(scope.write);
     // Read only: a skill is an input, so it never joins `write_scope`.
     let read_scope = read_scope
         .into_iter()
@@ -277,7 +277,10 @@ impl SubagentHost for HarnessSubagentHost {
             // A skill is readable by now (`skill_read_rules` in the scope below),
             // but its path is absolute and outside the child's cwd, so the prompt
             // has to name it. `None` when nothing is installed.
-            skills: commands::skills_hint().unwrap_or_default(),
+            skills: commands::SkillStore::default()
+                .ok()
+                .and_then(|skills| skills.hint())
+                .unwrap_or_default(),
             permissions,
         })
     }

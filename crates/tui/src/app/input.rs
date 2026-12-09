@@ -89,39 +89,20 @@ impl App {
 
     /// Scrolls the transcript view up by `lines`, away from the bottom.
     pub fn scroll_up(&mut self, lines: usize) {
-        self.scroll = self.scroll.saturating_add(lines);
-        self.follow = self.scroll == 0;
+        self.view.scroll_up(lines);
     }
 
     /// Scrolls back down toward the bottom.
     pub fn scroll_down(&mut self, lines: usize) {
-        self.scroll = self.scroll.saturating_sub(lines);
-        self.follow = self.scroll == 0;
+        self.view.scroll_down(lines);
     }
 
     pub fn scroll_to_bottom(&mut self) {
-        self.scroll = 0;
-        self.follow = true;
+        self.view.to_bottom();
     }
 
     /// Requests the very top; `render` clamps this to the real transcript size.
     pub fn scroll_to_top(&mut self) {
-        self.scroll = usize::MAX / 2;
-        self.follow = false;
+        self.view.to_top();
     }
-
-    /// Stores the scroll offset after the renderer clamps it to the transcript,
-    /// so a following `Down` from the top moves one line instead of staying put.
-    pub(crate) fn set_rendered_scroll(&mut self, scroll: usize) {
-        self.scroll = scroll;
-        self.follow = scroll == 0;
-    }
-
-    /// Records what the renderer saw so it can detect transcript growth without
-    /// confusing it with a terminal resize.
-    pub(crate) fn set_render_state(&mut self, revision: u64, max_scroll: usize) {
-        self.last_revision = revision;
-        self.last_max_scroll = max_scroll;
-    }
-
 }

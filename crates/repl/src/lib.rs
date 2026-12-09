@@ -4,7 +4,7 @@
 use agents::{Agent, AgentStore};
 use anyhow::Result;
 use chat::{
-    CancelToken, ChatMessage, ChatObserver, PrintObserver, SessionOptions, Steering,
+    CancelToken, ChatMessage, ChatObserver, PrintObserver, Role, SessionOptions, Steering,
     initial_history, run_turn,
 };
 use commands::{Handled, handle, is_command, is_exit, print_history};
@@ -73,8 +73,9 @@ async fn handle_mcp(action: commands::McpAction) -> Result<String, String> {
 /// meaning in `--prompt` (a literal message), and widening that here would make
 /// `--prompt "/help"` a different program from today's.
 fn skill_invocation_from_line(text: &str) -> Option<commands::SkillInvocation> {
+    let store = commands::SkillStore::default().ok()?;
     match commands::Command::parse(text) {
-        Some(commands::Command::Skill(subcommand)) => match commands::skill_report(&subcommand) {
+        Some(commands::Command::Skill(subcommand)) => match subcommand.report(&store) {
             commands::SkillReport::Invoke(invocation) => Some(invocation),
             commands::SkillReport::Error(message) => {
                 eprintln!("{}", message);
@@ -260,12 +261,7 @@ pub async fn submit_turn(
     steering: &Steering,
     cancel: &CancelToken,
 ) -> Result<chat::TurnReport> {
-    history.push(ChatMessage {
-        role: "user".to_string(),
-        content: Some(text.to_string()),
-        tool_call_id: None,
-        tool_calls: None,
-    });
+    history.push(ChatMessage::new(Role::USER, text.to_string()));
     store.append_message(&session.id, *next_seq, &NewMessage::user(text))?;
     *next_seq += 1;
 
@@ -274,6 +270,545 @@ pub async fn submit_turn(
         cancel,
     )
     .await
+}
+
+/// The chat side of a REPL session: the live session, the transcript, and the
+/// pieces a command needs that `commands::CommandContext` does not carry.
+///
+/// `CommandContext` holds the stored options, the store, the session row and the
+/// history; a command that also talks to a provider needs the client, the API
+/// key, the append cursor and an observer too. Those four travelled alongside it
+/// on every arm of `run_chat`, so they live here and each arm became a method.
+struct ReplContext<'a> {
+    client: &'a Client,
+    api_key: &'a mut String,
+    store: &'a mut Store,
+    session: &'a mut Session,
+    options: &'a mut SessionOptions,
+    history: &'a mut Vec<ChatMessage>,
+    next_seq: &'a mut i64,
+}
+
+impl<'a> ReplContext<'a> {
+    fn observer(&self) -> PrintObserver {
+        PrintObserver::default()
+    }
+
+    /// Appends one message and runs the tool loop, asking permissions on stdin.
+    async fn submit(&mut self, text: &str) -> Result<()> {
+        let mut observer = self.observer();
+        let mut approver = StdinApprover;
+        decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
+        let cancel = CancelToken::default();
+        submit_turn(
+            self.client,
+            self.session,
+            self.api_key,
+            self.options,
+            self.history,
+            self.next_seq,
+            self.store,
+            text,
+            &mut observer,
+            &mut approver,
+            &Steering::default(),
+            &cancel,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// A fresh session with the current provider, model and options, the default
+    /// builder rules, and the transcript rebuilt from the stored prompt parts.
+    ///
+    /// Shared by `/new` and `/clear`: both end the session and keep going, and
+    /// they differ only in what they leave behind.
+    fn start_session(&mut self) -> Result<()> {
+        let system_prompt = chat::system_prompt();
+        let current = self.session.clone();
+        let new_session = self.store.create_session(NewSession {
+            provider: &current.provider,
+            base_url: &current.base_url,
+            model: &current.model,
+            cwd: &current.cwd,
+            system_prompt: &system_prompt,
+            options_json: &self.options.to_json(),
+            context_window: current.context_window,
+            // A fresh session gets the builder profile: project reads, asks before
+            // writes, shell replacements denied, web tools allowed.
+            permissions: &permissions::default_session_rules(&current.cwd),
+            // A user session has no parent and no agent persona.
+            ..NewSession::default()
+        })?;
+        let options_json = new_session.options_json.clone();
+        *self.options = SessionOptions::from_json(&options_json).with_retry_overrides_from_env();
+        let model = new_session.model.clone();
+        println!(
+            "\nStarted new session {} (resume with --resume {}).",
+            new_session.id,
+            short_session_id(&new_session.id)
+        );
+        *self.session = new_session;
+        // The handoff was just written (for `/clear`), so this rebuild is what
+        // carries the work into the fresh session.
+        let (launch_dir, memory, handoff) = crate::prompt_parts(self.store);
+        *self.history = initial_history(
+            self.session,
+            &chat::PromptParts {
+                launch_dir: &launch_dir,
+                memory: &memory,
+                handoff: &handoff,
+            },
+        );
+        *self.next_seq = 1;
+        println!("{}", self.banner(&model));
+        Ok(())
+    }
+
+    /// The `Chatting with model …` line, printed at start-up and after a swap.
+    fn banner(&self, model: &str) -> String {
+        format!(
+            "Chatting with model '{}' (session {}, thinking: {}, stream: {}, native tools: ON). Type /help for commands, /quit to exit.",
+            model,
+            self.session.id,
+            if self.options.thinking { "ON" } else { "OFF" },
+            if self.options.stream { "ON" } else { "OFF" }
+        )
+    }
+
+    /// `/memory` and its sub-verbs: reads and rewrites of the Markdown memory
+    /// files, none of them a chat turn.
+    fn memory_action(&self, action: commands::MemoryAction) -> Result<()> {
+        let mut observer = self.observer();
+        match action {
+            commands::MemoryAction::List => {
+                let memory = store::MemoryStore::new(chat::launch_dir());
+                for line in memory_report(&memory)? {
+                    observer.info(&line);
+                }
+            }
+            commands::MemoryAction::Path => {
+                for scope in ["project", "global"] {
+                    match store::memory_dir(scope, &chat::launch_dir()) {
+                        Ok(dir) => observer.info(&format!("{} memory: {}", scope, dir.display())),
+                        Err(error) => observer.error(&format!("{} memory: {:#}", scope, error)),
+                    }
+                }
+            }
+            commands::MemoryAction::Edit(id, body) => {
+                let memory = store::MemoryStore::new(chat::launch_dir());
+                match edit_memory_by_prefix(&memory, &id, &body) {
+                    Ok(edited) => observer.info(&format!("Edited memory {}.", short_id(&edited))),
+                    Err(error) => observer.error(&format!("Could not edit memory: {:#}", error)),
+                }
+            }
+            commands::MemoryAction::EditFile(id) => {
+                // The REPL has no editor loop, so it names the file: editing
+                // memory does not require a command, only an editor.
+                let memory = store::MemoryStore::new(chat::launch_dir());
+                match memory.find(&id) {
+                    Ok(Some(entry)) => observer.info(&format!(
+                        "Edit {} in your editor, then it applies on the next turn.\n  {}",
+                        short_id(&entry.id),
+                        entry.path
+                    )),
+                    Ok(None) => observer.error(&format!(
+                        "no memory matches '{}'; run /memory to see the ids",
+                        id
+                    )),
+                    Err(error) => observer.error(&format!("Could not resolve memory: {:#}", error)),
+                }
+            }
+            commands::MemoryAction::Remove(id) => {
+                let memory = store::MemoryStore::new(chat::launch_dir());
+                match remove_memory_by_prefix(&memory, &id) {
+                    Ok(removed) => {
+                        observer.info(&format!("Removed memory {}.", short_id(&removed)))
+                    }
+                    Err(error) => observer.error(&format!("Could not remove memory: {:#}", error)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `/clear`: seed `HANDOFF.md`, let the model revise it through approved
+    /// edits, then start a fresh session carrying the written handoff.
+    async fn clear(&mut self) -> Result<()> {
+        let mut observer = self.observer();
+        let launch_dir = chat::launch_dir();
+        // 1. Seed the skeleton so the model's edits have unambiguous targets, then
+        //    let the model revise it in an ordinary turn: `str_replace` there is
+        //    gated by this session's `ask_tool("str_replace")` rule, so every
+        //    section edit is approved by the user. That is the safety property —
+        //    the file is the only record of the session, and a single blind
+        //    whole-file write is what would lose it.
+        let (existing, seeded) = match app::handoff::clear_prepare(&launch_dir) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                observer.error(&format!("Could not prepare HANDOFF.md: {:#}", error));
+                return Ok(());
+            }
+        };
+        if seeded {
+            observer.info(
+                "Seeded HANDOFF.md with the section template; the model will fill it in with \
+                 reviewed edits.",
+            );
+        }
+        let prompt = app::handoff::clear_prompt(&existing, seeded);
+        self.submit(&prompt).await?;
+        // 2. Read the file back. "The model said it wrote it" is not evidence, and
+        //    resetting on an unverified handoff would destroy the session it
+        //    describes.
+        match app::handoff::clear_finish(&launch_dir, &app::handoff::fact_sections(self.history)) {
+            Ok(outcome) => {
+                observer.info(&format!(
+                    "Handoff written to {} ({} chars{}).",
+                    outcome.path,
+                    outcome.chars,
+                    if outcome.facts_appended {
+                        ", with the files and commands appended"
+                    } else {
+                        ""
+                    }
+                ));
+                // 3. Only now is the old context expendable.
+                self.start_session()?;
+            }
+            Err(error) => observer.error(&format!(
+                "The handoff is not usable yet, so this session was kept: {:#}",
+                error
+            )),
+        }
+        Ok(())
+    }
+
+    /// `/decide`: with an argument, answers the newest pending decision by its
+    /// 1-based number; without one, shows what is waiting.
+    fn decide(&self, n: usize) {
+        let api = decision::decision_api();
+        match (api.newest_pending(), n) {
+            // Bare `/decide` (and a non-numeric argument) shows what is waiting,
+            // with the numbering `/decide <n>` accepts.
+            (Ok(Some(pending)), 0) => {
+                println!("Pending: {}", pending.question);
+                for label in decision::DecisionApi::option_labels(&pending) {
+                    println!("  {label}");
+                }
+                println!("Answer it with /decide <n>.");
+            }
+            (Ok(Some(pending)), n) => match api.answer_by_number(n) {
+                Ok(decision) => {
+                    let chosen = decision
+                        .answer
+                        .and_then(|i| decision.options.get(i))
+                        .cloned()
+                        .unwrap_or_default();
+                    println!("Decided: {chosen}");
+                }
+                Err(error) => println!("Could not decide {}: {error:#}", pending.id.short()),
+            },
+            (Ok(None), _) => println!("No pending decision."),
+            (Err(error), _) => println!("Could not read decisions: {error:#}"),
+        }
+    }
+
+    /// `/doctor`. The model probe is the only slow step and `run` bounds it; the
+    /// local checks are already complete when it starts.
+    async fn doctor(&mut self) {
+        let checks = app::doctor::run(self.client, self.store, self.session, self.api_key).await;
+        let mut observer = self.observer();
+        for line in app::doctor::report_lines(&checks) {
+            observer.info(&line);
+        }
+    }
+
+    /// `/export [json|markdown] [<path>]`: writes the live history to a file.
+    fn export(&self, request: commands::ExportRequest) -> Result<()> {
+        let mut observer = self.observer();
+        let dir = PathBuf::from(chat::launch_dir());
+        match app::transcript::export(
+            self.session,
+            self.history,
+            request.format,
+            request.path.as_deref(),
+            &dir,
+        ) {
+            Ok(outcome) => observer.info(&format!(
+                "Exported {} message(s) as {} to {} ({} chars).",
+                outcome.messages,
+                outcome.format.label(),
+                outcome.path.display(),
+                outcome.chars
+            )),
+            Err(error) => observer.error(&format!("Could not export the transcript: {:#}", error)),
+        }
+        Ok(())
+    }
+
+    /// `/import <path>`: reads an export into a new session and adopts it the way
+    /// `/new` adopts a fresh one, so the next turn replays the stored prompt.
+    fn import(&mut self, path: &std::path::Path) -> Result<()> {
+        let mut observer = self.observer();
+        let outcome = match app::transcript::import(
+            self.store,
+            self.session,
+            &self.options.to_json(),
+            path,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                observer.error(&format!("Could not import {}: {:#}", path.display(), error));
+                return Ok(());
+            }
+        };
+        for warning in &outcome.warnings {
+            observer.warning(warning);
+        }
+        let loaded = self.store.load_session(&outcome.session.id)?;
+        let (launch_dir, memory, handoff) = crate::prompt_parts(self.store);
+        let parts = chat::PromptParts {
+            launch_dir: &launch_dir,
+            memory: &memory,
+            handoff: &handoff,
+        };
+        let (loaded_history, loaded_seq) =
+            chat::history_from_session(&loaded.session, &loaded.messages, &parts)?;
+        *self.session = loaded.session;
+        *self.history = loaded_history;
+        *self.next_seq = loaded_seq;
+        println!(
+            "Imported {} message(s) into new session {} (resume with --resume {}).",
+            outcome.messages,
+            self.session.id,
+            short_session_id(&self.session.id)
+        );
+        Ok(())
+    }
+
+    /// `/cost [total|prices]`: what this session (or the whole database) spent.
+    fn cost(&self, action: commands::CostAction) -> Result<()> {
+        let mut observer = self.observer();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        match app::cost_report::report(
+            self.store,
+            &action,
+            Some(&self.session.id),
+            &chat::launch_dir(),
+            home.as_deref(),
+        ) {
+            Ok(lines) => {
+                for line in lines {
+                    observer.info(&line);
+                }
+            }
+            Err(error) => observer.error(&format!("Could not report cost: {:#}", error)),
+        }
+        Ok(())
+    }
+
+    /// `/schedule`: everything except `run` needs no model request.
+    async fn schedule(&mut self, action: commands::ScheduleAction) -> Result<()> {
+        let mut observer = self.observer();
+        // `run` is the one verb that needs the chat client, so it is separated here
+        // rather than inside the command layer: the TUI reaches the same `run_named`,
+        // which is what keeps a manual run and a due run the same operation.
+        match crate::schedule::handle(self.store, &action, &chat::launch_dir()) {
+            Ok(crate::schedule::Action::Lines(lines)) => {
+                for line in lines {
+                    observer.info(&line);
+                }
+            }
+            Ok(crate::schedule::Action::Run(name)) => {
+                match crate::schedule::run_named(self.client, self.store, &name, self.api_key).await
+                {
+                    Ok(lines) => {
+                        for line in lines {
+                            observer.info(&line);
+                        }
+                    }
+                    Err(error) => observer.error(&format!("Running '{name}' failed: {error:#}")),
+                }
+            }
+            Err(error) => observer.error(&format!("{error:#}")),
+        }
+        Ok(())
+    }
+
+    /// `/dream`: one memory-curating pass, reported on stdout.
+    async fn dream(&mut self) -> Result<()> {
+        let mut observer = self.observer();
+        let mut usage = None;
+        let dreamed = crate::dream::run_dream(
+            self.client,
+            self.session,
+            self.api_key,
+            self.store,
+            &chat::launch_dir(),
+            0,
+            &mut observer,
+            &mut usage,
+        )
+        .await;
+        record_usage(
+            self.store,
+            self.session,
+            store::RequestKind::Dream,
+            usage,
+            &mut observer,
+        );
+        match dreamed {
+            Ok(report) => {
+                for line in crate::dream::report_lines(&report) {
+                    observer.info(&line);
+                }
+            }
+            Err(error) => observer.error(&format!("Dreaming failed: {:#}", error)),
+        }
+        Ok(())
+    }
+
+    /// `/memorize`: plan the pass, show it, apply it only on a `y` from stdin.
+    async fn memorize(&mut self, task: &str) -> Result<()> {
+        let mut observer = self.observer();
+        // The confirmation is asked on stdin, for the same reason `/skill remove`
+        // asks: these are file rewrites on memory the user may have written by
+        // hand, and `.agents/` is git-ignored so there is no diff to fall back on.
+        //
+        // The plan is printed from the collect side of the callback and the answer
+        // is read on stdin directly, so the observer is not borrowed while
+        // `run_memorize` holds it.
+        let mut show_plan = |lines: &[String]| -> Result<()> {
+            for line in lines {
+                println!("{line}");
+            }
+            Ok(())
+        };
+        match run_memorize(
+            self.client,
+            self.session,
+            self.api_key,
+            self.store,
+            self.history,
+            task,
+            &mut observer,
+            &mut show_plan,
+            &mut || {
+                print!("Apply this plan? [y/N]: ");
+                io::stdout().flush()?;
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                Ok(matches!(
+                    answer.trim().to_ascii_lowercase().as_str(),
+                    "y" | "yes"
+                ))
+            },
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(error) => observer.error(&format!("Memorizing failed: {:#}", error)),
+        }
+        Ok(())
+    }
+
+    /// `/compact`: folds the older messages into a summary.
+    async fn compact(&mut self) -> Result<()> {
+        let mut observer = self.observer();
+        compact_history(
+            self.client,
+            self.session,
+            self.api_key,
+            self.history,
+            *self.next_seq,
+            self.store,
+            &mut observer,
+        )
+        .await
+    }
+
+    /// `/review [path]`: a severity-graded prompt over the `@path` machinery.
+    async fn review(&mut self, path: Option<&str>) -> Result<()> {
+        decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
+        let mut observer = self.observer();
+        let mut approver = StdinApprover;
+        let cancel = CancelToken::default();
+        review_code(
+            self.client,
+            self.session,
+            self.api_key,
+            self.options,
+            self.history,
+            self.next_seq,
+            self.store,
+            path,
+            &mut observer,
+            &mut approver,
+            &cancel,
+        )
+        .await
+    }
+
+    /// `/loop [<iterations>] <task>`.
+    async fn run_loop(&mut self, request: commands::LoopRequest) -> Result<()> {
+        decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
+        run_loop(
+            self.client,
+            self.session,
+            self.api_key,
+            self.options,
+            self.history,
+            self.next_seq,
+            self.store,
+            request,
+        )
+        .await
+    }
+
+    /// `/skill:<name> <task>`.
+    async fn skill(&mut self, invocation: commands::SkillInvocation) -> Result<()> {
+        decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
+        let mut observer = self.observer();
+        let mut approver = StdinApprover;
+        let cancel = CancelToken::default();
+        run_skill(
+            self.client,
+            self.session,
+            self.api_key,
+            self.options,
+            self.history,
+            self.next_seq,
+            self.store,
+            invocation,
+            &mut observer,
+            &mut approver,
+            &cancel,
+        )
+        .await
+    }
+
+    /// `/provider`: pick or add a provider, pick a model, carry the session over.
+    async fn provider(&mut self) -> Result<()> {
+        let mut observer = self.observer();
+        handle_provider_command(
+            self.client,
+            self.session,
+            self.api_key,
+            self.options,
+            self.history,
+            self.next_seq,
+            self.store,
+            &mut observer,
+        )
+        .await
+    }
+
+    /// `/models`: list the current session provider's models.
+    async fn models(&mut self) {
+        let mut observer = self.observer();
+        list_models_command(self.client, self.session, self.api_key, &mut observer).await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -310,256 +845,24 @@ pub async fn run_chat(
             continue;
         }
         if is_command(&user_msg) {
-            match handle(&user_msg, &mut options, store, &current_session, &history)? {
-                Handled::Compact => {
-                    compact_history(
-                        client,
-                        &current_session,
-                        api_key.as_str(),
-                        &mut history,
-                        next_seq,
-                        store,
-                        &mut PrintObserver::default(),
-                    )
-                    .await?;
-                }
-                Handled::Memory(commands::MemoryAction::List) => {
-                    let memory = store::MemoryStore::new(chat::launch_dir());
-                    for line in memory_report(&memory)? {
-                        PrintObserver::default().info(&line);
-                    }
-                }
-                Handled::Memory(commands::MemoryAction::Path) => {
-                    for scope in ["project", "global"] {
-                        match store::memory_dir(scope, &chat::launch_dir()) {
-                            Ok(dir) => PrintObserver::default()
-                                .info(&format!("{} memory: {}", scope, dir.display())),
-                            Err(error) => PrintObserver::default()
-                                .error(&format!("{} memory: {:#}", scope, error)),
-                        }
-                    }
-                }
-                Handled::Memory(commands::MemoryAction::Edit(id, body)) => {
-                    let memory = store::MemoryStore::new(chat::launch_dir());
-                    match edit_memory_by_prefix(&memory, &id, &body) {
-                        Ok(edited) => PrintObserver::default().info(&format!(
-                            "Edited memory {}.",
-                            short_id(&edited)
-                        )),
-                        Err(error) => PrintObserver::default()
-                            .error(&format!("Could not edit memory: {:#}", error)),
-                    }
-                }
-                Handled::Memory(commands::MemoryAction::EditFile(id)) => {
-                    // The REPL has no editor loop, so it names the file: editing
-                    // memory does not require a command, only an editor.
-                    let memory = store::MemoryStore::new(chat::launch_dir());
-                    match memory.find(&id) {
-                        Ok(Some(entry)) => PrintObserver::default().info(&format!(
-                            "Edit {} in your editor, then it applies on the next turn.\n  {}",
-                            short_id(&entry.id),
-                            entry.path
-                        )),
-                        Ok(None) => PrintObserver::default().error(&format!(
-                            "no memory matches '{}'; run /memory to see the ids",
-                            id
-                        )),
-                        Err(error) => PrintObserver::default()
-                            .error(&format!("Could not resolve memory: {:#}", error)),
-                    }
-                }
-                Handled::Memory(commands::MemoryAction::Remove(id)) => {
-                    let memory = store::MemoryStore::new(chat::launch_dir());
-                    match remove_memory_by_prefix(&memory, &id) {
-                        Ok(removed) => PrintObserver::default().info(&format!(
-                            "Removed memory {}.",
-                            short_id(&removed)
-                        )),
-                        Err(error) => PrintObserver::default()
-                            .error(&format!("Could not remove memory: {:#}", error)),
-                    }
-                }
-                Handled::Dream => {
-                    let mut observer = PrintObserver::default();
-                    let mut usage = None;
-                    let dreamed = crate::dream::run_dream(
-                        client,
-                        &current_session,
-                        api_key.as_str(),
-                        store,
-                        &chat::launch_dir(),
-                        0,
-                        &mut observer,
-                        &mut usage,
-                    )
-                    .await;
-                    record_usage(store, &current_session, store::RequestKind::Dream, usage, &mut observer);
-                    match dreamed {
-                        Ok(report) => {
-                            for line in crate::dream::report_lines(&report) {
-                                observer.info(&line);
-                            }
-                        }
-                        Err(error) => observer
-                            .error(&format!("Dreaming failed: {:#}", error)),
-                    }
-                }
-                Handled::Memorize(task) => {
-                    let mut observer = PrintObserver::default();
-                    // The confirmation is asked on stdin, for the same reason
-                    // `/skill remove` asks: these are file rewrites on memory the
-                    // user may have written by hand, and `.agents/` is git-ignored
-                    // so there is no diff to fall back on.
-                    //
-                    // The plan is printed from the collect side of the callback and
-                    // the answer is read on stdin directly, so the observer is not
-                    // borrowed while `run_memorize` holds it.
-                    let mut show_plan = |lines: &[String]| -> Result<()> {
-                        for line in lines {
-                            println!("{line}");
-                        }
-                        Ok(())
-                    };
-                    match run_memorize(
-                        client,
-                        &current_session,
-                        api_key.as_str(),
-                        store,
-                        &history,
-                        &task,
-                        &mut observer,
-                        &mut show_plan,
-                        &mut || {
-                            print!("Apply this plan? [y/N]: ");
-                            io::stdout().flush()?;
-                            let mut answer = String::new();
-                            io::stdin().read_line(&mut answer)?;
-                            Ok(matches!(
-                                answer.trim().to_ascii_lowercase().as_str(),
-                                "y" | "yes"
-                            ))
-                        },
-                    )
-                    .await
-                    {
-                        Ok(_) => {}
-                        Err(error) => observer.error(&format!("Memorizing failed: {:#}", error)),
-                    }
-                }
-                Handled::Clear => {
-                    let mut observer = PrintObserver::default();
-                    let launch_dir = chat::launch_dir();
-                    // 1. Seed the skeleton so the model's edits have unambiguous
-                    //    targets, then let the model revise it in an ordinary turn:
-                    //    `str_replace` there is gated by this session's
-                    //    `ask_tool("str_replace")` rule, so every section edit is
-                    //    approved by the user. That is the safety property — the
-                    //    file is the only record of the session, and a single blind
-                    //    whole-file write is what would lose it.
-                    match app::handoff::clear_prepare(&launch_dir) {
-                        Ok((existing, seeded)) => {
-                            if seeded {
-                                observer.info(
-                                    "Seeded HANDOFF.md with the section template; the model will \
-                                     fill it in with reviewed edits.",
-                                );
-                            }
-                            let prompt = app::handoff::clear_prompt(&existing, seeded);
-                            let mut approver = StdinApprover;
-                            let cancel = CancelToken::default();
-                            submit_turn(
-                                client,
-                                &mut current_session,
-                                api_key.as_str(),
-                                &options,
-                                &mut history,
-                                &mut next_seq,
-                                store,
-                                &prompt,
-                                &mut observer,
-                                &mut approver,
-                                &Steering::default(),
-                                &cancel,
-                            )
-                            .await?;
-                            // 2. Read the file back. "The model said it wrote it"
-                            //    is not evidence, and resetting on an unverified
-                            //    handoff would destroy the session it describes.
-                            match app::handoff::clear_finish(
-                                &launch_dir,
-                                &app::handoff::fact_sections(&history),
-                            ) {
-                                Ok(outcome) => {
-                                    observer.info(&format!(
-                                        "Handoff written to {} ({} chars{}).",
-                                        outcome.path,
-                                        outcome.chars,
-                                        if outcome.facts_appended {
-                                            ", with the files and commands appended"
-                                        } else {
-                                            ""
-                                        }
-                                    ));
-                                    // 3. Only now is the old context expendable.
-                                    let system_prompt = chat::system_prompt();
-                                    let new_session = store.create_session(NewSession {
-                                        provider: &current_session.provider,
-                                        base_url: &current_session.base_url,
-                                        model: &current_session.model,
-                                        cwd: &current_session.cwd,
-                                        system_prompt: &system_prompt,
-                                        options_json: &options.to_json(),
-                                        context_window: current_session.context_window,
-                                        permissions: &permissions::default_session_rules(
-                                            &current_session.cwd,
-                                        ),
-                                        ..NewSession::default()
-                                    })?;
-                                    let options_json = new_session.options_json.clone();
-                                    options = SessionOptions::from_json(&options_json)
-                                        .with_retry_overrides_from_env();
-                                    let model = new_session.model.clone();
-                                    println!(
-                                        "\nStarted new session {} (resume with --resume {}).",
-                                        new_session.id,
-                                        short_session_id(&new_session.id)
-                                    );
-                                    current_session = new_session;
-                                    // The handoff was just written, so this rebuild
-                                    // is what carries the work into the fresh
-                                    // session.
-                                    let (launch_dir, memory, handoff) =
-                                        crate::prompt_parts(store);
-                                    history = initial_history(
-                                        &current_session,
-                                        &chat::PromptParts {
-                                            launch_dir: &launch_dir,
-                                            memory: &memory,
-                                            handoff: &handoff,
-                                        },
-                                    );
-                                    next_seq = 1;
-                                    println!(
-                                        "Chatting with model '{}' (session {}, thinking: {}, stream: {}, native tools: ON). Type /help for commands, /quit to exit.",
-                                        model,
-                                        current_session.id,
-                                        if options.thinking { "ON" } else { "OFF" },
-                                        if options.stream { "ON" } else { "OFF" }
-                                    );
-                                }
-                                Err(error) => observer.error(&format!(
-                                    "The handoff is not usable yet, so this session was kept: \
-                                     {:#}",
-                                    error
-                                )),
-                            }
-                        }
-                        Err(error) => observer.error(&format!(
-                            "Could not prepare HANDOFF.md: {:#}",
-                            error
-                        )),
-                    }
-                }
+            let mut cx =
+                commands::CommandContext::new(&mut options, store, &current_session, &history)?;
+            let handled = handle(&user_msg, &mut cx)?;
+            let mut ctx = ReplContext {
+                client,
+                api_key: &mut *api_key,
+                store: &mut *store,
+                session: &mut current_session,
+                options: &mut options,
+                history: &mut history,
+                next_seq: &mut next_seq,
+            };
+            match handled {
+                Handled::Compact => ctx.compact().await?,
+                Handled::Memory(action) => ctx.memory_action(action)?,
+                Handled::Dream => ctx.dream().await?,
+                Handled::Memorize(task) => ctx.memorize(&task).await?,
+                Handled::Clear => ctx.clear().await?,
                 Handled::AgentActivated(agent_name) => {
                     activate_agent(
                         &agent_name,
@@ -579,287 +882,26 @@ pub async fn run_chat(
                 Handled::AgentEdit(agent_name) => {
                     edit_agent(&agent_name, &mut PrintObserver::default())?;
                 }
-                Handled::Provider => {
-                    handle_provider_command(
-                        client,
-                        &mut current_session,
-                        api_key,
-                        &options,
-                        &mut history,
-                        &mut next_seq,
-                        store,
-                        &mut PrintObserver::default(),
-                    )
-                    .await?;
-                }
-                Handled::Models => {
-                    list_models_command(
-                        client,
-                        &current_session,
-                        api_key.as_str(),
-                        &mut PrintObserver::default(),
-                    )
-                    .await;
-                }
-                Handled::Review(path) => {
-                    let mut approver = StdinApprover;
-                    decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
-                    let cancel = CancelToken::default();
-                    review_code(
-                        client,
-                        &mut current_session,
-                        api_key.as_str(),
-                        &mut options,
-                        &mut history,
-                        &mut next_seq,
-                        store,
-                        path.as_deref(),
-                        &mut PrintObserver::default(),
-                        &mut approver,
-                        &cancel,
-                    )
-                    .await?;
-                }
-                Handled::Loop(request) => {
-                    decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
-                    run_loop(
-                        client,
-                        &mut current_session,
-                        api_key.as_str(),
-                        &options,
-                        &mut history,
-                        &mut next_seq,
-                        store,
-                        request,
-                    )
-                    .await?;
-                }
-                Handled::SkillInvoke(invocation) => {
-                    let mut approver = StdinApprover;
-                    decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
-                    let cancel = CancelToken::default();
-                    run_skill(
-                        client,
-                        &mut current_session,
-                        api_key.as_str(),
-                        &options,
-                        &mut history,
-                        &mut next_seq,
-                        store,
-                        invocation,
-                        &mut PrintObserver::default(),
-                        &mut approver,
-                        &cancel,
-                    )
-                    .await?;
-                }
-                Handled::Decide(n) => {
-                    let api = decision::decision_api();
-                    match (api.newest_pending(), n) {
-                        // Bare `/decide` (and a non-numeric argument) shows what
-                        // is waiting, with the numbering `/decide <n>` accepts.
-                        (Ok(Some(pending)), 0) => {
-                            println!("Pending: {}", pending.question);
-                            for label in decision::DecisionApi::option_labels(&pending) {
-                                println!("  {label}");
-                            }
-                            println!("Answer it with /decide <n>.");
-                        }
-                        (Ok(Some(pending)), n) => match api.answer_by_number(n) {
-                            Ok(decision) => {
-                                let chosen = decision
-                                    .answer
-                                    .and_then(|i| decision.options.get(i))
-                                    .cloned()
-                                    .unwrap_or_default();
-                                println!("Decided: {chosen}");
-                            }
-                            Err(error) => {
-                                println!("Could not decide {}: {error:#}", pending.id.short());
-                            }
-                        },
-                        (Ok(None), _) => println!("No pending decision."),
-                        (Err(error), _) => println!("Could not read decisions: {error:#}"),
-                    }
-                },
-                Handled::New => {
-                    let system_prompt = chat::system_prompt();
-                    let new_session = store.create_session(NewSession {
-                        provider: &current_session.provider,
-                        base_url: &current_session.base_url,
-                        model: &current_session.model,
-                        cwd: &current_session.cwd,
-                        system_prompt: &system_prompt,
-                        options_json: &options.to_json(),
-                        context_window: current_session.context_window,
-                        // A fresh session gets the builder profile: project reads, asks before
-                        // writes, shell replacements denied, web tools allowed.
-                        permissions: &permissions::default_session_rules(&current_session.cwd),
-                        // A user session has no parent and no agent persona.
-                        ..NewSession::default()
-                    })?;
-                    let options_json = new_session.options_json.clone();
-                    let options = SessionOptions::from_json(&options_json).with_retry_overrides_from_env();
-                    let model = new_session.model.clone();
-                    let short_id = short_session_id(&new_session.id);
-                    println!(
-                        "\nStarted new session {} (resume with --resume {}).",
-                        new_session.id, short_id
-                    );
-                    current_session = new_session;
-                    let (launch_dir, memory, handoff) = crate::prompt_parts(store);
-                    history = initial_history(
-                        &current_session,
-                        &chat::PromptParts {
-                            launch_dir: &launch_dir,
-                            memory: &memory,
-                            handoff: &handoff,
-                        },
-                    );
-                    next_seq = 1;
-                    println!(
-                        "Chatting with model '{}' (session {}, thinking: {}, stream: {}, native tools: ON). Type /help for commands, /quit to exit.",
-                        model,
-                        current_session.id,
-                        if options.thinking { "ON" } else { "OFF" },
-                        if options.stream { "ON" } else { "OFF" }
-                    );
-                }
+                Handled::Provider => ctx.provider().await?,
+                Handled::Models => ctx.models().await,
+                Handled::Review(path) => ctx.review(path.as_deref()).await?,
+                Handled::Loop(request) => ctx.run_loop(request).await?,
+                Handled::SkillInvoke(invocation) => ctx.skill(invocation).await?,
+                Handled::Decide(n) => ctx.decide(n),
+                Handled::New => ctx.start_session()?,
                 Handled::Done => {}
-                Handled::Init => {
-                    match init_project() {
-                        Ok(path) => {
-                            println!("Project instructions initialized at {}.", path.display());
-                            println!("Edit that file to describe the project for coding agents.");
-                        }
-                        Err(error) => println!("Could not initialize project: {}", error),
+                Handled::Init => match init_project() {
+                    Ok(path) => {
+                        println!("Project instructions initialized at {}.", path.display());
+                        println!("Edit that file to describe the project for coding agents.");
                     }
-                }
-                Handled::Doctor => {
-                    // The model probe is the only slow step and `run` bounds it;
-                    // the local checks are already complete when it starts.
-                    let checks =
-                        app::doctor::run(client, store, &current_session, api_key.as_str()).await;
-                    for line in app::doctor::report_lines(&checks) {
-                        PrintObserver::default().info(&line);
-                    }
-                }
-                Handled::Export(request) => {
-                    let dir = PathBuf::from(chat::launch_dir());
-                    match app::transcript::export(
-                        &current_session,
-                        &history,
-                        request.format,
-                        request.path.as_deref(),
-                        &dir,
-                    ) {
-                        Ok(outcome) => PrintObserver::default().info(&format!(
-                            "Exported {} message(s) as {} to {} ({} chars).",
-                            outcome.messages,
-                            outcome.format.label(),
-                            outcome.path.display(),
-                            outcome.chars
-                        )),
-                        Err(error) => PrintObserver::default()
-                            .error(&format!("Could not export the transcript: {:#}", error)),
-                    }
-                }
-                Handled::Import(path) => {
-                    match app::transcript::import(
-                        store,
-                        &current_session,
-                        &options.to_json(),
-                        &path,
-                    ) {
-                        Ok(outcome) => {
-                            for warning in &outcome.warnings {
-                                PrintObserver::default().warning(warning);
-                            }
-                            // Adopt the imported session the way /new adopts a
-                            // fresh one: reload it so history, seq numbering and
-                            // the stored prompt are the ones the next turn will
-                            // replay, rather than a hand-built copy.
-                            let loaded = store.load_session(&outcome.session.id)?;
-                            let (launch_dir, memory, handoff) = crate::prompt_parts(store);
-                            let parts = chat::PromptParts {
-                                launch_dir: &launch_dir,
-                                memory: &memory,
-                                handoff: &handoff,
-                            };
-                            let (loaded_history, loaded_seq) = chat::history_from_session(
-                                &loaded.session,
-                                &loaded.messages,
-                                &parts,
-                            )?;
-                            current_session = loaded.session;
-                            history = loaded_history;
-                            next_seq = loaded_seq;
-                            println!(
-                                "Imported {} message(s) into new session {} (resume with --resume {}).",
-                                outcome.messages,
-                                current_session.id,
-                                short_session_id(&current_session.id)
-                            );
-                        }
-                        Err(error) => PrintObserver::default().error(&format!(
-                            "Could not import {}: {:#}",
-                            path.display(),
-                            error
-                        )),
-                    }
-                }
-                Handled::Schedule(action) => {
-                    let mut observer = PrintObserver::default();
-                    // `run` is the one verb that needs the chat client, so it is
-                    // separated here rather than inside the command layer: the TUI
-                    // reaches the same `run_named`, which is what keeps a manual
-                    // run and a due run the same operation.
-                    match crate::schedule::handle(store, &action, &chat::launch_dir()) {
-                        Ok(crate::schedule::Action::Lines(lines)) => {
-                            for line in lines {
-                                observer.info(&line);
-                            }
-                        }
-                        Ok(crate::schedule::Action::Run(name)) => {
-                            match crate::schedule::run_named(
-                                client,
-                                store,
-                                &name,
-                                api_key.as_str(),
-                            )
-                            .await
-                            {
-                                Ok(lines) => {
-                                    for line in lines {
-                                        observer.info(&line);
-                                    }
-                                }
-                                Err(error) => {
-                                    observer.error(&format!("Running '{name}' failed: {error:#}"))
-                                }
-                            }
-                        }
-                        Err(error) => observer.error(&format!("{error:#}")),
-                    }
-                }
-                Handled::Cost(action) => {
-                    let home = std::env::var_os("HOME").map(PathBuf::from);
-                    match app::cost_report::report(
-                        store,
-                        &action,
-                        Some(&current_session.id),
-                        &chat::launch_dir(),
-                        home.as_deref(),
-                    ) {
-                        Ok(lines) => {
-                            for line in lines {
-                                PrintObserver::default().info(&line);
-                            }
-                        }
-                        Err(error) => PrintObserver::default()
-                            .error(&format!("Could not report cost: {:#}", error)),
-                    }
-                }
+                    Err(error) => println!("Could not initialize project: {}", error),
+                },
+                Handled::Doctor => ctx.doctor().await,
+                Handled::Export(request) => ctx.export(request)?,
+                Handled::Import(path) => ctx.import(&path)?,
+                Handled::Schedule(action) => ctx.schedule(action).await?,
+                Handled::Cost(action) => ctx.cost(action)?,
                 Handled::Mcp(action) => {
                     // `run_chat` is already async, so this must be awaited: a
                     // nested `Runtime::new().block_on` panicked with "Cannot
@@ -874,6 +916,8 @@ pub async fn run_chat(
             continue;
         }
 
+        // A typed line is not a command, so it takes the one path that expands
+        // `@` mentions: `run_once_with` with a plain stdout observer.
         let mut approver = StdinApprover;
         decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
         let cancel = CancelToken::default();

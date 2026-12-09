@@ -42,6 +42,14 @@ pub(super) struct TuiObserver {
 }
 
 impl TuiObserver {
+    /// A fresh observer for a step that is not inside a sub-agent run.
+    pub(super) fn new(tx: Sender<Update>) -> Self {
+        Self {
+            tx,
+            current_child: None,
+        }
+    }
+
     fn send(&self, update: Update) {
         let _ = self.tx.send(update);
     }
@@ -328,143 +336,142 @@ impl decision::DecisionResponder for TuiDecisionResponder {
 
 /// The session's provider-reported window, or the conservative fallback for
 /// sessions created before metadata detection (or providers that omit it).
-pub(super) fn session_context_window(session: &Session) -> usize {
+fn session_context_window(session: &Session) -> usize {
     usize::try_from(session.context_window)
         .ok()
         .filter(|window| *window > 0)
         .unwrap_or(context::DEFAULT_CONTEXT_WINDOW)
 }
 
-/// Updates only the status-line gauge, without warning or triggering anything.
-pub(super) fn update_context_gauge(
-    app: &mut App,
-    history: &[ChatMessage],
-    window: usize,
-) -> context::ContextUsage {
-    let usage = context::ContextUsage::new(context::estimate_tokens(history), window);
-    // The UI crate has its own level enum so it stays independent of `context`.
-    let level = match usage.level() {
-        context::ContextLevel::Normal => ContextLevel::Normal,
-        context::ContextLevel::Warning => ContextLevel::Warning,
-        context::ContextLevel::Critical => ContextLevel::Critical,
-    };
-    app.apply(Update::ContextUsage(ContextUsage {
-        text: usage.label(),
-        level,
-    }));
-    usage
-}
+impl ChatSession<'_> {
+    /// The session's provider-reported window, or the conservative fallback for
+    /// sessions created before metadata detection (or providers that omit it).
+    fn window(&self) -> usize {
+        session_context_window(&self.session)
+    }
 
-/// Updates the status-line gauge and warns once per severity crossing. Dropping
-/// back to normal (e.g. after a compaction) re-arms the warning for later.
-/// Returns `true` when usage just crossed upward into a warning level.
-pub(super) fn refresh_context_usage(
-    app: &mut App,
-    history: &[ChatMessage],
-    alert: &mut context::ContextAlert,
-    window: usize,
-) -> bool {
-    let usage = update_context_gauge(app, history, window);
-    let Some(level) = alert.observe(usage.level()) else {
-        return false;
-    };
-    // Compaction needs an older user turn to summarize. A single-turn session
-    // (for example one giant tool result) has nowhere to split, so promising to
-    // compact would only produce a "nothing to compact" no-op.
-    if context::split_index(history, context::thresholds().keep_recent).is_none() {
-        let headline = match level {
-            context::ContextLevel::Critical => "Context is almost full",
-            _ => "Context is getting full",
+    /// Updates only the status-line gauge, without warning or triggering anything.
+    pub(super) fn update_context_gauge(&mut self) -> context::ContextUsage {
+        let usage = context::ContextUsage::new(
+            context::estimate_tokens(&self.history),
+            self.window(),
+        );
+        // The UI crate has its own level enum so it stays independent of `context`.
+        let level = match usage.level() {
+            context::ContextLevel::Normal => ContextLevel::Normal,
+            context::ContextLevel::Warning => ContextLevel::Warning,
+            context::ContextLevel::Critical => ContextLevel::Critical,
         };
-        app.apply(Update::Warning(format!(
-            "{} ({}), but there is no older user turn to compact. Start a new session with /new or trim this one with /rewind.",
-            headline,
-            usage.label()
-        )));
-        return false;
-    }
-    match level {
-        context::ContextLevel::Warning => app.apply(Update::Warning(format!(
-            "Context is getting full ({}). Compacting older messages automatically.",
-            usage.label()
-        ))),
-        context::ContextLevel::Critical => app.apply(Update::Warning(format!(
-            "Context is almost full ({}). Compacting older messages now.",
-            usage.label()
-        ))),
-        context::ContextLevel::Normal => {}
-    }
-    true
-}
-
-/// Refreshes the gauge and, when usage has just crossed into warning territory,
-/// runs a compaction before the next request. Returns `true` if the user quit
-/// while it ran. A failed or useless compaction is not retried at the same
-/// level: the alert only re-arms once usage falls back below the threshold.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn auto_compact_on_threshold(
-    client: &Client,
-    session: &Session,
-    api_key: &str,
-    store: &mut Store,
-    history: &mut Vec<ChatMessage>,
-    next_seq: i64,
-    updates_tx: &Sender<Update>,
-    events: &Receiver<Event>,
-    updates: &Receiver<Update>,
-    app: &mut App,
-    terminal: &mut Terminal,
-    alert: &mut context::ContextAlert,
-) -> Result<bool> {
-    let window = session_context_window(session);
-    if !refresh_context_usage(app, history, alert, window) || app.busy() {
-        return Ok(false);
+        self.app().apply(Update::ContextUsage(ContextUsage {
+            text: usage.label(),
+            level,
+        }));
+        usage
     }
 
-    let quit = run_ui_compact(
-        client,
-        session,
-        api_key,
-        store,
-        history,
-        next_seq,
-        updates_tx,
-        events,
-        updates,
-        app,
-        terminal,
-    )
-    .await?;
-    if !quit {
-        // The transcript just gained a compacted span; show a boundary row so
-        // the reader can expand it to see what was folded.
-        push_compacted_boundary(store, session, app);
-        // Re-gauge and re-arm the alert. `observe` returns Some only on an
-        // upward crossing, so staying at the same level cannot re-fire a
-        // compaction here; dropping back to Normal re-arms later crossings.
-        let usage = update_context_gauge(app, history, window);
-        alert.observe(usage.level());
-        // A compaction that ran but did not relieve the pressure would
-        // otherwise go unmentioned: the alert is now latched at this level and
-        // will not warn again, so the status-line gauge would be the only hint.
-        if usage.level() != context::ContextLevel::Normal
-            && context::split_index(history, context::thresholds().keep_recent).is_some()
-        {
-            let headline = match usage.level() {
-                context::ContextLevel::Critical => "Context is still almost full",
-                _ => "Context is still getting full",
+    /// Updates the gauge and warns once per severity crossing. Dropping back to
+    /// normal (after a compaction, say) re-arms the warning for later.
+    /// Returns `true` when usage just crossed upward into a warning level.
+    pub(super) fn refresh_context_usage(
+        &mut self,
+        alert: &mut context::ContextAlert,
+    ) -> bool {
+        let usage = self.update_context_gauge();
+        let Some(level) = alert.observe(usage.level()) else {
+            return false;
+        };
+        // Compaction needs an older user turn to summarize. A single-turn session
+        // (for example one giant tool result) has nowhere to split, so promising
+        // to compact would only produce a "nothing to compact" no-op.
+        if context::split_index(&self.history, context::thresholds().keep_recent).is_none() {
+            let headline = match level {
+                context::ContextLevel::Critical => "Context is almost full",
+                _ => "Context is getting full",
             };
-            // Phrased as an outcome, not an action: `compact_history` swallows a
-            // failed summarization into an `observer.error` and returns `Ok`, so
-            // this same line runs whether the compaction under-delivered or never
-            // happened. "After compacting" would claim work that may not have run.
-            app.apply(Update::Warning(format!(
-                "{} ({}) — compaction did not free enough context. Start a new session with /new or trim this one with /rewind.",
+            self.warning(format!(
+                "{} ({}), but there is no older user turn to compact. Start a new session with /new or trim this one with /rewind.",
                 headline,
                 usage.label()
-            )));
+            ));
+            return false;
         }
+        match level {
+            context::ContextLevel::Warning => self.warning(format!(
+                "Context is getting full ({}). Compacting older messages automatically.",
+                usage.label()
+            )),
+            context::ContextLevel::Critical => self.warning(format!(
+                "Context is almost full ({}). Compacting older messages now.",
+                usage.label()
+            )),
+            context::ContextLevel::Normal => {}
+        }
+        true
     }
-    Ok(quit)
+
+    /// Refreshes the gauge and, when usage has just crossed into warning
+    /// territory, runs a compaction before the next request. Returns `true` if
+    /// the user quit while it ran.
+    ///
+    /// A failed or useless compaction is not retried at the same level: the alert
+    /// only re-arms once usage falls back below the threshold.
+    pub(super) async fn auto_compact_on_threshold(
+        &mut self,
+        client: &Client,
+        updates_tx: &Sender<Update>,
+        events: &Receiver<Event>,
+        updates: &Receiver<Update>,
+        alert: &mut context::ContextAlert,
+    ) -> Result<bool> {
+        if !self.refresh_context_usage(alert) || self.app().busy() {
+            return Ok(false);
+        }
+
+        let quit = run_ui_compact(
+            client,
+            &self.session,
+            &self.api_key,
+            &mut self.store,
+            &mut self.history,
+            self.next_seq,
+            updates_tx,
+            &events,
+            &updates,
+            &mut self.app,
+            &mut self.terminal,
+        )
+        .await?;
+        if !quit {
+            // The transcript just gained a compacted span; show a boundary row so
+            // the reader can expand it to see what was folded.
+            push_compacted_boundary(&mut self.store, &self.session, &mut self.app);
+            // Re-gauge and re-arm. `observe` returns Some only on an upward
+            // crossing, so staying at the same level cannot re-fire a compaction
+            // here; dropping back to Normal re-arms later crossings.
+            let usage = self.update_context_gauge();
+            alert.observe(usage.level());
+            // A compaction that ran but did not relieve the pressure would
+            // otherwise go unmentioned: the alert is latched at this level and
+            // will not warn again, so the gauge would be the only hint.
+            if usage.level() != context::ContextLevel::Normal
+                && context::split_index(&self.history, context::thresholds().keep_recent).is_some()
+            {
+                let headline = match usage.level() {
+                    context::ContextLevel::Critical => "Context is still almost full",
+                    _ => "Context is still getting full",
+                };
+                // Phrased as an outcome, not an action: `compact_history` swallows
+                // a failed summarization into an `observer.error` and returns `Ok`,
+                // so this line runs whether the compaction under-delivered or never
+                // happened. "After compacting" would claim work that may not have run.
+                self.warning(format!(
+                    "{} ({}) — compaction did not free enough context. Start a new session with /new or trim this one with /rewind.",
+                    headline,
+                    usage.label()
+                ));
+            }
+        }
+        Ok(quit)
+    }
 }
 

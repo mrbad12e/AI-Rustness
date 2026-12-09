@@ -45,12 +45,7 @@ async fn a_cancelled_batch_leaves_no_unanswered_tool_call() {
         })
         .unwrap();
 
-    let mut history = vec![ChatMessage {
-        role: "user".to_string(),
-        content: Some("go".to_string()),
-        tool_call_id: None,
-        tool_calls: None,
-    }];
+    let mut history = vec![ChatMessage::new(Role::USER, "go")];
     let mut next_seq = 1;
 
     let cancel = CancelToken::default();
@@ -178,12 +173,7 @@ async fn a_failed_request_is_an_ok_turn_that_says_why() {
         })
         .unwrap();
 
-    let mut history = vec![ChatMessage {
-        role: "user".to_string(),
-        content: Some("go".to_string()),
-        tool_call_id: None,
-        tool_calls: None,
-    }];
+    let mut history = vec![ChatMessage::new(Role::USER, "go")];
     let mut next_seq = 1;
     let cancel = CancelToken::default();
     let mut observer = RecordingObserver::default();
@@ -259,12 +249,7 @@ async fn a_cancel_interrupts_the_wait_between_attempts() {
         })
         .unwrap();
 
-    let mut history = vec![ChatMessage {
-        role: "user".to_string(),
-        content: Some("go".to_string()),
-        tool_call_id: None,
-        tool_calls: None,
-    }];
+    let mut history = vec![ChatMessage::new(Role::USER, "go")];
     let mut next_seq = 1;
     let cancel = CancelToken::default();
     // Cancel while the first backoff (1s) is in flight.

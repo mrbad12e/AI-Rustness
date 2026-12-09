@@ -1,4 +1,7 @@
 use super::*;
+use crate::markdown::{Span, Style};
+use crate::render::wrap::{clip_to_width, expand_tabs, push_span_merged, spans_width, split_str_at_width};
+use crossterm::style::Color;
 
 /// How a transcript entry is styled and prefixed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,41 +20,27 @@ pub enum Role {
 pub struct Entry {
     pub role: Role,
     pub text: String,
-    /// Parsed once per entry. Wrapping still happens at draw time, so resizing
-    /// reflows without reparsing the Markdown.
+    /// Parsed once per entry; wrapping still happens at draw time.
     pub(crate) blocks: Vec<Block>,
-    /// Set while streamed deltas are still being appended. Lets `apply` extend
-    /// the current entry instead of starting a new one.
+    /// Set while streamed deltas are still being appended.
     pub(crate) streaming: bool,
-    /// The tool behind a request or result row. Kept so the transcript can
-    /// render tool-specific views instead of a clipped JSON argument dump.
+    /// The tool behind a request or result row.
     pub(crate) tool: Option<Tool>,
-    /// User-set collapse state for thinking entries.
+    /// User-set collapse state.
     pub(crate) collapsed: bool,
-    /// User-set expansion for a `bash`/`execute` request or result row. The
-    /// default keeps a short preview visible; clicking the row swaps between
-    /// that preview and the full body.
+    /// User-set expansion for a shell request or result row.
     pub(crate) expanded: bool,
-    /// A compacted context span this entry marks the boundary of. When `Some`,
-    /// the entry is a collapsible/expandable row: collapsed it shows a single
-    /// placeholder marker, expanded it renders its `blocks` (summary plus the
-    /// raw folded rows).
+    /// The compacted context span this entry marks the boundary of.
     pub compacted: Option<CompactedSpan>,
-    /// Wrapped lines, reused while the entry, width, and tool toggle agree.
-    /// `None` means the entry needs (re)wrapping at the current width.
+    /// Wrapped lines, reused while width and tool toggle agree.
     pub(crate) layout: Option<EntryLayout>,
-    /// The sub-agent whose streamed block produced this entry (`None` = the
-    /// session's own output). Stamped at creation from `App::current_owner`;
-    /// never changed afterwards, so a later attribution cannot restamp history.
+    /// The sub-agent that produced this entry, stamped at creation and never
+    /// restamped afterwards.
     pub(crate) owner: Option<String>,
 }
 
-/// Wrapped output for one entry, cached between frames.
-///
-/// Entries are immutable once a turn finishes, so re-wrapping them on every
-/// repaint was pure waste: a long transcript spent tens of milliseconds per
-/// frame computing the same lines. The cache is keyed by the width and the
-/// tool-output toggle, both of which select a different render path.
+/// Wrapped output for one entry, cached between frames and keyed by the width
+/// and the tool-output toggle.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EntryLayout {
     pub(crate) width: usize,
@@ -59,11 +48,7 @@ pub(crate) struct EntryLayout {
     pub(crate) lines: Vec<RenderedLine>,
 }
 
-/// One collapsed/expandable compacted context span in the transcript.
-///
-/// `rows` is how many messages were folded into the span, which is all the
-/// collapsed placeholder needs. The expanded view is `Entry.text`, already
-/// preformatted by the binary that built the entry.
+/// One compacted context span: `rows` is all the collapsed placeholder needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactedSpan {
     pub rows: usize,
@@ -128,16 +113,13 @@ pub(crate) struct Tool {
     pub(crate) view: ToolView,
 }
 
-/// Lines drawn from each side of a `str_replace`. Whole-file arguments would
-/// otherwise push the rest of the turn off screen.
+/// Lines drawn from each side of a `str_replace`.
 pub(crate) const DIFF_LINES: usize = 8;
 
-/// Lines of a `bash`/`execute` command or result shown while it is collapsed.
-/// A long command is the common case, and four lines are enough to tell what
-/// it is doing without turning every tool call into a wall of shell.
+/// Lines of a shell command or result shown while it is collapsed.
 pub(crate) const TOOL_PREVIEW_LINES: usize = 4;
 
-/// Lines of a command body kept for expansion. Past this the row reports the
+/// Lines of a command body kept for expansion; past this the row reports the
 /// remainder instead of pinning an unbounded script in memory.
 pub(crate) const TOOL_EXPAND_LINES: usize = 200;
 
@@ -174,9 +156,6 @@ pub(super) fn tool_view(name: &str, arguments: &str) -> ToolView {
         "bash" => parse_string_field(arguments, "command").map(|command| TypedView::Bash {
             command: Command::new(command),
         }),
-        // A delegation is drawn as one line: the agent it went to and the first line
-        // of the task. The task is usually a paragraph, and the report that follows
-        // is where the useful text is.
         "subagent" => parse_string_field(arguments, "task").map(|task| TypedView::Subagent {
             agent: parse_string_field(arguments, "agent")
                 .filter(|agent| !agent.trim().is_empty())
@@ -198,9 +177,6 @@ impl Command {
         let lines: Vec<&str> = command.lines().collect();
         let line_count = lines.len();
         let total_chars = command.chars().count();
-        // Keep only what expansion can draw, and bound a single enormous line
-        // as well, so a long script costs a bounded number of bytes instead of
-        // its whole length.
         let mut body = Vec::new();
         let mut chars = 0;
         for line in lines.iter().skip(1) {
@@ -225,11 +201,8 @@ impl Command {
     }
 }
 
-/// The generic `name(args)` row for a tool without a compact view.
-///
-/// The arguments are clipped *before* being formatted: a 20 KiB `bash` body
-/// under a name with no typed view used to be rebuilt and re-clipped every
-/// frame, which was the single most expensive thing the renderer did.
+/// The generic `name(args)` row for a tool without a compact view. The
+/// arguments are clipped before being formatted, never per frame.
 pub(super) fn tool_call_summary(name: &str, arguments: &str) -> String {
     const MAX_ARGS_CHARS: usize = 240;
     let clipped: String = arguments.chars().take(MAX_ARGS_CHARS).collect();
@@ -286,19 +259,13 @@ impl Entry {
         }
     }
 
-    /// Attaches the tool behind this request or result row, so the transcript
-    /// can draw a tool-specific view instead of a clipped argument dump.
+    /// Attaches the tool behind this request or result row.
     pub(super) fn with_tool(mut self, name: String, view: ToolView) -> Self {
         self.tool = Some(Tool { name, view });
         self
     }
 
-    /// Appends streamed text and reparses the Markdown for the current width.
-    ///
-    /// Re-parsing the grown answer per delta is quadratic in its length, but the
-    /// constants are small: a 48 KiB answer streamed in 136 deltas costs ~16 ms
-    /// in total in a debug build (~0.1 ms per delta), so throttling the parse
-    /// would buy nothing and would show raw Markdown in the meantime.
+    /// Appends streamed text and reparses the Markdown.
     pub(crate) fn append(&mut self, text: &str) {
         self.text.push_str(text);
         if self.role == Role::Assistant {
@@ -308,11 +275,8 @@ impl Entry {
         }
     }
 
-    /// Wrapped lines for this entry at `width`.
-    ///
-    /// `None` means the caller must render it and then call [`Entry::store_layout`].
-    /// The cache is a plain `&self` read so it can serve the common path without
-    /// turning every caller into a `&mut` borrow.
+    /// Wrapped lines for this entry at `width`, or `None` when the caller must
+    /// render them and call [`Entry::store_layout`].
     pub(crate) fn layout(&self, width: usize, show_tool_output: bool) -> Option<&[RenderedLine]> {
         self.layout
             .as_ref()
@@ -321,9 +285,6 @@ impl Entry {
     }
 
     /// Remembers the lines just rendered, so the next frame can reuse them.
-    ///
-    /// Collapse state is not part of the key: a collapsed thinking entry is
-    /// cached as its single marker line, and toggling collapse clears the cache.
     pub(crate) fn store_layout(
         &mut self,
         width: usize,
@@ -350,20 +311,391 @@ impl Entry {
             (ToolView::Typed(TypedView::Bash { .. }), Role::ToolCall) => {
                 Some(tool.name.as_str())
             }
-            // A failed command is an error row: those always show in full, so
-            // they are not a collapsible preview.
             (ToolView::Result { name }, Role::Tool) if name == "bash" => Some(name.as_str()),
             _ => None,
         }
     }
 
-    /// Whether a click on this row toggles it. Thinking blocks, shell
-    /// previews, and compacted context spans are the only collapsible
-    /// transcript rows.
+    /// Whether a click on this row toggles it.
     pub(crate) fn collapse_toggleable(&self) -> bool {
         self.role == Role::Thinking
             || self.tool_preview_name().is_some()
             || self.compacted.is_some()
+    }
+
+    /// The single marker row drawn in place of a collapsed reasoning block.
+    pub(crate) fn collapsed_line(&self) -> Option<RenderedLine> {
+        if self.role == Role::Thinking && self.collapsed {
+            return Some(RenderedLine {
+                spans: vec![Span::new(
+                    "\u{2502} (thinking collapsed \u{2014} click to expand)".to_string(),
+                    Style::fg(Color::DarkGrey).merge(Style {
+                        italic: true,
+                        ..Style::default()
+                    }),
+                )],
+            });
+        }
+        if self.compacted.is_some() && self.collapsed {
+            let rows = self.compacted.as_ref().map_or(0, |span| span.rows);
+            return Some(RenderedLine {
+                spans: vec![Span::new(
+                    format!("\u{2502} ({rows} messages compacted \u{2014} click to expand)"),
+                    Style::fg(Color::DarkCyan),
+                )],
+            });
+        }
+        None
+    }
+
+    /// Draws this entry's rows at `width`, or `None` when the caller should
+    /// fall back to its blocks.
+    ///
+    /// The tool view was prepared when the update arrived, so nothing here parses
+    /// JSON: re-parsing a `write_file` body or a `bash` script on every frame was
+    /// the most expensive part of a repaint.
+    pub(crate) fn draw_rows(
+        &self,
+        width: usize,
+        show_tool_output: bool,
+        out: &mut Vec<RenderedLine>,
+    ) -> Option<()> {
+        match self.role {
+            Role::ToolCall => self.tool.as_ref()?.view.draw_request(
+                width,
+                show_tool_output,
+                self.expanded,
+                out,
+            ),
+            Role::Tool => self.tool.as_ref()?.view.draw_result(
+                width,
+                show_tool_output,
+                self.expanded,
+                &self.text,
+                out,
+            ),
+            _ => None,
+        }
+    }
+}
+
+impl ToolView {
+    /// The rows for a request, or `None` for a tool with no compact view (the
+    /// caller then draws `name(args)` as a plain paragraph).
+    fn draw_request(
+        &self,
+        width: usize,
+        show_tool_output: bool,
+        expanded: bool,
+        out: &mut Vec<RenderedLine>,
+    ) -> Option<()> {
+        match self {
+            ToolView::Typed(TypedView::StrReplace { path, removed, added }) => {
+                ToolHeader::new(&format!("→ str_replace {path}")).push(width, out);
+                // The model sends one old/new pair rather than a contextual diff,
+                // so the removed block comes first and the added block after it.
+                DiffSide::new("- ", Color::Red, removed).draw(width, out);
+                DiffSide::new("+ ", Color::Green, added).draw(width, out);
+            }
+            ToolView::Typed(TypedView::WriteFile {
+                path,
+                lines,
+                bytes,
+                preview,
+            }) => {
+                // The arguments contain the whole file, so show the path and size
+                // instead: a 4 KiB source file would otherwise fill the transcript.
+                ToolHeader::new(&format!("→ write_file {path}")).push(width, out);
+                ToolNote::new(&format!(
+                    "  +{lines} {}, {} bytes",
+                    if *lines == 1 { "line" } else { "lines" },
+                    format_count(*bytes)
+                ))
+                .push(width, out);
+                if show_tool_output {
+                    if let Some(preview) = preview.as_deref().filter(|preview| !preview.is_empty()) {
+                        DiffSide::new("+ ", Color::Green, preview).draw(width, out);
+                    }
+                }
+            }
+            ToolView::Typed(TypedView::Bash { command }) => command.draw("bash", width, show_tool_output, expanded, out),
+            ToolView::Typed(TypedView::Subagent { agent, task }) => task.draw_subagent(agent, width, show_tool_output, out),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// The rows for a result; a `bash` result is previewed in place.
+    fn draw_result(
+        &self,
+        width: usize,
+        show_tool_output: bool,
+        expanded: bool,
+        text: &str,
+        out: &mut Vec<RenderedLine>,
+    ) -> Option<()> {
+        let name = match self {
+            ToolView::Result { name } => name,
+            _ => return None,
+        };
+        let prefix = format!("[tool result: {name}]");
+        let body = text.strip_prefix(&prefix).unwrap_or(text);
+        let body = body.strip_prefix('\n').unwrap_or(body);
+        let body = body.strip_suffix('\n').unwrap_or(body);
+        let lines: Vec<&str> = if body.is_empty() {
+            Vec::new()
+        } else {
+            body.split('\n').collect()
+        };
+
+        let expanded = expanded || show_tool_output;
+        let shown = if expanded {
+            lines.len()
+        } else {
+            lines.len().min(TOOL_PREVIEW_LINES)
+        };
+        if shown == 0 {
+            ToolNote::new("  │ (no output)").push(width, out);
+        } else {
+            let body: Vec<String> = lines[..shown].iter().map(|line| (*line).to_string()).collect();
+            HardLines::new(&body, "│ ", Color::DarkGrey).draw(width, out);
+        }
+
+        let hidden = lines.len().saturating_sub(shown);
+        if hidden > 0 {
+            ToolNote::new(&format!("  ▸ {hidden} more lines · click to expand"))
+                .push(width, out);
+        } else if expanded && lines.len() > TOOL_PREVIEW_LINES {
+            ToolNote::new("  ▾ click to collapse").push(width, out);
+        }
+        Some(())
+    }
+}
+
+impl Command {
+    /// A shell command: its first line, then a preview of the body.
+    fn draw(
+        &self,
+        name: &str,
+        width: usize,
+        show_tool_output: bool,
+        expanded: bool,
+        out: &mut Vec<RenderedLine>,
+    ) {
+        let header = if self.first.is_empty() {
+            format!("→ {name}")
+        } else {
+            format!("→ {name} {}", self.first)
+        };
+        let clipped = clip_to_width(&header, width) != header;
+        ToolHeader::new(&header).push(width, out);
+        let expanded = expanded || show_tool_output;
+
+        if self.line_count == 1 {
+            if clipped {
+                if expanded {
+                    HardLines::new(&[self.first.clone()], "│ ", Color::DarkGrey).draw(width, out);
+                    ToolNote::new("  ▾ click to collapse").push(width, out);
+                } else {
+                    ToolNote::new(&format!(
+                        "  ▸ {} chars · click to expand",
+                        format_count(self.total_chars)
+                    ))
+                    .push(width, out);
+                }
+            }
+            return;
+        }
+
+        // The stored body is already bounded, so this cannot grow with the size of
+        // the script. The header already drew the first line, so the preview keeps
+        // `TOOL_PREVIEW_LINES` rows in total.
+        let body = self.body_lines();
+        let shown = if expanded {
+            body.len()
+        } else {
+            body.len().min(TOOL_PREVIEW_LINES.saturating_sub(1))
+        };
+        HardLines::new(&body[..shown], "│ ", Color::DarkGrey).draw(width, out);
+
+        let undrawn = self.line_count.saturating_sub(1 + shown);
+        if expanded {
+            if undrawn > 0 {
+                ToolNote::new(&format!("  ▾ click to collapse · {undrawn} lines not stored"))
+                    .push(width, out);
+            } else {
+                ToolNote::new("  ▾ click to collapse").push(width, out);
+            }
+        } else if undrawn > 0 {
+            ToolNote::new(&format!("  ▸ {undrawn} more lines · click to expand"))
+                .push(width, out);
+        }
+    }
+
+    /// `→ subagent <agent>` plus the first line of the task, so a delegation is
+    /// distinguishable from a tool the parent ran itself.
+    fn draw_subagent(
+        &self,
+        agent: &str,
+        width: usize,
+        show_tool_output: bool,
+        out: &mut Vec<RenderedLine>,
+    ) {
+        let header = if self.first.is_empty() {
+            format!("→ subagent {agent}")
+        } else {
+            format!("→ subagent {agent} · {}", self.first)
+        };
+        ToolHeader::new(&header).push(width, out);
+        if self.line_count > 1 {
+            ToolNote::new(&format!(
+                "  … {} more lines, {} chars",
+                self.line_count - 1,
+                format_count(self.total_chars)
+            ))
+            .push(width, out);
+            if show_tool_output {
+                for line in self.body_lines() {
+                    ToolNote::new(&format!("  {line}")).push(width, out);
+                }
+            }
+        }
+    }
+}
+
+/// A tool request's header row: `→ name …`, clipped with an ellipsis.
+pub(crate) struct ToolHeader<'a> {
+    text: &'a str,
+}
+
+impl<'a> ToolHeader<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { text }
+    }
+
+    fn push(&self, width: usize, out: &mut Vec<RenderedLine>) {
+        ToolRow::new(
+            self.text,
+            Style::fg(Color::Cyan).merge(Style {
+                bold: true,
+                ..Style::default()
+            }),
+        )
+        .push(width, out);
+    }
+}
+
+/// A dim note under a tool row: a preview, a count, or an expansion marker.
+pub(crate) struct ToolNote<'a> {
+    text: &'a str,
+}
+
+impl<'a> ToolNote<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { text }
+    }
+
+    fn push(&self, width: usize, out: &mut Vec<RenderedLine>) {
+        ToolRow::new(self.text, Style::fg(Color::DarkGrey)).push(width, out);
+    }
+}
+
+pub(crate) struct ToolRow<'a> {
+    text: &'a str,
+    style: Style,
+}
+
+impl<'a> ToolRow<'a> {
+    fn new(text: &'a str, style: Style) -> Self {
+        Self { text, style }
+    }
+
+    fn push(&self, width: usize, out: &mut Vec<RenderedLine>) {
+        out.push(RenderedLine {
+            spans: vec![Span::new(clip_with_ellipsis(self.text, width), self.style)],
+        });
+    }
+}
+
+/// One side of a `str_replace` diff, capped to [`DIFF_LINES`] rows.
+pub(crate) struct DiffSide<'a> {
+    marker: &'a str,
+    color: Color,
+    lines: &'a [String],
+}
+
+impl<'a> DiffSide<'a> {
+    fn new(marker: &'a str, color: Color, lines: &'a [String]) -> Self {
+        Self { marker, color, lines }
+    }
+
+    fn draw(&self, width: usize, out: &mut Vec<RenderedLine>) {
+        let shown = self.lines.len().min(DIFF_LINES);
+        HardLines::new(&self.lines[..shown], self.marker, self.color).draw(width, out);
+        if shown < self.lines.len() {
+            ToolNote::new(&format!("  … {} more lines", self.lines.len() - shown))
+                .push(width, out);
+        }
+    }
+}
+
+/// Rows that keep their line breaks: code, quotes and command bodies.
+pub(crate) struct HardLines<'a> {
+    lines: &'a [String],
+    marker: &'a str,
+    color: Color,
+}
+
+impl<'a> HardLines<'a> {
+    pub(crate) fn new(lines: &'a [String], marker: &'a str, color: Color) -> Self {
+        Self { lines, marker, color }
+    }
+
+    pub(crate) fn draw(&self, width: usize, out: &mut Vec<RenderedLine>) {
+        let style = Style::fg(self.color);
+        let prefix = vec![Span::new(clip_to_width(self.marker, width.saturating_sub(1).max(1)), style)];
+        let prefix_width = spans_width(&prefix);
+        let available = width.saturating_sub(prefix_width).max(1);
+
+        for line in self.lines {
+            let expanded = expand_tabs(line);
+            if expanded.is_empty() {
+                out.push(RenderedLine { spans: prefix.clone() });
+                continue;
+            }
+            let mut rest = expanded;
+            loop {
+                let (head, tail) = split_str_at_width(&rest, available);
+                let mut spans = prefix.clone();
+                if !head.is_empty() {
+                    push_span_merged(&mut spans, Span::new(head, style));
+                }
+                out.push(RenderedLine { spans });
+                if tail.is_empty() {
+                    break;
+                }
+                rest = tail;
+            }
+        }
+    }
+}
+
+fn clip_with_ellipsis(text: &str, width: usize) -> String {
+    let clipped = clip_to_width(text, width);
+    if clipped == text {
+        clipped
+    } else {
+        format!("{}…", clip_to_width(text, width.saturating_sub(1)))
+    }
+}
+
+fn format_count(value: usize) -> String {
+    if value >= 1_000_000 {
+        format!("{:.1}m", value as f64 / 1_000_000.0)
+    } else if value >= 1_000 {
+        format!("{:.1}k", value as f64 / 1_000.0)
+    } else {
+        value.to_string()
     }
 }
 
@@ -439,32 +771,22 @@ pub struct Picker {
     pub selected: usize,
 }
 
-/// Selection state for the background shells panel. The shells themselves
-/// live in [`App::shells`], which outlives chat turns.
+/// Selection state for the background shells panel.
 #[derive(Debug, Clone, Default)]
 pub struct ShellPicker {
     pub selected: usize,
 }
 
 /// State for the interactive agent creation form (`/agents add` in the TUI).
-///
-/// Flow: name → description → preferred model → preferred provider →
-/// AI-generated system prompt → review → permissions → save. Each step is a
-/// separate screen with its own help line.
 #[derive(Debug, Clone, Default)]
 pub struct AgentForm {
     pub step: AgentFormStep,
-    /// The agent name entered at step 1 (validated before proceeding).
     pub name: String,
-    /// The agent description entered at step 2 (may be empty).
     pub description: String,
-    /// Preferred model (None = keep session default).
+    /// `None` keeps the session default.
     pub model: Option<String>,
-    /// Preferred provider (None = keep session default).
     pub provider: Option<String>,
-    /// The AI-generated system prompt at step 5 (user may edit before saving).
     pub system_prompt: String,
-    /// Whether AI generation of the system prompt is in flight.
     pub generating: bool,
     /// Permission rules selected at step 6.
     pub permissions: Vec<Rule>,
@@ -541,6 +863,43 @@ impl AgentForm {
             AgentFormStep::Done => "Ready to save. Press a key to create the agent and return.".to_string(),
         }
     }
+
+    /// The step's name, shown in the form's title bar.
+    pub fn step_label(&self) -> &'static str {
+        self.step.label()
+    }
+
+    /// The step's position in the seven-step flow, for the header line.
+    pub fn step_number(&self) -> usize {
+        self.step.number()
+    }
+}
+
+impl AgentFormStep {
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentFormStep::Name => "Name",
+            AgentFormStep::Description => "Description",
+            AgentFormStep::Model => "Preferred Model",
+            AgentFormStep::Provider => "Preferred Provider",
+            AgentFormStep::Generate => "System Prompt",
+            AgentFormStep::Review => "Review",
+            AgentFormStep::Permissions => "Permissions",
+            AgentFormStep::Done => "Saved",
+        }
+    }
+
+    pub fn number(self) -> usize {
+        match self {
+            AgentFormStep::Name => 1,
+            AgentFormStep::Description => 2,
+            AgentFormStep::Model => 3,
+            AgentFormStep::Provider => 4,
+            AgentFormStep::Generate => 5,
+            AgentFormStep::Review => 6,
+            AgentFormStep::Permissions | AgentFormStep::Done => 7,
+        }
+    }
 }
 
 impl Picker {
@@ -588,17 +947,10 @@ pub enum Update {
     ///
     /// Used for command output that is meant to be *read now* rather than kept
     /// in the conversation: repeating `/mcp search` updates the report in place
-    /// instead of stacking a second, equally tall copy under the first, which
-    /// buried the transcript after a few tries. The block is one entry so it can
-    /// be replaced whole.
+    /// An info block that replaces the previous one while it is still last.
     InfoBlock(String),
-    /// A one-time attribution header for a streamed sub-agent block (e.g.
-    /// `[subagent:explorer]`), so the label cannot be mistaken for the parent's
-    /// own output or repeated before every streaming delta. Stamps subsequent
-    /// entries with this owner until [`Update::AttributionEnd`].
+    /// Stamps subsequent entries with this owner until [`Update::AttributionEnd`].
     Attribution(String),
-    /// Closes the streamed block opened by [`Update::Attribution`]; entries
-    /// created after this belong to the parent session again.
     AttributionEnd,
     /// Replaces the context-window usage shown in the status line.
     ContextUsage(ContextUsage),
@@ -608,38 +960,24 @@ pub enum Update {
     Rewind(Vec<SessionChoice>),
     CloseSessions,
     Busy(bool),
-    /// Replaces the TODO panel contents. The payload is the JSON snapshot the
-    /// `todo` crate produces, kept as a string so the UI needs no `todo` or
-    /// serde model dependency; malformed JSON leaves the panel unchanged.
     Todos(Todos),
-    /// A steering message actually reached the model; rendered where it landed
-    /// in the transcript.
+    /// A steering message reached the model; rendered where it landed.
     Steered { text: String },
-    /// A sub-agent run started; inserts or replaces a `Running` row.
     SubagentStarted(SubagentRow),
-    /// A single structured event from a running child.
     SubagentEvent { id: String, event: SubagentEventView },
-    /// A child run finished; sets the row's status and steps.
     SubagentFinished { id: String, steps: usize, stopped: Option<String> },
-    /// A tool call is waiting for permission. The caller answers with
-    /// [`Action::Permission`].
+    /// A tool call is waiting for permission; answered with [`Action::Permission`].
     Permission {
         tool: String,
         summary: String,
-        /// What "allow for this session" grants, which can differ from
-        /// `summary` (a shell ask is per program, not per line). Empty when
-        /// there is nothing extra to show.
+        /// What "allow for this session" grants, which can differ from `summary`.
         grant: String,
-        /// Set when allowing would hand over arbitrary code execution (an
-        /// interpreter, a compiler driver, or a process launcher), because the
-        /// policy reads a command string and never the child it starts.
+        /// Set when allowing would hand over arbitrary code execution.
         warning: String,
     },
-    /// The model's full decision list, pushed after each change. Carries the
-    /// JSON snapshot as opaque text so the UI crate needs no `decision` dep.
     Decisions(Decisions),
-    /// The decision the turn is blocked on: rendered as a modal until it is
-    /// answered. The caller answers with [`Action::Decide`] or [`Action::DecideFree`].
+    /// The decision the turn is blocked on, answered with [`Action::Decide`] or
+    /// [`Action::DecideFree`].
     DecisionPrompt(DecisionPrompt),
 }
 
@@ -659,27 +997,19 @@ pub struct Todos {
     pub total: usize,
     pub active: usize,
     pub completed: usize,
-    /// The session the UI is presenting. Its group is drawn first and the
-    /// status line reports its progress; other owners are separate groups.
+    /// The session the UI is presenting; its group is drawn first.
     pub main_owner: Option<String>,
 }
 
-/// One decision as the panel renders it: the question, its numbered options,
-/// and the answer when one was given. Kept as plain strings so the UI crate
-/// stays free of a `decision` or `serde` model dependency; the snapshot is
-/// opaque JSON.
+/// The decision list as the panel draws it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Decisions {
     pub items: Vec<DecisionRow>,
     pub pending: usize,
     pub answered: usize,
-    /// The session the UI is presenting. The pane draws that list first and the
-    /// status line reports its progress; other owners (sub-agent runs) are
-    /// shown as separate groups.
     pub main_owner: Option<String>,
 }
 
-/// One row of the decisions pane: a numbered list with a cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionRow {
     pub id: String,
@@ -687,32 +1017,26 @@ pub struct DecisionRow {
     pub options: Vec<String>,
     pub context: String,
     pub answer: Option<usize>,
-    /// Free-text answer supplied outside the numbered options, if any.
     pub answer_text: Option<String>,
     pub owner: String,
     pub owner_label: String,
 }
 
-/// The decision the turn is blocked on: rendered as a modal while the model
-/// waits for `decision_ask`'s answer.
+/// The decision the turn is blocked on, rendered as a modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionPrompt {
     pub id: String,
     pub question: String,
     pub options: Vec<String>,
     pub context: String,
-    /// True for `multiple_ask`: options render as checkboxes, Space toggles the
-    /// row under the cursor, and Enter submits the ticked set. Typing clears the
-    /// ticks (the exclusive rule), because the tool takes either the set or the
-    /// text, never both.
+    /// True for `multiple_ask`: options are checkboxes and Enter submits the
+    /// ticked set. Typing clears the ticks, since the tool takes one or the other.
     pub multiple: bool,
 }
 
 impl Decisions {
-    /// Parse the JSON snapshot the `decision` crate emits.
-    ///
-    /// Returns `None` for anything unparseable so a version skew shows a stale
-    /// panel instead of a panic or an empty list that looks like real data.
+    /// Parses the JSON snapshot the `decision` crate emits, or `None` for
+    /// anything unparseable.
     pub fn from_json(raw: &str) -> Option<Self> {
         let value: serde_json::Value = serde_json::from_str(raw).ok()?;
         let items = value
@@ -820,7 +1144,7 @@ impl Todos {
         })
     }
 
-    /// `2/5`-style progress over every owner, or `None` for an empty list.
+    /// Progress over every owner, or `None` for an empty list.
     pub fn done_of(&self) -> Option<(usize, usize)> {
         if self.total == 0 {
             None
@@ -829,10 +1153,8 @@ impl Todos {
         }
     }
 
-    /// Progress for the presented session only. Falls back to the whole list
-    /// when no main owner is known (older snapshots, tests), and returns `None`
-    /// when the main session has no items of its own — a running child must not
-    /// put its plan in the leader's gauge.
+    /// Progress for the presented session only, so a running child's plan never
+    /// lands in the leader's gauge.
     pub fn main_done_of(&self) -> Option<(usize, usize)> {
         let Some(main) = &self.main_owner else {
             return self.done_of();

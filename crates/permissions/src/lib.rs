@@ -24,10 +24,12 @@
 mod rules;
 
 pub use rules::{
-	combine, default_session_rules, expand_tilde, home_dir, parse_programs, resolve_path,
-	scoped_path_rules, skill_read_rules, AccessGrant, Action, ActionKind, Approval, ApprovalRequest,
-	Approver, BashVerdict, Decision, DenyApprover, Policy, Rule, Settings, LoadedSettings, load_settings, load_user_approvals, path_for, record_access_grant, record_allowance, user_approval_path, user_approval_root, vault_rules,
-	VAULT_DIR_SUFFIX,
+	default_session_rules, expand_tilde, home_dir, resolve_path, scoped_path_rules,
+	skill_read_rules, AccessGrant, Action, ActionKind, Approval, ApprovalRequest, Approver,
+	BashVerdict, CommandLine, Command, Decision, DenyApprover, Invocation, PathRules, PathTarget,
+	Policy, ProjectSettings, Rule, Settings, load_settings, load_user_approvals, path_for,
+	parse_programs, record_access_grant, record_allowance, user_approval_path, user_approval_root,
+	vault_rules, VAULT_DIR_SUFFIX,
 };
 
 /// Result of a permission check.
@@ -36,6 +38,19 @@ pub enum Verdict {
 	Allowed,
 	Ask,
 	Denied,
+}
+
+impl Verdict {
+	/// The stricter of two verdicts: deny wins over ask, ask over allow.
+	pub fn combine(self, other: Verdict) -> Verdict {
+		if self == Verdict::Denied || other == Verdict::Denied {
+			Verdict::Denied
+		} else if self == Verdict::Ask || other == Verdict::Ask {
+			Verdict::Ask
+		} else {
+			Verdict::Allowed
+		}
+	}
 }
 
 #[cfg(test)]

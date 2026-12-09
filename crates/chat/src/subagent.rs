@@ -570,7 +570,7 @@ fn final_answer(history: &[ChatMessage]) -> String {
     history
         .iter()
         .rev()
-        .filter(|message| message.role == "assistant")
+        .filter(|message| message.is_assistant())
         .filter_map(|message| message.content.as_deref())
         .map(str::trim)
         .find(|content| !content.is_empty())
@@ -811,14 +811,6 @@ impl<'a> DelegationObserver<'a> {
         }
     }
 
-    fn prefix(&self) -> String {
-        if self.info.agent.is_empty() {
-            "subagent".to_string()
-        } else {
-            format!("subagent:{}", self.info.agent)
-        }
-    }
-
     /// Emits the one-time attribution header for the given block kind, then
     /// marks it announced so later deltas pass through raw.
     fn announce(&mut self, block: Block) {
@@ -832,7 +824,7 @@ impl<'a> DelegationObserver<'a> {
         // Read the label before borrowing the flag back mutably: holding a
         // `&mut` into one field across a call that borrows `*self` is what the
         // borrow checker rejects.
-        let label = format!("[{}]", self.prefix());
+        let label = self.info.bracket();
         self.inner.attribution(&label);
         match block {
             Block::Assistant => self.assistant_announced = true,
@@ -844,7 +836,7 @@ impl<'a> DelegationObserver<'a> {
 impl ChatObserver for DelegationObserver<'_> {
     fn thinking(&mut self, text: &str) {
         self.inner
-            .thinking(&format!("[{}] {}", self.prefix(), text));
+            .thinking(&format!("{} {}", self.info.bracket(), text));
     }
 
     fn thinking_delta(&mut self, text: &str) {
@@ -862,7 +854,7 @@ impl ChatObserver for DelegationObserver<'_> {
 
     fn assistant(&mut self, text: &str) {
         self.inner
-            .assistant(&format!("[{}] {}", self.prefix(), text));
+            .assistant(&format!("{} {}", self.info.bracket(), text));
         self.assistant_text.push_str(text);
     }
 
@@ -881,42 +873,44 @@ impl ChatObserver for DelegationObserver<'_> {
         let text = std::mem::take(&mut self.assistant_text);
         let text = text.trim().to_string();
         if !text.is_empty() {
-            self.inner.subagent_event(&SubagentEvent::Message { text });
+            self.inner.subagent_event(&SubagentEvent::message(text));
         }
     }
 
     fn tool_call(&mut self, name: &str, arguments: &str) {
-        self.inner
-            .tool_call(&format!("{}:{}", self.prefix(), name), arguments);
-        self.inner.subagent_event(&SubagentEvent::ToolCall {
-            tool: name.to_string(),
-            detail: tool_call_detail(name, arguments),
-        });
+        self.inner.tool_call(&self.info.tool_label(name), arguments);
+        self.inner.subagent_event(&SubagentEvent::tool_call(
+            name,
+            tool_call_detail(name, arguments),
+        ));
     }
 
     fn tool_result(&mut self, name: &str, text: &str, is_error: bool) {
         self.inner
-            .tool_result(&format!("{}:{}", self.prefix(), name), text, is_error);
+            .tool_result(&self.info.tool_label(name), text, is_error);
     }
 
     fn error(&mut self, text: &str) {
-        self.inner
-            .warning(&format!("[{}] {}", self.prefix(), text));
-        self.inner.subagent_event(&SubagentEvent::Warning {
-            text: format!("[{}] {}", self.prefix(), text),
-        });
+        self.warn(text);
     }
 
     fn warning(&mut self, text: &str) {
-        self.inner
-            .warning(&format!("[{}] {}", self.prefix(), text));
-        self.inner.subagent_event(&SubagentEvent::Warning {
-            text: format!("[{}] {}", self.prefix(), text),
-        });
+        self.warn(text);
     }
 
     fn info(&mut self, text: &str) {
-        self.inner.info(&format!("[{}] {}", self.prefix(), text));
+        self.inner
+            .info(&format!("{} {}", self.info.bracket(), text));
+    }
+}
+
+impl DelegationObserver<'_> {
+    /// A child's error is a warning to the parent: the run continues, and the
+    /// parent's transcript has to show it came from the child.
+    fn warn(&mut self, text: &str) {
+        let labelled = format!("{} {}", self.info.bracket(), text);
+        self.inner.warning(&labelled);
+        self.inner.subagent_event(&SubagentEvent::warning(labelled));
     }
 }
 

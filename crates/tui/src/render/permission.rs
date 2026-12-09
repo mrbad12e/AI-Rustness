@@ -5,9 +5,29 @@
 
 use std::io::{self, Write};
 
-use crate::app::App;
+use crate::app::{App, PermissionPrompt};
 
-use super::panel::draw_panel;
+use super::panel::Panel;
+
+impl PermissionPrompt {
+    /// The rows of the prompt panel: the tool call, the session grant it would
+    /// install, the interpreter warning, and the keys.
+    fn rows(&self) -> Vec<String> {
+        let mut rows = vec![format!("{}: {}", self.tool, self.summary)];
+        if !self.grant.is_empty() && self.grant != self.summary {
+            rows.push(format!("allow for this session: {}", self.grant));
+        }
+        if !self.warning.is_empty() {
+            rows.push(format!("warning: {}", self.warning));
+        }
+        rows.push(String::new());
+        rows.push(
+            "[y] allow once   [a] allow for this session   [p] allow for this project   [n] deny"
+                .to_string(),
+        );
+        rows
+    }
+}
 
 pub(super) fn draw_permission(
     out: &mut impl Write,
@@ -18,27 +38,7 @@ pub(super) fn draw_permission(
     let Some(prompt) = app.permission_prompt() else {
         return Ok(());
     };
-    let mut rows = vec![format!("{}: {}", prompt.tool, prompt.summary)];
-    if !prompt.grant.is_empty() && prompt.grant != prompt.summary {
-        rows.push(format!("allow for this session: {}", prompt.grant));
-    }
-    if !prompt.warning.is_empty() {
-        // Wrapped by the panel, but kept on its own line so it reads as a
-        // caution about the answer rather than as part of the summary.
-        rows.push(format!("warning: {}", prompt.warning));
-    }
-    rows.push(String::new());
-    rows.push(
-        "[y] allow once   [a] allow for this session   [p] allow for this project   [n] deny"
-            .to_string(),
-    );
-    draw_panel(
-        out,
-        " Permission required ",
-        &rows,
-        usize::MAX,
-        "",
-        width,
-        bottom_row,
-    )
+    let rows = prompt.rows();
+    // `usize::MAX`: the list is read-only, so nothing is highlighted.
+    Panel::new(" Permission required ", &rows, usize::MAX, "", width, bottom_row).draw(out)
 }

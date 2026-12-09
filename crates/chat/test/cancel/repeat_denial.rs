@@ -19,12 +19,7 @@ async fn a_denied_call_that_repeats_still_leaves_the_transcript_valid() {
         denial_fixture(&base_url, std::slice::from_ref(&rules), "denied");
 
     let options = SessionOptions::from_json(r#"{"stream":false}"#);
-    let mut history = vec![ChatMessage {
-        role: "user".to_string(),
-        content: Some("go".to_string()),
-        tool_call_id: None,
-        tool_calls: None,
-    }];
+    let mut history = vec![ChatMessage::new(Role::USER, "go")];
     let mut next_seq = 1;
     let cancel = CancelToken::default();
     let mut observer = RecordingObserver::default();
@@ -111,12 +106,7 @@ async fn a_user_denial_is_not_remembered_as_a_policy_refusal() {
         denial_fixture(&base_url, &rules, "userdeny");
 
     let options = SessionOptions::from_json(r#"{"stream":false}"#);
-    let mut history = vec![ChatMessage {
-        role: "user".to_string(),
-        content: Some("go".to_string()),
-        tool_call_id: None,
-        tool_calls: None,
-    }];
+    let mut history = vec![ChatMessage::new(Role::USER, "go")];
     let mut next_seq = 1;
     let cancel = CancelToken::default();
     let mut observer = RecordingObserver::default();

@@ -84,12 +84,7 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
         })
         .unwrap();
 
-    let mut history = vec![ChatMessage {
-        role: "user".to_string(),
-        content: Some("check bun".to_string()),
-        tool_call_id: None,
-        tool_calls: None,
-    }];
+    let mut history = vec![ChatMessage::new(Role::USER, "check bun")];
     let mut next_seq = 1;
     let cancel = CancelToken::default();
     let mut observer = RecordingObserver::default();

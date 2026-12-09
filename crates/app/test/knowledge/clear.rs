@@ -40,19 +40,15 @@ fn finish_appends_the_facts_and_reports_the_size() {
     }
     handoff::write(&handoff::path_for(&launch), &text).unwrap();
 
-    let history = vec![chat_protocol::ChatMessage {
-        role: "assistant".to_string(),
-        content: None,
-        tool_call_id: None,
-        tool_calls: Some(vec![chat_protocol::ToolCall {
-            id: "1".to_string(),
-            type_field: "function".to_string(),
-            function: chat_protocol::FunctionCall {
-                name: "bash".to_string(),
-                arguments: r#"{"command":"cargo build"}"#.to_string(),
-            },
-        }]),
-    }];
+    let history = vec![chat_protocol::ChatMessage::from_response(
+        chat_protocol::Role::ASSISTANT,
+        None,
+        vec![chat_protocol::ToolCall::function(
+            "1",
+            "bash",
+            r#"{"command":"cargo build"}"#,
+        )],
+    )];
     let outcome = crate::handoff::clear_finish(&launch, &crate::handoff::fact_sections(&history)).unwrap();
     assert!(outcome.facts_appended);
     assert!(outcome.chars > 0);

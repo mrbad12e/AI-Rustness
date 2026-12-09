@@ -7,6 +7,8 @@
 
 use super::*;
 
+use chat_protocol::Role;
+
 /// Removes the scratch database (and its WAL sidecars) when the test ends.
 struct ScratchDb(std::path::PathBuf);
 

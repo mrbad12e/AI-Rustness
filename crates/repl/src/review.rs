@@ -48,12 +48,7 @@ pub(super) async fn review_code(
         target, file_block
     );
 
-    history.push(ChatMessage {
-        role: "user".to_string(),
-        content: Some(review_prompt.clone()),
-        tool_call_id: None,
-        tool_calls: None,
-    });
+    history.push(ChatMessage::new(Role::USER, review_prompt.clone()));
     store.append_message(&session.id, *next_seq, &NewMessage::user(&review_prompt))?;
     *next_seq += 1;
 

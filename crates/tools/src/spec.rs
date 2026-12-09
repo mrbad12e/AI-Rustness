@@ -2,52 +2,38 @@ use std::borrow::Cow;
 
 use super::*;
 
-/// Upper bound on a single tool result the model sees. Dumping a large file or
-/// database through `bash` used to fill the whole context window in one call.
+// The output envelope. A result larger than the cap is clipped head+tail, so
+// each reader budget sits just below it to keep its own footer alive.
 pub(super) const MAX_TOOL_OUTPUT_CHARS: usize = 40_000;
 pub(super) const TOOL_OUTPUT_HEAD_CHARS: usize = 32_000;
 pub(super) const TOOL_OUTPUT_TAIL_CHARS: usize = 8_000;
 
-/// A read result is capped just below the global tool-output envelope so its
-/// footer always survives: past `MAX_TOOL_OUTPUT_CHARS` the clip keeps the head
-/// and tail and silently drops the middle, which leaves the model unable to
-/// tell what it missed or where to resume. A file that fits comes back whole
-/// with no pagination at all; only a genuinely larger file is paged.
 pub(super) const READ_MAX_CHARS: usize = 39_000;
 
-/// One very long matching line (generated code, embedded data) can crowd out
-/// every other `grep` hit, so each match line is clipped individually.
+/// One very long matching line can crowd out every other `grep` hit.
 pub(super) const GREP_LINE_MAX_CHARS: usize = 400;
 
-/// Files larger than this are refused by `read_file`, `read_lines` and
-/// `str_replace`. The output is clipped to `READ_MAX_CHARS` anyway, but the
-/// entire file was previously loaded into memory before clipping — a 500 MB
-/// log or a multi-GB database dump would spike RSS and trigger the OOM killer
-/// on memory-constrained hosts (often killing the user's editor instead).
-/// 10 MB is generous for any text file the model would want to read whole;
-/// larger files should be sliced with `bash` (`head`/`tail`/`sed`) or searched
-/// with `grep`.
+/// Refusing an oversized file up front matters because the whole file is loaded
+/// before the output is clipped: a 500 MB log or a multi-GB dump spikes RSS and
+/// can trigger the OOM killer (often on the user's editor). Slice such a file
+/// with `bash` (`head`/`tail`/`sed`) or search it with `grep`.
 pub(super) const MAX_READ_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
-/// Description of a tool that can be registered with a dispatcher.
+/// A tool the dispatcher can run: name, description and JSON Schema.
 ///
-/// `name` and `description` are `Cow<'static, str>` so MCP-sourced tool specs
-/// can carry runtime-built names (the `mcp__` alias) while built-in specs keep
-/// static strings with no allocation. `Serialize` is kept because `ApiTool`
-/// embeds `ToolSpec` directly in the wire body; `Deserialize` is dropped
-/// because `Cow<'static, str>` only deserializes as owned when `'de: 'static`,
-/// which `serde_json::from_str` cannot guarantee, and nothing deserializes a
-/// `ToolSpec` anyway.
+/// `name`/`description` are `Cow` so MCP specs carry runtime-built `mcp__`
+/// aliases while the built-ins borrow static strings. `Serialize` only — the
+/// wire body embeds `ToolSpec` directly, and `Cow<'static, str>` cannot
+/// deserialize without `'de: 'static`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolSpec {
 	pub name: Cow<'static, str>,
 	pub description: Cow<'static, str>,
-	/// JSON Schema describing the tool's arguments.
 	pub parameters: Value,
 }
 
 impl ToolSpec {
-	/// Build a spec from static strings — no allocation, for the built-in list.
+	/// From static strings, so the built-in list allocates nothing.
 	pub fn new(name: &'static str, description: &'static str, parameters: Value) -> Self {
 		Self {
 			name: Cow::Borrowed(name),
@@ -56,12 +42,20 @@ impl ToolSpec {
 		}
 	}
 
-	/// Build a spec from owned strings — for MCP-sourced specs built at runtime.
+	/// From owned strings, for MCP-sourced specs built at runtime.
 	pub fn owned(name: String, description: String, parameters: Value) -> Self {
 		Self {
 			name: Cow::Owned(name),
 			description: Cow::Owned(description),
 			parameters,
+		}
+	}
+
+	/// The built-in name, panicking for a spec that was not built here.
+	pub(crate) fn builtin_name(&self) -> &'static str {
+		match &self.name {
+			Cow::Borrowed(name) => name,
+			Cow::Owned(_) => unreachable!("built-in ToolSpec names are always &'static str"),
 		}
 	}
 }
@@ -221,23 +215,13 @@ pub fn tools() -> &'static [ToolSpec] {
 	})
 }
 
-/// The tools a sub-agent run never gets.
+/// The tools a sub-agent run never gets, and why each is gone.
 ///
-/// `subagent` itself is removed so delegation cannot recurse: a delegated run
-/// already costs one stack frame, and a model that could delegate from a
-/// delegated run could nest without bound. `request_access` is removed because
-/// its approval prompt belongs to a human watching the interactive session, and
-/// nobody is watching this one. `decision_ask` and `multiple_ask` are removed
-/// because a sub-agent has no human to wait on. `list_subagents` is removed
-/// because a sub-agent runs a fixed persona and cannot delegate further
-/// (`chat::MAX_SUBAGENT_DEPTH == 1`), so discovery belongs to the leader only.
-///
-/// The `background_*` family is leader-only for now. A child runs inside the
-/// leader's turn and reports back when it returns, so a job it left running would
-/// have nobody to poll it and would still be holding the leader's grant set; the
-/// leader starts the job instead. (This is a scope decision, not a permission:
-/// the jobs are session-scoped by `with_background_owner`, so a leader that
-/// enables one in an agent's rules still gets a tool the child never receives.)
+/// `subagent` so delegation cannot recurse (`chat::MAX_SUBAGENT_DEPTH == 1` is
+/// the second lock); `request_access`, `decision_ask` and `multiple_ask`
+/// because nobody is watching this run to answer them; `list_subagents` because
+/// a child runs a fixed persona; the `background_*` family because a job the
+/// child left running would outlive its turn and hold the leader's grants.
 pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
 	"subagent",
 	"request_access",
@@ -249,85 +233,35 @@ pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
 	"background_kill",
 ];
 
-/// The tool set a sub-agent run may use, derived from the tools the parent had.
-///
-/// Filtered from the same static spec list so a tool added later is inherited
-/// without a second registration, minus [`SUBAGENT_EXCLUDED_TOOLS`].
+/// The tool set a sub-agent run may use: the built-in list minus
+/// [`SUBAGENT_EXCLUDED_TOOLS`], the project's disabled tools, and anything the
+/// parent did not have. Derived from the spec list, so a new tool is inherited
+/// without a second registration.
 pub fn subagent_tools(available: &[&str]) -> Vec<&'static str> {
 	subagent_tools_with(available, disabled_tools())
 }
 
-/// [`subagent_tools`] against an explicit disable list.
-///
-/// Split out so the filter is testable without mutating the process-wide set: a
-/// test that installed `bash` as disabled would break every unrelated test calling
-/// `execute_tool("bash", …)`, depending on thread ordering. The one place that
-/// decision is made at run time is `disabled_tools()` above.
+/// [`subagent_tools`] against an explicit disable list, so the filter is
+/// testable without mutating the process-wide set (a test that installed `bash`
+/// as disabled would break every unrelated `execute_tool("bash", …)` call).
 pub fn subagent_tools_with(available: &[&str], disabled: &[String]) -> Vec<&'static str> {
 	tools()
 		.iter()
-		.map(|spec| match &spec.name {
-			Cow::Borrowed(s) => *s,
-			Cow::Owned(_) => unreachable!("built-in ToolSpec names are always &'static str"),
-		})
+		.map(ToolSpec::builtin_name)
+		// A project's `disabled_tools` bounds a child as well as the leader: a
+		// child's list comes from the static spec list, not from the parent's, so
+		// filtering only in `run_turn` would hand it the switched-off tool.
 		.filter(|name| !SUBAGENT_EXCLUDED_TOOLS.contains(name))
-		// A project's `disabled_tools` bounds a child as well as the leader. This
-		// cannot reuse `run_turn`'s filter: a child's list is derived from the
-		// static spec list, not from the parent's, so filtering only there would
-		// hand a delegated run the very tool the project switched off.
 		.filter(|name| !disabled.iter().any(|off| off == name))
 		.filter(|name| available.contains(name))
 		.collect()
 }
 
-/// Tools that reach the network. A `web`-scoped child keeps these and loses the
-/// local tools.
-pub const WEB_TOOLS: &[&str] = &["web_fetch", "web_search"];
-
-/// Tools that read, edit, or run against the repository. A `repo`-scoped child
-/// keeps these and loses the network ones.
-///
-/// The `background_*` family belongs here, not in [`WEB_TOOLS`]: a job's sandbox
-/// has no network, but a model that could poll one *and* fetch a URL could move a
-/// command's output off the machine. Keeping the two lanes apart makes that
-/// pairing unreachable by construction rather than by intent.
-pub const LOCAL_TOOLS: &[&str] = &[
-	"read_file",
-	"read_lines",
-	"str_replace",
-	"write_file",
-	"list_dir",
-	"find_files",
-	"grep",
-	"bash",
-	"background_exec",
-	"background_poll",
-	"background_kill",
-];
-
-/// Coordination tools every sub-agent keeps regardless of scope: transcript
-/// recall, the shared notes bus, curated memory, and the TODO list.
-pub const SHARED_TOOLS: &[&str] = &[
-	"recall",
-	"note_add",
-	"note_search",
-	"memory_add",
-	"memory_search",
-	"todo_add",
-	"todo_list",
-	"todo_toggle",
-	"todo_rename",
-	"todo_remove",
-	"decision_list",
-];
-
 /// Which lane a sub-agent may work in.
 ///
-/// This is the *tool-list* half of a lane; the agent's permission rules still
-/// bound what a kept tool may touch. It exists so a leader can ask for a web
-/// researcher without also handing it the repository — the overlap that let an
-/// `external-scouter` child spend a quarter of its calls re-reading files an
-/// `explorer` had already mapped.
+/// The *tool-list* half of a lane; the agent's permission rules still bound what
+/// a kept tool may touch. It exists so a leader can ask for a web researcher
+/// without also handing it the repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubagentScope {
 	#[default]
@@ -337,6 +271,42 @@ pub enum SubagentScope {
 }
 
 impl SubagentScope {
+	/// Tools that reach the network.
+	const WEB: &'static [&'static str] = &["web_fetch", "web_search"];
+
+	/// Tools that read, edit or run against the repository. `background_*`
+	/// belongs here rather than in [`Self::WEB`]: a model that could poll a job
+	/// *and* fetch a URL could move its output off the machine, and keeping the
+	/// lanes apart makes that pairing unreachable by construction.
+	const LOCAL: &'static [&'static str] = &[
+		"read_file",
+		"read_lines",
+		"str_replace",
+		"write_file",
+		"list_dir",
+		"find_files",
+		"grep",
+		"bash",
+		"background_exec",
+		"background_poll",
+		"background_kill",
+	];
+
+	/// Coordination tools every sub-agent keeps regardless of lane.
+	const SHARED: &'static [&'static str] = &[
+		"recall",
+		"note_add",
+		"note_search",
+		"memory_add",
+		"memory_search",
+		"todo_add",
+		"todo_list",
+		"todo_toggle",
+		"todo_rename",
+		"todo_remove",
+		"decision_list",
+	];
+
 	/// Parses the tool argument. `None` for an unrecognised value so the model
 	/// gets a correctable error instead of a silent fallback to `all`.
 	pub fn parse(value: &str) -> Option<Self> {
@@ -364,17 +334,25 @@ impl SubagentScope {
 			Self::Web => "the web lane (web_fetch/web_search, no local files or shell)",
 		}
 	}
+
+	/// Whether this lane keeps `name`.
+	pub(crate) fn keeps(self, name: &&'static str) -> bool {
+		match self {
+			Self::All => true,
+			Self::Repo => !Self::WEB.contains(name),
+			Self::Web => !Self::LOCAL.contains(name) || Self::SHARED.contains(name),
+		}
+	}
+
+	/// [`subagent_tools`] minus the tools of a lane the leader did not ask for.
+	pub fn filter(self, available: &[&str]) -> Vec<&'static str> {
+		subagent_tools(available)
+			.into_iter()
+			.filter(|name| self.keeps(name))
+			.collect()
+	}
 }
 
-/// The tool set for a scoped sub-agent: [`subagent_tools`] minus the tools of a
-/// lane the leader did not ask for. Knowledge and TODO tools are always kept.
 pub fn subagent_tools_scoped(available: &[&str], scope: SubagentScope) -> Vec<&'static str> {
-	subagent_tools(available)
-		.into_iter()
-		.filter(|name| match scope {
-			SubagentScope::All => true,
-			SubagentScope::Repo => !WEB_TOOLS.contains(name),
-			SubagentScope::Web => !LOCAL_TOOLS.contains(name) || SHARED_TOOLS.contains(name),
-		})
-		.collect()
+	scope.filter(available)
 }

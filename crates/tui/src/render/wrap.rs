@@ -203,13 +203,13 @@ fn wrap_tokens(
     }
 }
 
-fn append_spans(target: &mut Vec<Span>, spans: &[Span]) {
+pub(super) fn append_spans(target: &mut Vec<Span>, spans: &[Span]) {
     for span in spans {
         push_span_merged(target, span.clone());
     }
 }
 
-pub(super) fn push_span_merged(target: &mut Vec<Span>, span: Span) {
+pub(crate) fn push_span_merged(target: &mut Vec<Span>, span: Span) {
     if span.text.is_empty() {
         return;
     }
@@ -260,7 +260,7 @@ fn split_spans_at_width(spans: &[Span], max: usize) -> (Vec<Span>, Vec<Span>) {
     (head, Vec::new())
 }
 
-pub(super) fn split_str_at_width(text: &str, max: usize) -> (String, String) {
+pub(crate) fn split_str_at_width(text: &str, max: usize) -> (String, String) {
     let max = max.max(1);
     let mut width = 0;
     let mut split = text.len();
@@ -278,7 +278,7 @@ pub(super) fn split_str_at_width(text: &str, max: usize) -> (String, String) {
     (text[..split].to_string(), text[split..].to_string())
 }
 
-pub(super) fn expand_tabs(text: &str) -> String {
+pub(crate) fn expand_tabs(text: &str) -> String {
     let mut expanded = String::new();
     for ch in text.chars() {
         match ch {
@@ -290,7 +290,7 @@ pub(super) fn expand_tabs(text: &str) -> String {
     expanded
 }
 
-pub(super) fn clip_to_width(text: &str, max: usize) -> String {
+pub(crate) fn clip_to_width(text: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
@@ -310,7 +310,7 @@ pub(super) fn clip_to_width(text: &str, max: usize) -> String {
     clipped
 }
 
-pub(super) fn text_width(text: &str) -> usize {
+pub(crate) fn text_width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
@@ -318,6 +318,6 @@ pub(super) fn char_width(ch: char) -> usize {
     UnicodeWidthChar::width(ch).unwrap_or(0)
 }
 
-pub(super) fn spans_width(spans: &[Span]) -> usize {
+pub(crate) fn spans_width(spans: &[Span]) -> usize {
     spans.iter().map(|span| text_width(&span.text)).sum()
 }

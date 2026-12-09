@@ -229,9 +229,8 @@ pub(super) async fn run_ui_turn(
         current_child: None,
     };
     let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
-    // A decision responder answers `decision_ask` on this turn's thread. It is
-    // cleared when the turn ends so a later non-interactive run does not
-    // inherit it.
+    // Answers `decision_ask` on this turn's thread; cleared at the end so a later
+    // non-interactive run does not inherit it.
     let decision_responder = TuiDecisionResponder::new(updates_tx.clone());
     let decision_tx = decision_responder.1.clone();
     decision::decision_api().set_responder(Some(decision_responder.0.clone()));
@@ -298,13 +297,10 @@ pub(super) async fn run_ui_turn(
                                     return Ok(TurnOutcome::Quit);
                                 }
                                 Some(Action::Interrupt) => {
-                                    // User pressed Esc while a turn is in flight.
-                                    // Request cancellation instead of dropping
-                                    // the future immediately: the turn stops at
-                                    // its next tool boundary and writes a
-                                    // normal `[tool error: …] cancelled before
-                                    // this tool ran` result for every tool
-                                    // call it did not run, so the transcript
+                                    // Esc cancels at a tool boundary rather than
+                                    // dropping the future: the turn writes a
+                                    // `cancelled before this tool ran` result for
+                                    // every call it did not run, so the transcript
                                     // stays replayable.
                                     if !cancelling {
                                         cancelling = true;
@@ -318,9 +314,8 @@ pub(super) async fn run_ui_turn(
                                     }
                                 }
                                 Some(Action::Steer(text)) => {
-                                    // Enter while busy: hand the text to the
-                                    // running turn so the model reads it at the
-                                    // next step instead of after the answer.
+                                    // Enter while busy steers the running turn
+                                    // instead of starting a second one.
                                     if steering.push(&text) {
                                         app.apply(Update::Info(
                                             "Steering: this message is read at the model's next step. Esc interrupts the turn entirely."
@@ -338,9 +333,8 @@ pub(super) async fn run_ui_turn(
                                 Some(Action::Decide(n)) => {
                                     let _ = decision_tx.send(n);
                                     // Drop the modal as soon as the answer is on
-                                    // its way: otherwise it stays on screen while
-                                    // the tool thread wakes and the model reads the
-                                    // answer, which looks like nothing happened.
+                                    // its way, or it sits on screen while the tool
+                                    // thread wakes and reads it.
                                     app.clear_decision_prompt();
                                     dirty = true;
                                 }
@@ -364,17 +358,16 @@ pub(super) async fn run_ui_turn(
                         }
                     }
                 }
-                // A long tool call sends nothing while it runs: a `cargo build`
-                // can take minutes between the `tool_call` update and its
-                // result, so a turn that only repainted on changes left the
-                // status line frozen — spinner and all — for the whole command.
-                // Repainting while the turn is in flight keeps the spinner
-                // turning; the per-entry wrap cache makes a 30 fps frame cheap.
-                if app.busy() {
+                // Repaint only when something actually changed. The status line
+                // no longer animates, so a forced frame every tick used to redraw
+                // an identical screen ~30 times a second — which read as flicker
+                // through the whole of a long tool call that emits nothing.
+                // `tick` still polls for finished background shells, and reports
+                // whether reaping one changed the screen.
+                if app.tick() {
                     dirty = true;
                 }
                 if dirty {
-                    app.tick();
                     terminal.draw(app)?;
                     dirty = false;
                 }
@@ -468,7 +461,7 @@ pub(super) async fn run_ui_loop(
         // A fresh token per iteration: Esc only cancels the turn it is pressed
         // during, and a completed iteration must not poison the next one.
         cancel.reset();
-        let tools_before = repl::tool_result_count(history);
+        let tools_before = repl::Transcript(history).tool_result_count();
         let outcome = run_ui_turn(
             client,
             session,
@@ -493,7 +486,7 @@ pub(super) async fn run_ui_loop(
         };
         let cancelled = cancel.is_cancelled();
         let failure = report.as_ref().and_then(|report| report.failure.clone());
-        let tools_ran = repl::tool_result_count(history) > tools_before;
+        let tools_ran = repl::Transcript(history).tool_result_count() > tools_before;
         last_report = report;
 
         if cancelled {
@@ -510,7 +503,7 @@ pub(super) async fn run_ui_loop(
             return Ok(TurnOutcome::Ended(last_report));
         }
 
-        let answer = repl::last_assistant_answer(history).unwrap_or_default();
+        let answer = repl::Transcript(history).last_assistant_answer().unwrap_or_default();
         if commands::loop_is_done(&answer) {
             app.apply(Update::Info(format!(
                 "Loop complete after {} iteration(s).",
@@ -583,15 +576,19 @@ pub(super) async fn run_ui_compact(
     );
     tokio::pin!(task);
 
+    let mut dirty = false;
     let quit = loop {
         tokio::select! {
             _ = &mut task => break false,
             _ = tokio::time::sleep(Duration::from_millis(33)) => {
-                drain_updates(updates, app);
+                // `drain_updates` reports what arrived; a collapse toggle and a
+                // reaped shell change the screen too, so all three feed one flag.
+                dirty |= drain_updates(updates, app);
                 let mut quit = false;
                 loop {
                     match events.try_recv() {
                         Ok(event) => {
+                            dirty |= app.event_changes_screen(&event);
                             match app.handle_event(event) {
                                 Some(Action::Quit) => {
                                     quit = true;
@@ -613,8 +610,11 @@ pub(super) async fn run_ui_compact(
                 if quit {
                     break true;
                 }
-                app.tick();
-                terminal.draw(app)?;
+                dirty |= app.tick();
+                if dirty {
+                    terminal.draw(app)?;
+                    dirty = false;
+                }
             }
         }
     };
@@ -680,12 +680,7 @@ pub(super) async fn run_ui_review(
     app.tick();
     terminal.draw(app)?;
 
-    history.push(ChatMessage {
-        role: "user".to_string(),
-        content: Some(review_prompt.clone()),
-        tool_call_id: None,
-        tool_calls: None,
-    });
+    history.push(ChatMessage::new(Role::USER, review_prompt.clone()));
     store.append_message(&session.id, *next_seq, &NewMessage::user(&review_prompt))?;
     *next_seq += 1;
 
@@ -694,9 +689,6 @@ pub(super) async fn run_ui_review(
         current_child: None,
     };
     let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
-    // A decision responder answers `decision_ask` on this turn's thread. It is
-    // cleared when the turn ends so a later non-interactive run does not
-    // inherit it.
     let decision_responder = TuiDecisionResponder::new(updates_tx.clone());
     let decision_tx = decision_responder.1.clone();
     decision::decision_api().set_responder(Some(decision_responder.0.clone()));
@@ -719,6 +711,7 @@ pub(super) async fn run_ui_review(
     );
     tokio::pin!(turn);
 
+    let mut dirty = false;
     let quit = loop {
         tokio::select! {
             result = &mut turn => {
@@ -728,13 +721,12 @@ pub(super) async fn run_ui_review(
                 break false;
             }
             _ = tokio::time::sleep(Duration::from_millis(33)) => {
-                if drain_updates(updates, app) {
-                    terminal.draw(app)?;
-                }
+                dirty |= drain_updates(updates, app);
                 let mut quit = false;
                 loop {
                     match events.try_recv() {
                         Ok(event) => {
+                            dirty |= app.event_changes_screen(&event);
                             match app.handle_event(event) {
                                 Some(Action::Quit) => {
                                     quit = true;
@@ -771,8 +763,11 @@ pub(super) async fn run_ui_review(
                 if quit {
                     break true;
                 }
-                app.tick();
-                terminal.draw(app)?;
+                dirty |= app.tick();
+                if dirty {
+                    terminal.draw(app)?;
+                    dirty = false;
+                }
             }
         }
     };

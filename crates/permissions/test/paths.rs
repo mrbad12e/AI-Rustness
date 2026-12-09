@@ -44,6 +44,14 @@ fn a_relative_escape_is_not_silently_dropped() {
 }
 
 #[test]
+fn a_path_target_holds_both_forms() {
+    let target = PathTarget::new("~/x/../y");
+    assert_eq!(target.requested(), "~/x/../y");
+    assert_eq!(target.resolved(), &resolve_path("~/x/../y"));
+    assert_eq!(target.to_string(), target.resolved());
+}
+
+#[test]
 fn an_empty_path_resolves_to_the_working_directory() {
     assert_eq!(expand_tilde(""), ".");
     assert_eq!(

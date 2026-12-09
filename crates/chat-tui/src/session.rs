@@ -1,17 +1,576 @@
-use super::*;
+//! The conversation a running front end owns.
+//!
+//! Every arm of the command dispatch and most turn calls needed the same nine
+//! things handed around together: the session row, its API key, the store, the
+//! session options, the live history, the next sequence number, the screen and
+//! the terminal. This type owns that set so a caller passes one `&mut ChatSession`
+//! instead of nine parameters, and it owns the transitions between sessions
+//! (switch, new, rewind, `/clear`, provider switch) so the reset they all share
+//! happens once.
 
-pub(super) fn session_title(session: &Session) -> String {
-    format!(
-        "my-rust-harness  ·  {}  ·  session {}",
-        session.model,
-        crate::short_session_id(&session.id)
-    )
+use anyhow::Result;
+use chat::{
+    CancelToken, ChatMessage, SessionOptions, Steering, history_from_session, initial_history,
+    system_prompt,
+};
+use reqwest::Client;
+use std::sync::mpsc::{Receiver, Sender};
+use store::{LoadedSession, Session, Store};
+use tui::{App, CommandEntry, Event, SessionChoice, Terminal, Todos, Update};
+
+use crate::provider::show_models_tui;
+use crate::turn::{Submission, TurnOutcome, run_ui_compact, run_ui_loop, run_ui_review, run_ui_turn};
+
+/// The conversation a front end owns: the row it is talking to, everything that
+/// changes with it, and the screen that shows it.
+///
+/// Fields are reachable from the sibling modules (`slash`, `clear`, `provider`,
+/// `observer`) so a command arm can read the row it acts on without a getter
+/// every time; the accessors below are for callers outside the crate.
+pub(super) struct ChatSession<'a> {
+    pub(super) store: &'a mut Store,
+    pub(super) session: Session,
+    pub(super) api_key: String,
+    pub(super) options: SessionOptions,
+    pub(super) history: Vec<ChatMessage>,
+    pub(super) next_seq: i64,
+    pub(super) app: App,
+    pub(super) terminal: Terminal,
 }
+
+impl<'a> ChatSession<'a> {
+    pub(super) fn new(
+        store: &'a mut Store,
+        session: Session,
+        api_key: String,
+        options: SessionOptions,
+        history: Vec<ChatMessage>,
+        next_seq: i64,
+        app: App,
+        terminal: Terminal,
+    ) -> Self {
+        Self {
+            store,
+            session,
+            api_key,
+            options,
+            history,
+            next_seq,
+            app,
+            terminal,
+        }
+    }
+
+}
+
+impl ChatSession<'_> {
+    // ── Borrowed views ──────────────────────────────────────────────────────
+    //
+    // These return the pieces a caller needs *without* `&mut self`, so a call
+    // site never has to hold a second borrow next to a method that mutates.
+
+    pub(super) fn row(&self) -> &Session {
+        &self.session
+    }
+
+    pub(super) fn options(&self) -> &SessionOptions {
+        &self.options
+    }
+
+    pub(super) fn history(&self) -> &[ChatMessage] {
+        &self.history
+    }
+
+    pub(super) fn key(&self) -> &str {
+        &self.api_key
+    }
+
+    /// The row, the key and the options together — the trio every chat and model
+    /// request takes.
+    /// The row, key, options and history together, for a turn call that also
+    /// mutates the history.
+    pub(super) fn store(&mut self) -> &mut Store {
+        self.store
+    }
+
+    pub(super) fn app(&mut self) -> &mut App {
+        &mut self.app
+    }
+
+    pub(super) fn terminal(&mut self) -> &mut Terminal {
+        &mut self.terminal
+    }
+
+    /// Appends `content` as a user message and advances `next_seq`.
+    pub(super) fn remember_active(&self) {
+        crate::remember_active(
+            &self.session.provider,
+            &self.session.base_url,
+            &self.session.model,
+        );
+    }
+
+    pub(super) fn info(&mut self, text: impl Into<String>) {
+        self.app.apply(Update::Info(text.into()));
+    }
+
+    pub(super) fn error(&mut self, text: impl Into<String>) {
+        self.app.apply(Update::Error(text.into()));
+    }
+
+    pub(super) fn warning(&mut self, text: impl Into<String>) {
+        self.app.apply(Update::Warning(text.into()));
+    }
+
+    // ── Transitions ─────────────────────────────────────────────────────────
+
+    /// Open a stored session: reload its rows, rebuild the history from them,
+    /// and reset everything scoped to the session that is being left.
+    pub(super) fn switch(&mut self, target: &str) -> Result<()> {
+        let config = crate::config::load_config().map_err(|error| anyhow::anyhow!("{}", error))?;
+        let LoadedSession {
+            session: loaded,
+            messages,
+        } = self.store.load_session(target)?;
+        let provider = config.get(&loaded.provider).ok_or_else(|| {
+            anyhow::anyhow!(
+                "provider '{}' is not in ~/.agents/config.json",
+                loaded.provider
+            )
+        })?;
+
+        // Memory is re-read for the session being loaded: a switch re-applies the
+        // process's current memory instead of dropping the generated block.
+        let (launch_dir, memory, handoff) = crate::prompt_parts(self.store);
+        let parts = chat::PromptParts {
+            launch_dir: &launch_dir,
+            memory: &memory,
+            handoff: &handoff,
+        };
+        let (loaded_history, loaded_seq) = history_from_session(&loaded, &messages, &parts)?;
+
+        self.api_key = provider.key.clone();
+        self.options =
+            SessionOptions::from_json(&loaded.options_json).with_retry_overrides_from_env();
+        self.history = loaded_history;
+        self.next_seq = loaded_seq;
+        self.session = loaded;
+        self.remember_active();
+        self.adopt_screen();
+
+        self.info(format!(
+            "Switched to session {} ({} messages).",
+            crate::short_session_id(&self.session.id),
+            self.user_message_count()
+        ));
+
+        if let Ok(cwd) = std::env::current_dir() {
+            let cwd = cwd.canonicalize().unwrap_or(cwd);
+            if cwd.to_string_lossy() != self.session.cwd {
+                self.warning(format!(
+                    "Session was created in {}; relative tool paths may not match.",
+                    self.session.cwd
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Start a fresh session on the current provider and model, and adopt it.
+    ///
+    /// The generated prompt parts are rebuilt afterwards, which is what carries a
+    /// `/clear` handoff into the new session and simply re-reads what the last
+    /// session left behind everywhere else.
+    pub(super) fn start_new(&mut self) -> Result<()> {
+        self.create_session()?;
+        self.reload_options();
+        self.adopt_screen();
+        self.rebuild_history();
+        Ok(())
+    }
+
+    /// Start a session on the provider and model the user picked, keeping this
+    /// session's prompt and tool policy.
+    pub(super) fn adopt_provider_model(
+        &mut self,
+        provider: &str,
+        base_url: &str,
+        model: &str,
+        context_window: Option<usize>,
+        api_key: String,
+    ) -> Result<()> {
+        let (cwd, system_prompt, permissions) = (
+            self.session.cwd.clone(),
+            self.session.system_prompt.clone(),
+            self.session.permissions.clone(),
+        );
+        let options_json = self.options.to_json();
+        self.session = self.store.create_session(store::NewSession {
+            provider,
+            base_url,
+            model,
+            cwd: &cwd,
+            system_prompt: &system_prompt,
+            options_json: &options_json,
+            context_window: context_window.map_or(0, |window| window as i64),
+            // Keep the current tool policy across the switch.
+            permissions: &permissions,
+            ..store::NewSession::default()
+        })?;
+        self.api_key = api_key;
+        self.next_seq = 1;
+        self.remember_active();
+        self.adopt_screen();
+        self.rebuild_history();
+        Ok(())
+    }
+
+    /// Truncate the stored transcript and reload the history from it, so the
+    /// compaction state and `next_seq` stay consistent.
+    pub(super) fn rewind(&mut self, seq: i64) -> Result<()> {
+        self.store.rewind_session(&self.session.id, seq)?;
+        self.reload_from_store()
+    }
+
+    /// Reload the session row, history and sequence from the database.
+    pub(super) fn reload_from_store(&mut self) -> Result<()> {
+        let loaded = self.store.load_session(&self.session.id)?;
+        let (launch_dir, memory, handoff) = crate::prompt_parts(self.store);
+        let parts = chat::PromptParts {
+            launch_dir: &launch_dir,
+            memory: &memory,
+            handoff: &handoff,
+        };
+        let (reloaded, seq_after) =
+            history_from_session(&loaded.session, &loaded.messages, &parts)?;
+        self.session = loaded.session;
+        self.history = reloaded;
+        self.next_seq = seq_after;
+        Ok(())
+    }
+
+    /// Re-read the session's options, re-applying the retry overrides from the
+    /// environment, and mirror the two flags the screen shows.
+    pub(super) fn reload_options(&mut self) {
+        self.options =
+            SessionOptions::from_json(&self.session.options_json).with_retry_overrides_from_env();
+        self.app.set_thinking(self.options.thinking);
+        self.app.set_stream(self.options.stream);
+    }
+
+    /// Rebuild the screen for whichever session this now is.
+    ///
+    /// The TODO list and background jobs are scoped by session id, so a
+    /// transition must not leave the previous session's plan, or its jobs
+    /// answering polls, in this one.
+    fn adopt_screen(&mut self) {
+        self.app.reset(session_title(&self.session));
+        self.app.set_thinking(self.options.thinking);
+        self.app.set_stream(self.options.stream);
+        reset_todos_for(&self.session, &mut self.app);
+        reset_background_jobs_for(&self.session);
+        // The working directory may differ between sessions, so the `@` palette's
+        // file list is rebuilt rather than kept from the previous session.
+        set_mention_entries(&mut self.app);
+        seed_history(&mut self.app, &self.history);
+        push_compacted_boundary(&self.store, &self.session, &mut self.app);
+    }
+
+    fn rebuild_history(&mut self) {
+        let (launch_dir, memory, handoff) = crate::prompt_parts(self.store);
+        self.history = initial_history(
+            &self.session,
+            &chat::PromptParts {
+                launch_dir: &launch_dir,
+                memory: &memory,
+                handoff: &handoff,
+            },
+        );
+    }
+
+    /// Create the session row a fresh conversation needs, on the current
+    /// provider and model, with the builder permission profile.
+    fn create_session(&mut self) -> Result<()> {
+        let cwd = std::env::current_dir()
+            .map(|cwd| cwd.canonicalize().unwrap_or(cwd).display().to_string())
+            .unwrap_or_else(|_| ".".to_string());
+        let (provider, base_url, model, context_window) = (
+            self.session.provider.clone(),
+            self.session.base_url.clone(),
+            self.session.model.clone(),
+            self.session.context_window,
+        );
+        let options_json = self.options.to_json();
+        self.session = self.store.create_session(store::NewSession {
+            provider: &provider,
+            base_url: &base_url,
+            model: &model,
+            cwd: &cwd,
+            system_prompt: &system_prompt(),
+            options_json: &options_json,
+            context_window,
+            // A fresh session gets the builder profile: project reads, asks before
+            // writes, shell replacements denied, web tools allowed for the leader.
+            permissions: &permissions::default_session_rules(&cwd),
+            ..store::NewSession::default()
+        })?;
+        Ok(())
+    }
+
+    /// Lists this session provider's models without changing the session.
+    pub(super) async fn show_models(&mut self, client: &Client) {
+        let base_url = self.session.base_url.clone();
+        let key = self.api_key.clone();
+        show_models_tui(client, &self.session.provider, &base_url, &key, &mut self.app).await;
+    }
+
+    /// Re-derives the screen from the current row and history after something
+    /// outside this type changed the session (an activated agent, a `/new`).
+    pub(super) fn reseed_screen(&mut self) {
+        let title = session_title(&self.session);
+        self.app.reset(title);
+        self.app.set_thinking(self.options.thinking);
+        self.app.set_stream(self.options.stream);
+        seed_history(&mut self.app, &self.history);
+    }
+
+    /// Repaints the screen immediately, so a step that blocks the event loop on
+    /// the network shows the busy marker rather than a frozen screen.
+    pub(super) fn repaint(&mut self) -> std::io::Result<()> {
+        self.terminal.draw(&mut self.app)
+    }
+
+    /// The row, key and store together, for a call that reads the session and
+    /// writes to the database — one borrow of each, so the compiler sees no
+    /// overlap.
+    pub(super) fn row_key_store(&mut self) -> (&Session, &str, &mut Store) {
+        (&self.session, &self.api_key, &mut *self.store)
+    }
+
+    /// The session row and the store together, for a call that mutates the row
+    /// and writes to the database in one step.
+    pub(super) fn row_and_store(&mut self) -> (&mut Session, &mut Store) {
+        let Self { session, store, .. } = self;
+        (session, store)
+    }
+
+    /// The row, key, history and store together, for a model request that reads
+    /// the session and writes to the database.
+    pub(super) fn model_views(&mut self) -> (&Session, &str, &Vec<ChatMessage>, &mut Store) {
+        let Self {
+            session,
+            api_key,
+            history,
+            store,
+            ..
+        } = self;
+        (session, api_key, history, store)
+    }
+
+    /// Runs `/loop`: one ordinary turn per iteration, with the UI live between
+    /// and during them.
+    pub(super) async fn run_loop(
+        &mut self,
+        client: &Client,
+        request: commands::LoopRequest,
+        steering: &Steering,
+        cancel: &CancelToken,
+        updates_tx: &Sender<Update>,
+        events: &Receiver<Event>,
+        updates: &Receiver<Update>,
+    ) -> Result<TurnOutcome> {
+        run_ui_loop(
+            client,
+            &mut self.session,
+            &self.api_key,
+            &mut self.options,
+            &mut self.history,
+            &mut self.next_seq,
+            &mut *self.store,
+            request,
+            steering,
+            cancel,
+            updates_tx,
+            events,
+            updates,
+            &mut self.app,
+            &mut self.terminal,
+        )
+        .await
+    }
+
+    /// Shows the compacted-context boundary for this session's current summary,
+    /// replacing any boundary already on screen.
+    pub(super) fn push_compacted_boundary(&mut self) {
+        push_compacted_boundary(&mut *self.store, &self.session, &mut self.app);
+    }
+
+    /// Runs `/compact` against the live event loop, keeping it responsive and
+    /// cancellable with Ctrl-C. Returns `true` when the user quit.
+    pub(super) async fn run_compact(
+        &mut self,
+        client: &Client,
+        updates_tx: &Sender<Update>,
+        events: &Receiver<Event>,
+        updates: &Receiver<Update>,
+    ) -> Result<bool> {
+        run_ui_compact(
+            client,
+            &self.session,
+            &self.api_key,
+            &mut *self.store,
+            &mut self.history,
+            self.next_seq,
+            updates_tx,
+            events,
+            updates,
+            &mut self.app,
+            &mut self.terminal,
+        )
+        .await
+    }
+
+    /// Runs `/review` against the live event loop. Returns `true` when the user
+    /// quit.
+    pub(super) async fn run_review(
+        &mut self,
+        client: &Client,
+        target: Option<&str>,
+        updates_tx: &Sender<Update>,
+        events: &Receiver<Event>,
+        updates: &Receiver<Update>,
+    ) -> Result<bool> {
+        run_ui_review(
+            client,
+            &mut self.session,
+            &self.api_key,
+            &mut self.options,
+            &mut self.history,
+            &mut self.next_seq,
+            &mut *self.store,
+            target,
+            updates_tx,
+            events,
+            updates,
+            &mut self.app,
+            &mut self.terminal,
+        )
+        .await
+    }
+
+    /// Messages the model actually sees, excluding the system prompt.
+    pub(super) fn user_message_count(&self) -> usize {
+        self.history
+            .iter()
+            .filter(|message| !message.is_system())
+            .count()
+    }
+
+    /// Drop everything scoped to the session being left: its TODO plan and its
+    /// background jobs.
+    pub(super) fn reset_session_scoped_state(&mut self) {
+        reset_todos_for(&self.session, &mut self.app);
+        reset_background_jobs_for(&self.session);
+    }
+
+    /// Runs one turn against the live event loop, repainting and handling keys
+    /// while the request is in flight.
+    ///
+    /// A method rather than a free function because the turn needs the row, the
+    /// key, the options, the history, the sequence number, the store, the screen
+    /// and the terminal — every piece this type already owns — and taking them
+    /// one borrow at a time from a caller would mean nine parameters again.
+    pub(super) async fn run_turn(
+        &mut self,
+        client: &Client,
+        submission: Submission<'_>,
+        steering: &Steering,
+        cancel: &CancelToken,
+        updates_tx: &Sender<Update>,
+        events: &Receiver<Event>,
+        updates: &Receiver<Update>,
+    ) -> Result<TurnOutcome> {
+        run_ui_turn(
+            client,
+            &mut self.session,
+            &self.api_key,
+            &mut self.options,
+            &mut self.history,
+            &mut self.next_seq,
+            &mut *self.store,
+            submission,
+            steering,
+            cancel,
+            updates_tx,
+            events,
+            updates,
+            &mut self.app,
+            &mut self.terminal,
+        )
+        .await
+    }
+
+    /// Open the `/sessions` picker.
+    pub(super) fn open_session_picker(&mut self) {
+        // Only sessions the user started: sub-agent runs are evidence to resume
+        // by id, not entries in the picker.
+        match self.store.list_root_sessions(100) {
+            Ok(sessions) if sessions.is_empty() => {
+                self.info("No saved sessions yet.".to_string());
+            }
+            Ok(sessions) => {
+                let items = sessions
+                    .into_iter()
+                    .map(|session| SessionChoice {
+                        id: session.id,
+                        title: if session.title.is_empty() {
+                            "(untitled)".to_string()
+                        } else {
+                            session.title
+                        },
+                        detail: format!(
+                            "{} msgs · {} · {}",
+                            session.message_count,
+                            crate::clip(&session.model, 24),
+                            session.updated_at
+                        ),
+                    })
+                    .collect();
+                self.app.apply(Update::Sessions(items));
+            }
+            Err(error) => self.error(format!("Could not list sessions: {:#}", error)),
+        }
+    }
+
+    /// Lists every stored user turn, including ones hidden by a compaction, and
+    /// opens the rewind picker. The picker's ids are the messages' `seq` values.
+    pub(super) fn open_rewind(&mut self) {
+        match self.store.rewind_points(&self.session.id) {
+            Ok(points) if points.is_empty() => {
+                self.info("No earlier messages to rewind to.".to_string());
+            }
+            Ok(points) => {
+                let items = points
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, point)| SessionChoice {
+                        id: point.seq.to_string(),
+                        title: point.preview,
+                        detail: format!("turn {} · seq {}", index + 1, point.seq),
+                    })
+                    .collect();
+                self.app.apply(Update::Rewind(items));
+            }
+            Err(error) => self.error(format!("Could not list rewind points: {:#}", error)),
+        }
+    }
+}
+
 
 /// Registers the installed skill names with the input palette so `/skill:<name>`
 /// can be completed instead of typed from a long list of long names.
 pub(super) fn set_skill_entries(app: &mut App) {
-    let entries = match commands::list_skills() {
+    let entries = match commands::SkillStore::default().and_then(|store| store.list()) {
         Ok(skills) => skills
             .into_iter()
             .map(|skill| CommandEntry {
@@ -32,6 +591,14 @@ pub(super) fn set_mention_entries(app: &mut App) {
     app.set_mentions(crate::mentions::palette_entries_here());
 }
 
+pub(super) fn session_title(session: &Session) -> String {
+    format!(
+        "my-rust-harness  ·  {}  ·  session {}",
+        session.model,
+        crate::short_session_id(&session.id)
+    )
+}
+
 /// Give the TODO pane a fresh owner for `session` and drop the previous
 /// session's plan.
 ///
@@ -44,215 +611,20 @@ pub(super) fn reset_todos_for(session: &Session, app: &mut App) {
     app.set_todos(Todos::default());
 }
 
-/// Drop the previous session's background jobs.
-///
-/// TODO items are in-memory process state, so a `/new`, a session switch, or a
-/// provider switch would otherwise keep showing the old session's groups. The
-/// tools are already scoped by session id; this is the display half.
+/// Drop the previous session's background jobs, scoped the same way as the TODO
+/// list: a transition must not leave the old session's jobs answering polls in
+/// the new one.
 pub(super) fn reset_background_jobs_for(session: &Session) {
     tools::clear_background_session(&session.id);
 }
 
-/// Point the pane at `session` without clearing (startup, or an agent that
+/// Point the TODO pane at `session` without clearing (startup, or an agent that
 /// updated the current session instead of creating a new one).
 pub(super) fn adopt_todos_for(session: &Session, app: &mut App) {
     todo::todo_api().set_ui_owner(Some(session.id.clone()));
     app.set_todos(
         Todos::from_json(&todo::todo_api().snapshot_json()).unwrap_or_default(),
     );
-}
-
-pub(super) fn open_session_picker(store: &Store, app: &mut App) {
-    // Only sessions the user started: sub-agent runs are evidence to resume by
-    // id, not entries in the picker.
-    match store.list_root_sessions(100) {
-        Ok(sessions) if sessions.is_empty() => {
-            app.apply(Update::Info("No saved sessions yet.".to_string()));
-        }
-        Ok(sessions) => {
-            let items = sessions
-                .into_iter()
-                .map(|session| SessionChoice {
-                    id: session.id,
-                    title: if session.title.is_empty() {
-                        "(untitled)".to_string()
-                    } else {
-                        session.title
-                    },
-                    detail: format!(
-                        "{} msgs · {} · {}",
-                        session.message_count,
-                        crate::clip(&session.model, 24),
-                        session.updated_at
-                    ),
-                })
-                .collect();
-            app.apply(Update::Sessions(items));
-        }
-        Err(error) => app.apply(Update::Error(format!(
-            "Could not list sessions: {:#}",
-            error
-        ))),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn switch_session(
-    store: &mut Store,
-    target: &str,
-    app: &mut App,
-    session: &mut Session,
-    api_key: &mut String,
-    options: &mut SessionOptions,
-    history: &mut Vec<ChatMessage>,
-    next_seq: &mut i64,
-) -> Result<()> {
-    let config = crate::config::load_config().map_err(|error| anyhow::anyhow!("{}", error))?;
-    let LoadedSession {
-        session: loaded,
-        messages,
-    } = store.load_session(target)?;
-    let provider = config.get(&loaded.provider).ok_or_else(|| {
-        anyhow::anyhow!(
-            "provider '{}' is not in ~/.agents/config.json",
-            loaded.provider
-        )
-    })?;
-    // Memory is re-read for the session being loaded: a switch re-applies the
-    // process's current memory instead of dropping the generated block.
-    let (launch_dir, memory, handoff) = crate::prompt_parts(store);
-    let parts = chat::PromptParts {
-        launch_dir: &launch_dir,
-        memory: &memory,
-        handoff: &handoff,
-    };
-    let (loaded_history, loaded_seq) = history_from_session(&loaded, &messages, &parts)?;
-
-    *api_key = provider.key.clone();
-    *options = SessionOptions::from_json(&loaded.options_json).with_retry_overrides_from_env();
-    *history = loaded_history;
-    *next_seq = loaded_seq;
-    *session = loaded;
-    crate::remember_active(&session.provider, &session.base_url, &session.model);
-
-    app.reset(session_title(session));
-    app.set_thinking(options.thinking);
-    app.set_stream(options.stream);
-    // The TODO list belongs to the session that created it; a switch starts a
-    // new group instead of inheriting (or showing) the previous plan.
-    reset_todos_for(session, app);
-    // Background jobs are scoped the same way; a switch must not leave the
-    // previous session's jobs answering polls in this one.
-    reset_background_jobs_for(session);
-    // The working directory may differ between sessions, so the `@` palette's
-    // file list is rebuilt rather than kept from the previous session.
-    set_mention_entries(app);
-    seed_history(app, history);
-    push_compacted_boundary(store, session, app);
-    app.apply(Update::Info(format!(
-        "Switched to session {} ({} messages).",
-        crate::short_session_id(&session.id),
-        history
-            .iter()
-            .filter(|message| message.role != "system")
-            .count()
-    )));
-
-    if let Ok(cwd) = std::env::current_dir() {
-        let cwd = cwd.canonicalize().unwrap_or(cwd);
-        if cwd.to_string_lossy() != session.cwd {
-            app.apply(Update::Warning(format!(
-                "Session was created in {}; relative tool paths may not match.",
-                session.cwd
-            )));
-        }
-    }
-
-    Ok(())
-}
-
-pub(super) fn create_new_session(
-    store: &mut Store,
-    current: &Session,
-    options: &SessionOptions,
-    app: &mut App,
-) -> Result<Session> {
-    let system_prompt = system_prompt();
-    let options_json = options.to_json();
-    let cwd = std::env::current_dir()
-        .map(|cwd| cwd.canonicalize().unwrap_or(cwd).display().to_string())
-        .unwrap_or_else(|_| ".".to_string());
-    let new_session = store.create_session(store::NewSession {
-        provider: &current.provider,
-        base_url: &current.base_url,
-        model: &current.model,
-        cwd: &cwd,
-        system_prompt: &system_prompt,
-        options_json: &options_json,
-        context_window: current.context_window,
-        // A fresh session gets the builder profile: project reads, asks before
-        // writes, shell replacements denied, web tools allowed for the leader.
-        permissions: &permissions::default_session_rules(&cwd),
-        ..store::NewSession::default()
-    })?;
-    app.apply(Update::Info(format!(
-        "Created new session {}.",
-        crate::short_session_id(&new_session.id)
-    )));
-    Ok(new_session)
-}
-
-/// Lists every stored user turn, including ones hidden by a compaction, and
-/// opens the rewind picker. The picker's ids are the messages' `seq` values.
-pub(super) fn open_rewind(store: &Store, session_id: &str, app: &mut App) {
-    match store.rewind_points(session_id) {
-        Ok(points) if points.is_empty() => {
-            app.apply(Update::Info(
-                "No earlier messages to rewind to.".to_string(),
-            ));
-        }
-        Ok(points) => {
-            let items = points
-                .into_iter()
-                .enumerate()
-                .map(|(index, point)| SessionChoice {
-                    id: point.seq.to_string(),
-                    title: point.preview,
-                    detail: format!("turn {} · seq {}", index + 1, point.seq),
-                })
-                .collect();
-            app.apply(Update::Rewind(items));
-        }
-        Err(error) => app.apply(Update::Error(format!(
-            "Could not list rewind points: {:#}",
-            error
-        ))),
-    }
-}
-
-/// Truncates the stored transcript and reloads the in-memory history from it,
-/// so compaction state and `next_seq` stay consistent after a rewind.
-pub(super) fn rewind_chat(
-    store: &mut Store,
-    session: &mut Session,
-    seq: i64,
-    history: &mut Vec<ChatMessage>,
-    next_seq: &mut i64,
-) -> Result<()> {
-    store.rewind_session(&session.id, seq)?;
-    let loaded = store.load_session(&session.id)?;
-    let (launch_dir, memory, handoff) = crate::prompt_parts(store);
-    let parts = chat::PromptParts {
-        launch_dir: &launch_dir,
-        memory: &memory,
-        handoff: &handoff,
-    };
-    let (rewound, seq_after) =
-        history_from_session(&loaded.session, &loaded.messages, &parts)?;
-    *session = loaded.session;
-    *history = rewound;
-    *next_seq = seq_after;
-    Ok(())
 }
 
 pub(super) fn seed_history(app: &mut App, history: &[ChatMessage]) {
@@ -307,13 +679,9 @@ fn stub(text: &str, max: usize) -> String {
 /// `store.save_compaction`, which takes the id rather than a `&mut Session`, so
 /// the in-memory copy is stale at exactly the moment this runs.
 ///
-/// The raw folded rows are read on demand. A read failure is cosmetic only — it
-/// warns and leaves the transcript alone rather than failing the switch.
-///
-/// If the transcript already has a compacted boundary (a previous compaction on
-/// an earlier span, or this same one), it is replaced in place instead of
-/// stacking a second boundary: one summary covers one span, and the newest
-/// summary supersedes the older one.
+/// A read failure is cosmetic only — it warns and leaves the transcript alone.
+/// If the transcript already has a boundary it is replaced in place rather than
+/// stacked: one summary covers one span, and the newest supersedes the older.
 pub(crate) fn push_compacted_boundary(store: &Store, session: &Session, app: &mut App) {
     let (summary, compacted_until) = match store.compaction_state(&session.id) {
         Ok(Some(state)) => state,
@@ -340,10 +708,9 @@ pub(crate) fn push_compacted_boundary(store: &Store, session: &Session, app: &mu
         }
     };
     // The expanded row is the *summary*, which is what the model was given and
-    // therefore what the reader needs to check. The raw folded rows are shown
-    // after it, but only as stubs: replaying the tool output here is what made
-    // the row unusable as a summary, and the full text is still in the DB if it
-    // is ever needed.
+    // therefore what the reader needs to check. The raw folded rows follow as
+    // stubs: replaying the tool output here is what made the row unusable as a
+    // summary, and the full text is still in the DB if it is ever needed.
     let mut body = format!("What the model was given instead of these turns:\n{summary}\n");
     let mut chars = body.chars().count();
     const MAX_CHARS: usize = 20_000;
@@ -372,9 +739,6 @@ pub(crate) fn push_compacted_boundary(store: &Store, session: &Session, app: &mu
         body.push_str(&line);
         chars += line.chars().count();
     }
-    // One summary covers one span, so a new one supersedes the old boundary
-    // rather than stacking a second: after a re-compaction the reader must not
-    // be shown a stale span alongside the current one.
     let replace_index = app
         .entries_mut()
         .iter()

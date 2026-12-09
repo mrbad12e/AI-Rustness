@@ -1,19 +1,13 @@
 use super::*;
 
-/// Whether a command hint describes a required argument (as opposed to the
-/// optional `[on|off]` or `[<name>|add]` forms).
-///
-/// A hint can put optional arguments before the required one — `/loop
-/// [<iterations>] <task>` — so every word is inspected, not only the first.
+/// Whether a command hint describes a required argument.
 pub(super) fn requires_argument(arguments: &str) -> bool {
     arguments
         .split_whitespace()
         .any(|part| part.starts_with('<'))
 }
 
-/// Scores a case-insensitive subsequence match, or `None` when the needle does
-/// not fit. Exact and prefix matches dominate; consecutive characters and an
-/// early first match improve the rest.
+/// Scores a case-insensitive subsequence match, or `None` when it does not fit.
 pub(super) fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
@@ -51,18 +45,8 @@ pub(super) fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
     Some(score)
 }
 
-/// Default permission rules offered during agent creation. The user toggles
-/// each rule between allow and deny; rules left at their default are saved as
-/// presented.
-///
-/// This is the *agent* allowlist, not [`permissions::default_session_rules`]:
-/// an agent is an explicit persona, so it starts with a narrow set. Unlisted
-/// commands ask (the final catch-all) rather than being denied outright, so a
-/// newly created agent can still run a build after the user approves it.
-///
-/// An **empty** list means allow-all in this harness — `policy_for_session`
-/// returns `Policy::allow_all()` for a session with no stored rules — which is
-/// what the form's "allow all" choice stores. It does not mean deny-by-default.
+/// The agent allowlist offered during agent creation. An empty list means
+/// allow-all, not deny-by-default.
 pub(super) fn default_permissions() -> Vec<Rule> {
     vec![
         Rule::allow_read("src/**"),

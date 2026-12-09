@@ -12,148 +12,221 @@ use crate::markdown::{Span, Style};
 use super::draw_spans;
 use super::wrap::{clip_to_width, push_span_merged, spans_width, text_width};
 
-/// Draws a centered list over the transcript. `title` labels the box and
-/// `empty` is shown instead of rows, so an open panel never looks broken.
-pub(super) fn draw_panel(
-    out: &mut impl Write,
-    title: &str,
-    rows: &[String],
+/// A centered boxed list over the transcript.
+pub(super) struct Panel<'a> {
+    title: &'a str,
+    rows: &'a [String],
+    /// `usize::MAX` means no selection: a read-only list draws without a
+    /// highlight instead of `min()` collapsing it onto the last row and making
+    /// a static item look like the cursor position.
     selected: usize,
-    empty: &str,
+    empty: &'a str,
     width: usize,
     bottom_row: usize,
-) -> io::Result<()> {
-    let area = bottom_row.saturating_sub(1);
-    let panel_width = width.min(88);
-    if area < 3 || panel_width < 10 {
-        return Ok(());
-    }
+}
 
-    let inner = panel_width - 4;
-    let item_rows = area.saturating_sub(2).max(1);
-    let visible = item_rows.min(rows.len());
-    let empty_row = rows.is_empty();
-    let panel_height = visible + 2 + usize::from(empty_row);
-    let top = 1 + area.saturating_sub(panel_height) / 2;
-    let left = (width - panel_width) / 2;
-
-    let border = Style::fg(Color::DarkGrey);
-    let title_style = Style {
-        fg: Some(Color::Cyan),
-        bold: true,
-        ..Style::default()
-    };
-    let margin = vec![Span::new(" ".repeat(left), Style::default())];
-
-    let title = clip_to_width(title, panel_width.saturating_sub(4));
-    let mut top_spans = margin.clone();
-    push_span_merged(&mut top_spans, Span::new("┌", border));
-    push_span_merged(&mut top_spans, Span::new(title.clone(), title_style));
-    let fill = panel_width.saturating_sub(2 + text_width(&title));
-    push_span_merged(&mut top_spans, Span::new("─".repeat(fill), border));
-    push_span_merged(&mut top_spans, Span::new("┐", border));
-    draw_spans(out, top, width, &top_spans)?;
-
-    // `usize::MAX` means "no selection": a read-only list (the permission
-    // prompt) then draws without a highlight, instead of `min()` collapsing it
-    // onto the last row and making a static item look like the current cursor
-    // position.
-    let no_selection = selected == usize::MAX;
-    let selected = if no_selection {
-        0
-    } else {
-        selected.min(rows.len().saturating_sub(1))
-    };
-    let start = if rows.len() > visible {
-        selected
-            .saturating_sub(visible / 2)
-            .min(rows.len() - visible)
-    } else {
-        0
-    };
-
-    if empty_row {
-        draw_panel_row(
-            out,
-            top + 1,
+impl<'a> Panel<'a> {
+    pub(super) fn new(
+        title: &'a str,
+        rows: &'a [String],
+        selected: usize,
+        empty: &'a str,
+        width: usize,
+        bottom_row: usize,
+    ) -> Self {
+        Self {
+            title,
+            rows,
+            selected,
+            empty,
             width,
-            inner,
-            &margin,
-            &[Span::new(
-                format!("  {}", empty),
-                Style {
-                    fg: Some(Color::DarkGrey),
-                    italic: true,
-                    ..Style::default()
-                },
-            )],
-            border,
-        )?;
-    } else {
-        for (offset, row) in rows[start..start + visible].iter().enumerate() {
-            let is_selected = !no_selection && start + offset == selected;
-            let marker = if is_selected { "▸ " } else { "  " };
-            let content = clip_to_width(&format!("{}{}", marker, row), inner);
-            let style = if is_selected {
-                Style {
-                    bg: Some(Color::DarkGrey),
-                    bold: true,
-                    ..Style::default()
-                }
-            } else {
-                Style::default()
-            };
-            draw_panel_row(
-                out,
-                top + 1 + offset,
-                width,
-                inner,
-                &margin,
-                &[Span::new(content, style)],
-                border,
-            )?;
+            bottom_row,
         }
     }
 
-    let mut bottom_spans = margin;
-    push_span_merged(&mut bottom_spans, Span::new("└", border));
-    push_span_merged(
-        &mut bottom_spans,
-        Span::new("─".repeat(panel_width.saturating_sub(2)), border),
-    );
-    push_span_merged(&mut bottom_spans, Span::new("┘", border));
-    draw_spans(
-        out,
-        top + 1 + empty_row as usize + visible,
-        width,
-        &bottom_spans,
-    )?;
+    /// Draws nothing when the area is too small for a box.
+    pub(super) fn draw(&self, out: &mut impl Write) -> io::Result<()> {
+        let Some(area) = self.area() else {
+            return Ok(());
+        };
+        let inner = self.width().saturating_sub(4);
+        let visible = self.visible();
+        let empty_row = self.rows.is_empty();
+        let top = self.geometry(area).top;
+        let margin = vec![Span::new(" ".repeat(self.left()), Style::default())];
+        let border = Style::fg(Color::DarkGrey);
 
-    Ok(())
+        self.draw_top_border(out, top, &margin, border)?;
+
+        if empty_row {
+            self.draw_row(
+                out,
+                top + 1,
+                inner,
+                &margin,
+                &[Span::new(
+                    format!("  {}", self.empty),
+                    Style {
+                        fg: Some(Color::DarkGrey),
+                        italic: true,
+                        ..Style::default()
+                    },
+                )],
+                border,
+            )?;
+        } else {
+            let start = self.scroll_start(visible);
+            for (offset, row) in self.rows[start..start + visible].iter().enumerate() {
+                let is_selected = self.selected != usize::MAX && start + offset == self.selected;
+                let marker = if is_selected { "▸ " } else { "  " };
+                let style = if is_selected {
+                    Style {
+                        bg: Some(Color::DarkGrey),
+                        bold: true,
+                        ..Style::default()
+                    }
+                } else {
+                    Style::default()
+                };
+                self.draw_row(
+                    out,
+                    top + 1 + offset,
+                    inner,
+                    &margin,
+                    &[Span::new(
+                        clip_to_width(&format!("{marker}{row}"), inner),
+                        style,
+                    )],
+                    border,
+                )?;
+            }
+        }
+
+        self.draw_bottom_border(out, top, visible, empty_row, &margin, border)
+    }
+
+    /// `None` when the space above the composer cannot hold a box.
+    fn area(&self) -> Option<usize> {
+        let area = self.bottom_row.saturating_sub(1);
+        (area >= 3 && self.width() >= 10).then_some(area)
+    }
+
+    fn width(&self) -> usize {
+        self.width.min(88)
+    }
+
+    fn left(&self) -> usize {
+        (self.width.saturating_sub(self.width())) / 2
+    }
+
+    fn visible(&self) -> usize {
+        self.area()
+            .map(|area| area.saturating_sub(2).max(1).min(self.rows.len()))
+            .unwrap_or(0)
+    }
+
+    /// The box's rows, so a caller can reserve the same space the draw uses.
+    pub(super) fn geometry(&self, area: usize) -> PanelGeometry {
+        let visible = self.visible();
+        let height = visible + 2 + usize::from(self.rows.is_empty());
+        PanelGeometry {
+            width: self.width(),
+            height,
+            top: 1 + area.saturating_sub(height) / 2,
+            left: self.left(),
+        }
+    }
+
+    /// Rows scroll around the selection once they overflow the budget.
+    fn scroll_start(&self, visible: usize) -> usize {
+        let selected = self.selected.min(self.rows.len().saturating_sub(1));
+        if self.rows.len() > visible {
+            selected.saturating_sub(visible / 2).min(self.rows.len() - visible)
+        } else {
+            0
+        }
+    }
+
+    fn draw_top_border(
+        &self,
+        out: &mut impl Write,
+        top: usize,
+        margin: &[Span],
+        border: Style,
+    ) -> io::Result<()> {
+        let title = clip_to_width(self.title, self.width().saturating_sub(4));
+        let title_style = Style {
+            fg: Some(Color::Cyan),
+            bold: true,
+            ..Style::default()
+        };
+        let mut spans = margin.to_vec();
+        push_span_merged(&mut spans, Span::new("┌", border));
+        push_span_merged(&mut spans, Span::new(title.clone(), title_style));
+        let fill = self.width().saturating_sub(2 + text_width(&title));
+        push_span_merged(&mut spans, Span::new("─".repeat(fill), border));
+        push_span_merged(&mut spans, Span::new("┐", border));
+        draw_spans(out, top, self.width, &spans)
+    }
+
+    fn draw_bottom_border(
+        &self,
+        out: &mut impl Write,
+        top: usize,
+        visible: usize,
+        empty_row: bool,
+        margin: &[Span],
+        border: Style,
+    ) -> io::Result<()> {
+        let mut spans = margin.to_vec();
+        push_span_merged(&mut spans, Span::new("└", border));
+        push_span_merged(
+            &mut spans,
+            Span::new("─".repeat(self.width().saturating_sub(2)), border),
+        );
+        push_span_merged(&mut spans, Span::new("┘", border));
+        draw_spans(
+            out,
+            top + 1 + usize::from(empty_row) + visible,
+            self.width,
+            &spans,
+        )
+    }
+
+    /// One bordered row: content padded to the inner width. It never clears the
+    /// terminal, so a pane beside the transcript leaves it untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_row(
+        &self,
+        out: &mut impl Write,
+        row: usize,
+        inner: usize,
+        margin: &[Span],
+        content: &[Span],
+        border: Style,
+    ) -> io::Result<()> {
+        let mut spans = margin.to_vec();
+        push_span_merged(&mut spans, Span::new("│", border));
+        push_span_merged(&mut spans, Span::new(" ", Style::default()));
+        let used = spans_width(content);
+        for span in content {
+            push_span_merged(&mut spans, span.clone());
+        }
+        if used < inner {
+            let pad_style = content.first().map(|span| span.style).unwrap_or_default();
+            push_span_merged(&mut spans, Span::new(" ".repeat(inner - used), pad_style));
+        }
+        push_span_merged(&mut spans, Span::new(" ", Style::default()));
+        push_span_merged(&mut spans, Span::new("│", border));
+        draw_spans(out, row, self.width, &spans)
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_panel_row(
-    out: &mut impl Write,
-    row: usize,
-    width: usize,
-    inner: usize,
-    margin: &[Span],
-    content: &[Span],
-    border: Style,
-) -> io::Result<()> {
-    let mut spans = margin.to_vec();
-    push_span_merged(&mut spans, Span::new("│", border));
-    push_span_merged(&mut spans, Span::new(" ", Style::default()));
-    let used = spans_width(content);
-    for span in content {
-        push_span_merged(&mut spans, span.clone());
-    }
-    if used < inner {
-        let pad_style = content.first().map(|span| span.style).unwrap_or_default();
-        push_span_merged(&mut spans, Span::new(" ".repeat(inner - used), pad_style));
-    }
-    push_span_merged(&mut spans, Span::new(" ", Style::default()));
-    push_span_merged(&mut spans, Span::new("│", border));
-    draw_spans(out, row, width, &spans)
+/// Where a boxed list lands, so a caller can reserve the space a draw uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PanelGeometry {
+    pub(super) width: usize,
+    pub(super) height: usize,
+    pub(super) top: usize,
+    pub(super) left: usize,
 }

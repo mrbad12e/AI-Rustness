@@ -7,7 +7,7 @@
 //! freeze one run's state into every later resume.
 
 use anyhow::Result;
-use chat_protocol::{ChatMessage, ToolCall};
+use chat_protocol::{ChatMessage, Role, ToolCall};
 use store::{Session, StoredMessage};
 
 /// Marks the generated launch-directory note inside the system message. An HTML
@@ -122,12 +122,10 @@ pub fn with_launch_dir(prompt: &str, cwd: &str) -> String {
 /// the generated parts: those are composed here so they always describe this run,
 /// and are never frozen into stored history.
 pub fn initial_history(session: &Session, parts: &PromptParts<'_>) -> Vec<ChatMessage> {
-    vec![ChatMessage {
-        role: "system".to_string(),
-        content: Some(compose_system_prompt(&session.system_prompt, parts)),
-        tool_call_id: None,
-        tool_calls: None,
-    }]
+    vec![ChatMessage::new(
+        Role::SYSTEM,
+        compose_system_prompt(&session.system_prompt, parts),
+    )]
 }
 
 /// Like [`history_from_stored`], but also re-inserts the session's compaction
@@ -141,16 +139,12 @@ pub fn history_from_session(
     let (mut history, next_seq) = history_from_stored(messages)?;
     // A resumed session may run in a different directory with different applicable
     // memory, so the generated parts are rebuilt from what is true now.
-    if let Some(system) = history.first_mut().filter(|m| m.role == "system") {
+    if let Some(system) = history.first_mut().filter(|m| m.is_system()) {
         let prompt = system.content.as_deref().unwrap_or_default();
         system.content = Some(compose_system_prompt(prompt, parts));
     }
     if !session.context_summary.is_empty() {
-        let index = usize::from(
-            history
-                .first()
-                .is_some_and(|message| message.role == "system"),
-        );
+        let index = usize::from(history.first().is_some_and(|message| message.is_system()));
         history.insert(index, context::summary_message(&session.context_summary));
     }
     Ok((history, next_seq))
@@ -166,8 +160,9 @@ pub fn history_from_stored(messages: &[StoredMessage]) -> Result<(Vec<ChatMessag
             Some(json) => Some(serde_json::from_str::<Vec<ToolCall>>(json)?),
             None => None,
         };
+        let role = Role::from(message.role.as_str());
         history.push(ChatMessage {
-            role: message.role.clone(),
+            role,
             content: message.content.clone(),
             tool_call_id: message.tool_call_id.clone(),
             tool_calls,

@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use chat_protocol::{ChatMessage, ChatObserver, SessionOptions, ThinkingKwargs};
 use permissions::{
-    combine, AccessGrant, Action, Approval, ApprovalRequest, Approver, Policy, Rule, Verdict,
+    AccessGrant, Action, Approval, ApprovalRequest, Approver, Policy, Rule, Verdict,
 };
 use reqwest::Client;
 use serde_json::Value;

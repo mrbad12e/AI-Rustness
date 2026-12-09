@@ -5,32 +5,24 @@ fn the_fact_sections_come_from_observed_tool_calls() {
     // These are the harness's contribution and cannot be hallucinated: a path is
     // here because a tool opened it, a command because a shell ran it.
     let history = vec![
-        chat_protocol::ChatMessage {
-            role: "assistant".to_string(),
-            content: None,
-            tool_call_id: None,
-            tool_calls: Some(vec![chat_protocol::ToolCall {
-                id: "1".to_string(),
-                type_field: "function".to_string(),
-                function: chat_protocol::FunctionCall {
-                    name: "read_file".to_string(),
-                    arguments: r#"{"path":"crates/store/src/lib.rs"}"#.to_string(),
-                },
-            }]),
-        },
-        chat_protocol::ChatMessage {
-            role: "assistant".to_string(),
-            content: None,
-            tool_call_id: None,
-            tool_calls: Some(vec![chat_protocol::ToolCall {
-                id: "2".to_string(),
-                type_field: "function".to_string(),
-                function: chat_protocol::FunctionCall {
-                    name: "bash".to_string(),
-                    arguments: r#"{"command":"cargo test -p store"}"#.to_string(),
-                },
-            }]),
-        },
+        chat_protocol::ChatMessage::from_response(
+            chat_protocol::Role::ASSISTANT,
+            None,
+            vec![chat_protocol::ToolCall::function(
+                "1",
+                "read_file",
+                r#"{"path":"crates/store/src/lib.rs"}"#,
+            )],
+        ),
+        chat_protocol::ChatMessage::from_response(
+            chat_protocol::Role::ASSISTANT,
+            None,
+            vec![chat_protocol::ToolCall::function(
+                "2",
+                "bash",
+                r#"{"command":"cargo test -p store"}"#,
+            )],
+        ),
     ];
     let facts = handoff::fact_sections(&history);
     assert!(facts.contains("## Files touched"), "{facts}");
@@ -44,12 +36,10 @@ fn the_fact_sections_come_from_observed_tool_calls() {
 fn a_session_that_ran_no_tools_has_no_fact_sections() {
     // An empty `## Files touched` heading would be a section the checker then has
     // to special-case; omitting it is the honest form.
-    let history = vec![chat_protocol::ChatMessage {
-        role: "user".to_string(),
-        content: Some("hello".to_string()),
-        tool_call_id: None,
-        tool_calls: None,
-    }];
+    let history = vec![chat_protocol::ChatMessage::new(
+        chat_protocol::Role::USER,
+        "hello",
+    )];
     assert!(handoff::fact_sections(&history).trim().is_empty());
 }
 

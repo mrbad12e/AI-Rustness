@@ -1,34 +1,23 @@
 //! Docked TODO pane: the model's plan, shown beside the transcript.
 //!
-//! The pane is ambient while the model has a list, not a
-//! modal: it shares the screen with the transcript instead of covering it. One
-//! entry per item with a completion box and its title; the short handle is left
-//! off because the pane is read by a human (the model already has the handles
-//! from `todo_list`). A progress bar heads the list: watching a long task
-//! advance is the point, and a "3/8" count answers "how much is left" faster
-//! than counting boxes.
-//!
-//! A title wraps onto continuation rows indented under the box, because a step
-//! the model describes in a sentence is wider than the pane and a clipped line
-//! hides the half that says what remains to be done.
-//!
-//! Below the width breakpoint the pane is skipped and the status-line gauge is
-//! the fallback.
+//! The pane is ambient while the model has a list, not a modal: it shares the
+//! screen with the transcript instead of covering it. One entry per item with a
+//! completion box and its title; the short handle is left off because the pane
+//! is read by a human. A progress bar heads the list, and a title wraps onto
+//! continuation rows indented under the box rather than losing its second half.
 
 use std::io::{self, Write};
 
 use crossterm::style::Color;
 
-use crate::app::{App, PanelSection, TodoRow};
+use crate::app::{App, PanelSection, TodoRow, Todos};
 use crate::markdown::{Span, Style};
 
 use super::draw_spans_at;
 use super::draw_text_at;
-use super::wrap::{text_width, wrap_spans};
+use super::progress::ProgressBar;
+use super::wrap::wrap_spans;
 use super::RenderedLine;
-
-/// Width of the progress bar drawn beside the count.
-const BAR_WIDTH: usize = 20;
 
 /// One owner's slice of the list, in the order its items first appeared.
 struct Group<'a> {
@@ -39,60 +28,135 @@ struct Group<'a> {
     total: usize,
 }
 
-/// Split the list into owner groups, with the presented session's group first.
-///
-/// Items arrive newest-first overall, so grouping preserves that within each
-/// owner. A single group is drawn flat (the historical look); two or more get a
-/// header so an explorer's checklist cannot be mistaken for the leader's plan.
-fn groups(todos: &crate::app::Todos) -> Vec<Group<'_>> {
-    let mut grouped: Vec<Group<'_>> = Vec::new();
-    for item in &todos.items {
-        let index = match grouped.iter().position(|group| group.owner == item.owner) {
-            Some(index) => index,
-            None => {
-                grouped.push(Group {
-                    owner: &item.owner,
-                    label: &item.owner_label,
-                    items: Vec::new(),
-                    completed: 0,
-                    total: 0,
+impl Todos {
+    /// Owner groups, with the presented session's group first.
+    fn groups(&self) -> Vec<Group<'_>> {
+        let mut grouped: Vec<Group<'_>> = Vec::new();
+        for item in &self.items {
+            let index = match grouped.iter().position(|group| group.owner == item.owner) {
+                Some(index) => index,
+                None => {
+                    grouped.push(Group {
+                        owner: &item.owner,
+                        label: &item.owner_label,
+                        items: Vec::new(),
+                        completed: 0,
+                        total: 0,
+                    });
+                    grouped.len() - 1
+                }
+            };
+            let group = &mut grouped[index];
+            group.items.push(item);
+            group.total += 1;
+            if item.completed {
+                group.completed += 1;
+            }
+        }
+        if let Some(main) = &self.main_owner
+            && let Some(index) = grouped.iter().position(|group| group.owner == main)
+        {
+            let main_group = grouped.remove(index);
+            grouped.insert(0, main_group);
+        }
+        grouped
+    }
+
+    /// The title row: `▾ TODOs 3/8`.
+    fn title(&self, collapsed: bool) -> Option<String> {
+        let marker = if collapsed { '▸' } else { '▾' };
+        Some(match self.main_done_of() {
+            Some((completed, total)) => format!("{marker} TODOs {completed}/{total}"),
+            None => format!("{marker} TODOs"),
+        })
+    }
+
+    /// Every row the pane draws for the list, in display order.
+    fn content_lines(&self, width: usize) -> Vec<RenderedLine> {
+        let grouped = self.groups();
+        let multi = grouped.len() > 1;
+        let mut lines = Vec::new();
+        for group in &grouped {
+            if multi {
+                lines.push(RenderedLine {
+                    spans: vec![Span::new(
+                        format!(
+                            "▸ {} {}/{}",
+                            group.display_name(),
+                            group.completed,
+                            group.total
+                        ),
+                        Style {
+                            fg: Some(Color::DarkGrey),
+                            bold: true,
+                            ..Style::default()
+                        },
+                    )],
                 });
-                grouped.len() - 1
+            }
+            for item in &group.items {
+                let marker = if item.completed { "☑ " } else { "☐ " };
+                let title = vec![Span::new(item.title.as_str(), Style::default())];
+                wrap_spans(
+                    &title,
+                    width,
+                    &[Span::new(marker, Style::default())],
+                    &[Span::new("  ", Style::default())],
+                    Style::default(),
+                    &mut lines,
+                );
+            }
+        }
+        lines
+    }
+
+    /// Rows the pane occupies, which owner headers and wrapped titles make
+    /// taller than the item count.
+    pub(super) fn pane_height(&self, collapsed: bool, width: usize) -> usize {
+        if self.total == 0 {
+            return 0;
+        }
+        let mut rows = 1;
+        if !collapsed {
+            rows += 1;
+            rows += self.content_lines(width).len();
+        }
+        rows
+    }
+
+    /// The status-line gauge, drawn even when the pane is hidden.
+    pub(super) fn status(&self) -> Option<(String, Style)> {
+        let (completed, total) = self.main_done_of()?;
+        let style = if completed == total {
+            Style {
+                fg: Some(Color::Green),
+                ..Style::default()
+            }
+        } else {
+            Style {
+                fg: Some(Color::DarkGrey),
+                ..Style::default()
             }
         };
-        let group = &mut grouped[index];
-        group.items.push(item);
-        group.total += 1;
-        if item.completed {
-            group.completed += 1;
+        Some((format!("todos {completed}/{total}"), style))
+    }
+}
+
+impl Group<'_> {
+    /// Falls back to a short id for a snapshot that predates owner labels.
+    fn display_name(&self) -> String {
+        if !self.label.is_empty() {
+            return self.label.to_string();
         }
+        if self.owner.is_empty() {
+            return String::new();
+        }
+        self.owner.chars().take(8).collect()
     }
-    if let Some(main) = &todos.main_owner
-        && let Some(index) = grouped.iter().position(|group| group.owner == main)
-    {
-        let main_group = grouped.remove(index);
-        grouped.insert(0, main_group);
-    }
-    grouped
 }
 
-/// A group's display name, falling back to a short id for a snapshot that
-/// predates owner labels.
-fn group_label(group: &Group<'_>) -> String {
-    if !group.label.is_empty() {
-        return group.label.to_string();
-    }
-    if group.owner.is_empty() {
-        return String::new();
-    }
-    group.owner.chars().take(8).collect()
-}
-
-/// Draws the pane in columns `x..x+width` and rows `top_row..=bottom_row`.
-///
-/// It writes at an explicit column and never clears, so the transcript beside it
-/// is untouched. Callers clap the geometry for the transcript-only rows (the
-/// title and status line span the full terminal).
+/// Draws the pane in columns `x..x+width` and rows `top_row..=bottom_row`,
+/// writing at an explicit column so the transcript beside it is untouched.
 pub(super) fn draw_todos_pane(
     out: &mut impl Write,
     app: &mut App,
@@ -101,36 +165,15 @@ pub(super) fn draw_todos_pane(
     top_row: usize,
     bottom_row: usize,
 ) -> io::Result<()> {
-    // `total == 0` means there is nothing to describe. A skewed snapshot with
-    // items but a zero total must not draw a bare title and a blank progress
-    // row; treating it as empty is the same choice `/memory`'s test pins for the
-    // modal's old empty state.
     if width < 8 || bottom_row < top_row {
         return Ok(());
     }
 
-    // The title and bar describe the session being presented. A child running
-    // alongside it has its own group and must not move the leader's count.
-    // The marker is also the click target: `▾` expanded, `▸` collapsed.
     let collapsed = app.todos_pane_collapsed();
-    let (counts, lines) = {
-        let todos = app.todos();
-        if todos.total == 0 {
-            return Ok(());
-        }
-        (
-            todos.main_done_of(),
-            if collapsed {
-                Vec::new()
-            } else {
-                content_lines(todos, width)
-            },
-        )
-    };
-    let marker = if collapsed { '▸' } else { '▾' };
-    let title = match counts {
-        Some((completed, total)) => format!("{marker} TODOs {completed}/{total}"),
-        None => format!("{marker} TODOs"),
+    let todos = app.todos();
+    let title = todos.title(collapsed);
+    let Some(title) = title.filter(|_| todos.total > 0) else {
+        return Ok(());
     };
     draw_text_at(
         out,
@@ -144,32 +187,21 @@ pub(super) fn draw_todos_pane(
         },
         &title,
     )?;
-
-    // Collapsed to the title: the count stays visible, and clicking the title
-    // expands it again.
     if collapsed {
         return Ok(());
     }
 
     let mut row = top_row + 1;
-    if let Some((completed, total)) = counts
+    if let Some((completed, total)) = todos.main_done_of()
         && row <= bottom_row
     {
-        // The full 20-column bar where it fits; shrink it only for the narrow
-        // pane widths where the fixed bar would clip the count.
-        let full = progress_row(completed, total);
-        let progress = if text_width(&full) <= width {
-            full
-        } else {
-            progress_row_fitted(completed, total, width)
-        };
         draw_text_at(
             out,
             x,
             row,
             width,
             Style::fg(Color::DarkGrey),
-            &progress,
+            &ProgressBar::new(completed, total).row(width),
         )?;
         row += 1;
     }
@@ -180,27 +212,21 @@ pub(super) fn draw_todos_pane(
         return Ok(());
     }
 
-    // Wrapped titles make the content taller than the item count, so the wheel's
-    // limit is the row count the renderer actually produced, not a guess at it.
+    let lines = todos.content_lines(width);
     let max_start = lines.len().saturating_sub(item_rows);
     app.set_panel_max_scroll(PanelSection::Todos, max_start);
     if lines.is_empty() {
         return Ok(());
     }
 
-    // A flat list lets the wheel scroll the same rows that are drawn, so a
-    // grouped, wrapped list scrolls over its owner headers and continuation
-    // rows too instead of skipping them.
-    let start = app.panel_scroll(PanelSection::Todos).min(max_start);
-    let has_above = start > 0;
-
     let hint_style = Style {
         fg: Some(Color::DarkGrey),
         italic: true,
         ..Style::default()
     };
+    let start = app.panel_scroll(PanelSection::Todos).min(max_start);
     let mut budget = item_rows;
-    if has_above {
+    if start > 0 {
         draw_text_at(out, x, row, width, hint_style, &format!("↑ {start} more"))?;
         row += 1;
         budget = budget.saturating_sub(1);
@@ -230,122 +256,22 @@ pub(super) fn draw_todos_pane(
     Ok(())
 }
 
-/// Every row `draw_todos_pane` would draw for the list: title, progress row
-/// and the grouped/wrapped item rows. The column layout needs the true count
-/// because owner headers and wrapped titles make it taller than the item count.
+/// Rows the TODO section needs to draw every row of this snapshot.
 pub(super) fn todos_pane_height(app: &App, width: usize) -> usize {
-    let collapsed = app.todos_pane_collapsed();
-    let todos = app.todos();
-    if todos.total > 0 {
-        let mut rows = 1; // title
-        if !collapsed {
-            rows += 1; // progress bar
-            rows += content_lines(todos, width).len();
-        }
-        rows
-    } else {
-        0
-    }
+    app.todos()
+        .pane_height(app.todos_pane_collapsed(), width)
 }
 
-/// Every row the pane draws for the list, in display order.
-///
-/// Owner headers come first for a grouped list, then each item's title wrapped
-/// over as many rows as it needs. Continuation rows are indented under the box
-/// so a wrapped step still reads as part of the item above it.
-fn content_lines(todos: &crate::app::Todos, width: usize) -> Vec<RenderedLine> {
-    let grouped = groups(todos);
-    let multi = grouped.len() > 1;
-    let mut lines = Vec::new();
-    for group in &grouped {
-        if multi {
-            let header = format!(
-                "▸ {} {}/{}",
-                group_label(group),
-                group.completed,
-                group.total
-            );
-            lines.push(RenderedLine {
-                spans: vec![Span::new(
-                    header,
-                    Style {
-                        fg: Some(Color::DarkGrey),
-                        bold: true,
-                        ..Style::default()
-                    },
-                )],
-            });
-        }
-        for item in &group.items {
-            let marker = if item.completed { "☑ " } else { "☐ " };
-            let first = vec![Span::new(marker, Style::default())];
-            let rest = vec![Span::new("  ", Style::default())];
-            let title = vec![Span::new(item.title.as_str(), Style::default())];
-            wrap_spans(&title, width, &first, &rest, Style::default(), &mut lines);
-        }
-    }
-    lines
-}
-
-/// `[#####-----] 5/10 (50%)`, sized to fit a pane row.
-fn progress_row(completed: usize, total: usize) -> String {
-    if total == 0 {
-        return String::new();
-    }
-    let ratio = completed as f64 / total as f64;
-    let filled = ((ratio * BAR_WIDTH as f64).round() as usize).min(BAR_WIDTH);
-    let percent = (ratio * 100.0).round() as usize;
-    format!(
-        "[{}{}] {}/{} ({}%)",
-        "#".repeat(filled),
-        "-".repeat(BAR_WIDTH - filled),
-        completed,
-        total,
-        percent
-    )
-}
-
-/// Like [`progress_row`], but shrinks the bar so the whole row fits `width`.
-/// The pane can be as narrow as 22 content columns, where the fixed 20-column
-/// bar plus the count would be clipped.
-fn progress_row_fitted(completed: usize, total: usize, width: usize) -> String {
-    if total == 0 {
-        return String::new();
-    }
-    let ratio = completed as f64 / total as f64;
-    let percent = (ratio * 100.0).round() as usize;
-    let suffix = format!(" {completed}/{total} ({percent}%)");
-    let bar = width.saturating_sub(suffix.len() + 2).clamp(1, BAR_WIDTH);
-    let filled = ((ratio * bar as f64).round() as usize).min(bar);
-    format!("[{}{}]{}", "#".repeat(filled), "-".repeat(bar - filled), suffix)
-}
-
-/// The status-line gauge: `todos 3/8` in the same dim style as the mode flags,
-/// green once everything is done. Drawn even when the pane is hidden, so the
-/// narrow-terminal fallback and a user-hidden pane still report progress.
+/// The status-line gauge for the TODO list.
 pub(super) fn todos_status(app: &App) -> Option<(String, Style)> {
-    let todos = app.todos();
-    // The gauge is the presented session's progress. A child's plan has its own
-    // group in the pane and must not inflate the leader's count.
-    let (completed, total) = todos.main_done_of()?;
-    let style = if completed == total {
-        Style {
-            fg: Some(Color::Green),
-            ..Style::default()
-        }
-    } else {
-        Style {
-            fg: Some(Color::DarkGrey),
-            ..Style::default()
-        }
-    };
-    Some((format!("todos {completed}/{total}"), style))
+    app.todos().status()
 }
 
 #[cfg(test)]
 mod todo_panel_tests {
     use super::*;
     use crate::app::App;
+    use crate::render::progress::ProgressBar;
     use crate::render::wrap::text_width;
 
     fn app_with_todos() -> App {
@@ -360,30 +286,33 @@ mod todo_panel_tests {
     }
 
     #[test]
-    fn progress_row_shows_count_and_percent() {
-        assert_eq!(progress_row(0, 4), "[--------------------] 0/4 (0%)");
-        assert_eq!(progress_row(2, 4), "[##########----------] 2/4 (50%)");
-        assert_eq!(progress_row(4, 4), "[####################] 4/4 (100%)");
+    fn progress_shows_the_count_and_percent() {
+        // Any width past the bar's own fits the full 20-column bar.
+        assert_eq!(ProgressBar::new(0, 4).row(40), "[--------------------] 0/4 (0%)");
+        assert_eq!(ProgressBar::new(2, 4).row(40), "[##########----------] 2/4 (50%)");
+        assert_eq!(ProgressBar::new(4, 4).row(40), "[####################] 4/4 (100%)");
     }
 
     #[test]
-    fn progress_row_is_blank_for_an_empty_list() {
-        assert_eq!(progress_row(0, 0), "");
+    fn progress_is_blank_for_an_empty_list() {
+        assert_eq!(ProgressBar::new(0, 0).row(20), "");
     }
 
     #[test]
-    fn progress_row_fitted_shrinks_to_the_pane_width() {
-        let row = progress_row_fitted(1, 2, 22);
+    fn progress_shrinks_to_the_pane_width() {
+        let row = ProgressBar::new(1, 2).row(22);
         assert_eq!(text_width(&row), 22, "{row}");
         assert!(row.contains("1/2 (50%)"), "{row}");
-        assert_eq!(progress_row_fitted(0, 0, 22), "");
     }
 
     #[test]
-    fn progress_row_never_overflows_the_bar() {
-        // More completed than total (stale snapshot) must not panic or widen.
-        let row = progress_row(9, 4);
-        assert_eq!(text_width(&row), text_width(&progress_row(4, 4)));
+    fn progress_never_overflows_the_bar() {
+        // More completed than total (a stale snapshot) must not panic or widen.
+        let row = ProgressBar::new(9, 4).row(40);
+        assert_eq!(
+            text_width(&row),
+            text_width(&ProgressBar::new(4, 4).row(40))
+        );
         assert!(row.contains("(225%)"), "{row}");
     }
 
@@ -396,14 +325,17 @@ mod todo_panel_tests {
         let mut buffer = Vec::new();
         draw_todos_pane(&mut buffer, &mut app, 50, 30, 2, 10).unwrap();
         let rendered = String::from_utf8_lossy(&buffer);
-        assert!(rendered.contains("\x1b[3;51H"), "pane must start at x=50: {rendered:?}");
+        assert!(
+            rendered.contains("\x1b[3;51H"),
+            "pane must start at x=50: {rendered:?}"
+        );
         assert!(
             !rendered.contains("\x1b[K"),
             "pane must not clear to end of line: {rendered:?}"
         );
         assert!(rendered.contains("TODOs 1/2"), "{rendered:?}");
-        // The id is not the reader's business: it is the handle the model gets
-        // from `todo_list`, and it used to eat 11 of the pane's columns.
+        // The id is the handle the model gets from `todo_list`, and it used to
+        // eat 11 of the pane's columns.
         assert!(rendered.contains("☑ first"), "{rendered:?}");
         assert!(!rendered.contains("aaaa1111"), "no id column: {rendered:?}");
     }
@@ -456,8 +388,8 @@ mod todo_panel_tests {
 
     #[test]
     fn pane_ignores_a_zero_total_snapshot() {
-        // 3 items but total 0: the old title showed a bare " TODOs " over a blank
-        // progress row. The pane must treat it as empty instead.
+        // 3 items but total 0: the pane must treat it as empty instead of
+        // drawing a bare title over a blank progress row.
         let mut app = App::new("t");
         app.apply(crate::app::Update::Todos(crate::app::Todos {
             items: vec![crate::app::TodoRow {
@@ -481,9 +413,12 @@ mod todo_panel_tests {
         // A step described in a sentence is wider than a 22-column pane. It
         // must wrap (indented under the box) rather than lose its second half.
         let mut app = App::new("t");
-        app.apply(crate::app::Update::Todos(crate::app::Todos::from_json(
-            r#"{"items":[{"id":"aaaa1111","title":"wire the todo pane so long titles wrap under the box","completed":false}],"total":1,"active":1,"completed":0}"#,
-        ).unwrap()));
+        app.apply(crate::app::Update::Todos(
+            crate::app::Todos::from_json(
+                r#"{"items":[{"id":"aaaa1111","title":"wire the todo pane so long titles wrap under the box","completed":false}],"total":1,"active":1,"completed":0}"#,
+            )
+            .unwrap(),
+        ));
 
         let mut buffer = Vec::new();
         draw_todos_pane(&mut buffer, &mut app, 0, 22, 0, 12).unwrap();
@@ -515,8 +450,6 @@ mod todo_panel_tests {
 
         let mut buffer = Vec::new();
         draw_todos_pane(&mut buffer, &mut app, 0, 22, 0, 6).unwrap();
-        // 6 items over 2 rows each + a progress row + a title, in 7 rows: the
-        // limit is the rows that do not fit, not `items.len() - 1`.
         assert!(
             app.panel_scroll(crate::app::PanelSection::Todos) == 0,
             "nothing is scrolled before the wheel moves"
