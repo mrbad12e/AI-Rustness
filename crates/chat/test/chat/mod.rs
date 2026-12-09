@@ -42,6 +42,8 @@ fn session_at(cwd: &str, system_prompt: &str) -> store::Session {
 struct Recorded {
     content: String,
     reasoning: String,
+    /// Whether the streamed blocks were closed, which only `finish` does.
+    ended: Vec<&'static str>,
 }
 
 impl ChatObserver for Recorded {
@@ -51,6 +53,14 @@ impl ChatObserver for Recorded {
 
     fn assistant_delta(&mut self, text: &str) {
         self.content.push_str(text);
+    }
+
+    fn thinking_end(&mut self) {
+        self.ended.push("thinking");
+    }
+
+    fn assistant_end(&mut self) {
+        self.ended.push("assistant");
     }
 }
 

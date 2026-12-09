@@ -49,7 +49,7 @@ pub use tools::SubagentScope;
 pub use turn::{ApprovalFlow, FallbackTarget, Steering, fallbacks, run_turn, run_turn_with, set_fallbacks};
 
 #[cfg(test)]
-pub(crate) use stream::apply_stream_line;
+pub(crate) use stream::{Assembled, StreamReader};
 
 pub fn system_prompt() -> String {
     String::from(
