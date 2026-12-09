@@ -451,10 +451,33 @@ impl App {
         self.picker = None;
     }
 
-    pub fn tick(&mut self) {
+    /// Reaps finished background shells and returns whether that changed the
+    /// screen.
+    ///
+    /// The reap has to happen on a timer: a shell finishes without sending any
+    /// chat update, so nothing else would notice. Returning the answer lets the
+    /// caller repaint *only* when a job actually ended — the status line no longer
+    /// animates, so polling every frame used to redraw an identical screen ~30
+    /// times a second and flicker.
+    pub fn tick(&mut self) -> bool {
         self.tick = self.tick.wrapping_add(1);
-        // Reaps finished background shells without needing a chat update.
+        let running_before: Vec<bool> = self
+            .shells
+            .shells()
+            .iter()
+            .map(|shell| shell.state() == State::Running)
+            .collect();
         self.shells.poll();
+        let changed = self
+            .shells
+            .shells()
+            .iter()
+            .zip(&running_before)
+            .any(|(shell, was_running)| (shell.state() == State::Running) != *was_running);
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
     }
 
 }

@@ -306,4 +306,54 @@ fn the_scrollbar_leaves_nothing_to_copy() {
     );
 }
 
+/// Starts a shell through the same path `Ctrl-B` uses.
+fn start_background(app: &mut App, command: &str) -> u32 {
+    app.set_input(command);
+    app.handle_key(ctrl(KeyCode::Char('b')));
+    app.shells()
+        .shells()
+        .last()
+        .map(|shell| shell.id())
+        .expect("a shell started")
+}
+
+#[test]
+fn an_idle_tick_does_not_ask_for_a_repaint() {
+    // The status line no longer animates, so the loop must not redraw every frame:
+    // a full-screen clear ~30 times a second read as flicker. `tick` is the poll
+    // that finds a finished background shell, and it has to say whether reaping one
+    // changed the screen.
+    let mut app = App::new("test");
+    assert!(!app.tick(), "an idle tick must not ask for a repaint");
+}
+
+#[test]
+fn a_running_shell_does_not_ask_for_a_repaint() {
+    let mut app = App::new("test");
+    start_background(&mut app, "sleep 30");
+    for _ in 0..5 {
+        assert!(
+            !app.tick(),
+            "a shell still running changes nothing, so the frame stays"
+        );
+    }
+}
+
+#[test]
+fn reaping_a_finished_shell_reports_the_change_once() {
+    let mut app = App::new("test");
+    let id = start_background(&mut app, "true");
+
+    // The child needs a moment to exit, and only `poll` observes it: each `tick`
+    // both reaps and reports, so the first one that sees the exit is the change.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut reaped = false;
+    while !reaped && std::time::Instant::now() < deadline {
+        reaped = app.tick();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(reaped, "reaping a finished shell is a screen change");
+    assert!(!app.tick(), "a second reap has nothing left to report");
+}
+
 

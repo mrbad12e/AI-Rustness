@@ -11,7 +11,7 @@ use crossterm::event::{
     MouseEventKind,
 };
 use permissions::{Approval, Decision, Rule};
-use shells::Shells;
+use shells::{Shells, State};
 use crate::markdown::{self, Block};
 use crate::render::RenderedLine;
 

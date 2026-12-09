@@ -160,18 +160,24 @@ impl LoopState {
     /// result is picked up without blocking. Nobody asked for this request and it
     /// has no session to bill, so the token counts are dropped rather than
     /// attributed to whichever session happened to open the form.
-    fn pump_generation(&mut self, client: &Client, session: &Session, api_key: String, app: &mut App) {
+    fn pump_generation(
+        &mut self,
+        client: &Client,
+        session: &Session,
+        api_key: String,
+        app: &mut App,
+    ) -> bool {
         if !app.agent_form_needs_generation() {
             // Not generating: drop any in-flight task (the user cancelled).
             if let Some(generation) = self.generation.take() {
                 generation.task.abort();
             }
-            return;
+            return false;
         }
 
         if self.generation.is_none() {
             let Some(form) = app.agent_form().cloned() else {
-                return;
+                return false;
             };
             let client = client.clone();
             let session = session.clone();
@@ -202,7 +208,7 @@ impl LoopState {
         }
 
         let Some(generation) = self.generation.as_mut() else {
-            return;
+            return false;
         };
         match generation.rx.try_recv() {
             Ok(Ok(prompt)) => {
@@ -222,9 +228,11 @@ impl LoopState {
                     form.error = Some("AI generation was interrupted.".to_string());
                 }
             }
-            Err(oneshot::error::TryRecvError::Empty) => return,
+            // Still in flight; nothing to draw yet.
+            Err(oneshot::error::TryRecvError::Empty) => return false,
         }
         self.generation = None;
+        true
     }
 
     /// Text a finished turn never read belongs to the next submission, prefilled
@@ -398,11 +406,17 @@ pub async fn run_chat(
         {
                 let (session, api_key) = (chat.row().clone(), chat.key().to_string());
                 let app = chat.app();
-                state.pump_generation(client, &session, api_key, app);
+                dirty |= state.pump_generation(client, &session, api_key, app);
             }
 
-        // Background shells change state without any chat update, so keep
-        // repainting while one runs or the panel is open.
+        // A background shell finishes without any chat update, so the loop has to
+        // poll for it; `tick` reports whether reaping one changed the screen.
+        dirty |= chat.app().tick();
+
+        // The shells panel draws each job's latest output line, and a running job
+        // appends to it with no update channel — so while one runs (or the panel is
+        // open) the panel is the only thing on screen that moves, and it must be
+        // repainted. An open agent form is likewise driven by its own key handling.
         if chat.app().running_shells() > 0
             || chat.app().shell_picker().is_some()
             || chat.app().agent_form().is_some()

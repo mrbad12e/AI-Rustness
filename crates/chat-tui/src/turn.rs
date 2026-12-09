@@ -358,14 +358,16 @@ pub(super) async fn run_ui_turn(
                         }
                     }
                 }
-                // A long tool call sends nothing while it runs, so a turn that
-                // repainted only on changes froze the status line for the whole
-                // command. The per-entry wrap cache makes a 30 fps frame cheap.
-                if app.busy() {
+                // Repaint only when something actually changed. The status line
+                // no longer animates, so a forced frame every tick used to redraw
+                // an identical screen ~30 times a second — which read as flicker
+                // through the whole of a long tool call that emits nothing.
+                // `tick` still polls for finished background shells, and reports
+                // whether reaping one changed the screen.
+                if app.tick() {
                     dirty = true;
                 }
                 if dirty {
-                    app.tick();
                     terminal.draw(app)?;
                     dirty = false;
                 }
@@ -574,15 +576,19 @@ pub(super) async fn run_ui_compact(
     );
     tokio::pin!(task);
 
+    let mut dirty = false;
     let quit = loop {
         tokio::select! {
             _ = &mut task => break false,
             _ = tokio::time::sleep(Duration::from_millis(33)) => {
-                drain_updates(updates, app);
+                // `drain_updates` reports what arrived; a collapse toggle and a
+                // reaped shell change the screen too, so all three feed one flag.
+                dirty |= drain_updates(updates, app);
                 let mut quit = false;
                 loop {
                     match events.try_recv() {
                         Ok(event) => {
+                            dirty |= app.event_changes_screen(&event);
                             match app.handle_event(event) {
                                 Some(Action::Quit) => {
                                     quit = true;
@@ -604,8 +610,11 @@ pub(super) async fn run_ui_compact(
                 if quit {
                     break true;
                 }
-                app.tick();
-                terminal.draw(app)?;
+                dirty |= app.tick();
+                if dirty {
+                    terminal.draw(app)?;
+                    dirty = false;
+                }
             }
         }
     };
@@ -707,6 +716,7 @@ pub(super) async fn run_ui_review(
     );
     tokio::pin!(turn);
 
+    let mut dirty = false;
     let quit = loop {
         tokio::select! {
             result = &mut turn => {
@@ -716,13 +726,12 @@ pub(super) async fn run_ui_review(
                 break false;
             }
             _ = tokio::time::sleep(Duration::from_millis(33)) => {
-                if drain_updates(updates, app) {
-                    terminal.draw(app)?;
-                }
+                dirty |= drain_updates(updates, app);
                 let mut quit = false;
                 loop {
                     match events.try_recv() {
                         Ok(event) => {
+                            dirty |= app.event_changes_screen(&event);
                             match app.handle_event(event) {
                                 Some(Action::Quit) => {
                                     quit = true;
@@ -759,8 +768,11 @@ pub(super) async fn run_ui_review(
                 if quit {
                     break true;
                 }
-                app.tick();
-                terminal.draw(app)?;
+                dirty |= app.tick();
+                if dirty {
+                    terminal.draw(app)?;
+                    dirty = false;
+                }
             }
         }
     };
