@@ -287,3 +287,250 @@ fn background_tools_are_registered_and_leader_only() {
 	assert!(exec.description.contains("45 minutes"), "{}", exec.description);
 	assert!(exec.description.contains(".log"), "{}", exec.description);
 }
+
+/// Escalation is the one path that moves a command without anybody pressing a
+/// key, so its rule has to be exact: a default call is waited for in full, and
+/// only an explicit long `timeout_secs` hands off on its own.
+#[test]
+fn only_an_explicitly_long_timeout_escalates_by_itself() {
+	// No `timeout_secs`: the default 300 s call is what the model asked for, and
+	// escalating it would quietly turn every ordinary command into a job.
+	assert_eq!(escalation(None), None);
+	// At or under the window there is nothing to escape from: the call is short
+	// enough that waiting is the whole point of asking for it.
+	assert_eq!(escalation(Some(1)), None);
+	assert_eq!(escalation(Some(120)), None);
+	// Past it, the call has announced it is slow.
+	assert_eq!(escalation(Some(121)), Some(ESCALATE_AFTER));
+	assert_eq!(escalation(Some(900)), Some(ESCALATE_AFTER));
+	// A nonsense value is not a reason to escalate: it is clamped, not obeyed.
+	assert_eq!(escalation(Some(0)), None);
+	// A huge one is clamped to the hour `command_timeout` allows, which is still
+	// past the window.
+	assert_eq!(escalation(Some(99_999)), Some(ESCALATE_AFTER));
+}
+
+/// `Ctrl-B` is a keystroke, and a keystroke can arrive when there is nothing to
+/// aim at. Returning `false` is not enough: nothing may be recorded, or a `bash`
+/// call that has not started yet is adopted before it runs a line while the user
+/// is told nothing was running.
+///
+/// This is the bug the front ends' own guard hid: they only call
+/// `request_hand_off` while `App::busy`, which is still true while a model request
+/// is streaming — a far longer window than a `bash` call. And the *shape* of the
+/// fix matters: a bare "set it true" cannot tell which call a request was for, and
+/// the wrapped call's in-flight count outlives the hand-off by the instant it takes
+/// to report, so that instant is enough to move the next command. A request
+/// therefore names the wait it aims at.
+#[test]
+fn a_hand_off_request_with_nothing_running_does_not_poison_the_next_call() {
+	let _guard = background_guard();
+	assert!(
+		!request_hand_off(),
+		"there is no command in flight, so the request must be refused"
+	);
+	assert!(
+		!hand_off_pending(),
+		"a refused request must not be left pending for the next command"
+	);
+
+	// The proof that it is clear rather than merely unread: the next bounded call
+	// runs to completion and answers, instead of being adopted on its first poll.
+	let dir = temp_dir("bg-stale-request");
+	let marker = dir.join("ran.txt");
+	let command = sandbox::SandboxedCommand::new(
+		"sh",
+		&["-c", &format!("echo ran > {0}", marker.display())],
+	)
+	.expect("a sandboxed shell")
+	.with_timeout(std::time::Duration::from_secs(30));
+	let mut command = command;
+	let ended = command
+		.run_or_hand_off(
+			std::time::Instant::now() + std::time::Duration::from_secs(30),
+			|| hand_off_pending(),
+		)
+		.expect("the command should run");
+	assert!(
+		matches!(ended, sandbox::Ended::Finished(_)),
+		"a stale request handed off a call that had done nothing"
+	);
+	assert!(marker.exists(), "the command never ran, so this proves nothing");
+}
+
+/// A pool of adopted jobs must actually keep running: the hand-off message tells
+/// the model the command is STILL RUNNING and not to re-run it, so a job that dies
+/// quietly is worse than a timeout, which at least reports itself.
+///
+/// Long enough to catch a job killed at the turn boundary: the previous code path
+/// dropped the child with the tool call, and this command outlives the call by
+/// several seconds.
+#[test]
+fn a_handed_off_command_keeps_running_after_the_waiting_call_returns() {
+	let _guard = background_guard();
+	if !sandbox_available() {
+		return;
+	}
+	clear_background_session("");
+	let dir = temp_dir("bg-keeps-running");
+	let marker = dir.join("late.txt");
+	let report = crate::background::run_bash(
+		&format!("sleep 4; echo late > {0}", marker.display()),
+		std::time::Instant::now() + std::time::Duration::from_secs(60),
+		Some(std::time::Duration::from_millis(300)),
+	);
+	assert!(report.contains("STILL RUNNING"), "{report}");
+	let id = report
+		.split_whitespace()
+		.find(|word| word.starts_with("bg"))
+		.unwrap_or_else(|| panic!("no id in {report:?}"))
+		.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+		.to_string();
+	// The waiting call has returned by now. The command has not finished, so this
+	// marker must not exist yet — and must exist afterwards.
+	for _ in 0..100 {
+		if marker.exists() {
+			break;
+		}
+		std::thread::sleep(std::time::Duration::from_millis(100));
+	}
+	assert!(
+		marker.exists(),
+		"the handed-off command was killed instead of being kept: {report}"
+	);
+	let report = execute_tool("background_poll", &serde_json::json!({"id": id}))
+		.expect("background_poll");
+	assert!(report.contains("exited 0"), "{report}");
+	clear_background_session("");
+}
+
+/// A request must move *its* command and no other. Aiming by "is anything
+/// running" instead of by identity is what let a `Ctrl-B` at the end of one turn
+/// silently background the first command of the next.
+#[test]
+fn a_request_aimed_at_one_wait_does_not_move_a_later_one() {
+	let _guard = background_guard();
+	if !sandbox_available() {
+		return;
+	}
+	let dir = temp_dir("bg-request-aim");
+	let marker = dir.join("ran.txt");
+	clear_background_session("");
+
+	// The first call really runs, on another thread, because the asking happens in
+	// the middle of it — the situation a keystroke arrives in.
+	let first = std::thread::spawn(|| {
+		crate::background::run_bash(
+			"sleep 5",
+			std::time::Instant::now() + std::time::Duration::from_secs(60),
+			None,
+		)
+	});
+	// Long enough for the wait to have begun: the request is only deliverable
+	// while `InFlight` is held, which is the whole point of the count.
+	std::thread::sleep(std::time::Duration::from_millis(300));
+	let accepted = request_hand_off();
+	let first_report = first.join().expect("the first call");
+	assert!(
+		first_report.contains("STILL RUNNING"),
+		"the request did not move the wait it was aimed at (accepted={accepted}): {first_report}"
+	);
+
+	// Whatever the first call left behind — its own in-flight count is dropped only
+	// after it has reported — the next one must run to completion.
+	let second = crate::background::run_bash(
+		&format!("echo ran > {0}", marker.display()),
+		std::time::Instant::now() + std::time::Duration::from_secs(60),
+		None,
+	);
+	assert!(
+		!second.contains("STILL RUNNING"),
+		"a spent request moved the next command: {second}"
+	);
+	assert!(marker.exists(), "the second command did not run: {second}");
+	clear_background_session("");
+}
+
+/// The replay exists so the two minutes a build spent failing are not lost when
+/// the user walks away from it. Both halves of the report have to say what they
+/// actually cover: the replay is a snapshot taken at the hand-off, while
+/// everything since — including output written before the first poll — is in the
+/// other section, because the reader threads kept appending to the same buffers.
+#[test]
+fn the_hand_off_report_names_the_job_the_log_and_both_output_windows() {
+	let requested = crate::background::hand_off_message("bg7", "/tmp/example.log", true);
+	assert!(requested.contains("bg7"), "{requested}");
+	assert!(requested.contains("STILL RUNNING"), "{requested}");
+	// The three things a model needs or it will re-run the command.
+	assert!(requested.contains("do not run it again"), "{requested}");
+	assert!(requested.contains("/tmp/example.log"), "{requested}");
+	assert!(requested.contains("background_poll"), "{requested}");
+	assert!(requested.contains("before hand-off"), "{requested}");
+	assert!(requested.contains("read_file"), "{requested}");
+}
+
+/// An adopted job tells the model where the full output is, so that file has to
+/// exist and keep growing — the command never opened it, the harness does.
+#[test]
+fn an_adopted_command_writes_the_log_its_report_names() {
+	let _guard = background_guard();
+	if sandbox::availability().is_err() {
+		return;
+	}
+	// A command that prints, keeps printing, and takes long enough to be adopted
+	// on a deadline rather than finishing first.
+	let command = "for i in 1 2 3 4 5 6 7 8; do echo line-$i; sleep 0.25; done";
+
+	clear_background_session("");
+	let report = crate::background::run_bash(
+		command,
+		std::time::Instant::now() + std::time::Duration::from_secs(60),
+		Some(std::time::Duration::from_millis(600)),
+	);
+	assert!(report.contains("STILL RUNNING"), "{report}");
+	let id = report
+		.split_whitespace()
+		.find(|word| word.starts_with("bg"))
+		.unwrap_or_else(|| panic!("no id in {report:?}"))
+		.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+		.to_string();
+	let named = report
+		.lines()
+		.find(|line| line.contains(&id) && line.contains(".log"))
+		.and_then(|line| {
+			line.split_whitespace()
+				.find(|word| word.ends_with(".log"))
+				.map(str::to_string)
+		})
+		.expect("the report names the log path");
+	assert!(named.contains(&id), "{named}");
+
+	// Let the job finish, collecting every poll. The pre-hand-off output has two
+	// legitimate homes and both must be checked: the report, when the replay buffer
+	// was still there when the model polled, or the log, when the archive thread had
+	// already drained it. Either way it is never lost — which is the whole point of
+	// the replay.
+	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+	let mut polls = String::new();
+	loop {
+		let report = execute_tool("background_poll", &serde_json::json!({"id": id}))
+			.expect("background_poll");
+		let settled = report.contains("exited") || report.contains("killed");
+		polls.push_str(&report);
+		if settled || std::time::Instant::now() >= deadline {
+			break;
+		}
+		std::thread::sleep(std::time::Duration::from_millis(50));
+	}
+	assert!(polls.contains("line-1"), "the output never reached a poll: {polls}");
+
+	// And the log the report names must be a real file holding both ends of the
+	// output, since that is the handle it gives the model for the full run.
+	let written = fs::read_to_string(&named).unwrap_or_default();
+	assert!(
+		written.contains("line-1") && written.contains("line-8"),
+		"the log the report names says {written:?}"
+	);
+	clear_background_session("");
+}
+

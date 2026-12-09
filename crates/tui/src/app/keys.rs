@@ -380,6 +380,16 @@ impl App {
             KeyCode::Esc if self.focused_child.is_some() => self.focus_main(),
             // The docked pane is ambient, so it must never swallow the interrupt.
             KeyCode::Esc if self.busy => return Some(Action::Interrupt),
+            // Ctrl-B means "background the shell command", and while a turn is
+            // running the command worth backgrounding is the model's `bash` call,
+            // not something typed on the input line — which a busy input line
+            // cannot send anyway. So the same key means the same thing in both
+            // modes: escape a long command without killing it.
+            KeyCode::Char('b')
+                if control && self.busy && self.input.trim().is_empty() =>
+            {
+                return Some(Action::Background)
+            }
             KeyCode::Char('b') if control => self.background(),
             KeyCode::Char('o') if control => self.toggle_tool_output(),
             KeyCode::Char('a') if control => self.move_home(),

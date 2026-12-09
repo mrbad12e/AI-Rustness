@@ -828,7 +828,7 @@ impl<'a> StatusBar<'a> {
     fn push_hints(&mut self) {
         if self.app.busy() {
             self.spans.push(self.dim(if self.app.focused_subagent().is_none() {
-                "  Enter steer  Esc to interrupt"
+                "  Enter steer  Ctrl-B background  Esc interrupt"
             } else {
                 "  Enter steer"
             }));

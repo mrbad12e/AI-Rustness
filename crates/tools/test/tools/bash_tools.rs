@@ -17,7 +17,7 @@ fn command_timeout_keeps_the_default_and_clamps_the_requested_value() {
 
 #[test]
 fn bash_accepts_a_per_call_timeout() {
-	let _guard = grant_guard();
+	let _guard = background_guard();
 	if !sandbox_available() {
 		return;
 	}
@@ -32,7 +32,7 @@ fn bash_accepts_a_per_call_timeout() {
 
 #[test]
 fn execute_tool_caps_a_large_bash_result() {
-	let _guard = grant_guard();
+	let _guard = background_guard();
 	if !sandbox_available() {
 		return;
 	}
@@ -48,7 +48,7 @@ fn execute_tool_caps_a_large_bash_result() {
 
 #[test]
 fn a_backgrounded_child_does_not_delay_the_result() {
-	let _guard = grant_guard();
+	let _guard = background_guard();
 	if !sandbox_available() {
 		return;
 	}

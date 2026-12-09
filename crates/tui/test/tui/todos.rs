@@ -152,11 +152,13 @@ fn the_todo_pane_is_not_an_overlay() {
 
 
 #[test]
-fn busy_status_line_says_esc_to_interrupt() {
+fn busy_status_line_offers_ctrl_b_and_esc() {
     let mut app = App::new("t");
     app.set_busy(true);
     let screen = draw_screen(&mut app, 120, 24);
-    assert!(screen.contains("Esc to interrupt"), "{screen}");
+    // Both escapes from a long call: Ctrl-B keeps the work, Esc ends the turn.
+    assert!(screen.contains("Ctrl-B background"), "{screen}");
+    assert!(screen.contains("Esc interrupt"), "{screen}");
     assert!(!screen.contains("Esc back"), "{screen}");
     assert!(!screen.contains("Esc stop"), "old wording must be gone: {screen}");
 }

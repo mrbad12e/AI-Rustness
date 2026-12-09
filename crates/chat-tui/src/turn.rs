@@ -14,6 +14,8 @@ pub(super) struct Polled {
     pub(super) pick_model: Option<String>,
     pub(super) rewind: Option<i64>,
     pub(super) interrupt: bool,
+    /// `Ctrl-B` asked for the running `bash` call to move to the background.
+    pub(super) background: bool,
     pub(super) toggle_collapse: Option<usize>,
     pub(super) agent_form_done: bool,
     pub(super) quit: bool,
@@ -58,6 +60,10 @@ pub(super) fn poll_ui(
                     }
                     Some(Action::Interrupt) => {
                         polled.interrupt = true;
+                        break;
+                    }
+                    Some(Action::Background) => {
+                        polled.background = true;
                         break;
                     }
                     Some(Action::ToggleCollapse(index)) => {
@@ -327,6 +333,25 @@ pub(super) async fn run_ui_turn(
                                                 .to_string(),
                                         ));
                                     }
+                                }
+                                Some(Action::Background) => {
+                                    // Not a cancel: the command keeps running and the
+                                    // turn carries on, so the cancel token is
+                                    // deliberately not touched here.
+                                    if tools::request_hand_off() {
+                                        app.apply(Update::Info(
+                                            "Ctrl-B: moving the running command to the background; \
+                                             the turn carries on without waiting for it."
+                                                .to_string(),
+                                        ));
+                                    } else {
+                                        app.apply(Update::Info(
+                                            "Ctrl-B: nothing is running to put in the background \
+                                             right now (it applies to a long bash call)."
+                                                .to_string(),
+                                        ));
+                                    }
+                                    dirty = true;
                                 }
                                 Some(Action::ToggleCollapse(index)) => {
                                     app.toggle_collapse(index);

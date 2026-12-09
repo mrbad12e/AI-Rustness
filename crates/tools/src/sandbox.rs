@@ -171,6 +171,66 @@ const DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// How often to look at a long-running command's exit status and at the caller's
+/// hand-off request, as a function of how long it has already been running.
+///
+/// `POLL_INTERVAL` is the right cadence for a command expected to finish in
+/// milliseconds; asking 100 times a second for ten minutes is not. The ceiling
+/// stays well under a tenth of a second, because this is also how long Ctrl-B can
+/// take to be noticed — a third of a second before a keystroke does anything is
+/// past the point where it reads as responsive.
+fn poll_interval(waited: Duration) -> Duration {
+    if waited < Duration::from_secs(1) {
+        POLL_INTERVAL
+    } else if waited < Duration::from_secs(10) {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_millis(100)
+    }
+}
+
+/// How waiting for one command ended.
+///
+/// Kept separate from `Result<Output, io::Error>` because "the caller took this
+/// command away" is neither a result nor a failure: the command is still running
+/// and simply has a new owner.
+pub enum Ended {
+    /// The command exited (successfully or not); the status is in the `Output`.
+    Finished(Output),
+    /// Whoever was waiting walked away. **The child is still running** — this is
+    /// the difference between a hand-off and a timeout, so nothing here kills it.
+    ///
+    /// Reachable two ways: the caller's predicate returned `true` (Ctrl-B), or the
+    /// waiting period elapsed. Both leave an alive process, and only the caller
+    /// knows which of the two happened and what to do about it.
+    HandedOff {
+        /// The live child and its reader threads, ready to be adopted.
+        child: SpawnedCommand,
+        /// The same buffers the runners are still filling, so an adopting registry
+        /// reports everything from here on without losing what this call saw.
+        stdout: Arc<Mutex<Vec<u8>>>,
+        stderr: Arc<Mutex<Vec<u8>>>,
+        readers: Arc<AtomicUsize>,
+    },
+}
+
+impl Ended {
+    /// The output of a command that finished, for a caller that cannot act on a
+    /// hand-off. Returns `None` when the command is still running.
+    pub fn into_finished(self) -> Option<Output> {
+        match self {
+            Self::Finished(output) => Some(output),
+            Self::HandedOff { mut child, .. } => {
+                // The caller has nowhere to put a live child, and dropping it would
+                // leak a process group that references only the harness. Killing it
+                // is the only ending that is not a leak.
+                child.kill();
+                None
+            }
+        }
+    }
+}
+
 /// Hard cap on the stdout/stderr buffer per stream. The output is clipped to
 /// `MAX_TOOL_OUTPUT_CHARS` before the model sees it, but without this cap a
 /// command that produces gigabytes of output (e.g. `cat` on a large file,
@@ -602,6 +662,52 @@ impl SandboxedCommand {
     /// readers get a short grace period after the child exits and then the
     /// output so far is returned.
     pub fn run_output(&mut self) -> io::Result<Output> {
+        match self.run_or_hand_off(Instant::now() + self.timeout, || false)? {
+            Ended::Finished(output) => Ok(output),
+            // `hand_off` returned `false` for the whole wait, so the only other
+            // ending is the deadline — and a caller that cannot act on a live
+            // child must not leak one. This is exactly the old timeout path:
+            // kill the group, let the readers hit EOF, then report both tails.
+            Ended::HandedOff {
+                mut child,
+                stdout,
+                stderr,
+                readers,
+            } => {
+                child.kill();
+                drain(&readers);
+                let stdout = take_buffer(&stdout);
+                let stderr = take_buffer(&stderr);
+                Err(self.timed_out_error(&stdout, &stderr))
+            }
+        }
+    }
+
+    /// [`run_output`](Self::run_output), except that the command can be *taken
+    /// away* from the caller instead of killed.
+    ///
+    /// This is what makes `bash` escapable: the tool call polls a predicate — "has
+    /// the user asked for this to move to the background?" — and when it returns
+    /// `true`, or when `deadline` passes, the child is handed over live. Nothing
+    /// is killed, nothing restarts, and no elapsed work is lost, because the
+    /// [`SpawnedCommand`] the caller receives is the same process with the same
+    /// two reader threads still filling the same buffers.
+    ///
+    /// Two endings deliberately share one variant: past the deadline the child is
+    /// *still running*, and whether that becomes a timeout or a job is the
+    /// caller's decision. A `bash` call turns it into the timeout error; a caller
+    /// that would rather keep the work turns it into a job. Killing it here would
+    /// make that decision impossible to express.
+    ///
+    /// Output is *not* drained on either hand-off path. Taking it would report
+    /// what this call saw and throw away the rest, and the hand-off caller either
+    /// reports a tail it takes itself or leaves the buffer for the registry's next
+    /// poll.
+    pub fn run_or_hand_off(
+        &mut self,
+        deadline: Instant,
+        hand_off: impl Fn() -> bool,
+    ) -> io::Result<Ended> {
         let mut spawned = self.spawn_output()?;
         let (stdout, stderr, readers) = (
             spawned.stdout.clone(),
@@ -609,39 +715,34 @@ impl SandboxedCommand {
             spawned.readers.clone(),
         );
 
-        let deadline = Instant::now() + self.timeout;
-        let mut timed_out = false;
-        let status = loop {
+        // `POLL_INTERVAL` is 10 ms, which is right for a command expected to
+        // finish and wasteful for a ten-minute build; the predicate is a lock and
+        // an atomic read, so it can be asked less often the longer the wait.
+        let mut waited = Duration::ZERO;
+        loop {
             if let Some(status) = spawned.child.try_wait()? {
-                break Some(status);
+                // A child that backgrounded a process inheriting stdout leaves the
+                // reader blocked after the shell exits. Do not wait for it.
+                drain(&readers);
+                let output = Output {
+                    status,
+                    stdout: take_buffer(&stdout),
+                    stderr: take_buffer(&stderr),
+                };
+                return Ok(Ended::Finished(output));
             }
-            if Instant::now() >= deadline {
-                timed_out = true;
-                spawned.kill();
-                break spawned.child.wait().ok();
+            if hand_off() || Instant::now() >= deadline {
+                return Ok(Ended::HandedOff {
+                    child: spawned,
+                    stdout,
+                    stderr,
+                    readers,
+                });
             }
-            thread::sleep(POLL_INTERVAL);
-        };
-
-        // A child that backgrounded a process inheriting stdout leaves the
-        // reader blocked after the shell exits. Do not wait for it.
-        drain(&readers);
-
-        let stdout = take_buffer(&stdout);
-        let stderr = take_buffer(&stderr);
-
-        if timed_out {
-            return Err(self.timed_out_error(&stdout, &stderr));
+            let interval = poll_interval(waited);
+            thread::sleep(interval);
+            waited += interval;
         }
-
-        let status = status.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "command exited without a status")
-        })?;
-        Ok(Output {
-            status,
-            stdout,
-            stderr,
-        })
     }
 
     /// Spawns the command with both streams piped to background readers, without

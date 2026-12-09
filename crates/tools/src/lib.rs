@@ -52,8 +52,9 @@ pub use spec::{
 pub use todos::with_todo_owner;
 pub use decisions::with_decision_owner;
 pub use background::{
-	clear_session as clear_background_session, session_ids as background_session_ids,
-	with_background_owner, BACKGROUND_TTL, MAX_BACKGROUND_JOBS,
+	clear_hand_off_request, clear_session as clear_background_session, escalation, hand_off_pending,
+	request_hand_off, session_ids as background_session_ids, with_background_owner,
+	BACKGROUND_TTL, ESCALATE_AFTER, MAX_BACKGROUND_JOBS,
 };
 
 #[cfg(test)]

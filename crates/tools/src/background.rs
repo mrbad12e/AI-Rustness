@@ -26,8 +26,9 @@
 use super::*;
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::io::Write;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How long a background job may run. Past this it is killed and the model is
@@ -42,6 +43,32 @@ pub const MAX_BACKGROUND_JOBS: usize = 4;
 
 /// How much of each stream a poll reports. The log file holds the rest.
 const TAIL_BYTES: usize = 2_000;
+
+/// When a `bash` call that asked for more than [`ESCALATE_AFTER`] of timeout is
+/// moved to the background instead of being waited for.
+///
+/// The rule is deliberately conditional on the *requested* timeout. A default
+/// `bash` call is bounded at 300 s and is expected to finish, so waiting is what
+/// the model asked for; a call that says `timeout_secs: 1800` is announcing that
+/// it expects to be slow, and that is exactly the call that should not hold the
+/// turn for half an hour with no way out but Ctrl-C. Below this the user can still
+/// press Ctrl-B, which is the explicit form of the same gesture.
+pub const ESCALATE_AFTER: Duration = Duration::from_secs(120);
+
+/// Whether a `bash` call should escalate on its own, and after how long.
+///
+/// Split out of the dispatcher because it is a rule, not plumbing: it is the only
+/// place that decides a call is allowed to stop blocking a turn without anybody
+/// pressing a key. A default call (`None`) is expected to finish and is waited for
+/// in full — escalating it would silently turn every command into a job. Only an
+/// explicit `timeout_secs` past [`ESCALATE_AFTER`] announces "this is slow" and
+/// moves on its own.
+pub fn escalation(requested_secs: Option<usize>) -> Option<Duration> {
+	let requested = requested_secs.filter(|secs| *secs > 0)?;
+	// The clamped value, so `timeout_secs: 99_999` behaves like the hour it will
+	// actually be given rather than like an excuse to escalate differently.
+	(sandbox::command_timeout(Some(requested)) > ESCALATE_AFTER).then_some(ESCALATE_AFTER)
+}
 
 /// The only extensions a job's log may use. Requiring one keeps the output
 /// somewhere durable instead of only in the pipe buffers this module drains.
@@ -90,6 +117,122 @@ pub fn with_background_owner<R>(owner: Option<&str>, body: impl FnOnce() -> R) -
 	BackgroundOwnerGuard::around(owner, body)
 }
 
+/// The number of the *current* bounded wait, and the number a request aims at.
+///
+/// A counter rather than a boolean, because a boolean cannot say which call a
+/// request was for. `in_flight` alone was not enough: the wrapped `bash` call's
+/// `InFlight` is dropped only after it has handed the child over and reported, so
+/// for that instant a request both looks deliverable and belongs to the *previous*
+/// call — and a plain "set it true" then moves the next command before it has run
+/// a single line. That is exactly what happened: `Ctrl-B` at the end of one turn
+/// silently backgrounded the first command of the next.
+///
+/// So a request names its target. A wait owns one number for its whole life; a
+/// request sets the number to the wait it is aiming at, and only that wait
+/// consumes it.
+fn hand_off_epoch() -> &'static AtomicU32 {
+	static TARGET: OnceLock<AtomicU32> = OnceLock::new();
+	TARGET.get_or_init(|| AtomicU32::new(0))
+}
+
+/// The last number handed out. **Never reset**, and that is the point: an epoch
+/// has to stay unique for the process's lifetime, or clearing a request would
+/// rewind the counter and the next call would reuse a number a stale request still
+/// names. Two atomics rather than one, because "the current target" is reset and
+/// "the last issued number" must not be.
+fn epoch_counter() -> &'static AtomicU32 {
+	static NEXT: OnceLock<AtomicU32> = OnceLock::new();
+	NEXT.get_or_init(|| AtomicU32::new(0))
+}
+
+fn next_epoch() -> u32 {
+	epoch_counter().fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Asks the `bash` call that is running right now to move its command to the
+/// background. Returns `false` when no such call is running, so a front end can
+/// say so rather than swallowing the gesture.
+///
+/// The request is deliberately *not* scoped per session: it is a keystroke from
+/// the human at the terminal, and the only bounded command in the process is the
+/// one they are looking at.
+pub fn request_hand_off() -> bool {
+	// One critical section for both facts: reading the count and stamping the
+	// epoch separately would let a call start in between, and the request would
+	// then be aimed at a number that never ran. Not a deadlock: this is the only
+	// scope that holds the count lock and touches the epoch.
+	let in_flight = hand_offs_in_flight_current();
+	if *in_flight == 0 {
+		// Nothing to aim at, so return *without* recording anything. A keystroke
+		// with no target is a no-op, not a wish held in escrow for the next call.
+		return false;
+	}
+	// The *open* wait is the one to aim at: the last number issued under this lock
+	// is exactly it. Asking for it here means a call cannot start in between and
+	// take somebody else's request as its own.
+	let target = epoch_counter().load(Ordering::SeqCst);
+	hand_off_epoch().store(target, Ordering::SeqCst);
+	target != 0
+}
+
+/// Whether a `bash` call is waiting right now, so a bare `Ctrl-B` can mean
+/// "background it" only when there is something to background.
+pub fn hand_off_pending() -> bool {
+	hand_off_epoch().load(Ordering::SeqCst) != 0
+}
+
+/// Whether the wait numbered `epoch` is the one a request was aimed at.
+fn hand_off_requested(epoch: u32) -> bool {
+	hand_off_pending() && hand_off_epoch().load(Ordering::SeqCst) == epoch
+}
+
+/// Forgets a request nobody acted on — the command exited first. Called on the
+/// way out of every bounded wait, so a stale request cannot move the *next*
+/// `bash` call. Unconditional, because by then the caller knows its own epoch.
+pub fn clear_hand_off_request() {
+	reset_hand_off();
+}
+
+fn reset_hand_off() {
+	hand_off_epoch().store(0, Ordering::SeqCst);
+}
+
+fn in_flight_slot() -> &'static Mutex<usize> {
+	static IN_FLIGHT: OnceLock<Mutex<usize>> = OnceLock::new();
+	IN_FLIGHT.get_or_init(|| Mutex::new(0))
+}
+
+/// The count while it is held: a caller that reads it and then acts on it must
+/// keep a call from starting in between, which is why `request_hand_off` keeps the
+/// guard alive for both steps.
+fn hand_offs_in_flight_current() -> MutexGuard<'static, usize> {
+	in_flight_slot()
+		.lock()
+		.unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Counts one bounded command for as long as it runs, so a request can tell
+/// "there is a command to hand off" from "there is nothing to act on".
+struct InFlight;
+
+impl InFlight {
+	fn begin() -> Self {
+		*in_flight_slot()
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+		Self
+	}
+}
+
+impl Drop for InFlight {
+	fn drop(&mut self) {
+		let mut count = in_flight_slot()
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		*count = count.saturating_sub(1);
+	}
+}
+
 /// What a job is doing right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -128,11 +271,54 @@ struct Job {
 	child: Option<sandbox::SpawnedCommand>,
 	started: Instant,
 	state: State,
+	/// The output a `bash` call had already buffered when it handed the command
+	/// over. Adopted job only, and each buffer is drained at most once.
+	///
+	/// Without this the first poll after a `Ctrl-B` would report only what was
+	/// written *after* the hand-off, and the two minutes a build spent failing
+	/// would vanish from the model's view — the one thing a hand-off must not
+	/// lose. It is reported as a separate section rather than merged into "since
+	/// last poll", because the gap between the two is the moment the user pressed
+	/// the key.
+	replayed: (Option<Arc<Mutex<Vec<u8>>>>, Option<Arc<Mutex<Vec<u8>>>>),
+	/// What the archive thread drained since the last poll. `None` for a job whose
+	/// command writes its own log (`background_exec`), which has no thread.
+	///
+	/// Adopted jobs only: their output would otherwise be visible solely in the log,
+	/// so a poll would report a random slice of what happened to be buffered.
+	archived: (Option<Archive>, Option<Archive>),
+	/// Why the job moved to the background, when it did not start there.
+	adopted: Option<Adoption>,
+}
+
+/// Why a bounded call stopped waiting for its command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Adoption {
+	/// The user asked for it (Ctrl-B, or whatever front end offers the same).
+	Requested,
+	/// The call had already run past [`ESCALATE_AFTER`] with a long requested
+	/// timeout, so waiting any longer was not what anyone wanted.
+	Escalated,
+}
+
+impl Adoption {
+	fn reason(self) -> String {
+		match self {
+			Self::Requested => {
+				"moved to the background because you asked for it".to_string()
+			}
+			Self::Escalated => format!(
+				"moved to the background automatically: the call asked for a long timeout and had \
+				 already run {}s, so it was not going to finish inside a turn",
+				ESCALATE_AFTER.as_secs()
+			),
+		}
+	}
 }
 
 impl Job {
 	fn new(id: String, owner: String, command: &str, log: &str, child: sandbox::SpawnedCommand) -> Self {
-		let mut job = Self {
+		Self::with_details(Self {
 			id,
 			owner,
 			log: log.to_string(),
@@ -140,8 +326,46 @@ impl Job {
 			child: Some(child),
 			started: Instant::now(),
 			state: State::Running,
-		};
-		// A job that died instantly must not read as running on the next poll.
+			replayed: (None, None),
+			archived: (None, None),
+			adopted: None,
+		})
+	}
+
+	/// A job built from a command a `bash` call had already started.
+	///
+	/// `started` is the *original* start, so the elapsed time and the TTL both
+	/// cover the whole command: a build that ran two minutes before the hand-off
+	/// does not get 45 more.
+	fn adopted(
+		id: String,
+		owner: String,
+		command: &str,
+		log: &str,
+		child: sandbox::SpawnedCommand,
+		started: Instant,
+		stdout: Arc<Mutex<Vec<u8>>>,
+		stderr: Arc<Mutex<Vec<u8>>>,
+		archived: (Archive, Archive),
+		adopted: Adoption,
+	) -> Self {
+		Self::with_details(Self {
+			id,
+			owner,
+			log: log.to_string(),
+			command: command.to_string(),
+			child: Some(child),
+			started,
+			state: State::Running,
+			replayed: (Some(stdout), Some(stderr)),
+			archived: (Some(archived.0), Some(archived.1)),
+			adopted: Some(adopted),
+		})
+	}
+
+	/// A job that died instantly must not read as running on the next poll, and
+	/// every constructor has to say so — hence one place rather than two.
+	fn with_details(mut job: Self) -> Self {
 		if let Some(child) = job.child.as_mut()
 			&& let Ok(Some(status)) = child.child.try_wait()
 		{
@@ -156,11 +380,92 @@ impl Job {
 
 	/// The output written since the last poll. Taking is destructive: the buffers
 	/// belong to the job, so a second poll must not report what this one took.
+	///
+	/// For an adopted job this is the *only* consumer: the archive thread appends to
+	/// the log and hands this one what it drained, so the model is shown everything
+	/// and the file holds everything, without either the model seeing a byte twice
+	/// or the file losing one.
 	fn take_output(&mut self) -> (String, String) {
 		match self.child.as_mut() {
 			Some(child) => child.take_output(),
 			None => (String::new(), String::new()),
 		}
+	}
+
+	/// The output the archive thread has written to the log since the last poll.
+	///
+	/// Read *after* [`take_output`](Self::take_output), which drains the buffers the
+	/// thread copies from: taking both leaves the thread holding no bytes this poll
+	/// did not already show.
+	fn take_archived(&mut self) -> (String, String) {
+		let take = |slot: &mut Option<Archive>| {
+			slot.as_mut()
+				.map(|share| {
+					let mut guard = share.lock().unwrap_or_else(|p| p.into_inner());
+					String::from_utf8_lossy(&std::mem::take(&mut *guard)).to_string()
+				})
+				.unwrap_or_default()
+		};
+		(take(&mut self.archived.0), take(&mut self.archived.1))
+	}
+
+	/// The output the adopting `bash` call had buffered before it let go. Each
+	/// buffer is taken once: on the next poll the readers have already appended to
+	/// the same `Vec`, and `take_output` reports the union, so a second replay
+	/// would show the same bytes twice.
+	///
+	/// **It must be consulted before `take_output`, and the two must not be
+	/// presented as equal windows.** The two reader threads keep appending to
+	/// these very `Vec`s from the instant the hand-off returns, so anything written
+	/// between "the call let go" and "the model polled" is already in the buffer by
+	/// the time the first poll runs. Taking that first (the previous order) moved
+	/// the whole window into "since last poll" and left the `before hand-off`
+	/// section empty — every time, for any command that printed while it ran, which
+	/// is exactly the output the section exists to preserve. Hence: snapshot the
+	/// replay *first*, render it *last*.
+	fn take_replayed(&mut self) -> (String, String) {
+		let take = |slot: &mut Option<Arc<Mutex<Vec<u8>>>>| {
+			slot.take()
+				.and_then(|buffer| buffer.lock().ok().map(|mut guard| std::mem::take(&mut *guard)))
+				.map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+				.unwrap_or_default()
+		};
+		(take(&mut self.replayed.0), take(&mut self.replayed.1))
+	}
+
+	/// Reports the replay as the first poll's "before hand-off" section, or says it
+	/// is already in the log.
+	///
+	/// The replay buffers are the *live* ones the reader threads fill, so by the
+	/// time a model polls, the archive thread may already have drained them into the
+	/// log and the `Vec`s are empty. That is not a loss — the bytes are on disk under
+	/// the section's title — but it must not be reported as "no output".
+	fn replay_or_log_note(&self, replayed: &(String, String)) -> String {
+		if !replayed.0.trim().is_empty() || !replayed.1.trim().is_empty() {
+			return String::new();
+		}
+		if self.replayed.0.is_none() && self.replayed.1.is_none() {
+			// Already consumed by an earlier poll, and reported then.
+			return String::new();
+		}
+		"- (collected before the hand-off; already at the top of the log above)".to_string()
+	}
+
+	/// Appends the replay snapshot to the log, once, at adoption.
+	///
+	/// The report names this file immediately, so it must exist then; and a model
+	/// that never polls (the job exits during the turn) must still find the output
+	/// the `bash` call had already collected.
+	fn archive_replay(&mut self) {
+		let peek = |slot: &Option<Arc<Mutex<Vec<u8>>>>| {
+			slot.as_ref()
+				.and_then(|buffer| buffer.lock().ok())
+				.map(|guard| String::from_utf8_lossy(&guard).to_string())
+				.unwrap_or_default()
+		};
+		let stdout = peek(&self.replayed.0);
+		let stderr = peek(&self.replayed.1);
+		append_to_log(&self.log, &stdout, &stderr);
 	}
 
 	fn stop(&mut self, state: State) {
@@ -218,6 +523,30 @@ impl Jobs {
 	fn get_mut(&mut self, id: &str, owner: &str) -> Option<&mut Job> {
 		let index = self.position(id, owner)?;
 		self.0.get_mut(index)
+	}
+
+	/// Adds a still-unnamed job, then gives it the id after the push.
+	///
+	/// The id is a registry-wide counter, so it cannot be known before the job is
+	/// in the list without a second lock; and the counter must not be advanced for
+	/// a job that is refused (the concurrency limit), or `bg1` would go missing
+	/// every time a fifth job was attempted. Hence a reserved empty id.
+	fn push_unnamed(&mut self, job: Job) {
+		self.0.push(job);
+	}
+
+	/// Names the job just added by `id`.
+	fn name_last(&mut self, id: &str) {
+		if let Some(job) = self.0.last_mut() {
+			job.id = id.to_string();
+		}
+	}
+
+	/// A `.log` path for an adopted job. A `bash` call has no log argument, so the
+	/// path is derived here rather than demanded from a command line that was
+	/// written before anyone knew it would be backgrounded.
+	fn derived_log(id: &str) -> String {
+		job_log_path(id)
 	}
 
 	/// Reaps whatever finished and kills whatever outlived the TTL.
@@ -279,11 +608,302 @@ fn next_id() -> String {
 	format!("bg{}", NEXT.fetch_add(1, Ordering::SeqCst) + 1)
 }
 
+/// The tag that keeps two harness processes from sharing a derived log path.
+///
+/// `next_id` restarts at `bg1` in every process, so a path built from the id alone
+/// is the *same file* for two harnesses running at once — a second one appended
+/// its job's output into the first one's log, which made a fixture assertion read
+/// another process's output. Not hypothetical: it happened between a conversation
+/// and a test run in the same temp directory. The pid is the cheapest unique name;
+/// the file is a log, not a protocol, so it only has to be unlikely to collide.
+fn process_tag() -> u32 {
+	static TAG: OnceLock<u32> = OnceLock::new();
+	*TAG.get_or_init(std::process::id)
+}
+
 fn is_log_path(path: &str) -> bool {
 	let lower = path.to_ascii_lowercase();
 	LOG_EXTENSIONS
 		.iter()
 		.any(|extension| lower.ends_with(&format!(".{extension}")))
+}
+
+/// Where an *adopted* job's output goes.
+///
+/// `background_exec` requires a `.log`/`.txt` path because a poll reports only a
+/// tail, and the shape of an adopted job cannot change that. But a `bash` call has
+/// no log argument — its command line was written by a model that did not know it
+/// was going to be backgrounded — so the path is derived rather than demanded. It
+/// lands in the temp directory, which is bound read-write into every sandbox, so
+/// the model can `read_file` it afterwards.
+fn job_log_path(id: &str) -> String {
+	let dir = std::env::temp_dir();
+	dir.join(format!("my-rust-harness-{}-{id}.log", process_tag()))
+		.to_string_lossy()
+		.to_string()
+}
+
+/// Appends one destined-for-the-model chunk to a job's log file.
+///
+/// An adopted command cannot log for itself: it was started with its output going
+/// to a pipe, before anyone knew it would be backgrounded. So the file the poll
+/// report names is written here, or it exists with nothing in it — and a report
+/// pointing at an empty file is worse than no path, because the model is told to
+/// `read_file` it.
+///
+/// Deliberately not `File::create`: the replay snapshot is appended first, so a
+/// truncating open would throw it away and the log would start after the hand-off.
+fn append_to_log(path: &str, stdout: &str, stderr: &str) {
+	if stdout.trim().is_empty() && stderr.trim().is_empty() {
+		return;
+	}
+	let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+		return;
+	};
+	let _ = file.write_all(stdout.as_bytes());
+	if !stderr.trim().is_empty() {
+		let _ = file.write_all(stderr.as_bytes());
+	}
+	let _ = file.flush();
+}
+
+/// The share of an adopted job's output that no poll has shown yet.
+///
+/// The archive thread writes every chunk to the log *and* leaves it here, so a
+/// poll can report what reached the file between two of its own visits instead of
+/// only what happened to be in the buffer at that instant.
+type Archive = Arc<Mutex<Vec<u8>>>;
+
+/// Copies an adopted job's two streams into its log as they are produced, and
+/// shares a copy with the next poll.
+///
+/// The command cannot do it — it was started with its output going to a pipe — and
+/// a poll cannot be the only writer: a model that never polls would leave the log
+/// missing everything after adoption, while the report it was handed says the full
+/// output is in that file. Here the log stays current whether or not anyone polls.
+///
+/// This thread is the only consumer of the pipes' buffers; polls take from the
+/// [`Archive`] shares instead. That keeps it honest in both directions: nothing is
+/// lost, because only this thread takes from the buffers; and nothing is shown
+/// twice, because a poll empties the share it reads and this thread only adds what
+/// it drained after that poll ran.
+fn spawn_archiver(
+	log: &str,
+	stdout: Arc<Mutex<Vec<u8>>>,
+	stderr: Arc<Mutex<Vec<u8>>>,
+	readers: Arc<AtomicUsize>,
+) -> Option<(Archive, Archive)> {
+	// Prove the path is writable before the report names it, so the message can stop
+	// promising a file that cannot exist.
+	std::fs::OpenOptions::new().create(true).append(true).open(log).ok()?;
+	let out_share: Archive = Arc::new(Mutex::new(Vec::new()));
+	let err_share: Archive = Arc::new(Mutex::new(Vec::new()));
+	let (path, out_copy, err_copy) = (log.to_string(), Arc::clone(&out_share), Arc::clone(&err_share));
+	std::thread::spawn(move || {
+		loop {
+			let mut drained = (String::new(), String::new());
+			for (index, (buffer, share)) in [(&stdout, &out_copy), (&stderr, &err_copy)]
+				.into_iter()
+				.enumerate()
+			{
+				if let Ok(mut bytes) = buffer.lock()
+					&& !bytes.is_empty()
+				{
+					let taken = std::mem::take(&mut *bytes);
+					let text = String::from_utf8_lossy(&taken).to_string();
+					if let Ok(mut pending) = share.lock() {
+						pending.extend_from_slice(&taken);
+					}
+					if index == 0 {
+						drained.0 = text;
+					} else {
+						drained.1 = text;
+					}
+				}
+			}
+			append_to_log(&path, &drained.0, &drained.1);
+			if readers.load(Ordering::SeqCst) == 0 {
+				// Both pipes hit EOF, so the pass above was the last one and the log
+				// is complete: the thread stops instead of lingering for the TTL.
+				return;
+			}
+			std::thread::sleep(Duration::from_millis(200));
+		}
+	});
+	Some((out_share, err_share))
+}
+
+/// Runs a `bash` command, waiting for it, unless it should be handed off.
+///
+/// The three ways a `bash` call can end up owning a background job instead of an
+/// answer:
+///
+/// - `escalate_after` is `Some(window)` and the command is still running after it.
+///   Used for a call that asked for a long timeout: an explicit "this will take a
+///   while" is exactly what should not hold a turn, and waiting for it is what
+///   leaves the user with no escape but Ctrl-C.
+/// - the front end calls [`request_hand_off`] (Ctrl-B in the TUI) while it runs.
+/// - neither, and it finishes — the historical behaviour, and still the common
+///   case.
+///
+/// The command keeps the sandbox it started with, so a hand-off cannot widen it:
+/// bwrap fixed the mounts and the network namespace at `exec`, and this call
+/// never rebuilds them. What it *does* do is outlive the turn that approved a
+/// one-turn `y` — the job then keeps a grant the user granted for one turn. That
+/// is a deliberate, narrow trade (the same command was already running in it, and
+/// the alternative is losing the work) and it is why the report says so out loud
+/// rather than leaving it implicit.
+pub fn run_bash(command: &str, deadline: Instant, escalate_after: Option<Duration>) -> String {
+	// Hold the in-flight slot for the whole wait, so `request_hand_off` can tell a
+	// keystroke aimed at this call from one that arrived during a model request.
+	// The number is this wait's identity: it is what a request stamps, and what a
+	// request has to match to move this command rather than one that comes after.
+	let _in_flight = InFlight::begin();
+	let epoch = next_epoch();
+	let started = Instant::now();
+	let mut sandboxed = match sandbox::SandboxedCommand::new("bash", &["-c", command]) {
+		Ok(sandboxed) => sandboxed,
+		Err(error) => return format!("[tool error: bash] {error}"),
+	};
+
+	let ended = sandboxed.run_or_hand_off(deadline, || {
+		if hand_off_requested(epoch) {
+			return true;
+		}
+		escalate_after.is_some_and(|window| started.elapsed() >= window)
+	});
+	// Whatever happened, this request is spent: leaving it recorded would hand the
+	// *next* `bash` call to the background before it had started. Cleared before the
+	// in-flight count drops, so there is no instant where a request looks
+	// deliverable and belongs to somebody else.
+	let requested = hand_off_requested(epoch);
+	clear_hand_off_request();
+	drop(_in_flight);
+
+	match ended {
+		Ok(sandbox::Ended::Finished(output)) => {
+			finished_report(output)
+		}
+		Ok(sandbox::Ended::HandedOff {
+			child,
+			stdout,
+			stderr,
+			readers,
+		}) => {
+			let reason = if requested {
+				Adoption::Requested
+			} else {
+				Adoption::Escalated
+			};
+			let id = next_id();
+			let log = Jobs::derived_log(&id);
+			// The archive thread starts before the job is registered, so the log is
+			// already current when the report below names it. A path that cannot be
+			// opened means no thread: the poll report then says so rather than telling
+			// the model to read a file that is not being written.
+			let archived = spawn_archiver(
+				&log,
+				Arc::clone(&stdout),
+				Arc::clone(&stderr),
+				Arc::clone(&readers),
+			);
+			let (out_share, err_share) = archived.clone().unwrap_or_default();
+			{
+				let mut jobs = lock_jobs();
+				jobs.push_unnamed(Job::adopted(
+					String::new(),
+					BackgroundOwnerGuard::current(),
+					command.trim(),
+					&log,
+					child,
+					started,
+					stdout,
+					stderr,
+					(out_share, err_share),
+					reason,
+				));
+				// The id is what `name_last` needed; formatting it from the same
+				// counter keeps `bgN` monotonic across adopted and started jobs.
+				jobs.name_last(&id);
+				// The report below is about to name this file, so it has to hold what
+				// the call already collected before the model can look. Losing that
+				// would defeat the point of the replay.
+				if let Some(job) = jobs.0.last_mut() {
+					job.archive_replay();
+				}
+			}
+			let mut report = format!(
+				"[tool result: bash] {}\n{}",
+				reason.reason(),
+				hand_off_message(&id, &log, archived.is_some())
+			);
+			if escalate_after.is_some_and(|window| started.elapsed() >= window) && requested {
+				report.push_str(
+					"\n- the timeout you asked for was longer than this harness will block a turn, \
+					 so it moved early\n",
+				);
+			}
+			clip_tool_output(report)
+		}
+		Err(error) => format!("[tool error: bash] {error}"),
+	}
+}
+
+/// The `bash` result for a command that ran to completion.
+///
+/// `run()`'s semantics, kept identical on purpose: a nonzero exit is an error with
+/// stderr attached, and stdout is the answer otherwise.
+fn finished_report(output: Output) -> String {
+	let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+	let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+	if output.status.success() {
+		stdout
+	} else {
+		let detail = match output.status.code() {
+			Some(code) => format!("command exited with status {code}"),
+			None => "command was killed by a signal before it finished. This is not a timeout; look \
+			         for a resource limit, the OOM killer, or an external kill"
+				.to_string(),
+		};
+		let stderr = stderr.trim();
+		if stderr.is_empty() {
+			detail
+		} else {
+			format!("{detail}: {stderr}")
+		}
+	}
+}
+
+/// What the model is told when its `bash` call became a job.
+///
+/// This text is the whole feature from the model's point of view: it has to learn
+/// the id, that the command is *still running*, and that it may now do something
+/// else — otherwise its next move is to call `bash` again and start the command a
+/// second time.
+pub fn hand_off_message(id: &str, log: &str, logged: bool) -> String {
+	let output = if logged {
+		format!(
+			"- the output printed before the hand-off is in the first poll's `before hand-off` \
+			 section; everything the job prints is also appended to {log} as it is produced, so \
+			 `read_file` that path once the job is done instead of re-running it"
+		)
+	} else {
+		format!(
+			"- the output printed before the hand-off is in the first poll's `before hand-off` \
+			 section; {log} could not be opened, so poll before the tail is lost"
+		)
+	};
+	format!(
+		"this command is STILL RUNNING as background job {id}; it was not killed and did not restart.\n\
+		 - do not run it again\n\
+		 - carry on with something else: reading files, writing code, or docs\n\
+		 - poll with background_poll {{\"id\":\"{id}\"}} every few minutes, not in a tight loop\n\
+		 {output}\n\
+		 - stop it with background_kill {{\"id\":\"{id}\"}}; it is killed after {} min by itself, \
+		 and it cannot outlive this harness"
+		,
+		BACKGROUND_TTL.as_secs() / 60
+	)
 }
 
 /// Keeps the last `max` chars of `text`, on a char boundary.
@@ -436,7 +1056,15 @@ pub fn poll(id: &str) -> Result<String, String> {
 		return Err(unknown_id("background_poll", id, &jobs, &owner));
 	};
 
+	// Order matters. `take_replayed` first: the replay is a snapshot of what the
+	// call had collected, and the reader threads have been appending to the same
+	// buffers since. Then `take_output` drains those buffers, and only then is the
+	// archive share read — the archive thread copies *after* this poll, so what it
+	// hands over is exactly the output between the previous poll and this one. See
+	// `take_replayed` and `spawn_archiver`.
+	let (replayed_out, replayed_err) = job.take_replayed();
 	let (stdout, stderr) = job.take_output();
+	let (archived_out, archived_err) = job.take_archived();
 	let mut report = format!(
 		"{} {} after {} (limit {}m)\n`{}`\nlog: {}\n",
 		job.id,
@@ -446,8 +1074,35 @@ pub fn poll(id: &str) -> Result<String, String> {
 		job.command,
 		job.log
 	);
-	report = output_sections(report, &stdout, &stderr, "since last poll");
-	if stdout.trim().is_empty() && stderr.trim().is_empty() && job.state.is_running() {
+	if let Some(adopted) = job.adopted {
+		report.push_str(&format!("{}\n", adopted.reason()));
+	}
+	// "since last poll" is first because it is the later window, and the replay is
+	// labelled as its own window rather than merged: the gap between them is the
+	// moment the user pressed the key.
+	report = output_sections(
+		report,
+		&format!("{archived_out}{stdout}"),
+		&format!("{archived_err}{stderr}"),
+		"since last poll",
+	);
+	report = output_sections(
+		report,
+		&replayed_out,
+		&replayed_err,
+		"before hand-off (and up to this poll)",
+	);
+	let note = job.replay_or_log_note(&(replayed_out.clone(), replayed_err.clone()));
+	if !note.is_empty() {
+		report.push_str(&format!("\n[{note}]\n"));
+	}
+	let saw_nothing = stdout.trim().is_empty()
+		&& stderr.trim().is_empty()
+		&& archived_out.trim().is_empty()
+		&& archived_err.trim().is_empty()
+		&& replayed_out.trim().is_empty()
+		&& replayed_err.trim().is_empty();
+	if saw_nothing && job.state.is_running() {
 		report.push_str("\n(no new output; the full log is at the path above)\n");
 	}
 	if job.state == State::Expired {

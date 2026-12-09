@@ -70,6 +70,14 @@ fn grant_guard() -> std::sync::MutexGuard<'static, ()> {
 /// A background job's registry is process-wide too — and it interacts with the
 /// grant registry above through `background::start`'s one-turn-grant refusal, so
 /// it takes the **same** lock rather than a second one. See `grant_guard`.
+///
+/// It also serialises the two things that are process-wide without being part of
+/// that registry but are only meaningful one-at-a-time anyway: the pending
+/// `Ctrl-B` hand-off request (`background::request_hand_off`) and the count of
+/// bounded waits. A test that presses the key must not overlap a `bash` test, or
+/// the other test's command is adopted instead of answering — which is exactly
+/// what a real user's keystroke does to the call it is aimed at, so it is a true
+/// interference rather than a test artefact.
 fn background_guard() -> std::sync::MutexGuard<'static, ()> {
 	grant_guard()
 }

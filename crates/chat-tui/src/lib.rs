@@ -322,6 +322,14 @@ pub async fn run_chat(
             dirty = true;
         }
 
+        if polled.background {
+            // Only reachable out of a turn, which is the one case where there is
+            // no `bash` call to move. Saying so beats swallowing the key: the user
+            // pressed something and deserves to know why nothing happened.
+            chat.info("Ctrl-B backgrounds a running bash call; nothing is running right now.");
+            dirty = true;
+        }
+
         if polled.toggle_mouse_capture {
             // Ctrl-G already flipped `App::mouse_capture`; this keeps the terminal
             // and the status line in step with it.

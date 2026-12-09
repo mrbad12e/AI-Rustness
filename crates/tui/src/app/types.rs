@@ -1186,6 +1186,13 @@ pub enum Action {
     Quit,
     /// Interrupt an in-progress model turn (ESC while busy).
     Interrupt,
+    /// `Ctrl-B` while a `bash` call is in flight: move that command to the
+    /// background instead of waiting for it.
+    ///
+    /// Distinct from [`Action::Interrupt`] because the gesture is the opposite of
+    /// a stop — the work keeps running and the turn carries on, so the caller must
+    /// not touch the cancel token.
+    Background,
     /// Toggle collapse of a thinking entry at the given index.
     ToggleCollapse(usize),
     /// The user chose a session in the picker.

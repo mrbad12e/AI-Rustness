@@ -118,8 +118,13 @@ fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
 			// The model decides per call, and `command_timeout` keeps the value
 			// bounded so a typo cannot stall a turn for hours.
 			let timeout = sandbox::command_timeout(args.positive("timeout_secs"));
-			sandbox::run_command_with_timeout("bash", &["-c", command], timeout)
-				.map_err(|e| e.to_string())?
+			// A call that asked for a long timeout is announcing that it expects to
+			// be slow. Waiting for it is what leaves the user with no escape but
+			// Ctrl-C, so past `ESCALATE_AFTER` the command becomes a job instead of
+			// blocking the turn. A default call (no `timeout_secs`) is expected to
+			// finish and is waited for, with Ctrl-B as the explicit way out.
+			let escalate = background::escalation(args.positive("timeout_secs"));
+			background::run_bash(command, std::time::Instant::now() + timeout, escalate)
 		}
 		"background_exec" => {
 			let command = args.text("command")?;
