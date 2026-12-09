@@ -23,23 +23,11 @@ impl App {
     }
 
     pub fn scroll(&self) -> usize {
-        self.scroll
+        self.view.scroll()
     }
 
     pub fn follow(&self) -> bool {
-        self.follow
-    }
-
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    pub fn last_revision(&self) -> u64 {
-        self.last_revision
-    }
-
-    pub fn last_max_scroll(&self) -> usize {
-        self.last_max_scroll
+        self.view.follows()
     }
 
     pub fn busy(&self) -> bool {
@@ -192,17 +180,13 @@ impl App {
         } else {
             return;
         }
-        self.scroll = 0;
-        self.follow = true;
-        self.revision = self.revision.wrapping_add(1);
+        self.view.reset();
     }
 
     /// Returns the main panel to the session transcript.
     pub fn focus_main(&mut self) {
         if self.focused_child.take().is_some() {
-            self.scroll = 0;
-            self.follow = true;
-            self.revision = self.revision.wrapping_add(1);
+            self.view.reset();
         }
     }
 
@@ -295,7 +279,6 @@ impl App {
         let state = self.panel_section_state(section);
         state.collapsed = !state.collapsed;
         state.scroll = 0;
-        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Records the scroll limit the last frame could use for `section`, clamping

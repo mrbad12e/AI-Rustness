@@ -52,15 +52,13 @@ impl App {
             _ => return,
         }
         entry.invalidate_layout();
-        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Clears the transcript for a session switch.
     pub fn reset(&mut self, title: impl Into<String>) {
         self.title = title.into();
         self.entries.clear();
-        self.scroll = 0;
-        self.follow = true;
+        self.view.reset();
         self.picker = None;
         self.shells_panel = None;
         self.todos = Todos::default();
@@ -138,7 +136,6 @@ impl App {
     /// invalidating.
     pub(super) fn toggle_tool_output(&mut self) {
         self.show_tool_output = !self.show_tool_output;
-        self.revision = self.revision.wrapping_add(1);
     }
 
     /// `Ctrl-B`: runs the input line in the background, or toggles the shells
@@ -474,9 +471,6 @@ impl App {
             .iter()
             .zip(&running_before)
             .any(|(shell, was_running)| (shell.state() == State::Running) != *was_running);
-        if changed {
-            self.revision = self.revision.wrapping_add(1);
-        }
         changed
     }
 

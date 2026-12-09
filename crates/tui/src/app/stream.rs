@@ -16,9 +16,8 @@ impl App {
                 entries.drain(..overflow);
             }
         }
-        self.revision = self.revision.wrapping_add(1);
-        if self.follow {
-            self.scroll = 0;
+        if self.view.follows() {
+            self.view.to_bottom();
         }
     }
 
@@ -48,7 +47,6 @@ impl App {
         entry.text = text;
         entry.blocks = markdown::preformatted(&entry.text);
         entry.invalidate_layout();
-        self.revision = self.revision.wrapping_add(1);
     }
 
     /// The buffer new entries go to: a running child's transcript, or the
@@ -73,7 +71,6 @@ impl App {
             });
         if supersedes_previous {
             self.entries.pop();
-            self.revision = self.revision.wrapping_add(1);
         }
         self.last_info_block = Some(text.clone());
         self.push(Role::Info, text);
@@ -94,9 +91,8 @@ impl App {
             }
         };
         if appended {
-            self.revision = self.revision.wrapping_add(1);
-            if self.follow {
-                self.scroll = 0;
+            if self.view.follows() {
+                self.view.to_bottom();
             }
             return;
         }
@@ -212,7 +208,6 @@ impl App {
             Update::InfoBlock(text) => self.push_info_block(text),
             Update::Attribution(text) => {
                 self.current_owner = Some(text);
-                self.revision = self.revision.wrapping_add(1);
             }
             Update::AttributionEnd => {
                 self.current_owner = None;

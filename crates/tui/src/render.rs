@@ -236,19 +236,23 @@ impl Screen {
         let (lines, entry_indices) =
             cached_wrapped_lines(app.transcript_entries_mut(), self.text_width, show_tool_output);
         let transcript_rows = self.status_y.saturating_sub(1);
-        let max_scroll = lines.len().saturating_sub(transcript_rows);
 
-        // Growing the offset by the new lines keeps a scrolled-up view in place.
-        if !app.follow() && app.revision() != app.last_revision() {
-            let growth = max_scroll.saturating_sub(app.last_max_scroll());
-            if growth > 0 {
-                app.set_rendered_scroll(app.scroll().saturating_add(growth));
-            }
-        }
-        app.set_render_state(app.revision(), max_scroll);
+        // Growth since the last frame is carried before the offset is clamped, so
+        // an anchored view keeps the lines it was showing instead of being thrown
+        // to a new bottom. Only growth counts: a resize changes the line count too,
+        // and treating that as growth would slide the view sideways.
+        // Growth since the last frame is carried before the offset is clamped, so
+        // an anchored view keeps the lines it was showing instead of being thrown
+        // to a new bottom. Only growth counts: a resize changes the line count too,
+        // and treating that as growth would slide the view sideways.
+        let growth = if self.text_width == app.view.width() {
+            lines.len().saturating_sub(app.view.lines())
+        } else {
+            0
+        };
+        app.view.note_growth(growth);
+        let scroll = app.view.settle(lines.len(), transcript_rows, self.text_width);
 
-        let scroll = app.scroll().min(max_scroll);
-        app.set_rendered_scroll(scroll);
         let end = lines.len().saturating_sub(scroll);
         let start = end.saturating_sub(transcript_rows);
         debug_assert_eq!(entry_indices.len(), lines.len());

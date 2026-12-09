@@ -20,10 +20,12 @@ mod input;
 mod keys;
 mod panels;
 mod stream;
+mod transcript_view;
 mod types;
 mod util;
 
 pub use types::*;
+use transcript_view::TranscriptView;
 use util::*;
 
 pub struct App {
@@ -32,10 +34,9 @@ pub struct App {
     input: String,
     /// Cursor position as a character index, not a byte offset.
     cursor: usize,
-    /// Lines scrolled up from the bottom of the transcript.
-    scroll: usize,
-    /// Whether new entries should keep the view pinned to the bottom.
-    follow: bool,
+    /// How the transcript view is placed: which lines it shows, and whether new
+    /// output should keep dragging it down.
+    pub(crate) view: TranscriptView,
     busy: bool,
     /// Whether the current turn has started writing its answer.
     answer_started: bool,
@@ -82,11 +83,6 @@ pub struct App {
     command_selected: usize,
     /// Set by Esc so the menu stays closed until the input is edited again.
     command_dismissed: bool,
-    /// Bumped whenever transcript content changes, so the renderer can tell new
-    /// output from a resize when anchoring a scrolled view.
-    revision: u64,
-    last_revision: u64,
-    last_max_scroll: usize,
     /// Entries created while this is `Some` are stamped with the child.
     current_owner: Option<String>,
     /// Delegated sub-agents, newest last, capped by [`MAX_SUBAGENT_ROWS`].
@@ -122,8 +118,7 @@ impl App {
             entries: Vec::new(),
             input: String::new(),
             cursor: 0,
-            scroll: 0,
-            follow: true,
+            view: TranscriptView::new(),
             busy: false,
             answer_started: false,
             thinking: true,
@@ -148,9 +143,6 @@ impl App {
             mention_dismissed: false,
             command_selected: 0,
             command_dismissed: false,
-            revision: 0,
-            last_revision: 0,
-            last_max_scroll: 0,
             row_to_entry: Vec::new(),
             current_owner: None,
             subagents: Vec::new(),
