@@ -513,10 +513,24 @@ async fn run_clear_command(
             *context_alert = context::ContextAlert::default();
             chat.refresh_context_usage(context_alert);
         }
-        Err(error) => chat.error(format!(
-            "The handoff is not usable yet, so this session was kept: {:#}",
-            error
-        )),
+        Err(error) => {
+            // A failed `/clear` must not leave the seeded skeleton behind: the next
+            // session would inject a page of empty headings, which is the one thing
+            // the file exists to prevent.
+            match app::handoff::discard_unwritten(&launch_dir) {
+                Ok(true) => chat.info(
+                    "Removed the unwritten HANDOFF.md so it is not injected into the next session.",
+                ),
+                Ok(false) => {}
+                Err(error) => {
+                    chat.warning(format!("Could not remove HANDOFF.md: {:#}", error))
+                }
+            }
+            chat.error(format!(
+                "The handoff is not usable yet, so this session was kept: {:#}",
+                error
+            ))
+        }
     }
     Ok(SubmissionResult::Continue)
 }

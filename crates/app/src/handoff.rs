@@ -55,52 +55,6 @@ pub const MAX_CHARS: usize = 8_000;
 /// request. The transcript is already clipped per message by `context`.
 pub const MAX_TRANSCRIPT_CHARS: usize = 48_000;
 
-/// The instructions sent with the transcript.
-///
-/// Written as a *rewrite* brief rather than a summary brief: the file is the
-/// deliverable, and a diff of it is what a human reads next. It is explicit about
-/// the two things models get wrong — inventing progress, and turning a handoff
-/// into a diary.
-pub const HANDOFF_SYSTEM_PROMPT: &str = "\
-You are handing a coding session over to the next assistant, which will start with \
-no memory of this conversation. You are given the session's summary and its recent \
-transcript.
-
-Write `HANDOFF.md` for that next assistant. It is an index, not a diary: short \
-enough to read in a minute, specific enough to act on.
-
-Rules:
-- Report only what the transcript shows. If something is unknown, write that it is \
-unknown; never infer progress that did not happen.
-- No preamble, no \"I\", no meta-commentary. Bullets and file paths, not prose.
-- Every item under Next steps must be actionable on its own: a command to run or a \
-file and symbol to change.
-- Leave a section out entirely when it does not apply. Do not write \"none\".
-- Never restate the transcript, and never explain how a tool works.
-- Do not list files or commands yourself: those two sections are filled in \
-mechanically from what the tools actually touched.
-
-Use exactly these headings, spelled this way, in this order:
-
-## Goal
-One or two sentences: what the user is trying to achieve.
-
-## Where things stand
-What is done and verified, and what is half-done.
-
-## Next steps
-Ordered, most important first.
-
-## Decisions and why
-A choice that was made and the reason, so it is not relitigated.
-
-## Gotchas
-A non-obvious constraint or failure that will bite again.
-
-## Open questions
-Something that needs the user to decide.
-";
-
 /// The skeleton a fresh handoff starts from.
 ///
 /// The model is told to `str_replace` inside these sections, so the file starts
@@ -127,8 +81,47 @@ pub fn path_for(launch_dir: &str) -> PathBuf {
 /// `/clear`. A file that cannot be read is also treated as absent, because a
 /// handoff is an enhancement to the prompt and must never be able to fail a
 /// session.
+///
+/// An *unwritten* handoff is treated as absent too. [`clear_prepare`] seeds the
+/// template before the model has written anything, so a `/clear` that fails
+/// verification leaves one behind — and injecting it would put a page of empty
+/// headings into every later session in the directory, spending the context the
+/// file exists to save. The template is the one body [`check`] can prove nobody
+/// wrote, which is why it is exactly what gets filtered here.
 pub fn read(launch_dir: &str) -> String {
-    std::fs::read_to_string(path_for(launch_dir)).unwrap_or_default()
+    let text = std::fs::read_to_string(path_for(launch_dir)).unwrap_or_default();
+    if is_unwritten(&text) { String::new() } else { text }
+}
+
+/// Whether nobody has written anything into the file yet.
+///
+/// Deliberately narrower than [`check`]: this asks "did anyone write here?" while
+/// the checker asks "is this a usable handoff?". A body that fails the checker for
+/// a real reason — a shrunken section, a file one line over the cap — is still
+/// someone's work, and the reader must serve it and [`discard_unwritten`] must
+/// keep it. Only a page of headings and `(fill in)` placeholders is nothing.
+pub fn is_unwritten(text: &str) -> bool {
+    !text.lines().any(|line| {
+        let line = line.trim();
+        !line.is_empty()
+            && !line.starts_with('#')
+            && line.trim_start_matches('-').trim() != "(fill in)"
+    })
+}
+
+/// Remove the seeded template after a `/clear` that did not produce a usable
+/// handoff, so the failed attempt leaves nothing behind to be injected.
+pub fn discard_unwritten(launch_dir: &str) -> Result<bool> {
+    let path = path_for(launch_dir);
+    let current = std::fs::read_to_string(&path).unwrap_or_default();
+    if !is_unwritten(&current) {
+        return Ok(false);
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
+    }
 }
 
 /// Write `text` to `path` through a temporary file and a rename.
@@ -230,62 +223,6 @@ pub fn fact_sections(messages: &[chat_protocol::ChatMessage]) -> String {
     out
 }
 
-/// The message the model receives: the instructions plus a bounded transcript.
-///
-/// An existing handoff is included when there is one, because `/clear` can run
-/// twice in a project and the second run should *update* the handoff rather than
-/// overwrite what is still true.
-pub fn prompt(transcript: &str, existing: &str) -> String {
-    let mut out = String::from(HANDOFF_SYSTEM_PROMPT);
-    if !existing.trim().is_empty() {
-        out.push_str(
-            "\n\nAn earlier handoff for this project already exists. Keep what is still true, \
-             drop what is finished, and add what is new:\n\n",
-        );
-        let clipped: String = existing.chars().take(MAX_CHARS).collect();
-        out.push_str(clipped.trim());
-    }
-    let transcript: String = transcript.chars().take(MAX_TRANSCRIPT_CHARS).collect();
-    out.push_str("\n\nSession summary and transcript:\n\n");
-    out.push_str(transcript.trim());
-    out
-}
-
-/// Turn the model's reply into a file body plus the fact sections.
-///
-/// The reply is expected to be the Markdown document itself. A reply wrapped in a
-/// fenced block is unwrapped, because that is the common shape and the fence would
-/// otherwise become the first line of the file.
-pub fn assemble(reply: &str, facts: &str) -> String {
-    let body = unwrap_fence(reply).trim();
-    let body = if body.starts_with("# HANDOFF") || body.starts_with("## ") {
-        body.to_string()
-    } else {
-        // A model that answered with sections but no title still produced a usable
-        // document; adding the title keeps the shape stable.
-        format!("# HANDOFF\n\n{body}")
-    };
-    if facts.trim().is_empty() {
-        return format!("{body}\n");
-    }
-    format!("{body}\n{facts}")
-}
-
-/// Strip one ``` fence around the whole reply, if present.
-fn unwrap_fence(reply: &str) -> &str {
-    let trimmed = reply.trim();
-    if !trimmed.starts_with("```") {
-        return trimmed;
-    }
-    let after = &trimmed[3..];
-    // Drop the language tag on the fence line.
-    let after = match after.split_once('\n') {
-        Some((first, rest)) if !first.contains("## ") => rest,
-        _ => after,
-    };
-    let end = after.rfind("```").unwrap_or(after.len());
-    after[..end].trim_end()
-}
 /// Seed the template when the project has no handoff yet, and report whether it
 /// did.
 ///
@@ -295,7 +232,10 @@ fn unwrap_fence(reply: &str) -> &str {
 /// not apply (the model removed the heading, as instructed).
 pub fn clear_prepare(launch_dir: &str) -> Result<(String, bool)> {
     let path = path_for(launch_dir);
-    let existing = read(launch_dir);
+    // The raw file, not [`read`]: a leftover template from a `/clear` that failed
+    // verification is still the file the model is about to edit, and re-seeding
+    // identical bytes at it would only report "seeded" a second time.
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
     if !existing.trim().is_empty() {
         return Ok((existing, false));
     }
@@ -356,7 +296,11 @@ pub struct ClearOutcome {
 /// evidence, so this reads the file.
 pub fn clear_finish(launch_dir: &str, facts: &str) -> Result<ClearOutcome> {
     let path = path_for(launch_dir);
-    let text = read(launch_dir);
+    // The raw file, not [`read`]: this verifies what the model just wrote, and a
+    // filtered view would report an empty file as a series of missing headings
+    // instead of naming the surviving placeholders, which is the message a user
+    // can act on.
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
     let verified = check(&text);
     if !verified.ok {
         anyhow::bail!(
@@ -370,7 +314,7 @@ pub fn clear_finish(launch_dir: &str, facts: &str) -> Result<ClearOutcome> {
     if facts_appended {
         write(&path, &merge_facts(&text, facts))?;
     }
-    let chars = check(&read(launch_dir)).chars;
+    let chars = check(&std::fs::read_to_string(&path).unwrap_or_default()).chars;
     Ok(ClearOutcome {
         path: path.display().to_string(),
         chars,

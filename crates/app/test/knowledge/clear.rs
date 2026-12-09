@@ -56,6 +56,79 @@ fn finish_appends_the_facts_and_reports_the_size() {
     assert!(on_disk.contains("cargo build"), "{on_disk}");
 }
 
+
+#[test]
+fn an_unwritten_handoff_is_not_read_back_as_a_handoff() {
+    // The file is written *before* it is verified, so a `/clear` that fails leaves
+    // the seeded template on disk. Reading it back verbatim is what injected a page
+    // of empty headings into every later session in the directory.
+    let dir = project();
+    let launch = dir_of(&dir);
+    handoff::clear_prepare(&launch).unwrap();
+    assert!(
+        handoff::read(&launch).is_empty(),
+        "the seeded template must not be served as a handoff"
+    );
+}
+
+
+#[test]
+fn discarding_an_unwritten_handoff_leaves_nothing_to_inject() {
+    let dir = project();
+    let launch = dir_of(&dir);
+    handoff::clear_prepare(&launch).unwrap();
+    assert!(handoff::discard_unwritten(&launch).unwrap());
+    assert!(!handoff::path_for(&launch).exists());
+    // Nothing left to discard a second time.
+    assert!(!handoff::discard_unwritten(&launch).unwrap());
+}
+
+
+#[test]
+fn discarding_never_removes_a_handoff_that_was_written() {
+    // The dangerous half: a `/clear` that fails the *checker* after a real file was
+    // already on disk must keep that file. It is the only record of the session.
+    let dir = project();
+    let launch = dir_of(&dir);
+    let mut text = String::from("# HANDOFF\n\n");
+    for section in handoff::SECTIONS {
+        text.push_str(&format!("## {section}\n- real content\n\n"));
+    }
+    handoff::write(&handoff::path_for(&launch), &text).unwrap();
+    assert!(!handoff::discard_unwritten(&launch).unwrap());
+    assert!(handoff::read(&launch).contains("real content"));
+}
+
+
+#[test]
+fn a_leftover_template_is_still_a_file_to_edit_rather_than_reseeded() {
+    // After a failed `/clear` the skeleton is already on disk, so a second attempt
+    // reports "not seeded" but must still hand the model the file it will edit.
+    let dir = project();
+    let launch = dir_of(&dir);
+    handoff::clear_prepare(&launch).unwrap();
+    let (existing, seeded) = handoff::clear_prepare(&launch).unwrap();
+    assert!(!seeded);
+    assert!(existing.contains("## Goal"), "{existing}");
+    // It is served as `read` sees it — empty — so the prompt does not claim content
+    // the next session would never receive.
+    assert!(handoff::read(&launch).is_empty());
+}
+
+
+#[test]
+fn only_an_unwritten_body_is_called_unwritten() {
+    let dir = project();
+    let launch = dir_of(&dir);
+    assert!(handoff::is_unwritten(""));
+    assert!(handoff::is_unwritten(&handoff::template()));
+    let mut filled = String::from("# HANDOFF\n\n");
+    for section in handoff::SECTIONS {
+        filled.push_str(&format!("## {section}\n- something real\n\n"));
+    }
+    assert!(!handoff::is_unwritten(&filled));
+}
+
 // ----------------------------------------------------------------- the memory
 
 

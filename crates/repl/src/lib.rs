@@ -476,10 +476,24 @@ impl<'a> ReplContext<'a> {
                 // 3. Only now is the old context expendable.
                 self.start_session()?;
             }
-            Err(error) => observer.error(&format!(
-                "The handoff is not usable yet, so this session was kept: {:#}",
-                error
-            )),
+            Err(error) => {
+                // A failed `/clear` must not leave the seeded skeleton behind: the
+                // next session would inject a page of empty headings, which is the
+                // one thing the file exists to prevent.
+                match app::handoff::discard_unwritten(&launch_dir) {
+                    Ok(true) => observer.info(
+                        "Removed the unwritten HANDOFF.md so it is not injected into the next session.",
+                    ),
+                    Ok(false) => {}
+                    Err(error) => {
+                        observer.warning(&format!("Could not remove HANDOFF.md: {:#}", error))
+                    }
+                }
+                observer.error(&format!(
+                    "The handoff is not usable yet, so this session was kept: {:#}",
+                    error
+                ))
+            }
         }
         Ok(())
     }
