@@ -15,7 +15,7 @@ pub fn last_assistant_answer(history: &[ChatMessage]) -> Option<String> {
         .iter()
         .rev()
         .find(|message| {
-            message.role == "assistant"
+            message.is_assistant()
                 && message
                     .content
                     .as_deref()
@@ -32,7 +32,7 @@ pub fn last_assistant_answer(history: &[ChatMessage]) -> Option<String> {
 pub fn tool_result_count(history: &[ChatMessage]) -> usize {
     history
         .iter()
-        .filter(|message| message.role == "tool")
+        .filter(|message| message.is_tool())
         .count()
 }
 

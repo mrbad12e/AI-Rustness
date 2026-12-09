@@ -4,7 +4,7 @@
 use agents::{Agent, AgentStore};
 use anyhow::Result;
 use chat::{
-    CancelToken, ChatMessage, ChatObserver, PrintObserver, SessionOptions, Steering,
+    CancelToken, ChatMessage, ChatObserver, PrintObserver, Role, SessionOptions, Steering,
     initial_history, run_turn,
 };
 use commands::{Handled, handle, is_command, is_exit, print_history};
@@ -260,12 +260,7 @@ pub async fn submit_turn(
     steering: &Steering,
     cancel: &CancelToken,
 ) -> Result<chat::TurnReport> {
-    history.push(ChatMessage {
-        role: "user".to_string(),
-        content: Some(text.to_string()),
-        tool_call_id: None,
-        tool_calls: None,
-    });
+    history.push(ChatMessage::new(Role::USER, text.to_string()));
     store.append_message(&session.id, *next_seq, &NewMessage::user(text))?;
     *next_seq += 1;
 

@@ -29,7 +29,7 @@ mod turn;
 mod wire;
 
 pub use chat_protocol::{
-    ChatMessage, ChatObserver, FunctionCall, SessionOptions, SubagentEvent, SubagentInfo,
+    ChatMessage, ChatObserver, FunctionCall, Role, SessionOptions, SubagentEvent, SubagentInfo,
     ThinkingKwargs, TokenUsage, ToolCall, UsageTotals,
 };
 pub use cancel::CancelToken;

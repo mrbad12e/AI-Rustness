@@ -680,12 +680,7 @@ pub(super) async fn run_ui_review(
     app.tick();
     terminal.draw(app)?;
 
-    history.push(ChatMessage {
-        role: "user".to_string(),
-        content: Some(review_prompt.clone()),
-        tool_call_id: None,
-        tool_calls: None,
-    });
+    history.push(ChatMessage::new(Role::USER, review_prompt.clone()));
     store.append_message(&session.id, *next_seq, &NewMessage::user(&review_prompt))?;
     *next_seq += 1;
 

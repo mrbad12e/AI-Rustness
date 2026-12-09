@@ -1633,7 +1633,7 @@ pub fn skills_hint() -> Option<String> {
 pub fn print_history(history: &[ChatMessage]) {
     let visible: Vec<&ChatMessage> = history
         .iter()
-        .filter(|message| message.role != "system")
+        .filter(|message| !message.is_system())
         .collect();
     if visible.is_empty() {
         return;

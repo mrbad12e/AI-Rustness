@@ -9,7 +9,7 @@
 use std::future::Future;
 
 use anyhow::{anyhow, Result};
-use chat_protocol::{ChatMessage, ToolCall};
+use chat_protocol::{ChatMessage, Role, ToolCall};
 
 /// Messages kept verbatim after a compaction; everything older becomes summary.
 pub const DEFAULT_KEEP_RECENT: usize = 8;
@@ -264,7 +264,7 @@ pub fn estimate_tokens(history: &[ChatMessage]) -> usize {
 /// turn that contains the cut, so the API never sees a tool result separated
 /// from the assistant call that produced it.
 pub fn split_index(history: &[ChatMessage], keep_recent: usize) -> Option<usize> {
-    let start = usize::from(history.first().is_some_and(|message| message.role == "system"));
+    let start = usize::from(history.first().is_some_and(|message| message.is_system()));
     let body = &history[start..];
     if body.is_empty() {
         return None;
@@ -272,7 +272,7 @@ pub fn split_index(history: &[ChatMessage], keep_recent: usize) -> Option<usize>
     let candidate = body.len().saturating_sub(keep_recent.max(1));
     let split = (0..=candidate)
         .rev()
-        .find(|&index| body[index].role == "user")?;
+        .find(|&index| body[index].is_user())?;
     let split = start + split;
     (split > start).then_some(split)
 }
@@ -297,22 +297,20 @@ pub const SUMMARY_MAX_CHARS: usize = 8_000;
 
 /// Canonical summary message inserted into history (and replayed on resume).
 pub fn summary_message(summary: &str) -> ChatMessage {
-    ChatMessage {
-        role: "system".to_string(),
-        content: Some(format!(
+    ChatMessage::new(
+        Role::SYSTEM,
+        format!(
             "Summary of the conversation so far (older messages were compacted):\n{}",
             clip(summary.trim(), SUMMARY_MAX_CHARS)
-        )),
-        tool_call_id: None,
-        tool_calls: None,
-    }
+        ),
+    )
 }
 
 /// Applies a summary to the transcript: the leading system prompt, the summary,
 /// then the kept suffix.
 pub fn apply(history: &[ChatMessage], summary: &str, split: usize) -> Vec<ChatMessage> {
     let mut compacted = Vec::with_capacity(history.len().saturating_sub(split) + 2);
-    if let Some(system) = history.first().filter(|message| message.role == "system") {
+    if let Some(system) = history.first().filter(|message| message.is_system()) {
         compacted.push(system.clone());
     }
     compacted.push(summary_message(summary));
@@ -356,18 +354,8 @@ pub fn summary_request(previous: Option<&str>, messages: &[ChatMessage]) -> Vec<
     prompt.push_str(&transcript(messages));
 
     vec![
-        ChatMessage {
-            role: "system".to_string(),
-            content: Some(instructions),
-            tool_call_id: None,
-            tool_calls: None,
-        },
-        ChatMessage {
-            role: "user".to_string(),
-            content: Some(prompt),
-            tool_call_id: None,
-            tool_calls: None,
-        },
+        ChatMessage::new(Role::SYSTEM, instructions),
+        ChatMessage::new(Role::USER, prompt),
     ]
 }
 
@@ -385,7 +373,7 @@ pub fn transcript(messages: &[ChatMessage]) -> String {
     // call it answers.
     let results = messages
         .iter()
-        .filter(|message| message.role == "tool")
+        .filter(|message| message.is_tool())
         .filter_map(|message| {
             message.tool_call_id.as_deref().map(|id| {
                 (
@@ -402,7 +390,7 @@ pub fn transcript(messages: &[ChatMessage]) -> String {
         // launch directory, memory). It is not part of the conversation and it
         // is sent again on every turn, so summarizing it wastes budget and
         // invites the summary to restate instructions back at the model.
-        if message.role == "system" || message.role == "tool" {
+        if message.is_system() || message.is_tool() {
             continue;
         }
         let line = render_message(message, &results);
@@ -588,7 +576,7 @@ fn chunks(messages: &[ChatMessage]) -> Vec<Vec<ChatMessage>> {
     let mut size = 0;
 
     for message in messages {
-        let length = if message.role == "tool" {
+        let length = if message.is_tool() {
             0
         } else {
             render_message(message, &empty).chars().count() + 1
@@ -626,7 +614,7 @@ where
         return Ok(None);
     };
 
-    let start = usize::from(history.first().is_some_and(|message| message.role == "system"));
+    let start = usize::from(history.first().is_some_and(|message| message.is_system()));
 
     // Fold large prefixes in several requests so the summarizer itself does not
     // overflow the window it is trying to free.

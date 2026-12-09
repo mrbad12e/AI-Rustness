@@ -19,7 +19,6 @@ pub(crate) struct StreamedOutput {
 }
 
 /// Render the full std::error::Error chain, including source errors.
-/// Shows the outer error message plus every cause, separated by newlines.
 fn describe_error(error: &(dyn std::error::Error + 'static)) -> String {
     let mut out = error.to_string();
     let mut source = error.source();
@@ -30,7 +29,7 @@ fn describe_error(error: &(dyn std::error::Error + 'static)) -> String {
     out
 }
 
-/// Format a Value for display in error messages (without trying to treat it as Error).
+/// Format a JSON value for display in an error message.
 fn format_value(error: &serde_json::Value) -> String {
     match error {
         serde_json::Value::Null => "null".to_string(),
@@ -65,14 +64,8 @@ fn format_value(error: &serde_json::Value) -> String {
     }
 }
 
-/// How many times one chat request is attempted before giving up.
-///
-/// The number lives in `SessionOptions` now (default
-/// `chat_protocol::DEFAULT_RETRY_ATTEMPTS`, five), because the right budget
-/// depends on the provider's rate limit and not on this code: five attempts over
-/// the ~15s that `crate::retry`'s backoff spans can cross a per-minute window,
-/// which three sub-second attempts could not. The schedule and the
-/// `Retry-After` clamp are in [`crate::retry`] and
+/// How many times one chat request is attempted before giving up: see
+/// `chat_protocol::DEFAULT_RETRY_ATTEMPTS` and
 /// [`SessionOptions::effective_retry_max_wait_secs`].
 
 /// Sends one chat request and returns the assembled message plus which blocks
@@ -450,8 +443,10 @@ async fn read_stream(
 
     let mut final_calls = Vec::with_capacity(tool_calls.len());
     for (index, mut call) in tool_calls.into_iter().enumerate() {
+        // A provider that omits either field still produced a call, so it gets a
+        // positional id and the type this harness speaks rather than being dropped.
         if call.id.is_empty() {
-            call.id = format!("call_{}", index);
+            call.id = format!("call_{index}");
         }
         if call.type_field.is_empty() {
             call.type_field = "function".to_string();

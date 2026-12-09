@@ -8,7 +8,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use chat::{ChatMessage, FunctionCall, ToolCall};
+use chat::{ChatMessage, Role, ToolCall};
 use commands::ExportFormat as Format;
 use store::{NewSession, Store};
 
@@ -75,23 +75,13 @@ fn session(store: &mut Store) -> store::Session {
 }
 
 fn message(role: &str, content: Option<&str>) -> ChatMessage {
-    ChatMessage {
-        role: role.to_string(),
-        content: content.map(str::to_string),
-        tool_call_id: None,
-        tool_calls: None,
-    }
+    let mut message = ChatMessage::new(Role::from(role), content.unwrap_or_default());
+    message.content = content.map(str::to_string);
+    message
 }
 
 fn call() -> ToolCall {
-    ToolCall {
-        id: "call-1".to_string(),
-        type_field: "function".to_string(),
-        function: FunctionCall {
-            name: "read_file".to_string(),
-            arguments: "{\"path\":\"a.txt\"}".to_string(),
-        },
-    }
+    ToolCall::function("call-1", "read_file", r#"{"path":"a.txt"}"#)
 }
 
 /// A history with prose and one complete tool round, so both formats have
@@ -99,12 +89,8 @@ fn call() -> ToolCall {
 fn history() -> Vec<ChatMessage> {
     let system = message("system", Some("You are a test."));
     let user = message("user", Some("read a.txt"));
-    let assistant_call = ChatMessage {
-        role: "assistant".to_string(),
-        content: None,
-        tool_call_id: None,
-        tool_calls: Some(vec![call()]),
-    };
+    let assistant_call =
+        ChatMessage::from_response(Role::ASSISTANT, None, vec![call()]);
     let mut tool = message("tool", Some("[tool result: read_file]\ncontents of a.txt"));
     tool.tool_call_id = Some("call-1".to_string());
     let assistant = message("assistant", Some("It contains `contents`."));

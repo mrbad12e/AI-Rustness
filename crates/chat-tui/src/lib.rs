@@ -11,8 +11,8 @@ use std::time::Duration;
 use anyhow::Result;
 use agents::AgentStore;
 use chat::{
-    CancelToken, ChatMessage, ChatObserver, SessionOptions, Steering, SubagentEvent, SubagentInfo,
-    complete,
+    CancelToken, ChatMessage, ChatObserver, Role, SessionOptions, Steering, SubagentEvent,
+    SubagentInfo, complete,
 };
 use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit, subcommands};
 use reqwest::Client;
@@ -187,12 +187,7 @@ impl LoopState {
                     "You are a helpful assistant. Write a concise system prompt for an agent named \"{}\".\n\nDescription: {}\n\nReturn only the system prompt text, nothing else.",
                     form.name, form.description
                 );
-                let history = vec![ChatMessage {
-                    role: "user".to_string(),
-                    content: Some(prompt),
-                    tool_call_id: None,
-                    tool_calls: None,
-                }];
+                let history = vec![ChatMessage::new(Role::USER, prompt)];
                 let result = complete(
                     &client,
                     &session,

@@ -114,7 +114,7 @@ pub fn activate_agent(
         handoff: &handoff,
     };
     if let Some(first) = history.first_mut()
-        && first.role == "system"
+        && first.is_system()
     {
         first.content = Some(chat::compose_system_prompt(
             &current_session.system_prompt,

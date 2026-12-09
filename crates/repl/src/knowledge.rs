@@ -43,7 +43,7 @@ use app::memorize;
 pub fn recent_context(session: &Session, history: &[ChatMessage]) -> (String, String) {
     let summary = session.context_summary.clone();
     let boundary = session.compacted_until;
-    let offset = usize::from(history.first().is_some_and(|message| message.role == "system"));
+    let offset = usize::from(history.first().is_some_and(|message| message.is_system()));
     let tail: Vec<ChatMessage> = if boundary < 0 {
         history.to_vec()
     } else {

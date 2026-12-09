@@ -39,12 +39,7 @@ async fn a_throttled_request_is_retried_and_the_turn_recovers() {
         })
         .unwrap();
 
-    let mut history = vec![ChatMessage {
-        role: "user".to_string(),
-        content: Some("go".to_string()),
-        tool_call_id: None,
-        tool_calls: None,
-    }];
+    let mut history = vec![ChatMessage::new(Role::USER, "go")];
     let mut next_seq = 1;
     let cancel = CancelToken::default();
     let mut observer = RecordingObserver::default();
@@ -135,12 +130,7 @@ async fn a_wait_longer_than_the_budget_stops_instead_of_hammering() {
         })
         .unwrap();
 
-    let mut history = vec![ChatMessage {
-        role: "user".to_string(),
-        content: Some("go".to_string()),
-        tool_call_id: None,
-        tool_calls: None,
-    }];
+    let mut history = vec![ChatMessage::new(Role::USER, "go")];
     let mut next_seq = 1;
     let cancel = CancelToken::default();
     let mut observer = RecordingObserver::default();
@@ -251,12 +241,7 @@ async fn a_client_error_is_not_retried() {
         })
         .unwrap();
 
-    let mut history = vec![ChatMessage {
-        role: "user".to_string(),
-        content: Some("go".to_string()),
-        tool_call_id: None,
-        tool_calls: None,
-    }];
+    let mut history = vec![ChatMessage::new(Role::USER, "go")];
     let mut next_seq = 1;
     let cancel = CancelToken::default();
     let mut observer = RecordingObserver::default();

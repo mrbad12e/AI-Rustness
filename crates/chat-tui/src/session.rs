@@ -462,7 +462,7 @@ impl ChatSession<'_> {
     pub(super) fn user_message_count(&self) -> usize {
         self.history
             .iter()
-            .filter(|message| message.role != "system")
+            .filter(|message| !message.is_system())
             .count()
     }
 
