@@ -444,6 +444,16 @@ impl App {
         });
     }
 
+    /// Opens the `/models` picker.
+    pub fn open_models(&mut self, items: Vec<SessionChoice>) {
+        self.shells_panel = None;
+        self.picker = Some(Picker {
+            kind: PickerKind::Models,
+            items,
+            selected: 0,
+        });
+    }
+
     pub fn close_picker(&mut self) {
         self.picker = None;
     }

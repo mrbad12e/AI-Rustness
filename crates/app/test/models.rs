@@ -197,6 +197,44 @@ fn clips_long_error_bodies() {
     assert_eq!(clip_body("  short  "), "short");
 }
 
+#[test]
+fn models_page_splits_into_twenty_per_page() {
+    let items: Vec<usize> = (0..41).collect();
+
+    let (slice, pages) = models_page(&items, 0);
+    assert_eq!(pages, 3);
+    assert_eq!(slice.len(), MODELS_PER_PAGE);
+    assert_eq!(slice[0], 0);
+
+    let (slice, pages) = models_page(&items, 1);
+    assert_eq!(pages, 3);
+    assert_eq!(slice.len(), MODELS_PER_PAGE);
+    assert_eq!(slice[0], MODELS_PER_PAGE);
+
+    // The last page carries the remainder.
+    let (slice, pages) = models_page(&items, 2);
+    assert_eq!(pages, 3);
+    assert_eq!(slice, &[40]);
+}
+
+#[test]
+fn models_page_counts_exact_multiples_without_a_blank_page() {
+    let items: Vec<usize> = (0..40).collect();
+    assert_eq!(models_page(&items, 0).1, 2);
+    assert_eq!(models_page(&items, 1).0.len(), MODELS_PER_PAGE);
+
+    let items: Vec<usize> = (0..MODELS_PER_PAGE).collect();
+    assert_eq!(models_page(&items, 0).1, 1);
+}
+
+#[test]
+fn models_page_clamps_out_of_range_pages_and_handles_empty() {
+    let items: Vec<usize> = (0..41).collect();
+    assert_eq!(models_page(&items, 99).0, &[40]);
+    assert_eq!(models_page::<usize>(&[], 0), (&[][..], 0));
+    assert_eq!(models_page::<usize>(&[], 5), (&[][..], 0));
+}
+
 #[tokio::test]
 async fn retries_transient_statuses_then_succeeds() {
     use std::io::{Read, Write};

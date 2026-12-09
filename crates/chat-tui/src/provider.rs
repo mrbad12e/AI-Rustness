@@ -1,5 +1,7 @@
 use super::*;
 
+use tui::SessionChoice;
+
 /// Interactive state for `/provider` in the TUI. The steps reuse the plain chat
 /// input instead of adding another modal screen to the `tui` crate.
 pub(super) enum ProviderFlow {
@@ -214,35 +216,51 @@ pub(super) async fn fetch_models_flow(
     }
 }
 
-/// Lists the current session provider's models without changing the session.
-pub(super) async fn show_models_tui(
+/// Opens the model picker for the current session's provider, returning the
+/// fetched `(model, context window)` list so a pick can map the chosen name
+/// back to its context window.
+pub(super) async fn show_models_picker(
     client: &Client,
     provider: &str,
     base_url: &str,
     api_key: &str,
     app: &mut App,
-) {
+) -> Vec<(String, Option<usize>)> {
     match fetch_models_timeout(client, base_url, api_key).await {
-        Ok(response) if response.data.is_empty() => app.apply(Update::Warning(format!(
-            "Provider '{}' reports no models.",
-            provider
-        ))),
-        Ok(response) => {
-            let mut text = format!("Available models for provider '{}':\n", provider);
-            for (index, model) in response.data.iter().enumerate() {
-                text.push_str(&format!(
-                    "  [{}] {}{}\n",
-                    index,
-                    model.id,
-                    window_suffix(model.context_window())
-                ));
-            }
-            app.apply(Update::Info(text));
+        Ok(response) if response.data.is_empty() => {
+            app.apply(Update::Warning(format!(
+                "Provider '{}' reports no models.",
+                provider
+            )));
+            Vec::new()
         }
-        Err(error) => app.apply(Update::Error(format!(
-            "Could not fetch models for provider '{}': {}",
-            provider, error
-        ))),
+        Ok(response) => {
+            let models: Vec<(String, Option<usize>)> = response
+                .data
+                .into_iter()
+                .map(|model| {
+                    let window = model.context_window();
+                    (model.id, window)
+                })
+                .collect();
+            let items = models
+                .iter()
+                .map(|(model, window)| SessionChoice {
+                    id: model.clone(),
+                    title: model.clone(),
+                    detail: window_suffix(*window),
+                })
+                .collect();
+            app.apply(Update::Models(items));
+            models
+        }
+        Err(error) => {
+            app.apply(Update::Error(format!(
+                "Could not fetch models for provider '{}': {}",
+                provider, error
+            )));
+            Vec::new()
+        }
     }
 }
 

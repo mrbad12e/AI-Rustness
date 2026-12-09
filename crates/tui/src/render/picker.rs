@@ -1,4 +1,4 @@
-//! Session and rewind pickers: a centered boxed list over the transcript.
+//! Session, rewind and model pickers: a centered boxed list over the transcript.
 
 use std::io::{self, Write};
 
@@ -14,10 +14,12 @@ impl Picker {
         let name = match self.kind {
             PickerKind::Sessions => "Sessions",
             PickerKind::Rewind => "Rewind",
+            PickerKind::Models => "Models",
         };
         let empty = match self.kind {
             PickerKind::Sessions => "No saved sessions yet.",
             PickerKind::Rewind => "No earlier messages to rewind to.",
+            PickerKind::Models => "No models available.",
         };
         let title = if self.items.is_empty() {
             format!(" {name} ")

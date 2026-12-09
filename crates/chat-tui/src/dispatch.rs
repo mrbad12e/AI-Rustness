@@ -287,7 +287,7 @@ async fn run_command(
             Ok(SubmissionResult::Continue)
         }
         CommandOutcome::Models => {
-            chat.show_models(client).await;
+            state.models_list = chat.show_models(client).await;
             Ok(SubmissionResult::Continue)
         }
         CommandOutcome::Mcp(action) => Ok(run_mcp_command(chat, state, action).await),

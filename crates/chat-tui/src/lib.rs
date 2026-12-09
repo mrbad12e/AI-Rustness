@@ -113,6 +113,9 @@ pub(crate) struct LoopState {
     /// `/mcp add` asking for env values, then a confirmation.
     mcp_flow: Option<McpFlow>,
     provider_flow: Option<ProviderFlow>,
+    /// The `(model, context window)` list behind the open `/models` picker, so
+    /// a pick maps the chosen name back to its context window.
+    models_list: Vec<(String, Option<usize>)>,
 }
 
 impl LoopState {
@@ -344,6 +347,11 @@ pub async fn run_chat(
             .await?;
         }
 
+        if let Some(model) = polled.pick_model.take() {
+            dirty |= handle_model_pick(&mut chat, model, &state.models_list, &mut context_alert);
+            state.models_list.clear();
+        }
+
         if let Some(seq) = polled.rewind.take() {
             dirty |= handle_rewind(&mut chat, seq, &mut context_alert);
         }
@@ -489,6 +497,37 @@ async fn handle_session_pick(
             Ok(false)
         }
     }
+}
+
+/// Adopts the model the user picked in the `/models` list, staying on the
+/// current provider. The fetched list supplies the model's context window.
+fn handle_model_pick(
+    chat: &mut ChatSession<'_>,
+    model: String,
+    models: &[(String, Option<usize>)],
+    context_alert: &mut context::ContextAlert,
+) -> bool {
+    chat.app().close_picker();
+    if chat.app().busy() {
+        chat.warning("Wait for the current turn before switching models.");
+        return true;
+    }
+    let context_window = models
+        .iter()
+        .find(|(name, _)| name == &model)
+        .and_then(|(_, window)| *window);
+    match chat.switch_model(&model, context_window) {
+        Ok(()) => {
+            *context_alert = context::ContextAlert::default();
+            chat.info(format!(
+                "Switched to model '{}' (session {}).",
+                chat.row().model,
+                crate::short_session_id(&chat.row().id)
+            ));
+        }
+        Err(error) => chat.error(format!("Could not switch model: {:#}", error)),
+    }
+    true
 }
 
 /// Rewinds to a stored turn and reseeds the screen from the reloaded history.

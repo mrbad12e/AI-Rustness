@@ -86,6 +86,23 @@ pub struct ModelsResponse {
     pub data: Vec<ModelItem>,
 }
 
+/// How many models one page of the interactive `/models` listing shows.
+pub const MODELS_PER_PAGE: usize = 20;
+
+/// One page of [`MODELS_PER_PAGE`] items: the slice for the zero-based `page`
+/// and the total page count. `page` clamps to the last page; an empty list has
+/// zero pages.
+pub fn models_page<T>(items: &[T], page: usize) -> (&[T], usize) {
+    let pages = items.len().div_ceil(MODELS_PER_PAGE);
+    if pages == 0 {
+        return (&[], 0);
+    }
+    let page = page.min(pages - 1);
+    let start = page * MODELS_PER_PAGE;
+    let end = (start + MODELS_PER_PAGE).min(items.len());
+    (&items[start..end], pages)
+}
+
 /// Some providers expose per-model limits on a management API, not on the
 /// OpenAI-compatible `/models` endpoint. The management root is the base URL
 /// without the `/compatible-mode/v1` suffix.

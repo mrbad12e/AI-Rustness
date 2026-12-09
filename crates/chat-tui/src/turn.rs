@@ -11,6 +11,7 @@ pub(super) struct Polled {
     pub(super) steer_drained: Vec<String>,
     pub(super) toggle_mouse_capture: bool,
     pub(super) pick_session: Option<String>,
+    pub(super) pick_model: Option<String>,
     pub(super) rewind: Option<i64>,
     pub(super) interrupt: bool,
     pub(super) toggle_collapse: Option<usize>,
@@ -65,6 +66,10 @@ pub(super) fn poll_ui(
                     }
                     Some(Action::PickSession(id)) => {
                         polled.pick_session = Some(id);
+                        break;
+                    }
+                    Some(Action::PickModel(model)) => {
+                        polled.pick_model = Some(model);
                         break;
                     }
                     Some(Action::PickRewind(seq)) => {

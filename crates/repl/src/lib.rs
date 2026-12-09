@@ -17,7 +17,7 @@ use app::dream;
 use app::mcp_cmd::{mcp_add, mcp_inspect, mcp_list, mcp_remove, mcp_search};
 use app::memory::{edit_memory_by_prefix, memory_report, remove_memory_by_prefix, short_id};
 use app::mentions::{self, expand_with_installed_agents};
-use app::models::fetch_models_timeout;
+use app::models::{fetch_models_timeout, models_page};
 use app::prompt::{prompt, prompt_or_eof};
 use app::{prompt_parts, remember_active, short_session_id};
 use std::fs;
@@ -804,10 +804,20 @@ impl<'a> ReplContext<'a> {
         .await
     }
 
-    /// `/models`: list the current session provider's models.
-    async fn models(&mut self) {
+    /// `/models`: pick a model of the current provider and switch to it.
+    async fn models(&mut self) -> Result<()> {
         let mut observer = self.observer();
-        list_models_command(self.client, self.session, self.api_key, &mut observer).await;
+        list_models_command(
+            self.client,
+            self.session,
+            self.api_key,
+            self.options,
+            self.history,
+            self.next_seq,
+            self.store,
+            &mut observer,
+        )
+        .await
     }
 }
 
@@ -883,7 +893,7 @@ pub async fn run_chat(
                     edit_agent(&agent_name, &mut PrintObserver::default())?;
                 }
                 Handled::Provider => ctx.provider().await?,
-                Handled::Models => ctx.models().await,
+                Handled::Models => ctx.models().await?,
                 Handled::Review(path) => ctx.review(path.as_deref()).await?,
                 Handled::Loop(request) => ctx.run_loop(request).await?,
                 Handled::SkillInvoke(invocation) => ctx.skill(invocation).await?,

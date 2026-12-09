@@ -44,6 +44,7 @@ impl App {
                             return Some(Action::PickRewind(seq));
                         }
                     }
+                    PickerKind::Models => return Some(Action::PickModel(choice.id.clone())),
                 }
             }
             _ => {}

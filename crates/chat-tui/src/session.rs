@@ -18,7 +18,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use store::{LoadedSession, Session, Store};
 use tui::{App, CommandEntry, Event, SessionChoice, Terminal, Todos, Update};
 
-use crate::provider::show_models_tui;
+use crate::provider::show_models_picker;
 use crate::turn::{Submission, TurnOutcome, run_ui_compact, run_ui_loop, run_ui_review, run_ui_turn};
 
 /// The conversation a front end owns: the row it is talking to, everything that
@@ -225,6 +225,21 @@ impl ChatSession<'_> {
         Ok(())
     }
 
+    /// Switches this session's model while staying on its provider. Follows the
+    /// same new-session-row rule [`Self::adopt_provider_model`] does.
+    pub(super) fn switch_model(
+        &mut self,
+        model: &str,
+        context_window: Option<usize>,
+    ) -> Result<()> {
+        let (provider, base_url, api_key) = (
+            self.session.provider.clone(),
+            self.session.base_url.clone(),
+            self.api_key.clone(),
+        );
+        self.adopt_provider_model(&provider, &base_url, model, context_window, api_key)
+    }
+
     /// Truncate the stored transcript and reload the history from it, so the
     /// compaction state and `next_seq` stay consistent.
     pub(super) fn rewind(&mut self, seq: i64) -> Result<()> {
@@ -317,11 +332,19 @@ impl ChatSession<'_> {
         Ok(())
     }
 
-    /// Lists this session provider's models without changing the session.
-    pub(super) async fn show_models(&mut self, client: &Client) {
+    /// Fetches this session provider's models and opens the model picker; the
+    /// caller keeps the list so a pick maps back to the model's context window.
+    pub(super) async fn show_models(&mut self, client: &Client) -> Vec<(String, Option<usize>)> {
         let base_url = self.session.base_url.clone();
         let key = self.api_key.clone();
-        show_models_tui(client, &self.session.provider, &base_url, &key, &mut self.app).await;
+        show_models_picker(
+            client,
+            &self.session.provider,
+            &base_url,
+            &key,
+            &mut self.app,
+        )
+        .await
     }
 
     /// Re-derives the screen from the current row and history after something

@@ -756,12 +756,14 @@ pub struct MentionMenu<'a> {
 }
 
 /// Which list the picker is showing. Rewind reuses `SessionChoice` with the
-/// message `seq` in `id` so the UI crate stays store-agnostic.
+/// message `seq` in `id` so the UI crate stays store-agnostic; models put the
+/// model name in `id`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PickerKind {
     #[default]
     Sessions,
     Rewind,
+    Models,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -958,6 +960,8 @@ pub enum Update {
     Sessions(Vec<SessionChoice>),
     /// Replaces the rewind picker contents (`id` is the message `seq`).
     Rewind(Vec<SessionChoice>),
+    /// Replaces the model picker contents (`id` is the model name).
+    Models(Vec<SessionChoice>),
     CloseSessions,
     Busy(bool),
     Todos(Todos),
@@ -1188,6 +1192,8 @@ pub enum Action {
     PickSession(String),
     /// The user chose a message to rewind to, identified by its `seq`.
     PickRewind(i64),
+    /// The user chose a model in the `/models` picker (`id` is the model name).
+    PickModel(String),
     /// The agent creation form reached Done and the user pressed a key to
     /// confirm saving. The caller saves the agent and clears the form.
     AgentFormDone,

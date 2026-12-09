@@ -146,11 +146,47 @@ pub(super) async fn handle_provider_command(
         observer.error(&format!("Invalid model index {}.", index));
         return Ok(());
     };
+    switch_to_model(
+        session,
+        api_key,
+        options,
+        history,
+        next_seq,
+        store,
+        &provider,
+        &base_url,
+        &model,
+        context_window,
+        new_key,
+        observer,
+    )
+}
 
+/// Starts a new session on `provider`/`model` carrying over this session's
+/// working directory, prompt, options and tool policy, then adopts it.
+///
+/// A new session row is the switch mechanism because the persisted session
+/// carries its provider and model (the same rule `/agents` follows), so
+/// `/provider` and `/models` both build on it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn switch_to_model(
+    session: &mut Session,
+    api_key: &mut String,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    provider: &str,
+    base_url: &str,
+    model: &str,
+    context_window: Option<usize>,
+    new_key: String,
+    observer: &mut dyn ChatObserver,
+) -> Result<()> {
     let new_session = store.create_session(NewSession {
-        provider: &provider,
-        base_url: &base_url,
-        model: &model,
+        provider,
+        base_url,
+        model,
         cwd: &session.cwd,
         system_prompt: &session.system_prompt,
         options_json: &options.to_json(),
@@ -181,22 +217,19 @@ pub(super) async fn handle_provider_command(
     Ok(())
 }
 
-/// Handles `/models`: lists the current session provider's models.
-pub(super) async fn list_models_command(
-    client: &Client,
-    session: &Session,
-    api_key: &str,
+/// Renders one page of the model listing with indices local to the page.
+fn print_models_page(
     observer: &mut dyn ChatObserver,
+    provider: &str,
+    models: &[(String, Option<usize>)],
+    page: usize,
+    pages: usize,
 ) {
-    let Some(models) =
-        fetch_provider_models(client, &session.provider, &session.base_url, api_key, observer).await
-    else {
-        return;
-    };
-
     observer.info(&format!(
-        "Available models for provider '{}':",
-        session.provider
+        "Available models for provider '{}' (page {} of {}):",
+        provider,
+        page + 1,
+        pages
     ));
     for (index, (model, window)) in models.iter().enumerate() {
         observer.info(&format!(
@@ -205,6 +238,81 @@ pub(super) async fn list_models_command(
             model,
             window_suffix(*window)
         ));
+    }
+    observer.info(&format!(
+        "Choose a model 0-{}, 'n'/'p' to change page, blank or 'q' to cancel:",
+        models.len().saturating_sub(1)
+    ));
+}
+
+/// Handles `/models`: pages the current session provider's models
+/// ([`MODELS_PER_PAGE`] per page) and switches the session to the model the
+/// user picks, staying on the current provider.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn list_models_command(
+    client: &Client,
+    session: &mut Session,
+    api_key: &mut String,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    observer: &mut dyn ChatObserver,
+) -> Result<()> {
+    let Some(models) = fetch_provider_models(
+        client,
+        &session.provider,
+        &session.base_url,
+        api_key,
+        observer,
+    )
+    .await
+    else {
+        return Ok(());
+    };
+
+    let mut page = 0usize;
+    loop {
+        let (listed, pages) = models_page(&models, page);
+        print_models_page(observer, &session.provider, listed, page, pages);
+        let choice = prompt("\n> ")?;
+        let choice = choice.trim();
+        if choice.is_empty() || choice.eq_ignore_ascii_case("q") {
+            observer.info("Model selection cancelled.");
+            return Ok(());
+        }
+        if choice.eq_ignore_ascii_case("n") {
+            page = (page + 1) % pages;
+            continue;
+        }
+        if choice.eq_ignore_ascii_case("p") {
+            page = (page + pages - 1) % pages;
+            continue;
+        }
+        let index: usize = match choice.parse() {
+            Ok(index) if index < listed.len() => index,
+            _ => {
+                observer.error(&format!("Invalid model option '{}'.", choice));
+                continue;
+            }
+        };
+        let (provider, base_url) = (session.provider.clone(), session.base_url.clone());
+        let key = api_key.clone();
+        let (model, context_window) = listed[index].clone();
+        return switch_to_model(
+            session,
+            api_key,
+            options,
+            history,
+            next_seq,
+            store,
+            &provider,
+            &base_url,
+            &model,
+            context_window,
+            key,
+            observer,
+        );
     }
 }
 
