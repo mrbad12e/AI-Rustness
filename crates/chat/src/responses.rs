@@ -71,7 +71,7 @@ pub async fn complete_responses(
     // Check the cache before sending. The key covers the model and the full
     // input string, so identical compaction/dream/memorize requests return
     // the cached response without hitting the API.
-    let key = crate::cache::cache_key(&session.model, input, "responses");
+    let key = crate::cache::CacheKey::of(&session.model, input, "responses");
     if let Some((cached, cached_usage)) = crate::cache::get(&key) {
         *usage = cached_usage;
         return Ok(cached);
@@ -172,7 +172,7 @@ pub async fn complete_responses(
             let response_usage = extract_usage(&body);
             *usage = response_usage;
             // Store the successful response in the cache for future identical requests.
-            crate::cache::insert(&key, text, response_usage);
+            crate::cache::insert(key, text, response_usage);
         });
     }
 
