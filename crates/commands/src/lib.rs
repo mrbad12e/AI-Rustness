@@ -413,6 +413,44 @@ pub struct ExportRequest {
     pub path: Option<PathBuf>,
 }
 
+impl ExportRequest {
+    /// Parses `/export [json|markdown] [<path>]`.
+    ///
+    /// The first word is a format only when it is exactly a known format word;
+    /// otherwise the whole remainder is the path, which is what makes
+    /// `/export my notes.md` work. A path's extension chooses the format when no
+    /// word does, and Markdown is the default so a bare `/export` writes something a
+    /// human can read.
+    pub fn parse(rest: &str) -> Self {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return ExportRequest {
+                format: ExportFormat::Markdown,
+                path: None,
+            };
+        }
+        let (first, tail) = match rest.split_once(char::is_whitespace) {
+            Some((first, tail)) => (first, tail.trim()),
+            None => (rest, ""),
+        };
+        if let Some(format) = ExportFormat::parse(first) {
+            return ExportRequest {
+                format,
+                path: if tail.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(tail))
+                },
+            };
+        }
+        let path = PathBuf::from(rest);
+        ExportRequest {
+            format: ExportFormat::from_path(&path).unwrap_or(ExportFormat::Markdown),
+            path: Some(path),
+        }
+    }
+}
+
 /// What `/schedule` should do. Parsed here so the REPL and the TUI share the
 /// verbs and the argument rules; the store and the model request stay with the
 /// caller.
@@ -446,71 +484,139 @@ pub enum ScheduleAction {
 /// How many runs `/schedule log` prints when the user does not say.
 pub const DEFAULT_SCHEDULE_LOG_RUNS: usize = 10;
 
-/// Parses the text after `/schedule`.
-///
-/// The name is the first bare word; everything after it is `key=value` pairs, and a
-/// `task=` value may be quoted so it can contain spaces. A malformed pair is an
-/// error rather than being ignored: a user who typed `every=30m` expects to be told
-/// it is not a number of minutes, not to get a daily job.
-fn parse_schedule_action(rest: &str) -> ScheduleAction {
-    let rest = rest.trim();
-    if rest.is_empty() {
-        return ScheduleAction::List;
-    }
-    let (verb, tail) = match rest.split_once(char::is_whitespace) {
-        Some((verb, tail)) => (verb, tail.trim()),
-        None => (rest, ""),
-    };
-    let mut words = tail.split_whitespace();
-    let name = || {
-        words
-            .clone()
-            .next()
-            .map(|word| word.to_string())
-            .unwrap_or_default()
-    };
-    match verb {
-        "list" => ScheduleAction::List,
-        "add" => parse_schedule_add(tail),
-        "remove" => named(tail).map_or_else(
-            || ScheduleAction::Unknown("usage: /schedule remove <name>".to_string()),
-            ScheduleAction::Remove,
-        ),
-        "enable" => named(tail).map_or_else(
-            || ScheduleAction::Unknown("usage: /schedule enable <name>".to_string()),
-            ScheduleAction::Enable,
-        ),
-        "disable" => named(tail).map_or_else(
-            || ScheduleAction::Unknown("usage: /schedule disable <name>".to_string()),
-            ScheduleAction::Disable,
-        ),
-        "run" => named(tail).map_or_else(
-            || {
-                ScheduleAction::Unknown(
-                    "usage: /schedule run <name> — run a job now, whether or not it is due"
-                        .to_string(),
-                )
+impl ScheduleAction {
+    /// Parses the text after `/schedule`.
+    ///
+    /// The name is the first bare word; everything after it is `key=value` pairs, and a
+    /// `task=` value may be quoted so it can contain spaces. A malformed pair is an
+    /// error rather than being ignored: a user who typed `every=30m` expects to be told
+    /// it is not a number of minutes, not to get a daily job.
+    pub fn parse(rest: &str) -> Self {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return ScheduleAction::List;
+        }
+        let (verb, tail) = match rest.split_once(char::is_whitespace) {
+            Some((verb, tail)) => (verb, tail.trim()),
+            None => (rest, ""),
+        };
+        let mut words = tail.split_whitespace();
+        let name = || {
+            words
+                .clone()
+                .next()
+                .map(|word| word.to_string())
+                .unwrap_or_default()
+        };
+        match verb {
+            "list" => ScheduleAction::List,
+            "add" => Self::parse_add(tail),
+            "remove" => named(tail).map_or_else(
+                || ScheduleAction::Unknown("usage: /schedule remove <name>".to_string()),
+                ScheduleAction::Remove,
+            ),
+            "enable" => named(tail).map_or_else(
+                || ScheduleAction::Unknown("usage: /schedule enable <name>".to_string()),
+                ScheduleAction::Enable,
+            ),
+            "disable" => named(tail).map_or_else(
+                || ScheduleAction::Unknown("usage: /schedule disable <name>".to_string()),
+                ScheduleAction::Disable,
+            ),
+            "run" => named(tail).map_or_else(
+                || {
+                    ScheduleAction::Unknown(
+                        "usage: /schedule run <name> — run a job now, whether or not it is due"
+                            .to_string(),
+                    )
+                },
+                ScheduleAction::Run,
+            ),
+            "log" => match name() {
+                name if name.is_empty() => {
+                    ScheduleAction::Unknown("usage: /schedule log <name> [<runs>]".to_string())
+                }
+                name => {
+                    let limit = words
+                        .nth(1)
+                        .and_then(|word| word.parse::<usize>().ok())
+                        .unwrap_or(DEFAULT_SCHEDULE_LOG_RUNS)
+                        .clamp(1, 100);
+                    ScheduleAction::Log { name, limit }
+                }
             },
-            ScheduleAction::Run,
-        ),
-        "log" => match name() {
-            name if name.is_empty() => {
-                ScheduleAction::Unknown("usage: /schedule log <name> [<runs>]".to_string())
+            _ => ScheduleAction::Unknown(format!(
+                "unknown /schedule command '{}'. Try /schedule list, add, remove, enable, \
+                 disable, run, or log.",
+                verb
+            )),
+        }
+    }
+
+    /// Parses `add <name> [key=value]...`.
+    fn parse_add(tail: &str) -> ScheduleAction {
+        let Some((name, rest)) = tail.split_once(char::is_whitespace) else {
+            return if tail.trim().is_empty() {
+                usage_add()
+            } else {
+                ScheduleAction::Add {
+                    name: tail.trim().to_string(),
+                    mode: None,
+                    every_minutes: None,
+                    task: None,
+                    rules_path: None,
+                }
+            };
+        };
+        let name = name.trim().to_string();
+        let mut mode = None;
+        let mut every_minutes = None;
+        let mut task = None;
+        let mut rules_path = None;
+        let Some(settings) = pairs(rest.trim()) else {
+            return ScheduleAction::Unknown(format!(
+                "unbalanced quotes in '{}'. Close the value, as in task=\"review the diff\"",
+                rest.trim()
+            ));
+        };
+        for pair in settings {
+            let Some((key, value)) = pair.split_once('=') else {
+                return ScheduleAction::Unknown(format!(
+                    "'{}' is not a setting. Use key=value: mode=propose, every=1440, \
+                     task=\"...\", rules=/path/to/rules.json",
+                    pair
+                ));
+            };
+            let value = unquote(value.trim());
+            match key.trim() {
+                "mode" => mode = Some(value),
+                "every" => match value.parse::<i64>() {
+                    Ok(minutes) => every_minutes = Some(minutes),
+                    Err(_) => {
+                        return ScheduleAction::Unknown(format!(
+                            "every={} is not a number of minutes; write every=30 for half hourly",
+                            value
+                        ));
+                    }
+                },
+                "task" => task = Some(value),
+                "rules" => rules_path = Some(PathBuf::from(value)),
+                other => {
+                    return ScheduleAction::Unknown(format!(
+                        "unknown setting '{}'; /schedule add understands mode, every, task, \
+                         and rules",
+                        other
+                    ));
+                }
             }
-            name => {
-                let limit = words
-                    .nth(1)
-                    .and_then(|word| word.parse::<usize>().ok())
-                    .unwrap_or(DEFAULT_SCHEDULE_LOG_RUNS)
-                    .clamp(1, 100);
-                ScheduleAction::Log { name, limit }
-            }
-        },
-        _ => ScheduleAction::Unknown(format!(
-            "unknown /schedule command '{}'. Try /schedule list, add, remove, enable, \
-             disable, run, or log.",
-            verb
-        )),
+        }
+        ScheduleAction::Add {
+            name,
+            mode,
+            every_minutes,
+            task,
+            rules_path,
+        }
     }
 }
 
@@ -518,72 +624,6 @@ fn parse_schedule_action(rest: &str) -> ScheduleAction {
 fn named(tail: &str) -> Option<String> {
     let name = tail.split_whitespace().next()?.to_string();
     if name.is_empty() { None } else { Some(name) }
-}
-
-/// Parses `add <name> [key=value]...`.
-fn parse_schedule_add(tail: &str) -> ScheduleAction {
-    let Some((name, rest)) = tail.split_once(char::is_whitespace) else {
-        return if tail.trim().is_empty() {
-            usage_add()
-        } else {
-            ScheduleAction::Add {
-                name: tail.trim().to_string(),
-                mode: None,
-                every_minutes: None,
-                task: None,
-                rules_path: None,
-            }
-        };
-    };
-    let name = name.trim().to_string();
-    let mut mode = None;
-    let mut every_minutes = None;
-    let mut task = None;
-    let mut rules_path = None;
-    let Some(settings) = pairs(rest.trim()) else {
-        return ScheduleAction::Unknown(format!(
-            "unbalanced quotes in '{}'. Close the value, as in task=\"review the diff\"",
-            rest.trim()
-        ));
-    };
-    for pair in settings {
-        let Some((key, value)) = pair.split_once('=') else {
-            return ScheduleAction::Unknown(format!(
-                "'{}' is not a setting. Use key=value: mode=propose, every=1440, \
-                 task=\"...\", rules=/path/to/rules.json",
-                pair
-            ));
-        };
-        let value = unquote(value.trim());
-        match key.trim() {
-            "mode" => mode = Some(value),
-            "every" => match value.parse::<i64>() {
-                Ok(minutes) => every_minutes = Some(minutes),
-                Err(_) => {
-                    return ScheduleAction::Unknown(format!(
-                        "every={} is not a number of minutes; write every=30 for half hourly",
-                        value
-                    ));
-                }
-            },
-            "task" => task = Some(value),
-            "rules" => rules_path = Some(PathBuf::from(value)),
-            other => {
-                return ScheduleAction::Unknown(format!(
-                    "unknown setting '{}'; /schedule add understands mode, every, task, \
-                     and rules",
-                    other
-                ));
-            }
-        }
-    }
-    ScheduleAction::Add {
-        name,
-        mode,
-        every_minutes,
-        task,
-        rules_path,
-    }
 }
 
 fn usage_add() -> ScheduleAction {
@@ -662,19 +702,21 @@ pub enum CostAction {
     Unknown(String),
 }
 
-/// Parses the text after `/cost`.
-///
-/// Bare `/cost` is the session, because that is the number a user wants while
-/// working; `total` is the database, which is the number a quota makes urgent.
-fn parse_cost_action(rest: &str) -> CostAction {
-    match rest.trim() {
-        "" | "session" | "here" => CostAction::Session,
-        "total" | "all" | "database" | "db" => CostAction::Total,
-        "price" | "prices" | "rates" => CostAction::Prices,
-        other => CostAction::Unknown(format!(
-            "unknown /cost command '{}'. Try /cost, /cost total, or /cost prices.",
-            other
-        )),
+impl CostAction {
+    /// Parses the text after `/cost`.
+    ///
+    /// Bare `/cost` is the session, because that is the number a user wants while
+    /// working; `total` is the database, which is the number a quota makes urgent.
+    pub fn parse(rest: &str) -> Self {
+        match rest.trim() {
+            "" | "session" | "here" => CostAction::Session,
+            "total" | "all" | "database" | "db" => CostAction::Total,
+            "price" | "prices" | "rates" => CostAction::Prices,
+            other => CostAction::Unknown(format!(
+                "unknown /cost command '{}'. Try /cost, /cost total, or /cost prices.",
+                other
+            )),
+        }
     }
 }
 
@@ -837,6 +879,22 @@ pub enum Handled {
 }
 
 impl Command {
+    /// Parses `/decide <n>`: `n` is the 1-based **option number** of the pending
+    /// question (the numbering `decision_ask` prints). Returns 0 when the argument
+    /// is missing, zero, or non-numeric, which means "show what is pending" — the
+    /// front end prints the question and its numbered options, so the numbering can
+    /// be discovered rather than remembered.
+    fn parse_decide(mut parts: std::str::SplitWhitespace<'_>) -> usize {
+        match parts
+            .next()
+            .and_then(|number| number.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+        {
+            Some(n) => n,
+            None => 0,
+        }
+    }
+
     /// Parses an input line that starts with `/`; returns `None` for normal prompts.
     pub fn parse(input: &str) -> Option<Self> {
         if !input.starts_with('/') {
@@ -847,115 +905,109 @@ impl Command {
         let command = match name {
             "/compact" => Command::Compact,
             "/dream" => Command::Dream,
-            // The rest of the line is the task, kept verbatim: it becomes a prompt
-            // and a model reads the line breaks.
+            // Kept verbatim: it becomes a prompt and a model reads the line breaks.
             "/memorize" => Command::Memorize(input[name.len()..].trim().to_string()),
             "/clear" => Command::Clear,
             "/memory" => {
-                // The body of `/memory edit` may contain spaces, so the rest of the
-                // line is passed through unsplit instead of taking one word.
+                // The body of `/memory edit` may contain spaces, so it stays unsplit.
                 let rest = input[name.len()..].trim_start();
                 let (verb, tail) = match rest.split_once(char::is_whitespace) {
                     Some((verb, tail)) => (Some(verb), tail.trim_start()),
                     None if rest.is_empty() => (None, ""),
                     None => (Some(rest), ""),
                 };
-                Command::Memory(parse_memory_action(verb, tail))
+                Command::Memory(MemoryAction::parse(verb, tail))
             }
             "/rewind" => Command::Rewind,
             "/init" => Command::Init,
             "/doctor" => Command::Doctor,
             // The whole remainder: a path may contain spaces.
-            "/export" => Command::Export(parse_export(&input[name.len()..])),
+            "/export" => Command::Export(ExportRequest::parse(&input[name.len()..])),
             "/import" => Command::Import(PathBuf::from(input[name.len()..].trim())),
             "/review" => Command::Review(parts.next().map(|p| p.to_string())),
-            "/loop" => Command::Loop(parse_loop(input[name.len()..].trim_start())),
-            "/stream" => Command::Stream(parse_toggle(parts.next())),
-            "/thinking" => Command::Thinking(parse_toggle(parts.next())),
-            "/mouse" => Command::Mouse(parse_toggle(parts.next())),
+            "/loop" => Command::Loop(LoopRequest::parse(input[name.len()..].trim_start())),
+            "/stream" => Command::Stream(ToggleArg::parse(parts.next())),
+            "/thinking" => Command::Thinking(ToggleArg::parse(parts.next())),
+            "/mouse" => Command::Mouse(ToggleArg::parse(parts.next())),
             "/history" => Command::History,
             "/sessions" => Command::Sessions,
             n if n == "/skill" || n.starts_with("/skill:") => {
-                Command::Skill(parse_skill(input, n))
+                Command::Skill(SkillSubcommand::parse(input, n))
             }
             "/new" => Command::New,
             "/help" => Command::Help,
             "/provider" => Command::Provider,
             "/models" => Command::Models,
-            "/mcp" => Command::Mcp(parse_mcp(parts)),
+            "/mcp" => Command::Mcp(McpAction::parse(parts)),
             // The whole remainder, unsplit: `task="review the diff"` contains spaces.
-            "/schedule" => Command::Schedule(parse_schedule_action(&input[name.len()..])),
-            "/cost" => Command::Cost(parse_cost_action(&input[name.len()..])),
-            "/agents" => Command::Agent(parse_agent(parts)),
-            "/decide" => Command::Decide(parse_decide(parts)),
+            "/schedule" => Command::Schedule(ScheduleAction::parse(&input[name.len()..])),
+            "/cost" => Command::Cost(CostAction::parse(&input[name.len()..])),
+            "/agents" => Command::Agent(AgentSubcommand::parse(parts)),
+            "/decide" => Command::Decide(Command::parse_decide(parts)),
             other => Command::Unknown(other.to_string()),
         };
         Some(command)
     }
 }
 
-/// Parses the `/skill` family.
-///
-/// Two spellings reach here: `/skill:<name>` (name attached to the command word)
-/// and `/skill <name>` (name as the next word). The rest of the line is then
-/// either a management verb or a task:
-///
-/// - nothing → `Show`, so reading a skill is unchanged;
-/// - `show`/`use`/`load` → `Show`, the aliases the earlier design needed;
-/// - `edit`/`remove` → those verbs, but **only when nothing follows them**, so a
-///   task that happens to begin with "remove" is not swallowed;
-/// - anything else → `Invoke(name, task)`, the whole remainder verbatim.
-///
-/// The task keeps its original spacing (`input` is sliced, not re-joined from
-/// `split_whitespace`), because it becomes a prompt and a model reads the line
-/// breaks.
-fn parse_skill(input: &str, head: &str) -> SkillSubcommand {
-    // Everything after the command word: `/skill:x do y` → `do y`,
-    // `/skill x do y` → `x do y`.
-    let rest = input[head.len()..].trim_start();
-    // `/skill:name` puts the name in the command word itself.
-    let (name, rest) = match head.strip_prefix("/skill:") {
-        Some(attached) if !attached.is_empty() => (attached.to_string(), rest),
-        _ => match rest.split_once(char::is_whitespace) {
-            Some((name, tail)) => (name.to_string(), tail.trim_start()),
-            None => (rest.to_string(), ""),
-        },
-    };
-
-    if name.is_empty() {
-        // Bare `/skill`, and `/skill list` with nothing after it.
-        return SkillSubcommand::List;
-    }
-    if rest.is_empty() {
-        return if name.eq_ignore_ascii_case("list") {
-            SkillSubcommand::List
-        } else {
-            SkillSubcommand::Show(name)
+impl SkillSubcommand {
+    /// Parses the `/skill` family.
+    ///
+    /// Two spellings reach here: `/skill:<name>` (name attached to the command word)
+    /// and `/skill <name>` (name as the next word). The rest of the line is then
+    /// either a management verb or a task:
+    ///
+    /// - nothing → `Show`, so reading a skill is unchanged;
+    /// - `show`/`use`/`load` → `Show`, the aliases the earlier design needed;
+    /// - `edit`/`remove` → those verbs, but **only when nothing follows them**, so a
+    ///   task that happens to begin with "remove" is not swallowed;
+    /// - anything else → `Invoke(name, task)`, the whole remainder verbatim.
+    ///
+    /// The task keeps its original spacing (`input` is sliced, not re-joined from
+    /// `split_whitespace`), because it becomes a prompt and a model reads the line
+    /// breaks.
+    pub fn parse(input: &str, head: &str) -> Self {
+        let rest = input[head.len()..].trim_start();
+        let (name, rest) = match head.strip_prefix("/skill:") {
+            Some(attached) if !attached.is_empty() => (attached.to_string(), rest),
+            _ => match rest.split_once(char::is_whitespace) {
+                Some((name, tail)) => (name.to_string(), tail.trim_start()),
+                None => (rest.to_string(), ""),
+            },
         };
-    }
 
-    // The verbs are matched case-insensitively, and only when they are the last
-    // word on the line: `/skill:design edit` edits, `/skill:design edit the
-    // header` is a task. A task is worth more than a generous verb alias.
-    let (verb, tail) = match rest.split_once(char::is_whitespace) {
-        Some((verb, tail)) => (verb, tail.trim_start()),
-        None => (rest, ""),
-    };
-    if tail.is_empty() {
-        if verb.eq_ignore_ascii_case("show")
-            || verb.eq_ignore_ascii_case("use")
-            || verb.eq_ignore_ascii_case("load")
-        {
-            return SkillSubcommand::Show(name);
+        if name.is_empty() {
+            return SkillSubcommand::List;
         }
-        if verb.eq_ignore_ascii_case("edit") {
-            return SkillSubcommand::Edit(name);
+        if rest.is_empty() {
+            return if name.eq_ignore_ascii_case("list") {
+                SkillSubcommand::List
+            } else {
+                SkillSubcommand::Show(name)
+            };
         }
-        if verb.eq_ignore_ascii_case("remove") {
-            return SkillSubcommand::Remove(name);
+
+        // A verb only wins as the last word, so a task may begin with one.
+        let (verb, tail) = match rest.split_once(char::is_whitespace) {
+            Some((verb, tail)) => (verb, tail.trim_start()),
+            None => (rest, ""),
+        };
+        if tail.is_empty() {
+            if verb.eq_ignore_ascii_case("show")
+                || verb.eq_ignore_ascii_case("use")
+                || verb.eq_ignore_ascii_case("load")
+            {
+                return SkillSubcommand::Show(name);
+            }
+            if verb.eq_ignore_ascii_case("edit") {
+                return SkillSubcommand::Edit(name);
+            }
+            if verb.eq_ignore_ascii_case("remove") {
+                return SkillSubcommand::Remove(name);
+            }
         }
+        SkillSubcommand::Invoke(name, rest.to_string())
     }
-    SkillSubcommand::Invoke(name, rest.to_string())
 }
 
 /// One `/skill` invocation: which skill, read from disk, plus the task the user
@@ -1010,9 +1062,8 @@ impl SkillInvocation {
         }
         out.push_str("</skill>\n\nTask:\n");
         out.push_str(self.task.trim());
-        // The skill's directory is readable, and a skill that ships helper files
-        // is common. Said once, so the model does not have to guess whether it
-        // may look.
+        // The directory is named so the model does not have to guess whether it may
+        // read the helper files a skill ships with.
         out.push_str(&format!(
             "\n\nThe skill's directory is `{}`; read files beside it with `read_file` if the \
              instructions refer to them. If the task needs no work beyond answering, answer it \
@@ -1069,44 +1120,6 @@ fn defuse(text: &str, closing_tags: &[&str]) -> String {
     out
 }
 
-/// Resolves a typed name (loosely) and reads the skill, producing the task to
-/// run. `Err` carries a sentence fit to show the user.
-pub fn resolve_invocation(
-    requested: &str,
-    task: &str,
-) -> std::result::Result<SkillInvocation, String> {
-    let name = resolve_skill(requested)?;
-    let path = skill_path(&name).map_err(|error| format!("{:#}", error))?;
-    let instructions = read_skill(&name)
-        .map_err(|error| format!("Could not read skill '{}': {:#}", name, error))?;
-    Ok(SkillInvocation {
-        name,
-        task: task.to_string(),
-        path,
-        instructions,
-    })
-}
-
-/// Resolves a typed name to a single installed skill, listing candidates when
-/// the name is ambiguous. Keeps long skill names from needing exact typing.
-fn resolve_skill(skill: &str) -> std::result::Result<String, String> {
-    let matches = match_skills(skill).map_err(|error| format!("{:#}", error))?;
-    match matches.len() {
-        0 => Err(format!(
-            "No skill named '{}'. Run /skill list to see what is installed.",
-            skill
-        )),
-        1 => Ok(matches.into_iter().next().unwrap()),
-        _ => Err(format!(
-            "'{}' matches {} skills: {}. Use the full name, for example /skill:{}",
-            skill,
-            matches.len(),
-            matches.join(", "),
-            matches[0]
-        )),
-    }
-}
-
 /// Renders one `/skill` subcommand. `Show` and `List` are read-only, so they
 /// produce text; `Edit`/`Remove` mutate the skills directory, so the caller runs
 /// them (it owns the confirmation prompt and the editor process). `Invoke` is
@@ -1120,207 +1133,170 @@ pub enum SkillReport {
     Invoke(SkillInvocation),
 }
 
-/// Applies a `/skill` subcommand. Never prints, so the REPL and the TUI can
-/// present the result their own way.
-pub fn skill_report(subcommand: &SkillSubcommand) -> SkillReport {
-    match subcommand {
-        SkillSubcommand::List => match list_skills() {
-            Ok(skills) => SkillReport::Info(skills_text(&skills)),
-            Err(error) => SkillReport::Error(format!("Could not list skills: {:#}", error)),
-        },
-        SkillSubcommand::Show(requested) => match resolve_skill(requested) {
-            Err(message) => SkillReport::Error(message),
-            Ok(name) => match read_skill(&name) {
-                Ok(content) => SkillReport::Info(format!("\n=== Skill: {} ===\n{}", name, content)),
-                Err(error) => {
-                    SkillReport::Error(format!("Could not read skill '{}': {:#}", name, error))
-                }
+impl SkillSubcommand {
+    /// Applies this subcommand against `skills`. Never prints, so the REPL and the
+    /// TUI can present the result their own way.
+    pub fn report(&self, skills: &SkillStore) -> SkillReport {
+        match self {
+            SkillSubcommand::List => match skills.list() {
+                Ok(listed) => SkillReport::Info(skills.list_text(&listed)),
+                Err(error) => SkillReport::Error(format!("Could not list skills: {:#}", error)),
             },
-        },
-        SkillSubcommand::Edit(requested) => match resolve_skill(requested) {
-            Err(message) => SkillReport::Error(message),
-            Ok(name) => SkillReport::Edit(name),
-        },
-        SkillSubcommand::Remove(requested) => match resolve_skill(requested) {
-            Err(message) => SkillReport::Error(message),
-            Ok(name) => SkillReport::Remove(name),
-        },
-        SkillSubcommand::Invoke(requested, task) => match resolve_invocation(requested, task) {
-            Ok(invocation) => SkillReport::Invoke(invocation),
-            Err(message) => SkillReport::Error(message),
-        },
-    }
-}
-
-/// Parses `/mcp <subcommand> <name>` space-separated, consistent with
-/// `/agents add x`. Bare `/mcp` (no subcommand) is a usage error, so it maps to
-/// `Unknown` with a message naming the five subcommands.
-///
-/// `/mcp add` accepts `--global` (or the bare word `global`) in either position,
-/// because a flag is normally written before the thing it modifies but typing
-/// `/mcp add <name> --global` is the natural mistake to make.
-fn parse_mcp(mut parts: std::str::SplitWhitespace<'_>) -> McpAction {
-    match parts.next() {
-        Some("search") => match parts.next() {
-            Some(term) => McpAction::Search(term.to_string()),
-            None => McpAction::Unknown("/mcp search <term>: missing search term".to_string()),
-        },
-        Some("inspect") => match parts.next() {
-            Some(name) => McpAction::Inspect(name.to_string()),
-            None => McpAction::Unknown("/mcp inspect <name>: missing server name".to_string()),
-        },
-        Some("add") => {
-            let mut global = false;
-            let mut name: Option<String> = None;
-            for word in parts {
-                match word {
-                    "--global" | "global" => global = true,
-                    "--project" | "project" => global = false,
-                    other if name.is_none() => name = Some(other.to_string()),
-                    other => {
-                        return McpAction::Unknown(format!(
-                            "/mcp add: unexpected '{other}'. Usage: \
-                             /mcp add <name> [--global]"
-                        ))
+            SkillSubcommand::Show(requested) => match skills.resolve(requested) {
+                Err(message) => SkillReport::Error(message),
+                Ok(name) => match skills.read(&name) {
+                    Ok(content) => {
+                        SkillReport::Info(format!("\n=== Skill: {} ===\n{}", name, content))
                     }
+                    Err(error) => {
+                        SkillReport::Error(format!("Could not read skill '{}': {:#}", name, error))
+                    }
+                },
+            },
+            SkillSubcommand::Edit(requested) => match skills.resolve(requested) {
+                Err(message) => SkillReport::Error(message),
+                Ok(name) => SkillReport::Edit(name),
+            },
+            SkillSubcommand::Remove(requested) => match skills.resolve(requested) {
+                Err(message) => SkillReport::Error(message),
+                Ok(name) => SkillReport::Remove(name),
+            },
+            SkillSubcommand::Invoke(requested, task) => {
+                match skills.resolve_invocation(requested, task) {
+                    Ok(invocation) => SkillReport::Invoke(invocation),
+                    Err(message) => SkillReport::Error(message),
                 }
-            }
-            match name {
-                Some(name) => McpAction::Add { name, global },
-                None => McpAction::Unknown(
-                    "/mcp add <name> [--global]: missing server name".to_string(),
-                ),
             }
         }
-        Some("list") => McpAction::List,
-        Some("remove") => match parts.next() {
-            Some(name) => McpAction::Remove(name.to_string()),
-            None => McpAction::Unknown("/mcp remove <name>: missing server name".to_string()),
-        },
-        Some(other) => McpAction::Unknown(format!("/mcp: unknown subcommand '{other}'. Usage: /mcp <search|inspect|add|list|remove> <name>")),
-        None => McpAction::Unknown("/mcp: missing subcommand. Usage: /mcp <search|inspect|add|list|remove> <name>".to_string()),
     }
 }
 
-fn parse_agent(mut parts: std::str::SplitWhitespace<'_>) -> AgentSubcommand {
-    match parts.next() {
-        None => AgentSubcommand::List,
-        Some("add") => match parts.next() {
-            Some(name) => AgentSubcommand::Add(name.to_string()),
-            None => AgentSubcommand::Unknown("/agents add <name>".to_string()),
-        },
-        Some("remove") => match parts.next() {
-            Some(name) => AgentSubcommand::Remove(name.to_string()),
-            None => AgentSubcommand::Unknown("/agents remove <name>".to_string()),
-        },
-        Some("show") => match parts.next() {
-            Some(name) => AgentSubcommand::Show(name.to_string()),
-            None => AgentSubcommand::Unknown("/agents show <name>".to_string()),
-        },
-        Some("edit") => match parts.next() {
-            Some(name) => AgentSubcommand::Edit(name.to_string()),
-            None => AgentSubcommand::Unknown("/agents edit <name>".to_string()),
-        },
-        Some(name) => AgentSubcommand::Activate(name.to_string()),
+impl McpAction {
+    /// Parses `/mcp <subcommand> <name>` space-separated, consistent with
+    /// `/agents add x`. Bare `/mcp` (no subcommand) is a usage error, so it maps to
+    /// `Unknown` with a message naming the five subcommands.
+    ///
+    /// `/mcp add` accepts `--global` (or the bare word `global`) in either position,
+    /// because a flag is normally written before the thing it modifies but typing
+    /// `/mcp add <name> --global` is the natural mistake to make.
+    pub fn parse(mut parts: std::str::SplitWhitespace<'_>) -> Self {
+        match parts.next() {
+            Some("search") => match parts.next() {
+                Some(term) => McpAction::Search(term.to_string()),
+                None => McpAction::Unknown("/mcp search <term>: missing search term".to_string()),
+            },
+            Some("inspect") => match parts.next() {
+                Some(name) => McpAction::Inspect(name.to_string()),
+                None => McpAction::Unknown("/mcp inspect <name>: missing server name".to_string()),
+            },
+            Some("add") => {
+                let mut global = false;
+                let mut name: Option<String> = None;
+                for word in parts {
+                    match word {
+                        "--global" | "global" => global = true,
+                        "--project" | "project" => global = false,
+                        other if name.is_none() => name = Some(other.to_string()),
+                        other => {
+                            return McpAction::Unknown(format!(
+                                "/mcp add: unexpected '{other}'. Usage: \
+                                 /mcp add <name> [--global]"
+                            ))
+                        }
+                    }
+                }
+                match name {
+                    Some(name) => McpAction::Add { name, global },
+                    None => McpAction::Unknown(
+                        "/mcp add <name> [--global]: missing server name".to_string(),
+                    ),
+                }
+            }
+            Some("list") => McpAction::List,
+            Some("remove") => match parts.next() {
+                Some(name) => McpAction::Remove(name.to_string()),
+                None => McpAction::Unknown("/mcp remove <name>: missing server name".to_string()),
+            },
+            Some(other) => McpAction::Unknown(format!("/mcp: unknown subcommand '{other}'. Usage: /mcp <search|inspect|add|list|remove> <name>")),
+            None => McpAction::Unknown("/mcp: missing subcommand. Usage: /mcp <search|inspect|add|list|remove> <name>".to_string()),
+        }
     }
 }
 
-/// Parse `/memory`'s optional argument. `Done`-style errors are avoided by
-/// returning an explicit `List` for an unknown word: printing help is friendlier
-/// than failing a command whose only real argument is an id.
-///
-/// `rest` holds everything after the subcommand verb, unsplit, because an edited
-/// body contains spaces: `/memory edit abc123 the build is quiet`.
-fn parse_memory_action(sub: Option<&str>, rest: &str) -> MemoryAction {
-    let rest = rest.trim();
-    match sub {
-        Some("remove") => match rest.split_whitespace().next() {
-            Some(id) => MemoryAction::Remove(id.to_string()),
-            None => MemoryAction::List,
-        },
-        Some("path") => MemoryAction::Path,
-        Some("edit") => match rest.split_once(char::is_whitespace) {
-            // An id with no body opens an editor rather than writing an empty body
-            // over a fact the user cannot see from here. No id at all falls back to
-            // the list, which is the only useful answer to a bare `/memory edit`.
-            None if rest.is_empty() => MemoryAction::List,
-            None => MemoryAction::EditFile(rest.to_string()),
-            Some((id, body)) if id.is_empty() => MemoryAction::EditFile(body.trim().to_string()),
-            Some((id, body)) => MemoryAction::Edit(id.to_string(), body.trim().to_string()),
-        },
-        _ => MemoryAction::List,
+impl AgentSubcommand {
+    pub fn parse(mut parts: std::str::SplitWhitespace<'_>) -> Self {
+        match parts.next() {
+            None => AgentSubcommand::List,
+            Some("add") => match parts.next() {
+                Some(name) => AgentSubcommand::Add(name.to_string()),
+                None => AgentSubcommand::Unknown("/agents add <name>".to_string()),
+            },
+            Some("remove") => match parts.next() {
+                Some(name) => AgentSubcommand::Remove(name.to_string()),
+                None => AgentSubcommand::Unknown("/agents remove <name>".to_string()),
+            },
+            Some("show") => match parts.next() {
+                Some(name) => AgentSubcommand::Show(name.to_string()),
+                None => AgentSubcommand::Unknown("/agents show <name>".to_string()),
+            },
+            Some("edit") => match parts.next() {
+                Some(name) => AgentSubcommand::Edit(name.to_string()),
+                None => AgentSubcommand::Unknown("/agents edit <name>".to_string()),
+            },
+            Some(name) => AgentSubcommand::Activate(name.to_string()),
+        }
     }
 }
 
-/// Parses `/decide <n>`: `n` is the 1-based **option number** of the pending
-/// question (the numbering `decision_ask` prints). Returns 0 when the argument
-/// is missing, zero, or non-numeric, which means "show what is pending" — the
-/// front end prints the question and its numbered options, so the numbering can
-/// be discovered rather than remembered.
-fn parse_decide(mut parts: std::str::SplitWhitespace<'_>) -> usize {
-    match parts.next()
-        .and_then(|number| number.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-    {
-        Some(n) => n,
-        None => 0,
+impl MemoryAction {
+    /// Parses `/memory`'s optional argument. `Done`-style errors are avoided by
+    /// returning an explicit `List` for an unknown word: printing help is friendlier
+    /// than failing a command whose only real argument is an id.
+    ///
+    /// `rest` holds everything after the subcommand verb, unsplit, because an edited
+    /// body contains spaces: `/memory edit abc123 the build is quiet`.
+    pub fn parse(sub: Option<&str>, rest: &str) -> Self {
+        let rest = rest.trim();
+        match sub {
+            Some("remove") => match rest.split_whitespace().next() {
+                Some(id) => MemoryAction::Remove(id.to_string()),
+                None => MemoryAction::List,
+            },
+            Some("path") => MemoryAction::Path,
+            Some("edit") => match rest.split_once(char::is_whitespace) {
+                // An id with no body opens an editor rather than writing an empty body
+                // over a fact the user cannot see from here. No id at all falls back to
+                // the list, which is the only useful answer to a bare `/memory edit`.
+                None if rest.is_empty() => MemoryAction::List,
+                None => MemoryAction::EditFile(rest.to_string()),
+                Some((id, body)) if id.is_empty() => MemoryAction::EditFile(body.trim().to_string()),
+                Some((id, body)) => MemoryAction::Edit(id.to_string(), body.trim().to_string()),
+            },
+            _ => MemoryAction::List,
+        }
     }
 }
 
-/// Parses `/export [json|markdown] [<path>]`.
-///
-/// The first word is a format only when it is exactly a known format word;
-/// otherwise the whole remainder is the path, which is what makes
-/// `/export my notes.md` work. A path's extension chooses the format when no
-/// word does, and Markdown is the default so a bare `/export` writes something a
-/// human can read.
-fn parse_export(rest: &str) -> ExportRequest {
-    let rest = rest.trim();
-    if rest.is_empty() {
-        return ExportRequest {
-            format: ExportFormat::Markdown,
-            path: None,
-        };
-    }
-    let (first, tail) = match rest.split_once(char::is_whitespace) {
-        Some((first, tail)) => (first, tail.trim()),
-        None => (rest, ""),
-    };
-    if let Some(format) = ExportFormat::parse(first) {
-        return ExportRequest {
-            format,
-            path: if tail.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(tail))
+impl LoopRequest {
+    /// Parses `/loop`'s arguments. The first word is an iteration cap only when it
+    /// is a bare number, so a task whose first word merely contains digits ("3x
+    /// flaky tests ...") is still a task rather than a truncated prompt.
+    pub fn parse(rest: &str) -> Self {
+        let rest = rest.trim();
+        let (max_iterations, task) = match rest.split_once(char::is_whitespace) {
+            Some((first, tail)) => match first.parse::<usize>() {
+                Ok(value) => (value, tail.trim()),
+                Err(_) => (DEFAULT_LOOP_ITERATIONS, rest),
+            },
+            None => match rest.parse::<usize>() {
+                Ok(value) => (value, ""),
+                Err(_) => (DEFAULT_LOOP_ITERATIONS, rest),
             },
         };
-    }
-    let path = PathBuf::from(rest);
-    ExportRequest {
-        format: ExportFormat::from_path(&path).unwrap_or(ExportFormat::Markdown),
-        path: Some(path),
-    }
-}
-
-/// Parses `/loop`'s arguments. The first word is an iteration cap only when it
-/// is a bare number, so a task whose first word merely contains digits ("3x
-/// flaky tests ...") is still a task rather than a truncated prompt.
-fn parse_loop(rest: &str) -> LoopRequest {
-    let rest = rest.trim();
-    let (max_iterations, task) = match rest.split_once(char::is_whitespace) {
-        Some((first, tail)) => match first.parse::<usize>() {
-            Ok(value) => (value, tail.trim()),
-            Err(_) => (DEFAULT_LOOP_ITERATIONS, rest),
-        },
-        None => match rest.parse::<usize>() {
-            Ok(value) => (value, ""),
-            Err(_) => (DEFAULT_LOOP_ITERATIONS, rest),
-        },
-    };
-    LoopRequest {
-        task: task.to_string(),
-        max_iterations: max_iterations.clamp(1, MAX_LOOP_ITERATIONS),
+        LoopRequest {
+            task: task.to_string(),
+            max_iterations: max_iterations.clamp(1, MAX_LOOP_ITERATIONS),
+        }
     }
 }
 
@@ -1377,12 +1353,14 @@ fn normalize_loop_answer(text: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn parse_toggle(value: Option<&str>) -> ToggleArg {
-    match value {
-        None => ToggleArg::Toggle,
-        Some("on" | "true" | "1") => ToggleArg::On,
-        Some("off" | "false" | "0") => ToggleArg::Off,
-        Some(other) => ToggleArg::Invalid(other.to_string()),
+impl ToggleArg {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value {
+            None => ToggleArg::Toggle,
+            Some("on" | "true" | "1") => ToggleArg::On,
+            Some("off" | "false" | "0") => ToggleArg::Off,
+            Some(other) => ToggleArg::Invalid(other.to_string()),
+        }
     }
 }
 
@@ -1403,28 +1381,6 @@ fn clip_chars(text: &str, max: usize) -> String {
     clipped
 }
 
-/// Directory holding installed skills: `~/.agents/skills/`.
-pub fn skill_dir() -> Result<PathBuf> {
-    let home = std::env::home_dir()
-        .ok_or_else(|| anyhow::anyhow!("could not determine home directory"))?;
-    Ok(home.join(".agents").join("skills"))
-}
-
-/// Returns the `SKILL.md` path for a skill, rejecting names that could escape
-/// the skills directory (the same rule agent names use).
-pub fn skill_path(skill: &str) -> Result<PathBuf> {
-    agents::validate_name(skill)
-        .with_context(|| format!("invalid skill name '{}'", skill))?;
-    Ok(skill_dir()?.join(skill).join("SKILL.md"))
-}
-
-/// Reads a skill's `SKILL.md`.
-pub fn read_skill(skill: &str) -> Result<String> {
-    let path = skill_path(skill)?;
-    fs::read_to_string(&path)
-        .with_context(|| format!("could not read {}", path.display()))
-}
-
 /// One installed skill: its directory name plus the `description:` from the
 /// `SKILL.md` front matter (empty when absent).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1433,70 +1389,267 @@ pub struct SkillInfo {
     pub description: String,
 }
 
-/// Lists installed skills, sorted by name. Directories without a readable
-/// `SKILL.md` are skipped so the list only shows usable skills.
-pub fn list_skills() -> Result<Vec<SkillInfo>> {
-    let dir = skill_dir()?;
-    let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("could not read {}", dir.display()));
-        }
-    };
+/// The installed skills, rooted at one directory (`~/.agents/skills/` by default).
+///
+/// The root belongs to the store rather than being re-derived per call: the
+/// directory is the single fact every operation here needs, and a caller that
+/// reads a skill, lists it and resolves a name must agree on where they live.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillStore {
+    root: PathBuf,
+}
 
-    let mut skills = Vec::new();
-    for entry in entries.flatten() {
-        if !entry.path().is_dir() {
-            continue;
+impl SkillStore {
+    /// The store for `~/.agents/skills/`, which is what the binary and both front
+    /// ends use.
+    pub fn default() -> Result<Self> {
+        let home = std::env::home_dir()
+            .ok_or_else(|| anyhow::anyhow!("could not determine home directory"))?;
+        Ok(Self::at(home.join(".agents").join("skills")))
+    }
+
+    pub fn at(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    /// Where installed skills live.
+    pub fn dir(&self) -> PathBuf {
+        self.root.clone()
+    }
+
+    /// The `SKILL.md` path for a skill, rejecting names that could escape the
+    /// skills directory (the same rule agent names use).
+    pub fn skill_path(&self, skill: &str) -> Result<PathBuf> {
+        agents::validate_name(skill)
+            .with_context(|| format!("invalid skill name '{}'", skill))?;
+        Ok(self.root.join(skill).join("SKILL.md"))
+    }
+
+    /// Reads a skill's `SKILL.md`.
+    pub fn read(&self, skill: &str) -> Result<String> {
+        let path = self.skill_path(skill)?;
+        fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))
+    }
+
+    /// Lists installed skills, sorted by name. Directories without a readable
+    /// `SKILL.md` are skipped so the list only shows usable skills.
+    pub fn list(&self) -> Result<Vec<SkillInfo>> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("could not read {}", self.root.display()));
+            }
+        };
+
+        let mut skills = Vec::new();
+        for entry in entries.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Ok(content) = fs::read_to_string(entry.path().join("SKILL.md")) else {
+                continue;
+            };
+            skills.push(SkillInfo {
+                description: Self::skill_description(&content),
+                name,
+            });
         }
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        let Ok(content) = fs::read_to_string(entry.path().join("SKILL.md")) else {
-            continue;
-        };
-        skills.push(SkillInfo {
-            description: skill_description(&content),
+        skills.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(skills)
+    }
+
+    /// Extracts `description:` from the YAML front matter at the top of a
+    /// `SKILL.md`. Handles the plain and quoted single-line forms.
+    fn skill_description(content: &str) -> String {
+        let mut lines = content.lines();
+        if lines.next().map(str::trim) != Some("---") {
+            return String::new();
+        }
+        let mut description = String::new();
+        for line in lines {
+            let trimmed = line.trim();
+            if trimmed == "---" {
+                break;
+            }
+            if let Some(value) = trimmed.strip_prefix("description:") {
+                description = value.trim().trim_matches(['"', '\'']).to_string();
+                break;
+            }
+        }
+        description
+    }
+
+    /// Deletes a skill directory. Returns `false` when it does not exist.
+    pub fn remove(&self, skill: &str) -> Result<bool> {
+        let path = self.skill_path(skill)?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("invalid skill path for '{}'", skill))?;
+        if !dir.is_dir() {
+            return Ok(false);
+        }
+        fs::remove_dir_all(dir).with_context(|| format!("could not remove {}", dir.display()))?;
+        Ok(true)
+    }
+
+    /// Resolves a partial skill name (or a case-insensitive match) to installed
+    /// skill names: an exact name wins, otherwise a unique prefix/segment match is
+    /// accepted. This keeps a long list of long names from forcing exact typing.
+    pub fn matches(&self, skill: &str) -> Result<Vec<String>> {
+        let needle = skill.to_ascii_lowercase();
+        let skills = self.list()?;
+        let names: Vec<String> = skills.into_iter().map(|skill| skill.name).collect();
+        if names.iter().any(|name| name == skill) {
+            return Ok(vec![skill.to_string()]);
+        }
+        let prefix: Vec<String> = names
+            .iter()
+            .filter(|name| name.to_ascii_lowercase().starts_with(&needle))
+            .cloned()
+            .collect();
+        if !prefix.is_empty() {
+            return Ok(prefix);
+        }
+        Ok(names
+            .into_iter()
+            .filter(|name| name.to_ascii_lowercase().contains(&needle))
+            .collect())
+    }
+
+    /// Resolves a typed name to a single installed skill, listing candidates when
+    /// the name is ambiguous. Keeps long skill names from needing exact typing.
+    fn resolve(&self, skill: &str) -> Result<String, String> {
+        let matches = self
+            .matches(skill)
+            .map_err(|error| format!("{:#}", error))?;
+        match matches.len() {
+            0 => Err(format!(
+                "No skill named '{}'. Run /skill list to see what is installed.",
+                skill
+            )),
+            1 => Ok(matches.into_iter().next().unwrap()),
+            _ => Err(format!(
+                "'{}' matches {} skills: {}. Use the full name, for example /skill:{}",
+                skill,
+                matches.len(),
+                matches.join(", "),
+                matches[0]
+            )),
+        }
+    }
+
+    /// Resolves a typed name (loosely) and reads the skill, producing the task to
+    /// run. `Err` carries a sentence fit to show the user.
+    pub fn resolve_invocation(
+        &self,
+        requested: &str,
+        task: &str,
+    ) -> std::result::Result<SkillInvocation, String> {
+        let name = self.resolve(requested)?;
+        let path = self.skill_path(&name).map_err(|error| format!("{:#}", error))?;
+        let instructions = self
+            .read(&name)
+            .map_err(|error| format!("Could not read skill '{}': {:#}", name, error))?;
+        Ok(SkillInvocation {
             name,
-        });
+            task: task.to_string(),
+            path,
+            instructions,
+        })
     }
-    skills.sort_by(|left, right| left.name.cmp(&right.name));
-    Ok(skills)
-}
 
-/// Extracts `description:` from the YAML front matter at the top of a
-/// `SKILL.md`. Handles the plain and quoted single-line forms.
-fn skill_description(content: &str) -> String {
-    let mut lines = content.lines();
-    if lines.next().map(str::trim) != Some("---") {
-        return String::new();
-    }
-    let mut description = String::new();
-    for line in lines {
-        let trimmed = line.trim();
-        if trimmed == "---" {
-            break;
+    /// Builds the command that opens a skill's `SKILL.md` in the user's editor,
+    /// plus the file path. The caller runs it, because the TUI must release the
+    /// terminal (raw mode and the alternate screen) first.
+    pub fn edit_command(&self, skill: &str) -> Result<(std::process::Command, PathBuf)> {
+        let path = self.skill_path(skill)?;
+        if !path.is_file() {
+            anyhow::bail!(
+                "skill '{}' does not exist (expected {})",
+                skill,
+                path.display()
+            );
         }
-        if let Some(value) = trimmed.strip_prefix("description:") {
-            description = value.trim().trim_matches(['"', '\'']).to_string();
-            break;
-        }
+        let editor = editor_command();
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("{} \"$1\"", editor))
+            .arg("sh")
+            .arg(&path);
+        Ok((command, path))
     }
-    description
-}
 
-/// Deletes a skill directory. Returns `false` when it does not exist.
-pub fn remove_skill(skill: &str) -> Result<bool> {
-    let path = skill_path(skill)?;
-    let dir = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("invalid skill path for '{}'", skill))?;
-    if !dir.is_dir() {
-        return Ok(false);
+    /// Opens a skill's `SKILL.md` in the user's editor and returns its path.
+    pub fn edit(&self, skill: &str) -> Result<PathBuf> {
+        let (mut command, path) = self.edit_command(skill)?;
+        let editor = editor_command();
+        let status = command
+            .status()
+            .with_context(|| format!("could not run editor '{}'", editor))?;
+        if !status.success() {
+            anyhow::bail!("editor '{}' exited with {}", editor, status);
+        }
+        Ok(path)
     }
-    fs::remove_dir_all(dir).with_context(|| format!("could not remove {}", dir.display()))?;
-    Ok(true)
+
+    /// Formats the `/skill list` table, showing the name and its description.
+    pub fn list_text(&self, skills: &[SkillInfo]) -> String {
+        if skills.is_empty() {
+            return format!(
+                "No skills installed. Add one under {}.",
+                self.root.display()
+            );
+        }
+        let width = skills
+            .iter()
+            .map(|skill| skill.name.len())
+            .max()
+            .unwrap_or(0);
+        let rows: Vec<String> = skills
+            .iter()
+            .map(|skill| {
+                let description = clip_chars(&skill.description, 70);
+                if description.is_empty() {
+                    format!("  {:<width$}", skill.name)
+                } else {
+                    format!("  {:<width$}  {}", skill.name, description)
+                }
+            })
+            .collect();
+        format!("Skills:\n{}", rows.join("\n"))
+    }
+
+    /// The installed skills, as one line for a child's prompt.
+    ///
+    /// A read grant nothing knows about is a capability nothing uses: a skill lives
+    /// at an absolute path outside the launch directory, so a sub-agent handed one by
+    /// name ("follow the `review` skill") has no way to guess where the file is.
+    /// `None` when there are no skills or the directory cannot be read, so the block
+    /// is simply omitted rather than telling a child to look at nothing.
+    ///
+    /// The leader reaches skills through `@skill:<name> <task>` (which the turn path
+    /// runs) or `/skill:<name> <task>` (which the *binary* runs); a child can do
+    /// neither, so naming the files is the only way to hand it one. Used for
+    /// `SubagentTarget::skills`.
+    pub fn hint(&self) -> Option<String> {
+        let skills = self.list().ok()?;
+        if skills.is_empty() {
+            return None;
+        }
+        let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+        Some(format!(
+            "Installed skills live in `{}` as `<name>/SKILL.md`; read one with `read_file` when your \
+             task names it. Installed: {}.",
+            self.root.display(),
+            names.join(", ")
+        ))
+    }
 }
 
 /// Picks the editor for `/skill:<name> edit`: `$VISUAL`, then `$EDITOR`, then
@@ -1511,121 +1664,6 @@ pub fn editor_command() -> String {
         }
     }
     "vi".to_string()
-}
-
-/// Builds the command that opens a skill's `SKILL.md` in the user's editor,
-/// plus the file path. The caller runs it, because the TUI must release the
-/// terminal (raw mode and the alternate screen) first.
-pub fn edit_skill_command(skill: &str) -> Result<(std::process::Command, PathBuf)> {
-    let path = skill_path(skill)?;
-    if !path.is_file() {
-        anyhow::bail!(
-            "skill '{}' does not exist (expected {})",
-            skill,
-            path.display()
-        );
-    }
-    let editor = editor_command();
-    let mut command = std::process::Command::new("sh");
-    command
-        .arg("-c")
-        .arg(format!("{} \"$1\"", editor))
-        .arg("sh")
-        .arg(&path);
-    Ok((command, path))
-}
-
-/// Opens a skill's `SKILL.md` in the user's editor and returns its path.
-pub fn edit_skill(skill: &str) -> Result<PathBuf> {
-    let (mut command, path) = edit_skill_command(skill)?;
-    let editor = editor_command();
-    let status = command
-        .status()
-        .with_context(|| format!("could not run editor '{}'", editor))?;
-    if !status.success() {
-        anyhow::bail!("editor '{}' exited with {}", editor, status);
-    }
-    Ok(path)
-}
-
-/// Resolves a partial skill name (or a case-insensitive match) to installed
-/// skill names: an exact name wins, otherwise a unique prefix/segment match is
-/// accepted. This keeps a long list of long names from forcing exact typing.
-pub fn match_skills(skill: &str) -> Result<Vec<String>> {
-    let needle = skill.to_ascii_lowercase();
-    let skills = list_skills()?;
-    let names: Vec<String> = skills.into_iter().map(|skill| skill.name).collect();
-    if names.iter().any(|name| name == skill) {
-        return Ok(vec![skill.to_string()]);
-    }
-    let prefix: Vec<String> = names
-        .iter()
-        .filter(|name| name.to_ascii_lowercase().starts_with(&needle))
-        .cloned()
-        .collect();
-    if !prefix.is_empty() {
-        return Ok(prefix);
-    }
-    Ok(names
-        .into_iter()
-        .filter(|name| name.to_ascii_lowercase().contains(&needle))
-        .collect())
-}
-
-/// Formats the `/skill list` table, showing the name and its description.
-pub fn skills_text(skills: &[SkillInfo]) -> String {
-    if skills.is_empty() {
-        return format!(
-            "No skills installed. Add one under {}.",
-            skill_dir()
-                .map(|dir| dir.display().to_string())
-                .unwrap_or_else(|_| "~/.agents/skills".to_string())
-        );
-    }
-    let width = skills
-        .iter()
-        .map(|skill| skill.name.len())
-        .max()
-        .unwrap_or(0);
-    let rows: Vec<String> = skills
-        .iter()
-        .map(|skill| {
-            let description = clip_chars(&skill.description, 70);
-            if description.is_empty() {
-                format!("  {:<width$}", skill.name)
-            } else {
-                format!("  {:<width$}  {}", skill.name, description)
-            }
-        })
-        .collect();
-    format!("Skills:\n{}", rows.join("\n"))
-}
-
-/// The installed skills, as one line for a child's prompt.
-///
-/// A read grant nothing knows about is a capability nothing uses: a skill lives
-/// at an absolute path outside the launch directory, so a sub-agent handed one by
-/// name ("follow the `review` skill") has no way to guess where the file is.
-/// `None` when there are no skills or the directory cannot be read, so the block
-/// is simply omitted rather than telling a child to look at nothing.
-///
-/// The leader reaches skills through `@skill:<name> <task>` (which the turn path
-/// runs) or `/skill:<name> <task>` (which the *binary* runs); a child can do
-/// neither, so naming the files is the only way to hand it one. Used for
-/// `SubagentTarget::skills`.
-pub fn skills_hint() -> Option<String> {
-    let skills = list_skills().ok()?;
-    if skills.is_empty() {
-        return None;
-    }
-    let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
-    let dir = skill_dir().ok()?;
-    Some(format!(
-        "Installed skills live in `{}` as `<name>/SKILL.md`; read one with `read_file` when your \
-         task names it. Installed: {}.",
-        dir.display(),
-        names.join(", ")
-    ))
 }
 
 /// Prints prior turns so a resumed session doesn't start blind. The model always
@@ -1701,45 +1739,99 @@ fn confirm(question: &str) -> Result<bool> {
     ))
 }
 
-fn set_stream(
-    desired: bool,
-    options: &mut SessionOptions,
-    store: &mut Store,
-    session: &Session,
-) -> Result<()> {
-    options.stream = desired;
-    store.update_options(&session.id, &options.to_json())?;
-    println!("Streaming mode {}.", if desired { "ON" } else { "OFF" });
-    Ok(())
+/// The session a command runs against: its stored options, the store that holds
+/// them, and the live transcript.
+///
+/// The four travel together because a command that does anything but print needs
+/// them all, and `handle`'s five-parameter form is what let a toggle drift.
+pub struct CommandContext<'a> {
+    pub options: &'a mut SessionOptions,
+    pub store: &'a mut Store,
+    pub session: &'a Session,
+    pub history: &'a [ChatMessage],
+    pub skills: SkillStore,
 }
 
-fn set_thinking(
-    desired: bool,
-    options: &mut SessionOptions,
-    store: &mut Store,
-    session: &Session,
-) -> Result<()> {
-    options.thinking = desired;
-    store.update_options(&session.id, &options.to_json())?;
-    println!("Thinking mode {}.", if desired { "ON" } else { "OFF" });
-    Ok(())
+impl<'a> CommandContext<'a> {
+    /// Rooted at the real skills directory (`~/.agents/skills/`).
+    pub fn new(
+        options: &'a mut SessionOptions,
+        store: &'a mut Store,
+        session: &'a Session,
+        history: &'a [ChatMessage],
+    ) -> Result<Self> {
+        Ok(Self {
+            options,
+            store,
+            session,
+            history,
+            skills: SkillStore::default()?,
+        })
+    }
+
+    /// Sets a session option and persists it, so the next request *and* the next
+    /// resume both see the change.
+    fn set_option(
+        &mut self,
+        set: &dyn Fn(&mut SessionOptions),
+        label: &str,
+        desired: bool,
+    ) -> Result<()> {
+        set(self.options);
+        self.store
+            .update_options(&self.session.id, &self.options.to_json())?;
+        println!("{} mode {}.", label, if desired { "ON" } else { "OFF" });
+        Ok(())
+    }
+
+    /// Applies a `/stream` argument, reporting an unusable value rather than
+    /// silently ignoring it.
+    fn toggle_stream(&mut self, arg: ToggleArg) -> Result<()> {
+        match arg {
+            ToggleArg::Toggle => {
+                let desired = !self.options.stream;
+                self.set_option(&|options| options.stream = desired, "Streaming", desired)
+            }
+            ToggleArg::On => self.set_option(&|options| options.stream = true, "Streaming", true),
+            ToggleArg::Off => {
+                self.set_option(&|options| options.stream = false, "Streaming", false)
+            }
+            ToggleArg::Invalid(value) => {
+                println!("Unknown value '{}'. Usage: /stream [on|off]", value);
+                Ok(())
+            }
+        }
+    }
+
+    /// Applies a `/thinking` argument.
+    fn toggle_thinking(&mut self, arg: ToggleArg) -> Result<()> {
+        match arg {
+            ToggleArg::Toggle => {
+                let desired = !self.options.thinking;
+                self.set_option(&|options| options.thinking = desired, "Thinking", desired)
+            }
+            ToggleArg::On => {
+                self.set_option(&|options| options.thinking = true, "Thinking", true)
+            }
+            ToggleArg::Off => {
+                self.set_option(&|options| options.thinking = false, "Thinking", false)
+            }
+            ToggleArg::Invalid(value) => {
+                println!("Unknown value '{}'. Usage: /thinking [on|off]", value);
+                Ok(())
+            }
+        }
+    }
 }
 
-/// Handles a slash command in place. `options` is mutated and persisted so the
-/// next request and the next resume both see the change.
-pub fn handle(
-    input: &str,
-    options: &mut SessionOptions,
-    store: &mut Store,
-    session: &Session,
-    history: &[ChatMessage],
-) -> Result<Handled> {
+/// Handles a slash command in place, mutating and persisting the session's
+/// options so the next request and the next resume both see the change.
+pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
     match Command::parse(input) {
         Some(Command::Compact) => Ok(Handled::Compact),
         Some(Command::Dream) => Ok(Handled::Dream),
-        // A bare `/memorize` is a usage error rather than a silent pass: the task
-        // is what the gather stage searches for, so without one the command would
-        // be `/dream` with a different name and a worse candidate list.
+        // A bare `/memorize` is a usage error rather than a silent pass: without a
+        // task the command would be `/dream` under another name.
         Some(Command::Memorize(task)) => {
             if task.trim().is_empty() {
                 println!(
@@ -1769,43 +1861,16 @@ pub fn handle(
                 Ok(Handled::Import(path))
             }
         }
-        Some(Command::Stream(ToggleArg::Toggle)) => {
-            let desired = !options.stream;
-            set_stream(desired, options, store, session)?;
+        Some(Command::Stream(arg)) => {
+            cx.toggle_stream(arg)?;
             Ok(Handled::Done)
         }
-        Some(Command::Stream(ToggleArg::On)) => {
-            set_stream(true, options, store, session)?;
+        Some(Command::Thinking(arg)) => {
+            cx.toggle_thinking(arg)?;
             Ok(Handled::Done)
         }
-        Some(Command::Stream(ToggleArg::Off)) => {
-            set_stream(false, options, store, session)?;
-            Ok(Handled::Done)
-        }
-        Some(Command::Stream(ToggleArg::Invalid(value))) => {
-            println!("Unknown value '{}'. Usage: /stream [on|off]", value);
-            Ok(Handled::Done)
-        }
-        Some(Command::Thinking(ToggleArg::Toggle)) => {
-            let desired = !options.thinking;
-            set_thinking(desired, options, store, session)?;
-            Ok(Handled::Done)
-        }
-        Some(Command::Thinking(ToggleArg::On)) => {
-            set_thinking(true, options, store, session)?;
-            Ok(Handled::Done)
-        }
-        Some(Command::Thinking(ToggleArg::Off)) => {
-            set_thinking(false, options, store, session)?;
-            Ok(Handled::Done)
-        }
-        Some(Command::Thinking(ToggleArg::Invalid(value))) => {
-            println!("Unknown value '{}'. Usage: /thinking [on|off]", value);
-            Ok(Handled::Done)
-        }
-        // Mouse capture is a terminal-level mode owned by the TUI; the REPL hands
-        // the mouse to the terminal for its whole lifetime, so there is nothing
-        // to toggle here. Saying so beats silently doing nothing.
+        // The REPL owns the mouse for its whole lifetime, so there is nothing to
+        // toggle here; saying so beats silently doing nothing.
         Some(Command::Mouse(ToggleArg::Invalid(value))) => {
             println!("Unknown value '{}'. Usage: /mouse [on|off]", value);
             Ok(Handled::Done)
@@ -1815,7 +1880,7 @@ pub fn handle(
             Ok(Handled::Done)
         }
         Some(Command::History) => {
-            print_history(history);
+            print_history(cx.history);
             Ok(Handled::Done)
         }
         Some(Command::Sessions) => {
@@ -1825,27 +1890,28 @@ pub fn handle(
             Ok(Handled::Done)
         }
         Some(Command::Skill(subcommand)) => {
-            match skill_report(&subcommand) {
+            match subcommand.report(&cx.skills) {
                 SkillReport::Info(text) => println!("{}", text),
                 SkillReport::Error(text) => println!("{}", text),
-                SkillReport::Edit(name) => match edit_skill(&name) {
+                SkillReport::Edit(name) => match cx.skills.edit(&name) {
                     Ok(path) => println!("Edited {}.", path.display()),
                     Err(error) => println!("Could not edit skill '{}': {:#}", name, error),
                 },
                 SkillReport::Remove(name) => {
                     if confirm(&format!("Remove skill '{}'? [y/N]: ", name))? {
-                        match remove_skill(&name) {
+                        match cx.skills.remove(&name) {
                             Ok(true) => println!("Skill '{}' removed.", name),
                             Ok(false) => println!("Skill '{}' not found.", name),
-                            Err(error) => println!("Could not remove skill '{}': {:#}", name, error),
+                            Err(error) => {
+                                println!("Could not remove skill '{}': {:#}", name, error)
+                            }
                         }
                     } else {
                         println!("Skill '{}' kept.", name);
                     }
                 }
                 // A skill invocation is a turn, and this function has no chat
-                // client: the REPL runs it so the turn is streamed like any
-                // other rather than appearing at once after it finishes.
+                // client: the caller runs it so the turn streams like any other.
                 SkillReport::Invoke(invocation) => return Ok(Handled::SkillInvoke(invocation)),
             }
             Ok(Handled::Done)

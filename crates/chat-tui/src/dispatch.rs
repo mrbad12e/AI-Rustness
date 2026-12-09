@@ -340,7 +340,7 @@ fn apply_memorize_confirmation(
 
 fn confirm_skill_remove(chat: &mut ChatSession<'_>, name: &str, text: &str) -> SubmissionResult {
     if text.trim().eq_ignore_ascii_case("y") {
-        match commands::remove_skill(name) {
+        match commands::SkillStore::default().and_then(|store| store.remove(name)) {
             Ok(true) => chat.info(format!("Skill '{}' removed.", name)),
             Ok(false) => chat.warning(format!("Skill '{}' not found.", name)),
             Err(error) => chat.error(format!("Could not remove skill '{}': {:#}", name, error)),

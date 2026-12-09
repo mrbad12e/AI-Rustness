@@ -49,12 +49,15 @@ pub fn installed_agents() -> Vec<AgentInfo> {
 /// validation) rather than through a path here, so an invalid or unreadable
 /// `SKILL.md` is skipped in exactly one place for both front ends.
 pub fn installed_skills() -> Vec<SkillInfo> {
-    match commands::list_skills() {
+    let Ok(store) = commands::SkillStore::default() else {
+        return Vec::new();
+    };
+    match store.list() {
         Ok(skills) => skills
             .into_iter()
             .filter_map(|skill| {
-                let instructions = commands::read_skill(&skill.name).ok()?;
-                let path = commands::skill_path(&skill.name).ok()?;
+                let instructions = store.read(&skill.name).ok()?;
+                let path = store.skill_path(&skill.name).ok()?;
                 Some(SkillInfo::new(
                     skill.name,
                     skill.description,

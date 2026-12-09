@@ -57,23 +57,30 @@ impl ChatSession<'_> {
                 ));
             }
             Command::Sessions => self.open_session_picker(),
-            Command::Skill(subcommand) => match commands::skill_report(&subcommand) {
-                commands::SkillReport::Info(text) => self.info(text),
-                commands::SkillReport::Error(text) => self.error(text),
-                commands::SkillReport::Edit(name) => return Ok(CommandOutcome::SkillEdit(name)),
-                commands::SkillReport::Remove(name) => {
-                    self.info(format!(
-                        "Remove skill '{}' and its directory? Type 'y' to confirm, anything else to cancel.",
-                        name
-                    ));
-                    return Ok(CommandOutcome::SkillRemove(name));
+            Command::Skill(subcommand) => {
+                let Ok(store) = commands::SkillStore::default() else {
+                    return Ok(CommandOutcome::None);
+                };
+                match subcommand.report(&store) {
+                    commands::SkillReport::Info(text) => self.info(text),
+                    commands::SkillReport::Error(text) => self.error(text),
+                    commands::SkillReport::Edit(name) => {
+                        return Ok(CommandOutcome::SkillEdit(name))
+                    }
+                    commands::SkillReport::Remove(name) => {
+                        self.info(format!(
+                            "Remove skill '{}' and its directory? Type 'y' to confirm, anything else to cancel.",
+                            name
+                        ));
+                        return Ok(CommandOutcome::SkillRemove(name));
+                    }
+                    // The skill file is already read and the prompt composed; the
+                    // caller runs the turn, because it owns the client and the loop.
+                    commands::SkillReport::Invoke(invocation) => {
+                        return Ok(CommandOutcome::SkillInvoke(invocation));
+                    }
                 }
-                // The skill file is already read and the prompt composed; the
-                // caller runs the turn, because it owns the client and the loop.
-                commands::SkillReport::Invoke(invocation) => {
-                    return Ok(CommandOutcome::SkillInvoke(invocation));
-                }
-            },
+            }
             Command::Agent(subcommand) => match subcommand {
                 commands::AgentSubcommand::List => match agent_store_list(self.app()) {
                     Ok(()) => {}

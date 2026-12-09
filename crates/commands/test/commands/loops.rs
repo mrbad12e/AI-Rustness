@@ -88,32 +88,20 @@ fn loop_continuation_names_the_iteration_and_the_marker() {
 
 #[test]
 fn loop_requires_a_task_and_reaches_the_binary() {
-    let (mut store, session, path) = temp_store_and_session();
-    let mut options = SessionOptions::default();
-    let history = Vec::new();
+    let mut cx = HandleCtx::new();
 
     // A bare `/loop` or a cap with no task is a usage error, not an empty turn.
-    assert_eq!(
-        handle("/loop", &mut options, &mut store, &session, &history).unwrap(),
-        Handled::Done
-    );
-    assert_eq!(
-        handle("/loop 3", &mut options, &mut store, &session, &history).unwrap(),
-        Handled::Done
-    );
+    assert_eq!(cx.handle("/loop"), Handled::Done);
+    assert_eq!(cx.handle("/loop 3"), Handled::Done);
 
     let request = LoopRequest {
         task: "make the build pass".to_string(),
         max_iterations: 4,
     };
     assert_eq!(
-        handle("/loop 4 make the build pass", &mut options, &mut store, &session, &history)
-            .unwrap(),
+        cx.handle("/loop 4 make the build pass"),
         Handled::Loop(request)
     );
-
-    drop(store);
-    remove_db(&path);
 }
 
 

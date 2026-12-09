@@ -530,7 +530,7 @@ fn handle_rewind(
 /// The editor needs raw mode off and stdin, so the background reader is paused
 /// for the duration or it steals the editor's keystrokes.
 fn run_editor(name: &str, chat: &mut ChatSession<'_>, reader: &EventReader) {
-    let outcome = match commands::edit_skill_command(name) {
+    let outcome = match commands::SkillStore::default().and_then(|store| store.edit_command(name)) {
         Ok((mut command, path)) => {
             // The editor needs raw mode off and stdin, so the background reader is
             // paused for the duration or it steals the editor's keystrokes.

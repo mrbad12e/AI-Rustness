@@ -277,7 +277,10 @@ impl SubagentHost for HarnessSubagentHost {
             // A skill is readable by now (`skill_read_rules` in the scope below),
             // but its path is absolute and outside the child's cwd, so the prompt
             // has to name it. `None` when nothing is installed.
-            skills: commands::skills_hint().unwrap_or_default(),
+            skills: commands::SkillStore::default()
+                .ok()
+                .and_then(|skills| skills.hint())
+                .unwrap_or_default(),
             permissions,
         })
     }

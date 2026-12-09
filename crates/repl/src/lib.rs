@@ -73,8 +73,9 @@ async fn handle_mcp(action: commands::McpAction) -> Result<String, String> {
 /// meaning in `--prompt` (a literal message), and widening that here would make
 /// `--prompt "/help"` a different program from today's.
 fn skill_invocation_from_line(text: &str) -> Option<commands::SkillInvocation> {
+    let store = commands::SkillStore::default().ok()?;
     match commands::Command::parse(text) {
-        Some(commands::Command::Skill(subcommand)) => match commands::skill_report(&subcommand) {
+        Some(commands::Command::Skill(subcommand)) => match subcommand.report(&store) {
             commands::SkillReport::Invoke(invocation) => Some(invocation),
             commands::SkillReport::Error(message) => {
                 eprintln!("{}", message);
@@ -305,7 +306,13 @@ pub async fn run_chat(
             continue;
         }
         if is_command(&user_msg) {
-            match handle(&user_msg, &mut options, store, &current_session, &history)? {
+            let mut cx = commands::CommandContext::new(
+                &mut options,
+                store,
+                &current_session,
+                &history,
+            )?;
+            match handle(&user_msg, &mut cx)? {
                 Handled::Compact => {
                     compact_history(
                         client,
