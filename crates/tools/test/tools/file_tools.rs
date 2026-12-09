@@ -108,7 +108,7 @@ fn read_lines_reports_a_start_past_the_end() {
 	let path = dir.join("small.txt");
 	fs::write(&path, "one\ntwo\nthree\n").expect("write");
 
-	let result = read_lines(path.to_str().expect("utf-8 path"), 10, None).expect("read");
+	let result = read_file_lines(path.to_str().expect("utf-8 path"), 10, None).expect("read");
 	// Clamping used to return the last line, which reads as a successful read of
 	// the wrong part of the file.
 	assert!(result.contains("past the end of the file (3 lines)"), "{}", result);
@@ -122,7 +122,7 @@ fn read_lines_is_bounded_and_says_where_to_continue() {
 	let body: String = (1..=8_000).map(|n| format!("line {n}\n")).collect();
 	fs::write(&path, body).expect("write");
 
-	let result = read_lines(path.to_str().expect("utf-8 path"), 1, None).expect("read");
+	let result = read_file_lines(path.to_str().expect("utf-8 path"), 1, None).expect("read");
 	assert!(result.contains("of 8000 lines"), "{}", result);
 	assert!(result.contains("call again with start="), "{}", result);
 	assert!(result.chars().count() <= READ_MAX_CHARS + 500);
@@ -135,7 +135,7 @@ fn read_lines_returns_a_short_range_whole() {
 	let path = dir.join("small.txt");
 	fs::write(&path, "one\ntwo\nthree\n").expect("write");
 
-	let result = read_lines(path.to_str().expect("utf-8 path"), 2, Some(3)).expect("read");
+	let result = read_file_lines(path.to_str().expect("utf-8 path"), 2, Some(3)).expect("read");
 	assert_eq!(result, "2: two\n3: three\n");
 }
 

@@ -180,21 +180,18 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// output should be written to a file and read with `read_lines`.
 const MAX_STREAM_BUFFER_BYTES: usize = 10 * 1024 * 1024;
 
-/// Ceilings applied to every sandboxed command. `0` disables a dimension.
+/// Ceilings applied to every sandboxed command; `0` disables a dimension.
 ///
-/// Wall-clock time is bounded separately ([`COMMAND_TIMEOUT`]); these are the
-/// dimensions `bwrap` does not bound on its own. On Linux they are applied by
-/// `prlimit` *before* `bwrap`, so the kernel inherits them across `exec` into
-/// everything the command starts — they are not a promise the command can raise.
+/// Wall-clock time is bounded separately ([`COMMAND_TIMEOUT`]); these are what
+/// `bwrap` does not bound. On Linux `prlimit` applies them *before* `bwrap`, so
+/// the kernel inherits them across `exec` into everything the command starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceLimits {
-	/// `RLIMIT_AS`, in bytes: virtual address space, which is larger than the
-	/// memory a process actually touches. The JVM, Go's runtime and some
-	/// allocators reserve far more than they use, so the ceiling stays generous.
+	/// `RLIMIT_AS`, in bytes. Generous on purpose: the JVM, Go's runtime and some
+	/// allocators reserve far more address space than they touch.
 	pub address_space_bytes: u64,
 	/// `RLIMIT_CPU`: CPU *seconds summed across every thread*, not wall time. Off
-	/// by default, because a 16-core build burns it 16x faster than a
-	/// single-threaded one and a low default would kill legitimate work.
+	/// by default — a 16-core build burns it 16x faster than a single-threaded one.
 	pub cpu_seconds: u64,
 	/// `RLIMIT_NPROC`: processes, counted **per uid**, so the user's other
 	/// processes count against it too. Off by default: a value low enough to stop

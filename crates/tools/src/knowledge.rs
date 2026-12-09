@@ -8,42 +8,48 @@ thread_local! {
 	///
 	/// A thread-local rather than a process-wide handle: `execute_tool` runs on a
 	/// blocking-pool thread, and one turn is the unit that owns the scope. `None`
-	/// means "no run context", which keeps direct/test callers and any tool call
-	/// made outside a turn behaving exactly as before.
+	/// means "no run context", so a call made outside a turn behaves as before.
 	static NOTE_SCOPE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// Run `body` with notes attributed to `run`, the root session id shared by the
-/// leader and every sub-agent it delegated to.
-///
-/// This is what makes notes a *shared bus* inside one delegation tree: the leader
-/// and its children all tag and search the same run, so a later sub-agent can
-/// find what an earlier one recorded. `None` leaves a note untagged, which is
-/// the historical behaviour.
-pub fn with_note_scope<R>(run: Option<&str>, body: impl FnOnce() -> R) -> R {
-	struct Reset(Option<String>);
-	impl Drop for Reset {
-		fn drop(&mut self) {
-			NOTE_SCOPE.with(|cell| *cell.borrow_mut() = self.0.take());
-		}
+/// The scope of the `note_*` calls on this thread, and the guard that puts back
+/// whatever was there before.
+struct NoteScopeGuard(Option<String>);
+
+impl NoteScopeGuard {
+	/// Installs `run` for the duration of `body`, restoring the previous scope on
+	/// the way out — including on a panic, since the restore is a `Drop`.
+	fn around<R>(run: Option<&str>, body: impl FnOnce() -> R) -> R {
+		let previous = NOTE_SCOPE.with(|cell| {
+			let mut cell = cell.borrow_mut();
+			std::mem::replace(&mut *cell, run.map(str::to_string))
+		});
+		let _restore = NoteScopeGuard(previous);
+		body()
 	}
 
-	let previous = NOTE_SCOPE.with(|cell| cell.borrow().clone());
-	NOTE_SCOPE.with(|cell| *cell.borrow_mut() = run.map(str::to_string));
-	let _reset = Reset(previous);
-	body()
+	fn current() -> Option<String> {
+		NOTE_SCOPE.with(|cell| cell.borrow().clone())
+	}
 }
 
-fn note_scope() -> Option<String> {
-	NOTE_SCOPE.with(|cell| cell.borrow().clone())
+impl Drop for NoteScopeGuard {
+	fn drop(&mut self) {
+		NOTE_SCOPE.with(|cell| *cell.borrow_mut() = self.0.take());
+	}
+}
+
+/// Run `body` with notes attributed to `run`, the root session id shared by the
+/// leader and every sub-agent it delegated to. That is what makes notes a *shared
+/// bus* inside one delegation tree; `None` leaves a note untagged.
+pub fn with_note_scope<R>(run: Option<&str>, body: impl FnOnce() -> R) -> R {
+	NoteScopeGuard::around(run, body)
 }
 
 /// Database path for the knowledge tools (`recall`, `note_*`, `memory_*`).
 ///
-/// Set once at startup by the binary, mirroring how the TODO list reaches the
-/// tools. A process-wide handle rather than a parameter keeps `execute_tool`'s
-/// signature stable and lets the tool functions stay plain functions; tests point
-/// it at a temporary database.
+/// A process-wide handle keeps `execute_tool`'s signature stable; tests point it
+/// at a temporary database.
 pub(super) static KNOWLEDGE_DB: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 /// Point the knowledge tools at a database. Only the first call has an effect,
@@ -53,8 +59,7 @@ pub fn set_knowledge_db(path: impl Into<std::path::PathBuf>) -> bool {
 }
 
 /// Open the configured knowledge database. Each call opens its own connection:
-/// tools run inside `spawn_blocking` and `Store` is not `Sync`, so sharing one
-/// connection across threads is not an option.
+/// tools run inside `spawn_blocking` and `Store` is not `Sync`.
 pub(super) fn knowledge_store() -> Result<store::Store, String> {
 	let path = KNOWLEDGE_DB.get().ok_or(
 		"this tool needs the harness database, but none is configured in this build",
@@ -66,8 +71,8 @@ pub(super) fn recall(query: &str, limit: usize) -> Result<String, String> {
 	let store = knowledge_store()?;
 	let hits = store.recall(query, limit).map_err(|e| e.to_string())?;
 	if hits.is_empty() {
-		// Distinguishing "no match" from "nothing indexed" matters: the second
-		// means the search cannot be trusted yet.
+		// "No match" and "nothing indexed" are different answers: the second means
+		// the search cannot be trusted yet.
 		let indexed = store.message_index_count().unwrap_or(0);
 		if indexed == 0 {
 			return Ok(format!(
@@ -98,7 +103,7 @@ pub(super) fn short_session(id: &str) -> String {
 
 pub(super) fn note_add(kind: &str, body: &str, subject: &str) -> Result<String, String> {
 	let store = knowledge_store()?;
-	let run = note_scope();
+	let run = NoteScopeGuard::current();
 	let note = store
 		.add_note(run.as_deref(), kind, body, subject)
 		.map_err(|e| e.to_string())?;
@@ -131,21 +136,15 @@ pub(super) fn note_search(
 	let store = knowledge_store()?;
 	let run = match scope {
 		NoteSearchScope::All => None,
-		NoteSearchScope::Run => note_scope(),
+		NoteSearchScope::Run => NoteScopeGuard::current(),
 	};
 	let hits = store
 		.search_notes_scoped(query, limit, run.as_deref())
 		.map_err(|e| e.to_string())?;
 	if hits.is_empty() {
 		let total = store.count_notes().unwrap_or(0);
-		let which = if run.is_some() {
-			" in this run"
-		} else {
-			""
-		};
-		return Ok(format!(
-			"No note matches '{query}'{which} ({total} notes stored)."
-		));
+		let which = if run.is_some() { " in this run" } else { "" };
+		return Ok(format!("No note matches '{query}'{which} ({total} notes stored)."));
 	}
 	let mut out = format!("{} note(s) match '{query}':\n", hits.len());
 	for hit in &hits {
@@ -163,4 +162,3 @@ pub(super) fn note_search(
 	}
 	Ok(out)
 }
-

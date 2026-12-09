@@ -52,31 +52,42 @@ thread_local! {
     static BACKGROUND_OWNER: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+/// The installed owner and the guard that puts the previous one back.
+struct BackgroundOwnerGuard(Option<String>);
+
+impl BackgroundOwnerGuard {
+	fn around<R>(owner: Option<&str>, body: impl FnOnce() -> R) -> R {
+		let next = owner.map(str::to_string);
+		let previous = BACKGROUND_OWNER.with(|cell| {
+			let mut cell = cell.borrow_mut();
+			std::mem::replace(&mut *cell, next)
+		});
+		let _restore = BackgroundOwnerGuard(previous);
+		body()
+	}
+
+	/// Empty means "no scope", which keeps a direct caller and the tests on one
+	/// shared list.
+	fn current() -> String {
+		BACKGROUND_OWNER
+			.with(|cell| cell.borrow().clone())
+			.unwrap_or_default()
+	}
+}
+
+impl Drop for BackgroundOwnerGuard {
+	fn drop(&mut self) {
+		BACKGROUND_OWNER.with(|cell| *cell.borrow_mut() = self.0.take());
+	}
+}
+
 /// Runs `body` with `background_*` tools scoped to the session `owner`.
 ///
 /// The same shape as `with_todo_owner` and for the same reason: tools run inside
 /// `spawn_blocking`, so no session value can be borrowed from the caller, and a
 /// registry keyed by nothing would let a sub-agent address the leader's jobs.
 pub fn with_background_owner<R>(owner: Option<&str>, body: impl FnOnce() -> R) -> R {
-	struct Reset(Option<String>);
-	impl Drop for Reset {
-		fn drop(&mut self) {
-			BACKGROUND_OWNER.with(|cell| *cell.borrow_mut() = self.0.take());
-		}
-	}
-
-	let previous = BACKGROUND_OWNER.with(|cell| cell.borrow().clone());
-	BACKGROUND_OWNER.with(|cell| *cell.borrow_mut() = owner.map(str::to_string));
-	let _reset = Reset(previous);
-	body()
-}
-
-/// The owner a call belongs to. Empty means "no scope", which keeps a direct
-/// caller and the tests on one shared list.
-fn owner() -> String {
-	BACKGROUND_OWNER
-		.with(|cell| cell.borrow().clone())
-		.unwrap_or_default()
+	BackgroundOwnerGuard::around(owner, body)
 }
 
 /// What a job is doing right now.
@@ -101,10 +112,7 @@ impl State {
 			Self::Running => "running".to_string(),
 			Self::Exited(Some(code)) => format!("exited {code}"),
 			Self::Exited(None) => "exited (no code)".to_string(),
-			Self::Expired => format!(
-				"killed after the {} min limit",
-				BACKGROUND_TTL.as_secs() / 60
-			),
+			Self::Expired => format!("killed after the {} min limit", BACKGROUND_TTL.as_secs() / 60),
 			Self::Killed => "killed".to_string(),
 		}
 	}
@@ -122,12 +130,145 @@ struct Job {
 	state: State,
 }
 
-fn jobs_slot() -> &'static Mutex<Vec<Job>> {
-	static JOBS: OnceLock<Mutex<Vec<Job>>> = OnceLock::new();
-	JOBS.get_or_init(|| Mutex::new(Vec::new()))
+impl Job {
+	fn new(id: String, owner: String, command: &str, log: &str, child: sandbox::SpawnedCommand) -> Self {
+		let mut job = Self {
+			id,
+			owner,
+			log: log.to_string(),
+			command: command.to_string(),
+			child: Some(child),
+			started: Instant::now(),
+			state: State::Running,
+		};
+		// A job that died instantly must not read as running on the next poll.
+		if let Some(child) = job.child.as_mut()
+			&& let Ok(Some(status)) = child.child.try_wait()
+		{
+			job.state = State::Exited(status.code());
+		}
+		job
+	}
+
+	fn elapsed_label(&self) -> String {
+		elapsed_label(self.started.elapsed())
+	}
+
+	/// The output written since the last poll. Taking is destructive: the buffers
+	/// belong to the job, so a second poll must not report what this one took.
+	fn take_output(&mut self) -> (String, String) {
+		match self.child.as_mut() {
+			Some(child) => child.take_output(),
+			None => (String::new(), String::new()),
+		}
+	}
+
+	fn stop(&mut self, state: State) {
+		if let Some(child) = self.child.as_mut() {
+			child.kill();
+		}
+		self.state = state;
+	}
+
+	/// The one-line row the session listing prints.
+	fn summary_line(&self) -> String {
+		format!(
+			"- {} {} after {} — `{}` → {}\n",
+			self.id,
+			self.state.label(),
+			self.elapsed_label(),
+			self.command,
+			self.log
+		)
+	}
 }
 
-fn lock_jobs() -> MutexGuard<'static, Vec<Job>> {
+/// Every job this process has started, keyed by nothing but its owner field.
+struct Jobs(Vec<Job>);
+
+impl Jobs {
+	fn push(&mut self, job: Job) {
+		self.0.push(job);
+	}
+
+	fn running_count(&self, owner: &str) -> usize {
+		self.0
+			.iter()
+			.filter(|job| job.owner == owner && job.state.is_running())
+			.count()
+	}
+
+	fn for_owner(&self, owner: &str) -> Vec<&Job> {
+		self.0.iter().filter(|job| job.owner == owner).collect()
+	}
+
+	fn ids_for(&self, owner: &str) -> Vec<String> {
+		self.for_owner(owner)
+			.into_iter()
+			.map(|job| job.id.clone())
+			.collect()
+	}
+
+	fn position(&self, id: &str, owner: &str) -> Option<usize> {
+		self.0
+			.iter()
+			.position(|job| job.owner == owner && job.id == id)
+	}
+
+	fn get_mut(&mut self, id: &str, owner: &str) -> Option<&mut Job> {
+		let index = self.position(id, owner)?;
+		self.0.get_mut(index)
+	}
+
+	/// Reaps whatever finished and kills whatever outlived the TTL.
+	///
+	/// Called at the top of every `background_*` call, so no thread is needed to
+	/// notice an exit: the model polls every few minutes and that poll is the
+	/// clock. Output is deliberately *not* drained here — the next poll reports
+	/// it, so the final output of a job is never thrown away by the reap that
+	/// noticed the exit.
+	fn reap(&mut self) {
+		for job in self.0.iter_mut() {
+			if !job.state.is_running() {
+				continue;
+			}
+			let Some(child) = job.child.as_mut() else {
+				job.state = State::Exited(None);
+				continue;
+			};
+			match child.child.try_wait() {
+				Ok(Some(status)) => job.state = State::Exited(status.code()),
+				// A vanished process (`ECHILD`) is as finished as one that exited.
+				Err(_) => job.state = State::Exited(None),
+				Ok(None) => {
+					if job.started.elapsed() >= BACKGROUND_TTL {
+						child.kill();
+						job.state = State::Expired;
+					}
+				}
+			}
+		}
+	}
+
+	/// Drops every job belonging to a session, killing the running ones. Wired to
+	/// the TUI's `/new` and session switch for the same reason `TodoApi::clear`
+	/// is: a job started in one session must not answer a poll in another.
+	fn clear_owner(&mut self, owner: &str) {
+		for job in self.0.iter_mut() {
+			if job.owner == owner && job.state.is_running() {
+				job.stop(State::Killed);
+			}
+		}
+		self.0.retain(|job| job.owner != owner);
+	}
+}
+
+fn jobs_slot() -> &'static Mutex<Jobs> {
+	static JOBS: OnceLock<Mutex<Jobs>> = OnceLock::new();
+	JOBS.get_or_init(|| Mutex::new(Jobs(Vec::new())))
+}
+
+fn lock_jobs() -> MutexGuard<'static, Jobs> {
 	jobs_slot()
 		.lock()
 		.unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -136,42 +277,6 @@ fn lock_jobs() -> MutexGuard<'static, Vec<Job>> {
 fn next_id() -> String {
 	static NEXT: AtomicU32 = AtomicU32::new(0);
 	format!("bg{}", NEXT.fetch_add(1, Ordering::SeqCst) + 1)
-}
-
-/// Reaps whatever finished and kills whatever outlived the TTL.
-///
-/// Called at the top of every `background_*` call, so no thread is needed to
-/// notice an exit: the model polls every few minutes and that poll is the clock.
-/// Output is deliberately *not* drained here — the next poll reports it, so the
-/// final output of a job is never thrown away by the reap that noticed the exit.
-fn reap() {
-	let mut jobs = lock_jobs();
-	for job in jobs.iter_mut() {
-		if !job.state.is_running() {
-			continue;
-		}
-		let Some(child) = job.child.as_mut() else {
-			job.state = State::Exited(None);
-			continue;
-		};
-		match child.child.try_wait() {
-			Ok(Some(status)) => job.state = State::Exited(status.code()),
-			// A vanished process (`ECHILD`) is as finished as one that exited.
-			Err(_) => job.state = State::Exited(None),
-			Ok(None) => {
-				if job.started.elapsed() >= BACKGROUND_TTL {
-					child.kill();
-					job.state = State::Expired;
-				}
-			}
-		}
-	}
-}
-
-fn active_count(jobs: &[Job], owner: &str) -> usize {
-	jobs.iter()
-		.filter(|job| job.owner == owner && job.state.is_running())
-		.count()
 }
 
 fn is_log_path(path: &str) -> bool {
@@ -202,6 +307,19 @@ fn elapsed_label(elapsed: Duration) -> String {
 	} else {
 		format!("{}m {:02}s", seconds / 60, seconds % 60)
 	}
+}
+
+/// The streams a job has produced since the last poll, as report sections.
+fn output_sections(mut report: String, stdout: &str, stderr: &str, label: &str) -> String {
+	let stdout_tail = tail_chars(stdout.trim(), TAIL_BYTES);
+	let stderr_tail = tail_chars(stderr.trim(), TAIL_BYTES);
+	if !stdout_tail.is_empty() {
+		report.push_str(&format!("\n[{label} stdout]\n{stdout_tail}\n"));
+	}
+	if !stderr_tail.is_empty() {
+		report.push_str(&format!("\n[{label} stderr]\n{stderr_tail}\n"));
+	}
+	report
 }
 
 /// Starts `command` in the background and returns the id.
@@ -237,15 +355,18 @@ pub fn start(command: &str, log: &str) -> Result<String, String> {
 		));
 	}
 
-	reap();
-	let owner = owner();
-	let running = active_count(&lock_jobs(), &owner);
-	if running >= MAX_BACKGROUND_JOBS {
-		return Err(format!(
-			"background_exec: {running} background jobs already running (limit \
-			 {MAX_BACKGROUND_JOBS}). Poll one with background_poll, stop one with background_kill, \
-			 or run this one in the foreground with bash."
-		));
+	let owner = BackgroundOwnerGuard::current();
+	{
+		let mut jobs = lock_jobs();
+		jobs.reap();
+		let running = jobs.running_count(&owner);
+		if running >= MAX_BACKGROUND_JOBS {
+			return Err(format!(
+				"background_exec: {running} background jobs already running (limit \
+				 {MAX_BACKGROUND_JOBS}). Poll one with background_poll, stop one with background_kill, \
+				 or run this one in the foreground with bash."
+			));
+		}
 	}
 
 	// Same constructor `bash` uses, so the bwrap argv cannot drift between a
@@ -257,22 +378,7 @@ pub fn start(command: &str, log: &str) -> Result<String, String> {
 		.map_err(|error| format!("background_exec: could not start `{command}`: {error}"))?;
 
 	let id = next_id();
-	let mut job = Job {
-		id: id.clone(),
-		owner,
-		log: log.to_string(),
-		command: command.to_string(),
-		child: Some(child),
-		started: Instant::now(),
-		state: State::Running,
-	};
-	// A job that died instantly must not read as running on the next poll.
-	if let Some(child) = job.child.as_mut()
-		&& let Ok(Some(status)) = child.child.try_wait()
-	{
-		job.state = State::Exited(status.code());
-	}
-	lock_jobs().push(job);
+	lock_jobs().push(Job::new(id.clone(), owner, command, log, child));
 	Ok(id)
 }
 
@@ -292,17 +398,8 @@ pub fn started_message(id: &str, log: &str) -> String {
 	)
 }
 
-fn locate(jobs: &[Job], id: &str, owner: &str) -> Option<usize> {
-	jobs.iter()
-		.position(|job| job.owner == owner && job.id == id)
-}
-
-fn unknown_id(tool: &str, id: &str, jobs: &[Job], owner: &str) -> String {
-	let known: Vec<&str> = jobs
-		.iter()
-		.filter(|job| job.owner == owner)
-		.map(|job| job.id.as_str())
-		.collect();
+fn unknown_id(tool: &str, id: &str, jobs: &Jobs, owner: &str) -> String {
+	let known = jobs.ids_for(owner);
 	if known.is_empty() {
 		format!("{tool}: no job '{id}'; this session has no background jobs (call background_exec first)")
 	} else {
@@ -318,59 +415,39 @@ fn unknown_id(tool: &str, id: &str, jobs: &[Job], owner: &str) -> String {
 /// A poll is also what advances the job's state, so the report always reflects an
 /// exit that has already happened rather than one the next call will notice.
 pub fn poll(id: &str) -> Result<String, String> {
-	reap();
-	let owner = owner();
-	let mut jobs = lock_jobs();
+	let owner = BackgroundOwnerGuard::current();
 	let id = id.trim();
+	let mut jobs = lock_jobs();
+	jobs.reap();
 
 	if id.is_empty() {
-		let visible: Vec<&Job> = jobs.iter().filter(|job| job.owner == owner).collect();
+		let visible = jobs.for_owner(&owner);
 		if visible.is_empty() {
 			return Ok("No background jobs in this session.".to_string());
 		}
 		let mut report = String::from("Background jobs in this session:\n");
 		for job in visible {
-			report.push_str(&format!(
-				"- {} {} after {} — `{}` → {}\n",
-				job.id,
-				job.state.label(),
-				elapsed_label(job.started.elapsed()),
-				job.command,
-				job.log
-			));
+			report.push_str(&job.summary_line());
 		}
 		return Ok(report);
 	}
 
-	let Some(index) = locate(&jobs, id, &owner) else {
+	let Some(job) = jobs.get_mut(id, &owner) else {
 		return Err(unknown_id("background_poll", id, &jobs, &owner));
 	};
 
-	// Drain under the lock: the buffers belong to the job, and a second poll would
-	// otherwise report output this one already took.
-	let job = &mut jobs[index];
-	let (stdout, stderr) = match job.child.as_mut() {
-		Some(child) => child.take_output(),
-		None => (String::new(), String::new()),
-	};
+	let (stdout, stderr) = job.take_output();
 	let mut report = format!(
 		"{} {} after {} (limit {}m)\n`{}`\nlog: {}\n",
 		job.id,
 		job.state.label(),
-		elapsed_label(job.started.elapsed()),
+		job.elapsed_label(),
 		BACKGROUND_TTL.as_secs() / 60,
 		job.command,
 		job.log
 	);
-	let stdout_tail = tail_chars(stdout.trim(), TAIL_BYTES);
-	let stderr_tail = tail_chars(stderr.trim(), TAIL_BYTES);
-	if !stdout_tail.is_empty() {
-		report.push_str(&format!("\n[stdout since last poll]\n{stdout_tail}\n"));
-	}
-	if !stderr_tail.is_empty() {
-		report.push_str(&format!("\n[stderr since last poll]\n{stderr_tail}\n"));
-	}
-	if stdout_tail.is_empty() && stderr_tail.is_empty() && job.state.is_running() {
+	report = output_sections(report, &stdout, &stderr, "since last poll");
+	if stdout.trim().is_empty() && stderr.trim().is_empty() && job.state.is_running() {
 		report.push_str("\n(no new output; the full log is at the path above)\n");
 	}
 	if job.state == State::Expired {
@@ -386,65 +463,33 @@ pub fn poll(id: &str) -> Result<String, String> {
 
 /// Kills one job's process group and reports what it had produced.
 pub fn kill(id: &str) -> Result<String, String> {
-	reap();
-	let owner = owner();
-	let mut jobs = lock_jobs();
+	let owner = BackgroundOwnerGuard::current();
 	let id = id.trim();
-	let Some(index) = locate(&jobs, id, &owner) else {
+	let mut jobs = lock_jobs();
+	jobs.reap();
+
+	let Some(job) = jobs.get_mut(id, &owner) else {
 		return Err(unknown_id("background_kill", id, &jobs, &owner));
 	};
-	let job = &mut jobs[index];
 	let was_running = job.state.is_running();
-	let (stdout, stderr) = match job.child.as_mut() {
-		Some(child) => {
-			if was_running {
-				child.kill();
-				job.state = State::Killed;
-			}
-			child.take_output()
-		}
-		None => (String::new(), String::new()),
-	};
+	let (stdout, stderr) = job.take_output();
+	if was_running {
+		job.stop(State::Killed);
+	}
 
-	let mut report = format!("{} {}\n", job.id, job.state.label());
-	let stdout_tail = tail_chars(stdout.trim(), TAIL_BYTES);
-	let stderr_tail = tail_chars(stderr.trim(), TAIL_BYTES);
-	if !stdout_tail.is_empty() {
-		report.push_str(&format!("\n[last stdout]\n{stdout_tail}\n"));
-	}
-	if !stderr_tail.is_empty() {
-		report.push_str(&format!("\n[last stderr]\n{stderr_tail}\n"));
-	}
-	Ok(report)
+	let report = format!("{} {}\n", job.id, job.state.label());
+	Ok(output_sections(report, &stdout, &stderr, "last"))
 }
 
 /// Drops every job belonging to a session, killing the running ones.
-///
-/// Wired to the TUI's `/new` and session switch for the same reason
-/// `TodoApi::clear` is: a job started in one session must not answer a poll in
-/// another.
 pub fn clear_session(owner: &str) {
-	let mut jobs = lock_jobs();
-	for job in jobs.iter_mut() {
-		if job.owner == owner
-			&& job.state.is_running()
-			&& let Some(child) = job.child.as_mut()
-		{
-			child.kill();
-			job.state = State::Killed;
-		}
-	}
-	jobs.retain(|job| job.owner != owner);
+	lock_jobs().clear_owner(owner);
 }
 
 /// The ids this session may address, newest last. Used by the tests and by
 /// `clear_session` callers that want to report what they dropped.
 pub fn session_ids(owner: &str) -> Vec<String> {
-	lock_jobs()
-		.iter()
-		.filter(|job| job.owner == owner)
-		.map(|job| job.id.clone())
-		.collect()
+	lock_jobs().ids_for(owner)
 }
 
 /// Which tools the shell policy treats as running a command line.
