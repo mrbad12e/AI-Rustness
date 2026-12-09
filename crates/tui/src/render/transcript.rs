@@ -1,7 +1,7 @@
 use crossterm::style::Color;
 
 use crate::app::{Entry, HardLines, Role};
-use crate::markdown::{self, Block, Span, Style};
+use crate::markdown::{Block, Span, Style};
 
 use super::table::Table;
 use super::wrap::{clip_to_width, spans_width, wrap_spans};
@@ -248,7 +248,7 @@ fn render_block(block: &Block, role: Role, base: Style, width: usize, out: &mut 
             wrap_spans(spans, width, &first, &rest, base, out);
         }
         Block::Heading { level, spans } => {
-            let style = base.merge(markdown::heading_style(*level));
+            let style = base.merge(Style::heading(*level));
             let (first, _) = role_prefixes(role);
             let first = limit_prefix(first, style, width);
             let rest = prefix_padding(&first, style);
