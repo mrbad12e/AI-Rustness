@@ -461,7 +461,7 @@ pub(super) async fn run_ui_loop(
         // A fresh token per iteration: Esc only cancels the turn it is pressed
         // during, and a completed iteration must not poison the next one.
         cancel.reset();
-        let tools_before = repl::tool_result_count(history);
+        let tools_before = repl::Transcript(history).tool_result_count();
         let outcome = run_ui_turn(
             client,
             session,
@@ -486,7 +486,7 @@ pub(super) async fn run_ui_loop(
         };
         let cancelled = cancel.is_cancelled();
         let failure = report.as_ref().and_then(|report| report.failure.clone());
-        let tools_ran = repl::tool_result_count(history) > tools_before;
+        let tools_ran = repl::Transcript(history).tool_result_count() > tools_before;
         last_report = report;
 
         if cancelled {
@@ -503,7 +503,7 @@ pub(super) async fn run_ui_loop(
             return Ok(TurnOutcome::Ended(last_report));
         }
 
-        let answer = repl::last_assistant_answer(history).unwrap_or_default();
+        let answer = repl::Transcript(history).last_assistant_answer().unwrap_or_default();
         if commands::loop_is_done(&answer) {
             app.apply(Update::Info(format!(
                 "Loop complete after {} iteration(s).",

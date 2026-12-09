@@ -30,6 +30,284 @@ pub struct RunOutcome {
     pub proposal: String,
 }
 
+/// A scheduled job together with the client and key its run needs.
+///
+/// The job's own methods need a model request, the store that records the run,
+/// and the session it creates, so those travel with it instead of being passed
+/// beside it on every call.
+pub struct ScheduleRun<'a> {
+    pub schedule: &'a Schedule,
+    pub client: &'a Client,
+    pub store: &'a mut Store,
+    pub api_key: &'a str,
+}
+
+impl<'a> ScheduleRun<'a> {
+    /// The directory the job works in, falling back to the harness launch dir.
+    fn project_dir(&self) -> String {
+        if self.schedule.cwd.trim().is_empty() {
+            chat::launch_dir()
+        } else {
+            self.schedule.cwd.clone()
+        }
+    }
+
+    /// The job's own session: the transcript a run leaves behind and the rules it
+    /// enforces.
+    ///
+    /// The job's rule set is copied onto the session, which is what actually
+    /// enforces it: `chat::run_turn` builds its `Policy` from `session.permissions`,
+    /// and — the trap — an **empty** rule list makes it `Policy::allow_all()`.
+    /// Creating the session with `permissions: &[]` would therefore run an `apply`
+    /// job completely unrestricted, with the rule set stored but never consulted,
+    /// which is worse than having no rule flag at all because it implies a safety
+    /// that is not there.
+    fn ensure_session(&mut self) -> Result<store::Session> {
+        let cwd = self.project_dir();
+        let active = app::config::load_active()
+            .map_err(|error| anyhow::anyhow!("reading the last-used model: {error}"))?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no last-used model is recorded; run the harness once interactively first"
+                )
+            })?;
+        let prompt = format!(
+            "You are an unattended scheduled job ('{}'). Work only on the task given, \
+             and report what you did concisely.",
+            self.schedule.name
+        );
+        // Re-parse the stored rules here rather than trusting them to be valid: if
+        // the stored text ever failed to parse, silently falling back to an empty
+        // list would hand the job unrestricted access.
+        let permissions = self.session_permissions().with_context(|| {
+            format!(
+                "schedule '{}' has an unreadable rule set; refusing to run it. Fix the rules \
+                 or switch it to 'propose' mode",
+                self.schedule.name
+            )
+        })?;
+
+        let options = chat::SessionOptions::default();
+        self.store
+            .create_session(store::NewSession {
+                provider: &active.provider,
+                base_url: &active.base_url,
+                model: &active.model,
+                cwd: &cwd,
+                system_prompt: &prompt,
+                options_json: &options.to_json(),
+                context_window: 0,
+                permissions: &permissions,
+                ..store::NewSession::default()
+            })
+            .context("creating the scheduled run's session")
+    }
+
+    /// The rule set a job's session must carry.
+    ///
+    /// Split out from [`ensure_session`] because that reads `$HOME`, while this
+    /// decision — the one that actually determines whether an unattended job is
+    /// restricted — is pure and has to be testable.
+    ///
+    /// An `apply` job's rules are returned for the session to enforce. A `propose`
+    /// job never reaches a tool, so it returns an empty list: harmless, and it
+    /// keeps the "no tools" guarantee from depending on the policy being right.
+    pub fn session_permissions(&self) -> Result<Vec<permissions::Rule>> {
+        match self.schedule.mode {
+            Mode::Propose => Ok(Vec::new()),
+            Mode::Apply => store::validate_rules(&self.schedule.rules_json),
+        }
+    }
+
+    /// Records the tokens a one-shot request cost, attributed to the session the
+    /// job created — the one a human would `--resume` to see the run.
+    fn record_usage(
+        &mut self,
+        session: &store::Session,
+        usage: Option<chat::TokenUsage>,
+    ) -> Result<()> {
+        if let Some(usage) = usage.filter(|usage| usage.is_reported()) {
+            self.store.record_usage(
+                &session.id,
+                store::RequestKind::Schedule,
+                &session.model,
+                usage.input,
+                usage.output,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `dream` jobs ignore the mode: the pass only writes curated memory, never the
+    /// working tree, so there is nothing to propose.
+    async fn run_dream_job(&mut self, session_id: &mut Option<String>) -> Result<RunOutcome> {
+        let session = self.ensure_session()?;
+        *session_id = Some(session.id.clone());
+        let mut observer = SilentObserver;
+        let mut usage = None;
+        let report = app::dream::run_dream(
+            self.client,
+            &session,
+            self.api_key,
+            self.store,
+            &self.project_dir(),
+            store::SETTLE_HOURS,
+            &mut observer,
+            &mut usage,
+        )
+        .await?;
+        self.record_usage(&session, usage)?;
+        Ok(RunOutcome {
+            status: "ok",
+            summary: format!(
+                "curated {} note(s): {} promoted, {} merged, {} discarded",
+                report.considered, report.promoted, report.merged, report.discarded
+            ),
+            proposal: if report.failed.is_empty() {
+                String::new()
+            } else {
+                report.failed.join("\n")
+            },
+        })
+    }
+
+    /// Propose-only run: one tool-less request, output stored as a proposal.
+    async fn propose(&mut self, session_id: &mut Option<String>) -> Result<RunOutcome> {
+        let session = self.ensure_session()?;
+        *session_id = Some(session.id.clone());
+        // `complete_responses` sends `{model, input, max_output_tokens}` and no
+        // `tools` field at all, so this run cannot execute anything even if asked.
+        let mut usage = None;
+        let input = format!(
+            "You are running as an unattended scheduled job named '{}'. This run may only \
+             PROPOSE changes; nothing you write is applied automatically.\n\n\
+             Task:\n{}\n\n\
+             Inspect the project with the tool results included in this prompt if any, and \
+             reply with a concise proposal: what you would change and why, with the exact \
+             edits or commands a human should run. Do not claim anything was executed.",
+            self.schedule.name, self.schedule.task
+        );
+        let reply =
+            chat::complete_responses(self.client, &session, self.api_key, &input, &mut usage)
+                .await
+                .context("requesting the proposal")?;
+        // The run's tokens are part of what an unattended job costs, so they go in
+        // the same table as a conversational turn.
+        self.record_usage(&session, usage)?;
+        let proposal = reply.trim().to_string();
+        if proposal.is_empty() {
+            anyhow::bail!("the model returned an empty proposal");
+        }
+        Ok(RunOutcome {
+            status: "proposed",
+            summary: format!("proposed changes for '{}'", self.schedule.name),
+            proposal,
+        })
+    }
+
+    /// Full run with tools. Only reachable when the job carries explicit rules,
+    /// which the store enforces at creation.
+    ///
+    /// The job's **task** is the user message of the turn, and it is appended and
+    /// stored exactly as an interactive prompt would be. That is not incidental:
+    /// the first version put the name and a "work only on the task given"
+    /// instruction in the system prompt and then ran the turn with no user message
+    /// at all, so the model was never told what the job was and the run recorded
+    /// no request. An unattended job that cannot see its own task is not a job.
+    async fn apply(&mut self, session_id: &mut Option<String>) -> Result<RunOutcome> {
+        let mut session = self.ensure_session()?;
+        *session_id = Some(session.id.clone());
+        let mut history = chat::initial_history(
+            &session,
+            &chat::PromptParts {
+                launch_dir: &self.project_dir(),
+                memory: "",
+                // A scheduled run is unattended: handing it the *interactive*
+                // session's work-in-progress would let a background job act on
+                // half-finished work.
+                handoff: "",
+            },
+        );
+        let mut next_seq = 1;
+        let mut observer = SilentObserver;
+        // An unattended run cannot answer an `ask`: fail closed.
+        let mut approver = permissions::DenyApprover;
+        crate::submit_turn(
+            self.client,
+            &mut session,
+            self.api_key,
+            &chat::SessionOptions::default(),
+            &mut history,
+            &mut next_seq,
+            self.store,
+            self.schedule.task.trim(),
+            &mut observer,
+            &mut approver,
+            &chat::Steering::default(),
+            &chat::CancelToken::default(),
+        )
+        .await
+        .context("running the scheduled turn")?;
+        Ok(RunOutcome {
+            status: "ok",
+            summary: format!("applied '{}'", self.schedule.name),
+            proposal: String::new(),
+        })
+    }
+
+    /// Execute this job, recording the run row and moving the clock.
+    ///
+    /// Returns the outcome that was recorded. Errors are returned *and* the run row
+    /// is finished as `failed`, so a human reading the log never sees a run stuck
+    /// as `running` unless the process actually died. `manual` says whether this
+    /// was `/schedule run` rather than a due job: a manual run records itself but
+    /// leaves the job's clock alone, so pressing the button cannot shift the
+    /// schedule.
+    pub async fn run(&mut self, manual: bool) -> Result<RunOutcome> {
+        let run_id = self.store.start_run(&self.schedule.id)?;
+
+        // The session id is published the moment the session exists, not when the
+        // job succeeds: a run that fails half-way is exactly when a human wants to
+        // read the transcript, so the failure path must be able to record it too.
+        let mut session_id: Option<String> = None;
+        let result = match self.schedule.kind {
+            Kind::Dream => self.run_dream_job(&mut session_id).await,
+            Kind::Task => match self.schedule.mode {
+                Mode::Propose => self.propose(&mut session_id).await,
+                Mode::Apply => self.apply(&mut session_id).await,
+            },
+        };
+
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let message = format!("{:#}", error);
+                // Record the failure before returning it, so the log is complete.
+                self.store
+                    .finish_run(&run_id, "failed", "", &message, "", session_id.as_deref())
+                    .context("recording a failed run")?;
+                if !manual {
+                    self.store.advance_schedule(&self.schedule.id)?;
+                }
+                return Err(error);
+            }
+        };
+
+        self.store.finish_run(
+            &run_id,
+            outcome.status,
+            &outcome.summary,
+            "",
+            &outcome.proposal,
+            session_id.as_deref(),
+        )?;
+        if !manual {
+            self.store.advance_schedule(&self.schedule.id)?;
+        }
+        Ok(outcome)
+    }
+}
+
 /// Execute one job.
 ///
 /// Returns the outcome that was recorded. Errors are returned *and* the run row is
@@ -54,49 +332,14 @@ pub async fn run_schedule_with(
     api_key: &str,
     manual: bool,
 ) -> Result<RunOutcome> {
-    let run_id = store.start_run(&schedule.id)?;
-
-    // The session id is published the moment the session exists, not when the job
-    // succeeds: a run that fails half-way is exactly when a human wants to read the
-    // transcript, so the failure path must be able to record it too.
-    let mut session_id: Option<String> = None;
-    let result = match schedule.kind {
-        Kind::Dream => run_dream_job(client, store, schedule, api_key, &mut session_id).await,
-        Kind::Task => match schedule.mode {
-            Mode::Propose => {
-                propose(client, store, schedule, api_key, &mut session_id).await
-            }
-            Mode::Apply => apply(client, store, schedule, api_key, &mut session_id).await,
-        },
-    };
-
-    let outcome = match result {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let message = format!("{:#}", error);
-            // Record the failure before returning it, so the log is complete.
-            store
-                .finish_run(&run_id, "failed", "", &message, "", session_id.as_deref())
-                .context("recording a failed run")?;
-            if !manual {
-                store.advance_schedule(&schedule.id)?;
-            }
-            return Err(error);
-        }
-    };
-
-    store.finish_run(
-        &run_id,
-        outcome.status,
-        &outcome.summary,
-        "",
-        &outcome.proposal,
-        session_id.as_deref(),
-    )?;
-    if !manual {
-        store.advance_schedule(&schedule.id)?;
+    ScheduleRun {
+        schedule,
+        client,
+        store,
+        api_key,
     }
-    Ok(outcome)
+    .run(manual)
+    .await
 }
 
 /// Run every job that is due, as an external scheduler would.
@@ -119,212 +362,10 @@ pub async fn run_due_schedules(
     Ok(outcomes)
 }
 
-/// `dream` jobs ignore the mode: the pass only writes curated memory, never the
-/// working tree, so there is nothing to propose.
-async fn run_dream_job(
-    client: &Client,
-    store: &mut Store,
-    schedule: &Schedule,
-    api_key: &str,
-    session_id: &mut Option<String>,
-) -> Result<RunOutcome> {
-    let session = ensure_session(store, schedule)?;
-    *session_id = Some(session.id.clone());
-    let project = project_dir(schedule);
-    let mut observer = SilentObserver;
-    let mut usage = None;
-    let report = app::dream::run_dream(
-        client,
-        &session,
-        api_key,
-        store,
-        &project,
-        store::SETTLE_HOURS,
-        &mut observer,
-        &mut usage,
-    )
-    .await?;
-    if let Some(usage) = usage.filter(|usage| usage.is_reported()) {
-        store.record_usage(
-            &session.id,
-            store::RequestKind::Schedule,
-            &session.model,
-            usage.input,
-            usage.output,
-        )?;
-    }
-    Ok(RunOutcome {
-        status: "ok",
-        summary: format!(
-            "curated {} note(s): {} promoted, {} merged, {} discarded",
-            report.considered, report.promoted, report.merged, report.discarded
-        ),
-        proposal: if report.failed.is_empty() {
-            String::new()
-        } else {
-            report.failed.join("\n")
-        },
-    })
-}
-
-/// Propose-only run: one tool-less request, output stored as a proposal.
-async fn propose(
-    client: &Client,
-    store: &mut Store,
-    schedule: &Schedule,
-    api_key: &str,
-    session_id: &mut Option<String>,
-) -> Result<RunOutcome> {
-    let session = ensure_session(store, schedule)?;
-    *session_id = Some(session.id.clone());
-    // `complete_responses` sends `{model, input, max_output_tokens}` and no `tools`
-    // field at all, so this run cannot execute anything even if asked to.
-    let mut usage = None;
-    let input = format!(
-        "You are running as an unattended scheduled job named '{}'. This run may only \
-         PROPOSE changes; nothing you write is applied automatically.\n\n\
-         Task:\n{}\n\n\
-         Inspect the project with the tool results included in this prompt if any, and \
-         reply with a concise proposal: what you would change and why, with the exact \
-         edits or commands a human should run. Do not claim anything was executed.",
-        schedule.name,
-        schedule.task
-    );
-    let reply = chat::complete_responses(client, &session, api_key, &input, &mut usage)
-        .await
-        .context("requesting the proposal")?;
-    // The run's tokens are part of what an unattended job costs, so they go in
-    // the same table as a conversational turn. Attributed to the session the job
-    // created, which is the one a human would `--resume` to see it.
-    if let Some(usage) = usage.filter(|usage| usage.is_reported()) {
-        store.record_usage(
-            &session.id,
-            store::RequestKind::Schedule,
-            &session.model,
-            usage.input,
-            usage.output,
-        )?;
-    }
-    let proposal = reply.trim().to_string();
-    if proposal.is_empty() {
-        anyhow::bail!("the model returned an empty proposal");
-    }
-    Ok(RunOutcome {
-        status: "proposed",
-        summary: format!("proposed changes for '{}'", schedule.name),
-        proposal,
-    })
-}
-
-/// Full run with tools. Only reachable when the job carries explicit rules, which
-/// the store enforces at creation.
-///
-/// The job's **task** is the user message of the turn, and it is appended and
-/// stored exactly as an interactive prompt would be. That is not incidental: the
-/// first version put the name and a "work only on the task given" instruction in
-/// the system prompt and then ran the turn with no user message at all, so the
-/// model was never told what the job was and the run recorded no request. An
-/// unattended job that cannot see its own task is not a job.
-async fn apply(
-    client: &Client,
-    store: &mut Store,
-    schedule: &Schedule,
-    api_key: &str,
-    session_id: &mut Option<String>,
-) -> Result<RunOutcome> {
-    let mut session = ensure_session(store, schedule)?;
-    *session_id = Some(session.id.clone());
-    let mut history = chat::initial_history(
-        &session,
-        &chat::PromptParts {
-            launch_dir: &project_dir(schedule),
-            memory: "",
-            // A scheduled run is unattended: handing it the *interactive* session's
-            // work-in-progress would let a background job act on half-finished work.
-            handoff: "",
-        },
-    );
-    let mut next_seq = 1;
-    let mut observer = SilentObserver;
-    // An unattended run cannot answer an `ask`: fail closed.
-    let mut approver = permissions::DenyApprover;
-    crate::submit_turn(
-        client,
-        &mut session,
-        api_key,
-        &chat::SessionOptions::default(),
-        &mut history,
-        &mut next_seq,
-        store,
-        schedule.task.trim(),
-        &mut observer,
-        &mut approver,
-        &chat::Steering::default(),
-        &chat::CancelToken::default(),
-    )
-    .await
-    .context("running the scheduled turn")?;
-    Ok(RunOutcome {
-        status: "ok",
-        summary: format!("applied '{}'", schedule.name),
-        proposal: String::new(),
-    })
-}
-
-/// A schedule stores its own session so runs have a transcript to look at, and so
-/// `--resume` can reopen the last one.
-///
-/// The job's rule set is copied onto the session, which is what actually enforces
-/// it: `chat::run_turn` builds its `Policy` from `session.permissions`, and — the
-/// trap — an **empty** rule list makes it `Policy::allow_all()`. Creating the
-/// session with `permissions: &[]` would therefore run an `apply` job completely
-/// unrestricted, with the rule set stored but never consulted, which is worse than
-/// having no rule flag at all because it implies a safety that is not there.
-fn ensure_session(store: &mut Store, schedule: &Schedule) -> Result<store::Session> {
-    let cwd = project_dir(schedule);
-    let active = app::config::load_active()
-        .map_err(|error| anyhow::anyhow!("reading the last-used model: {error}"))?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no last-used model is recorded; run the harness once interactively first"
-            )
-        })?;
-    let prompt = format!(
-        "You are an unattended scheduled job ('{}'). Work only on the task given, \
-         and report what you did concisely.",
-        schedule.name
-    );
-    // Re-parse the stored rules here rather than trusting them to be valid: if the
-    // stored text ever failed to parse, silently falling back to an empty list would
-    // hand the job unrestricted access.
-    let permissions = session_permissions(schedule).with_context(|| {
-        format!(
-            "schedule '{}' has an unreadable rule set; refusing to run it. Fix the rules \
-             or switch it to 'propose' mode",
-            schedule.name
-        )
-    })?;
-
-    let options = chat::SessionOptions::default();
-    store
-        .create_session(store::NewSession {
-            provider: &active.provider,
-            base_url: &active.base_url,
-            model: &active.model,
-            cwd: &cwd,
-            system_prompt: &prompt,
-            options_json: &options.to_json(),
-            context_window: 0,
-            permissions: &permissions,
-            ..store::NewSession::default()
-        })
-        .context("creating the scheduled run's session")
-}
-
 /// The rule set a job's session must carry.
 ///
-/// Split out from [`ensure_session`] because that function reads `$HOME`, while this
-/// decision — the one that actually determines whether an unattended job is
+/// Split out from [`ScheduleRun::ensure_session`] because that reads `$HOME`, while
+/// this decision — the one that actually determines whether an unattended job is
 /// restricted — is pure and has to be testable.
 ///
 /// An `apply` job's rules are returned for the session to enforce. A `propose` job
@@ -334,15 +375,6 @@ pub fn session_permissions(schedule: &Schedule) -> Result<Vec<permissions::Rule>
     match schedule.mode {
         Mode::Propose => Ok(Vec::new()),
         Mode::Apply => store::validate_rules(&schedule.rules_json),
-    }
-}
-
-/// A job's directory, falling back to the harness launch directory.
-fn project_dir(schedule: &Schedule) -> String {
-    if schedule.cwd.trim().is_empty() {
-        chat::launch_dir()
-    } else {
-        schedule.cwd.clone()
     }
 }
 
