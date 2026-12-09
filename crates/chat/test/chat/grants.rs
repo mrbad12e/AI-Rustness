@@ -103,7 +103,7 @@ fn a_tilde_path_is_judged_as_the_home_directory_it_names() {
 
     // The policy is the vault deny plus everything on top of it.
     let policy = Policy::new()
-        .with_rules(permissions::vault_rules().0)
+        .with_rules(permissions::vault_rules().read)
         .with_rule(Rule::allow_read("**"));
 
     // Before: `~/.agents/credential/config.json` does not begin with `/`, so `deny_read("/**")`

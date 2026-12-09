@@ -141,9 +141,9 @@ pub(crate) fn policy_for_session(session: &Session) -> Policy {
     // The provider credentials are denied ahead of the grants, not after them.
     // A grant is a directory the user approved, and approving the home directory
     // would otherwise hand `~/.agents/credential/` over along with it.
-    let (vault_read, vault_write) = permissions::vault_rules();
-    rules.extend(vault_read);
-    rules.extend(vault_write);
+    let vault = permissions::vault_rules();
+    rules.extend(vault.read);
+    rules.extend(vault.write);
     for grant in tools::sandbox::access_grants() {
         // A network grant is not a path: it changes the sandbox namespace, not
         // the file policy, so it contributes no rule here.
