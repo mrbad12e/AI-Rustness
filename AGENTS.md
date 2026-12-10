@@ -8,6 +8,7 @@ Single-binary Rust workspace that talks to an OpenAI-compatible chat API with **
 | --- | --- |
 | [`docs/permissions.md`](docs/permissions.md) | the policy, the default profile, approvals, interpreter warnings |
 | [`docs/tools.md`](docs/tools.md) | the registry, the tool catalog, background jobs, output clipping, adding a tool |
+| [`docs/images.md`](docs/images.md) | pictures: the parts wire shape, the asset store, `read_image`/`generate_image`, `--gc-assets` |
 | [`docs/sandbox.md`](docs/sandbox.md) | the bwrap whitelist root, the home mask, the env allowlist, grants |
 | [`PLATFORM.md`](PLATFORM.md) | the plan for the platform/sandbox gaps: Windows, Landlock, resource limits |
 | [`docs/mcp.md`](docs/mcp.md) | the MCP client, manifests, `@mcp:` activation, timeouts |
@@ -224,6 +225,17 @@ A tool needs **both** edits under `crates/tools/src/`: a `ToolSpec` in `tools()`
 - **The rules are a nudge; the root is the boundary.** `allows_bash` reads the command *string*, so it sees `python3` and never the child it starts — verified: with `python3` granted and the venv binaries denied, `python3 -c` ran both virtualenvs and the deny-listed `ls` and `sed` with no prompt. The tool description and the approval prompt both say so, but nothing can prevent it while an interpreter grant exists; what the child *can touch* is still confined by the root.
 - **Directory grants extend those roots**, deepest path last so a narrow read-only hole inside a writable parent wins, with matching policy rules prepended so the file tools accept the same directory. They are **not** a global allowlist: a new session starts with none unless the user recorded a project grant, and `--prompt`/schedules use `DenyApprover`, so they can never ask (fail closed).
 - Every command is bounded: output is read on reader threads, readers get `DRAIN_GRACE` (250 ms) once the child exits, and the process group is killed after its timeout (`COMMAND_TIMEOUT`, 300 s), which `bash` can raise per call with `timeout_secs`. Use `run_output()` when a nonzero exit is a valid result (`grep` exit 1 = no matches); `run()` turns nonzero exits into errors. stdin is closed, so a tool can never consume the harness's terminal input.
+
+## Images
+
+Two tools and one storage decision; the long form is [`docs/images.md`](docs/images.md).
+
+- **`content` stayed the caption; images ride in `parts`.** `ChatMessage.content` is still `Option<String>`, and `parts: Vec<ContentPart>` is `skip`ped into a hand-written `Serialize` that emits the parts array only when there is an image. That is what keeps a text-only request byte-identical and every `content.as_deref()` reader unchanged. `crates/chat-protocol/test/wire.rs` pins both shapes.
+- **Bytes are files, not rows.** `message_assets` (migration 012) links `(session, seq)` to a SHA-256, and the bytes live in `<db dir>/assets/`. A missing file is not an error: the link survives with `data: None` and history renders `[image unavailable: …]`. `--gc-assets` is the explicit sweep, because a second database in the same directory shares that store.
+- **A tool cannot return a picture.** `read_image` validates the file and says it was attached; `run_turn` appends the bytes as a **user** part after the tool result. That is the one provider-portable shape, and it is why `role: "tool"` is still a string row. Do not "fix" it by putting base64 in a tool result — the 40k clip corrupts it.
+- **`@shot.png` is classified by magic bytes, not the extension**, capped at 8 MiB, and reported as an `ImageRef` rather than inlined: `mentions` never reads the body, and `repl::run_once_report` reads and stores it so a resume replays the picture.
+- **`generate_image` is configured separately from chat** (`[image]` in `.agents/config.toml`, key from `credential/config.json`) because most chat providers are not image providers. It is `ask_tool` in the default profile; `read_image` is allowed on the `read_file` path axis.
+- **Not implemented on purpose:** terminal graphics, clipboard paste, MCP image blocks (`crates/mcp/src/convert.rs` still prints `[image …]`), vision capability detection, and per-image cost in `/cost`.
 
 ## Style notes
 
