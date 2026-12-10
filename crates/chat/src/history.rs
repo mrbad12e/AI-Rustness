@@ -7,7 +7,7 @@
 //! freeze one run's state into every later resume.
 
 use anyhow::Result;
-use chat_protocol::{ChatMessage, Role, ToolCall};
+use chat_protocol::{ChatMessage, ContentPart, Role, ToolCall};
 use store::{Session, StoredMessage};
 
 /// Marks the generated launch-directory note inside the system message. An HTML
@@ -161,9 +161,24 @@ pub fn history_from_stored(messages: &[StoredMessage]) -> Result<(Vec<ChatMessag
             None => None,
         };
         let role = Role::from(message.role.as_str());
+        // An attachment whose file is gone costs the picture, not the session: the
+        // model is told the image existed rather than silently receiving a text
+        // message that no longer matches what the user saw.
+        let parts: Vec<ContentPart> = message
+            .assets
+            .iter()
+            .map(|asset| match asset.data.as_deref() {
+                Some(data) => ContentPart::image(&asset.asset.mime, data),
+                None => ContentPart::text(format!(
+                    "[image unavailable: {} ({}); the asset file is missing from the store]",
+                    asset.asset.name, asset.asset.mime
+                )),
+            })
+            .collect();
         history.push(ChatMessage {
             role,
             content: message.content.clone(),
+            parts,
             tool_call_id: message.tool_call_id.clone(),
             tool_calls,
         });

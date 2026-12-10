@@ -115,6 +115,42 @@ pub struct ProjectConfig {
     /// auth errors, bad requests, and context-too-long do not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback: Vec<FallbackEntry>,
+    /// Where generated images come from.
+    ///
+    /// Omitted means `generate_image` has no endpoint and refuses with a sentence
+    /// saying so; the tool is still offered, because a project that turns image
+    /// generation off entirely can list it in `disabled_tools`. The key lives in
+    /// `credential/config.json` under `provider`, never here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageSetting>,
+}
+
+/// The `[image]` section: a provider already configured for chat, plus the model
+/// and location a generated file defaults to.
+///
+/// `model` is required because image models are named per provider and a guessed
+/// default produces a confusing 404 rather than a config error the user can fix.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageSetting {
+    /// Provider name as `~/.agents/credential/config.json` spells it. Its
+    /// `base_url` and key are reused, so an OpenAI-compatible image endpoint costs
+    /// no second credential.
+    pub provider: String,
+    pub model: String,
+    /// `WIDTHxHEIGHT`. Defaults to a square 1024.
+    #[serde(default = "default_image_size")]
+    pub size: String,
+    /// Where `generate_image` writes when the call names no path.
+    #[serde(default = "default_image_dir")]
+    pub dir: String,
+}
+
+fn default_image_size() -> String {
+    "1024x1024".to_string()
+}
+
+fn default_image_dir() -> String {
+    "generated".to_string()
 }
 
 /// One entry in the fallback chain: a provider (and optionally a model) to try
@@ -223,6 +259,9 @@ impl ProjectConfig {
         }
         if other.request_timeout_secs.is_some() {
             self.request_timeout_secs = other.request_timeout_secs;
+        }
+        if other.image.is_some() {
+            self.image = other.image;
         }
         if other.compaction.is_some() {
             self.compaction = other.compaction;

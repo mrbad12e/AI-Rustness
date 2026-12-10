@@ -30,6 +30,9 @@ pub(super) async fn run_skill(
     for warning in &expanded.warnings {
         observer.warning(warning);
     }
+    // The task may name `@image.png`; the same reader the typed path uses, so a
+    // skill invocation does not leave an `[image attached: …]` line with no picture.
+    let images = load_pending_images(&expanded.images, observer);
     let invocation = invocation.with_task(expanded.text);
 
     observer.info(&format!(
@@ -39,7 +42,7 @@ pub(super) async fn run_skill(
         invocation.display()
     ));
 
-    submit_turn(
+    submit_turn_with_images(
         client,
         session,
         api_key,
@@ -48,6 +51,7 @@ pub(super) async fn run_skill(
         next_seq,
         store,
         &invocation.prompt(),
+        &images,
         observer,
         approver,
         &Steering::default(),

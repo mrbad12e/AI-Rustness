@@ -72,21 +72,101 @@ impl From<Role> for String {
     }
 }
 
+/// One part of a multimodal message.
+///
+/// Only the two kinds an OpenAI-compatible provider accepts on a *user* message
+/// are modelled. A tool result stays a string: no provider in this harness's
+/// supported set reliably accepts an image inside `role: "tool"`, and the turn
+/// runner appends an image as a user part instead (`docs/images.md`).
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    Text { text: String },
+    ImageUrl { image_url: ImageUrl },
+}
+
+impl ContentPart {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text { text: text.into() }
+    }
+
+    /// A `data:` URL, which is the only form that needs no provider-hosted file
+    /// and survives a resumed session without a second request.
+    pub fn image(mime: &str, bytes: &[u8]) -> Self {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Self::ImageUrl {
+            image_url: ImageUrl {
+                url: format!("data:{mime};base64,{encoded}"),
+            },
+        }
+    }
+
+    pub fn is_image(&self) -> bool {
+        matches!(self, Self::ImageUrl { .. })
+    }
+}
+
+/// The `image_url` object of an image part.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ImageUrl {
+    pub url: String,
+}
+
 /// One API-shaped message.
 ///
-/// The three optional fields stay separate rather than becoming an enum because
-/// the wire shape is the contract: a `tool` row carries `tool_call_id` and no
+/// The optional fields stay separate rather than becoming an enum because the
+/// wire shape is the contract: a `tool` row carries `tool_call_id` and no
 /// `tool_calls`, an assistant row that asked for tools carries `tool_calls` and
 /// no `tool_call_id`, and a provider may send a role this harness does not model.
-#[derive(Serialize, Clone, Debug)]
+///
+/// `content` is the *text* the message says — the caption for an image message —
+/// and `parts` carries the images. Two fields rather than an enum so that every
+/// existing reader (`content.as_deref()`, the transcript, `/rewind` previews) keeps
+/// working unchanged, and so a message with no images is exactly what it was.
+#[derive(Clone, Debug)]
 pub struct ChatMessage {
     pub role: Role,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Image parts, empty for an ordinary text message. Never serialized as a
+    /// field of its own: [`Serialize`] folds them into `content`.
+    pub parts: Vec<ContentPart>,
     pub tool_call_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
+}
+
+/// Serialized by hand for one reason: a text-only message must stay
+/// `"content": "…"` (byte-identical to the old derive, which matters for every
+/// provider and for the request cache), while a message with images must become
+/// the parts array the API expects. `parts` is never a JSON key of its own.
+impl Serialize for ChatMessage {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("role", &self.role)?;
+        if self.parts.is_empty() {
+            if let Some(content) = &self.content {
+                map.serialize_entry("content", content)?;
+            }
+        } else {
+            let mut parts = Vec::with_capacity(self.parts.len() + 1);
+            if let Some(text) = self.content.as_ref().filter(|text| !text.is_empty()) {
+                parts.push(ContentPart::text(text));
+            }
+            parts.extend(self.parts.iter().cloned());
+            map.serialize_entry("content", &parts)?;
+        }
+        if let Some(tool_call_id) = &self.tool_call_id {
+            map.serialize_entry("tool_call_id", tool_call_id)?;
+        }
+        if let Some(tool_calls) = &self.tool_calls {
+            map.serialize_entry("tool_calls", tool_calls)?;
+        }
+        map.end()
+    }
 }
 
 impl ChatMessage {
@@ -95,9 +175,41 @@ impl ChatMessage {
         Self {
             role: role.into(),
             content: Some(content.into()),
+            parts: Vec::new(),
             tool_call_id: None,
             tool_calls: None,
         }
+    }
+
+    /// A user message carrying one image, with a caption in `content`.
+    ///
+    /// The caption is what the transcript shows, what `/rewind` previews and what
+    /// FTS indexes; the bytes travel in `parts` and are never stored in the text
+    /// column.
+    pub fn with_image(
+        role: impl Into<Role>,
+        caption: impl Into<String>,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Self {
+        Self {
+            role: role.into(),
+            content: Some(caption.into()),
+            parts: vec![ContentPart::image(mime, bytes)],
+            tool_call_id: None,
+            tool_calls: None,
+        }
+    }
+
+    /// Appends one image after any existing parts, so a caller attaching several
+    /// does not need the part type.
+    pub fn push_image(&mut self, mime: &str, bytes: &[u8]) {
+        self.parts.push(ContentPart::image(mime, bytes));
+    }
+
+    /// Whether this message carries image parts.
+    pub fn has_images(&self) -> bool {
+        self.parts.iter().any(ContentPart::is_image)
     }
 
     /// A tool result, keyed to the call it answers.
@@ -105,6 +217,7 @@ impl ChatMessage {
         Self {
             role: Role::TOOL,
             content: Some(content.into()),
+            parts: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
             tool_calls: None,
         }
@@ -116,6 +229,7 @@ impl ChatMessage {
         Self {
             role,
             content,
+            parts: Vec::new(),
             tool_call_id: None,
             tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
         }

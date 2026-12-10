@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 agents = { path = "../agents" }
+base64.workspace = true
 glob.workspace = true
 permissions = { path = "../permissions" }
 reqwest = { workspace = true, features = ["blocking"] }

@@ -76,6 +76,13 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
 	let result = match name {
 		"read_file" => read_file(args.text("path")?)?,
+		"read_image" => read_image(args.text("path")?)?,
+		"generate_image" => generate_image(
+			args.text("prompt")?,
+			args.value.get("path").and_then(Value::as_str),
+			args.value.get("size").and_then(Value::as_str),
+			args.value.get("model").and_then(Value::as_str),
+		)?,
 		"read_lines" => {
 			read_file_lines(
 				args.text("path")?,

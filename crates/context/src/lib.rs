@@ -93,6 +93,14 @@ pub fn thresholds() -> Thresholds {
 
 /// Roughly four characters per token, the usual English/code estimate.
 const CHARS_PER_TOKEN: usize = 4;
+/// A conservative per-image estimate for the gauge.
+///
+/// OpenAI's high-detail formula is a base plus one 170-token unit per 512×512
+/// tile, so a 1024×1024 image is ~765 tokens and a 4k screenshot is well over
+/// 1k. Without a decoder the dimensions are unknown, so the estimate assumes a
+/// large image: over-reporting a budget is recoverable, under-reporting is how a
+/// turn hits a hard context error mid-conversation.
+const IMAGE_TOKENS: usize = 1_200;
 /// Input budget for a single summarization request (keeps one request inside
 /// most context windows even when the whole transcript is much larger).
 const SUMMARY_INPUT_CHARS: usize = 48_000;
@@ -252,7 +260,13 @@ pub fn estimate_tokens(history: &[ChatMessage]) -> usize {
                         .sum()
                 })
                 .unwrap_or(0);
-            (content + calls) / CHARS_PER_TOKEN + 4
+            // An image has no characters to count, and providers bill it far above
+            // its byte size: OpenAI charges a base plus one unit per 512×512 tile.
+            // The dimensions are not known here (no decoder, deliberately), so this
+            // is the conservative high-detail estimate for a large image. It drives
+            // the gauge and the pre-send warning, never a bill.
+            let images = message.parts.iter().filter(|part| part.is_image()).count();
+            (content + calls) / CHARS_PER_TOKEN + 4 + images * IMAGE_TOKENS
         })
         .sum()
 }
@@ -409,8 +423,16 @@ fn render_message(
     results: &std::collections::HashMap<&str, String>,
 ) -> String {
     let content = clip(message.content.as_deref().unwrap_or(""), MESSAGE_CHARS);
+    // A part cannot be summarized as text, but dropping the message entirely would
+    // make the summary claim the turn was empty. One marker line is the honest form.
+    let images = message.parts.iter().filter(|part| part.is_image()).count();
+    let marker = if images == 0 {
+        String::new()
+    } else {
+        format!(" [{} image(s) attached]", images)
+    };
     match message.role.as_str() {
-        "user" => format!("USER: {}", content),
+        "user" => format!("USER: {}{}", content, marker),
         "assistant" => {
             let mut rendered = if content.trim().is_empty() {
                 "ASSISTANT:".to_string()

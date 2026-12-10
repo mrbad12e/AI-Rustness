@@ -18,6 +18,7 @@ mod decisions;
 mod disabled;
 mod dispatch;
 mod file;
+mod images;
 mod knowledge;
 mod memory;
 mod search;
@@ -42,6 +43,10 @@ pub use dispatch::execute_tool;
 /// `dispatch` internals.
 pub use dispatch::clip_tool_output;
 pub use dispatch::render_subagent_list;
+pub(crate) use images::{generate_image, read_image};
+pub use images::{
+	ImageConfig, LoadedImage, MAX_IMAGE_BYTES, configure_images, image_config, load_image,
+};
 pub use knowledge::{set_knowledge_db, with_note_scope};
 pub use memory::set_memory_roots;
 pub use disabled::{disabled_tools, is_tool_disabled, set_disabled_tools};

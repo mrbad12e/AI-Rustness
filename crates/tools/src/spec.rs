@@ -77,6 +77,11 @@ pub fn tools() -> &'static [ToolSpec] {
 				json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to read. A leading `~` is expanded to the home directory."},"start":{"type":"integer","description":"First line to return (1-based). Defaults to 1."},"end":{"type":"integer","description":"Last line to return (inclusive). Defaults to end of file."}},"required":["path"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
+				"read_image",
+				"Look at an image file (PNG, JPEG, GIF, or WebP). The image is attached to the conversation as a message right after this result, so describe what you actually see. Images up to 8 MB; use bash to shrink a larger one. A screenshot, a diagram, or a picture a command produced all work here.",
+				json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the image file. A leading `~` is expanded to the home directory."}},"required":["path"],"additionalProperties":false}),
+			),
+			ToolSpec::new(
 				"str_replace",
 				"Replace exact text in a UTF-8 file. By default old_str must occur exactly once; set replace_all to rewrite every occurrence. Prefer this over bash/sed/python for text edits. Copy old_str from a fresh read_file/read_lines result, complete lines preferred; a snippet that starts or ends inside a word or number is rejected because it would change only part of it.",
 				json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to edit. A leading `~` is expanded to the home directory."},"old_str":{"type":"string","description":"Exact text to replace; must occur exactly once unless replace_all is true."},"new_str":{"type":"string","description":"Replacement text."},"replace_all":{"type":"boolean","description":"Replace every occurrence of old_str. Defaults to false."}},"required":["path","old_str","new_str"],"additionalProperties":false}),
@@ -135,6 +140,11 @@ pub fn tools() -> &'static [ToolSpec] {
 				"web_fetch",
 				"Fetch a URL and return its text content.",
 				json!({"type":"object","properties":{"url":{"type":"string","description":"URL to fetch."},"max_bytes":{"type":"integer","description":"Maximum bytes of body to return. Defaults to 8192."}},"required":["url"],"additionalProperties":false}),
+			),
+			ToolSpec::new(
+				"generate_image",
+				"Create an image from a text prompt with the configured image provider and save it to a file. Returns the path; call read_image on that path to check the result. Needs an `[image]` section in .agents/config.toml, so it may be unavailable here.",
+				json!({"type":"object","properties":{"prompt":{"type":"string","description":"What the image should show. Be concrete about subject, style, and composition."},"path":{"type":"string","description":"Where to save it. Defaults to a generated/<slug>-<time>.png under the launch directory."},"size":{"type":"string","description":"Image size as WIDTHxHEIGHT, for example 1024x1024. Defaults to the configured size."},"model":{"type":"string","description":"Image model to use. Defaults to the configured model."}},"required":["prompt"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"todo_add",
@@ -272,7 +282,7 @@ pub enum SubagentScope {
 
 impl SubagentScope {
 	/// Tools that reach the network.
-	const WEB: &'static [&'static str] = &["web_fetch", "web_search"];
+	const WEB: &'static [&'static str] = &["web_fetch", "web_search", "generate_image"];
 
 	/// Tools that read, edit or run against the repository. `background_*`
 	/// belongs here rather than in [`Self::WEB`]: a model that could poll a job
@@ -281,6 +291,7 @@ impl SubagentScope {
 	const LOCAL: &'static [&'static str] = &[
 		"read_file",
 		"read_lines",
+		"read_image",
 		"str_replace",
 		"write_file",
 		"list_dir",

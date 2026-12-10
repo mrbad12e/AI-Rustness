@@ -163,6 +163,32 @@ impl McpInfo {
     }
 }
 
+/// An image a mention pointed at, reported rather than read.
+///
+/// This crate must not carry binary content: the bytes are the caller's to read,
+/// cap and store, exactly as `@skill:` hands over the skill instead of running it.
+/// The placeholder text already says the image was attached, so a caller that
+/// refuses it (too large, provider without vision) has to say so rather than
+/// silently leaving the claim in the transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageRef {
+    /// Resolved path, so the caller reads the same file the mention touched.
+    pub path: PathBuf,
+    /// The mention as typed, for the caption and warnings.
+    pub display: String,
+    /// `image/png`, `image/jpeg`, `image/gif`, `image/webp`.
+    pub mime: String,
+    /// Size on disk at expansion time, for the caller's cap and its report.
+    pub bytes: u64,
+}
+
+/// The most image bytes one mention may carry.
+///
+/// Chosen so base64 (which inflates by a third) stays under the provider's usual
+/// 20 MB request ceiling with room for the conversation. An image over this is
+/// refused with its size, never truncated: a half PNG is not a smaller picture.
+pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+
 /// The result of expanding every mention in one user message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expanded {
@@ -187,6 +213,12 @@ pub struct Expanded {
     /// without parsing the message a second time. The token itself is removed from
     /// `text`, so what remains is the task.
     pub skills: Vec<SkillInfo>,
+    /// Images this message attached, in the order they were mentioned.
+    ///
+    /// Empty in the common case. The caller reads the bytes and turns them into
+    /// message parts; the text already carries an `[image attached: …]` line so a
+    /// model that cannot see images at least knows one was offered.
+    pub images: Vec<ImageRef>,
 }
 
 /// Expands mentions relative to the current working directory, without agents.
@@ -249,6 +281,7 @@ pub fn expand_mentions_all(
     let mut remaining = MAX_TOTAL_BYTES;
     let mut mcp_servers: Vec<String> = Vec::new();
     let mut invoked: Vec<SkillInfo> = Vec::new();
+    let mut images: Vec<ImageRef> = Vec::new();
 
     for mention in parse_mentions(text) {
         // `mcp:<name>` is a namespace, never a path: handled before anything
@@ -294,9 +327,15 @@ pub fn expand_mentions_all(
             continue;
         }
 
-        if let Some(block) =
-            resolve_mention(&mention, base, agents, &mut seen, &mut remaining, &mut warnings)
-        {
+        if let Some(block) = resolve_mention(
+            &mention,
+            base,
+            agents,
+            &mut seen,
+            &mut remaining,
+            &mut images,
+            &mut warnings,
+        ) {
             expanded.push_str("\n\n");
             expanded.push_str(&block);
         }
@@ -307,6 +346,7 @@ pub fn expand_mentions_all(
         warnings,
         mcp_servers,
         skills: invoked,
+        images,
     }
 }
 
@@ -389,6 +429,7 @@ fn resolve_mention(
     agents: &[AgentInfo],
     seen: &mut HashSet<String>,
     remaining: &mut usize,
+    images: &mut Vec<ImageRef>,
     warnings: &mut Vec<String>,
 ) -> Option<String> {
     let path = resolve_path(&mention.target, base);
@@ -428,7 +469,59 @@ fn resolve_mention(
     if path.is_dir() {
         return attach_directory(&path, &mention.target, warnings);
     }
+
+    // An image is the one attachment that is not text: inlining it would attach
+    // mojibake, so it is reported for the caller to turn into a message part. The
+    // extension is a hint only — the magic bytes decide, so a `.png` that is really
+    // a text file still attaches as text.
+    if let Some(mime) = image_mime(&path) {
+        let bytes = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        if bytes > MAX_IMAGE_BYTES {
+            warnings.push(format!(
+                "'{}' is {} kB, over the {} MB image limit; skipped",
+                mention.target,
+                bytes / 1024,
+                MAX_IMAGE_BYTES / (1024 * 1024)
+            ));
+            return None;
+        }
+        images.push(ImageRef {
+            path: path.clone(),
+            display: mention.target.clone(),
+            mime: mime.to_string(),
+            bytes,
+        });
+        return Some(format!("[image attached: {}]", mention.target));
+    }
+
     attach_file(&path, &mention.target, remaining, warnings)
+}
+
+/// The image mime type for a path, judged by its first bytes.
+///
+/// The extension is not trusted: a `.png` that contains prose is a text file, and
+/// a `.txt` that starts with the PNG signature is a picture. Both happen, and the
+/// provider rejects a mislabelled part with an error that names neither the file
+/// nor the reason.
+fn image_mime(path: &Path) -> Option<&'static str> {
+    use std::io::Read;
+    let mut prefix = [0u8; 12];
+    let mut file = fs::File::open(path).ok()?;
+    let read = file.read(&mut prefix).ok()?;
+    let prefix = &prefix[..read];
+    if prefix.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return Some("image/png");
+    }
+    if prefix.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("image/jpeg");
+    }
+    if prefix.starts_with(b"GIF87a") || prefix.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if prefix.starts_with(b"RIFF") && prefix.len() >= 12 && &prefix[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
 }
 
 /// Finds an agent by exact name, then by a case-insensitive match.

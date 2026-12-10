@@ -19,6 +19,7 @@
 //! - `usage`: provider-reported token counts, one row per request.
 //! - `migrate`: append-only schema versions.
 
+mod assets;
 mod connection;
 mod dream;
 mod messages;
@@ -30,6 +31,7 @@ mod schedule;
 mod sessions;
 mod usage;
 
+pub use assets::{AssetRef, StoredAsset, asset_path, content_id};
 pub use connection::Store;
 pub use messages::{NewMessage, RewindPoint, StoredMessage};
 pub use dream::{

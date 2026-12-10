@@ -233,11 +233,69 @@ pub async fn run_once_report(
         expanded.text.as_str()
     };
 
-    submit_turn(
-        client, session, api_key, options, history, next_seq, store, text, observer, approver,
-        steering, cancel,
+    // The bytes are read here, once, and stored with the message: a resume
+    // replays rows, not `@` mentions, so a moved or deleted source file must not
+    // take the picture with it. A mention that was already refused (too large) is
+    // absent from `images`; a read that fails now is named rather than silently
+    // leaving `[image attached: …]` in the transcript.
+    let images = load_pending_images(&expanded.images, observer);
+
+    submit_turn_with_images(
+        client, session, api_key, options, history, next_seq, store, text, &images, observer,
+        approver, steering, cancel,
     )
     .await
+}
+
+/// One image read from disk, waiting to be attached to the user message.
+///
+/// The bytes are here rather than in `mentions` because reading a file is the
+/// caller's job: that crate stays unable to touch a session or a database.
+pub struct PendingImage {
+    pub mime: String,
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
+/// Reads the bytes behind mention images, naming any that cannot be read.
+///
+/// One reader for every path that can attach an image — a typed turn, a `/skill`
+/// invocation, a composed prompt — so the caps, the warnings and the caption
+/// cannot drift between them.
+pub fn load_pending_images(
+    images: &[app::mentions::ImageRef],
+    observer: &mut dyn ChatObserver,
+) -> Vec<PendingImage> {
+    let (pending, warnings) = read_pending_images(images);
+    for warning in warnings {
+        observer.warning(&warning);
+    }
+    pending
+}
+
+/// The same read, with its warnings returned instead of reported.
+///
+/// The TUI has no `ChatObserver` at this point in a skill invocation — it reports
+/// through `Update` — so the split lets both front ends share one reader.
+pub fn read_pending_images(
+    images: &[app::mentions::ImageRef],
+) -> (Vec<PendingImage>, Vec<String>) {
+    let mut pending = Vec::with_capacity(images.len());
+    let mut warnings = Vec::new();
+    for image in images {
+        match fs::read(&image.path) {
+            Ok(data) => pending.push(PendingImage {
+                mime: image.mime.clone(),
+                name: image.display.clone(),
+                data,
+            }),
+            Err(error) => warnings.push(format!(
+                "could not read image '{}': {}",
+                image.display, error
+            )),
+        }
+    }
+    (pending, warnings)
 }
 
 /// Appends an already-composed user message and runs the turn over it.
@@ -261,8 +319,59 @@ pub async fn submit_turn(
     steering: &Steering,
     cancel: &CancelToken,
 ) -> Result<chat::TurnReport> {
-    history.push(ChatMessage::new(Role::USER, text.to_string()));
-    store.append_message(&session.id, *next_seq, &NewMessage::user(text))?;
+    submit_turn_with_images(
+        client, session, api_key, options, history, next_seq, store, text, &[], observer, approver,
+        steering, cancel,
+    )
+    .await
+}
+
+/// [`submit_turn`] with images attached to the user message.
+///
+/// The images are stored before the row is written, so a replay finds the same
+/// picture the model saw. A store failure degrades to a text-only turn with a
+/// warning rather than dropping the user's message: an in-memory database (a test)
+/// has nowhere to put bytes, and that must not look like a failed turn.
+#[allow(clippy::too_many_arguments)]
+pub async fn submit_turn_with_images(
+    client: &Client,
+    session: &mut Session,
+    api_key: &str,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    text: &str,
+    images: &[PendingImage],
+    observer: &mut dyn ChatObserver,
+    approver: &mut dyn Approver,
+    steering: &Steering,
+    cancel: &CancelToken,
+) -> Result<chat::TurnReport> {
+    if images.is_empty() {
+        history.push(ChatMessage::new(Role::USER, text.to_string()));
+        store.append_message(&session.id, *next_seq, &NewMessage::user(text))?;
+    } else {
+        let mut message = ChatMessage::new(Role::USER, text.to_string());
+        let mut stored: Vec<store::AssetRef> = Vec::with_capacity(images.len());
+        for image in images {
+            message.push_image(&image.mime, &image.data);
+            match store.put_asset(&image.data, &image.mime, &image.name) {
+                Ok(asset) => stored.push(asset),
+                Err(error) => observer.warning(&format!(
+                    "could not keep image '{}', so it will not survive a resume: {:#}",
+                    image.name, error
+                )),
+            }
+        }
+        history.push(message);
+        store.append_message_with_assets(
+            &session.id,
+            *next_seq,
+            &NewMessage::user(text),
+            &stored,
+        )?;
+    }
     *next_seq += 1;
 
     run_turn(
