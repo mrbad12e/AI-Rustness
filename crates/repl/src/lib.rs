@@ -119,7 +119,7 @@ pub async fn run_once(
     // installed the process is not interactive, so the tool returns its
     // "no human is available" line instead of blocking for the default timeout.
     // Clearing both is what guarantees that for every one-shot caller
-    // (`--prompt`, a schedule, `--tui --prompt`), even after an earlier turn in
+    // (`--prompt`, a schedule), even after an earlier turn in
     // the same process installed a responder.
     decision::decision_api().set_responder(None);
     decision::decision_api().set_listener(None);

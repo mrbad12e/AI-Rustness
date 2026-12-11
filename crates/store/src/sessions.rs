@@ -147,6 +147,31 @@ impl Store {
 		Ok(LoadedSession { session, messages })
 	}
 
+	/// The newest session a human started in `cwd`, if any.
+	///
+	/// Used by `--continue`. The comparison is against the canonical directory
+	/// `create_session` recorded, so a session is only "the one I was working on"
+	/// when the tools would resolve against the same tree. Children are excluded
+	/// (they are evidence, not conversations), and so is a row with no non-system
+	/// message, which is an aborted start or a bare provider switch.
+	pub fn latest_root_session_in(&self, cwd: &str) -> Result<Option<String>> {
+		Ok(self
+			.conn
+			.query_row(
+				"SELECT id FROM sessions
+				 WHERE parent_id = '' AND cwd = ?1
+				   AND EXISTS (
+				       SELECT 1 FROM messages m
+				       WHERE m.session_id = sessions.id AND m.role <> 'system'
+				   )
+				 ORDER BY updated_at DESC, id DESC
+				 LIMIT 1",
+				params![cwd],
+				|row| row.get::<_, String>(0),
+			)
+			.optional()?)
+	}
+
 	pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>> {
 		self.list_sessions_where(limit, false)
 	}

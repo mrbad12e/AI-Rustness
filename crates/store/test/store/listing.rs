@@ -90,6 +90,66 @@ fn listing_hides_sessions_with_only_a_system_message() {
 
 
 #[test]
+fn latest_root_session_in_filters_by_directory_children_and_empty_rows() {
+	let mut store = Store::open_in_memory().unwrap();
+	let here = new_session(&mut store, "model-a");
+	store
+		.append_message(&here.id, 1, &NewMessage::user("hello"))
+		.unwrap();
+
+	// A newer conversation somewhere else must not be "the one I was on".
+	let elsewhere = store
+		.create_session(NewSession {
+			provider: "test",
+			base_url: "http://localhost/v1",
+			model: "model-a",
+			cwd: "/somewhere/else",
+			system_prompt: "You are a test.",
+			options_json: "{}",
+			..NewSession::default()
+		})
+		.unwrap();
+	store
+		.append_message(&elsewhere.id, 1, &NewMessage::user("elsewhere"))
+		.unwrap();
+
+	// An aborted start is not a conversation to continue.
+	let _empty = new_session(&mut store, "model-a");
+
+	// A sub-agent child is stored evidence, not a session the user opened.
+	let child = store
+		.create_session(NewSession {
+			provider: "test",
+			base_url: "http://localhost/v1",
+			model: "model-a",
+			cwd: "/tmp",
+			system_prompt: "you are a sub-agent",
+			options_json: "{}",
+			parent_id: &here.id,
+			agent: "explorer",
+			..NewSession::default()
+		})
+		.unwrap();
+	store
+		.append_message(&child.id, 1, &NewMessage::user("explore"))
+		.unwrap();
+
+	assert_eq!(
+		store.latest_root_session_in("/tmp").unwrap().as_deref(),
+		Some(here.id.as_str())
+	);
+	assert_eq!(
+		store
+			.latest_root_session_in("/somewhere/else")
+			.unwrap()
+			.as_deref(),
+		Some(elsewhere.id.as_str())
+	);
+	assert_eq!(store.latest_root_session_in("/nowhere").unwrap(), None);
+}
+
+
+#[test]
 fn title_is_truncated_on_char_boundaries() {
 	let long = "é".repeat(100);
 	let title = derive_title(&format!("{}\nignored", long));
