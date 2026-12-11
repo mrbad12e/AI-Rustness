@@ -615,6 +615,10 @@ struct NewTarget {
     api_key: String,
     model: String,
     context_window: Option<usize>,
+    /// The wire format the chosen provider speaks, resolved from its `type` and
+    /// base URL. Carried into the session row so every later request speaks the
+    /// protocol the endpoint actually implements.
+    dialect: chat::Dialect,
 }
 
 /// Resolves the provider/model for a new session.
@@ -656,12 +660,20 @@ async fn choose_new_target(
     let Some(provider_name) = chosen_provider else {
         let (provider, base_url, api_key) = choose_provider(cfg)?;
         let chosen = choose_model(client, &base_url, &api_key).await?;
+        // A provider added just now may not be in `cfg` yet: `choose_provider`
+        // writes it, so the dialect is whatever it wrote. Reading it back rather
+        // than inferring again keeps one authority for the decision.
+        let dialect = cfg
+            .get(&provider)
+            .map(|provider| provider.dialect())
+            .unwrap_or_else(|| chat::Dialect::infer(&base_url));
         return Ok(NewTarget {
             provider,
             base_url,
             api_key,
             model: chosen.id,
             context_window: chosen.context_window,
+            dialect,
         });
     };
 
@@ -673,6 +685,7 @@ async fn choose_new_target(
     })?;
     let base_url = provider.base_url.clone();
     let api_key = provider.key.clone();
+    let dialect = provider.dialect();
 
     // The model: the config wins, then the last-used model *on this provider* (a
     // model saved for a different provider is not a preference here), then a menu.
@@ -705,6 +718,7 @@ async fn choose_new_target(
         api_key,
         model,
         context_window,
+        dialect,
     })
 }
 
@@ -872,6 +886,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 base_url: cred.base_url.clone(),
                 model,
                 api_key: cred.key.clone(),
+                // A fallback may be a different vendor, so its protocol travels
+                // with it; the turn loop switches the session's dialect and
+                // endpoint together.
+                dialect: cred.dialect(),
             });
         }
         if !resolved.is_empty() {
@@ -1052,6 +1070,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         provider: &target.provider,
         base_url: &target.base_url,
         model: &target.model,
+        dialect: target.dialect.as_str(),
         cwd: &cwd,
         system_prompt: &system_prompt,
         options_json: &options_json,

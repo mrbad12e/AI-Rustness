@@ -439,6 +439,10 @@ impl<'a> ReplContext<'a> {
             provider: &current.provider,
             base_url: &current.base_url,
             model: &current.model,
+            // `/new` and `/clear` keep the same endpoint, so they keep its
+            // protocol: the row is the authority, even if the provider entry has
+            // since been edited or removed.
+            dialect: &current.dialect,
             cwd: &current.cwd,
             system_prompt: &system_prompt,
             options_json: &self.options.to_json(),

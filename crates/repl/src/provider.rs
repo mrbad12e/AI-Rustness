@@ -125,6 +125,12 @@ pub(super) async fn handle_provider_command(
     let Some((provider, base_url, new_key)) = choose_provider_for_session(&cfg, observer)? else {
         return Ok(());
     };
+    // The dialect comes from the credentials file, so a provider added or edited
+    // there is honoured without a second place to set it.
+    let dialect = cfg
+        .get(&provider)
+        .map(|provider| provider.dialect())
+        .unwrap_or_else(|| chat::Dialect::infer(&base_url));
     let Some(models) = fetch_provider_models(client, &provider, &base_url, &new_key, observer).await
     else {
         return Ok(());
@@ -155,6 +161,7 @@ pub(super) async fn handle_provider_command(
         store,
         &provider,
         &base_url,
+        dialect,
         &model,
         context_window,
         new_key,
@@ -168,6 +175,11 @@ pub(super) async fn handle_provider_command(
 /// A new session row is the switch mechanism because the persisted session
 /// carries its provider and model (the same rule `/agents` follows), so
 /// `/provider` and `/models` both build on it.
+///
+/// The **dialect** follows the endpoint: switching to a provider that speaks a
+/// different protocol has to switch the wire with it, or the next turn sends an
+/// OpenAI body to an Anthropic URL. `switch_to_model` therefore takes the dialect
+/// rather than inheriting the old one.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn switch_to_model(
     session: &mut Session,
@@ -178,6 +190,7 @@ pub(super) fn switch_to_model(
     store: &mut Store,
     provider: &str,
     base_url: &str,
+    dialect: chat::Dialect,
     model: &str,
     context_window: Option<usize>,
     new_key: String,
@@ -187,6 +200,7 @@ pub(super) fn switch_to_model(
         provider,
         base_url,
         model,
+        dialect: dialect.as_str(),
         cwd: &session.cwd,
         system_prompt: &session.system_prompt,
         options_json: &options.to_json(),
@@ -209,8 +223,9 @@ pub(super) fn switch_to_model(
     *next_seq = 1;
     crate::remember_active(&session.provider, &session.base_url, &session.model);
     observer.info(&format!(
-        "Switched to provider '{}', model '{}' (new session {}).",
+        "Switched to provider '{}' ({}, model '{}'; new session {}).",
         session.provider,
+        chat::Dialect::parse(&session.dialect).label(),
         session.model,
         short_session_id(&session.id)
     ));
@@ -297,6 +312,9 @@ pub(super) async fn list_models_command(
             }
         };
         let (provider, base_url) = (session.provider.clone(), session.base_url.clone());
+        // Staying on the same provider, so the dialect does not change: `/models`
+        // only picks a model name.
+        let dialect = chat::Dialect::parse(&session.dialect);
         let key = api_key.clone();
         let (model, context_window) = listed[index].clone();
         return switch_to_model(
@@ -308,6 +326,7 @@ pub(super) async fn list_models_command(
             store,
             &provider,
             &base_url,
+            dialect,
             &model,
             context_window,
             key,

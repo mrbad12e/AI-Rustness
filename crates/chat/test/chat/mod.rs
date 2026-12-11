@@ -23,6 +23,7 @@ fn session_at(cwd: &str, system_prompt: &str) -> store::Session {
         title: String::new(),
         provider: "test".to_string(),
         base_url: "http://localhost/v1".to_string(),
+        dialect: "openai".to_string(),
         model: "model-a".to_string(),
         cwd: cwd.to_string(),
         system_prompt: system_prompt.to_string(),

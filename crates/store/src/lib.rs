@@ -46,6 +46,7 @@ pub use notes::{NOTE_MAX_CHARS, Note, NoteHit};
 pub use recall::RecallHit;
 pub use schedule::{Kind, Mode, NewSchedule, Run, Schedule, validate_rules};
 pub use sessions::{LoadedSession, NewSession, Session, SessionSummary};
+pub use migrate::LATEST_SCHEMA_VERSION;
 pub use usage::{RequestKind, UsageEvent, UsageReport};
 
 #[cfg(test)]

@@ -24,7 +24,7 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use chat_protocol::{ChatMessage, ChatObserver, SessionOptions, ThinkingKwargs};
+use chat_protocol::{ChatMessage, ChatObserver, SessionOptions};
 use permissions::{
     AccessGrant, Action, Approval, ApprovalRequest, Approver, Policy, Rule, Verdict,
 };
@@ -34,9 +34,8 @@ use store::{NewMessage, Session, Store};
 use tools::{execute_tool, tools};
 
 use crate::cancel::CancelToken;
-use crate::stream::send_request;
+use crate::retry::Failure;
 use crate::subagent::{StepCounter, TurnReport};
-use crate::wire::{ApiTool, ChatRequest};
 
 mod inner;
 mod policy;
@@ -62,6 +61,14 @@ pub struct FallbackTarget {
     pub model: String,
     /// The API key for this provider.
     pub api_key: String,
+    /// The wire format this provider speaks.
+    ///
+    /// Carried rather than inferred from `base_url` at the request: a fallback may
+    /// be a different *vendor*, not just a different host, and the request must be
+    /// rebuilt in the other protocol. The turn loop switches the session's dialect
+    /// and endpoint together, which is the only way a fallback to Gemini from an
+    /// OpenAI-compatible primary can work at all.
+    pub dialect: chat_protocol::Dialect,
 }
 
 /// Process-wide fallback chain, set once at startup by the binary.

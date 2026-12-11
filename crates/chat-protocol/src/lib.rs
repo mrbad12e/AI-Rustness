@@ -2,12 +2,18 @@
 //!
 //! No HTTP, async runtime, storage, or tool dependencies, so a consumer that only
 //! formats history or persists options never compiles the chat client.
+//!
+//! [`Dialect`] lives here rather than in `chat` for the same reason: the session
+//! row stores it, `store` is not allowed to depend on the chat client, and every
+//! layer above the wire has to be able to name it.
 
+mod dialect;
 mod message;
 mod observer;
 mod options;
 mod usage;
 
+pub use dialect::Dialect;
 pub use message::{
     ChatMessage, ContentPart, FunctionCall, ImageUrl, Role, ThinkingKwargs, ToolCall,
 };

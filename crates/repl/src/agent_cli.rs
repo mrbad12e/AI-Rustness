@@ -40,7 +40,10 @@ pub fn activate_agent(
     let model_changed = target_model != current_session.model;
 
     if provider_changed || model_changed {
-        let (base_url, new_key) = if provider_changed {
+        // A dialect switch follows the provider: an agent that names a provider
+        // speaking a different protocol must be spoken to in that protocol, and a
+        // model-only change keeps the current one.
+        let (base_url, new_key, dialect) = if provider_changed {
             let provider = match cfg.get(&target_provider) {
                 Some(provider) => provider,
                 None => {
@@ -51,15 +54,24 @@ pub fn activate_agent(
                     return Ok(false);
                 }
             };
-            (provider.base_url.clone(), Some(provider.key.clone()))
+            (
+                provider.base_url.clone(),
+                Some(provider.key.clone()),
+                provider.dialect(),
+            )
         } else {
-            (current_session.base_url.clone(), None)
+            (
+                current_session.base_url.clone(),
+                None,
+                chat::Dialect::parse(&current_session.dialect),
+            )
         };
 
         let new_session = store.create_session(NewSession {
             provider: &target_provider,
             base_url: &base_url,
             model: &target_model,
+            dialect: dialect.as_str(),
             cwd: &current_session.cwd,
             system_prompt: &agent.system_prompt,
             options_json: &options.to_json(),

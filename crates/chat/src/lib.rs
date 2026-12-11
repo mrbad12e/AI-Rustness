@@ -5,20 +5,28 @@
 //! rendering live in the binary crate.
 //!
 //! Layout:
+//! - `cache`: the opt-in request cache for one-shot completions.
 //! - `complete`: a one-shot, tool-less request for background work (compaction).
+//! - `dialect`: one module per provider wire format (`openai`, `anthropic`,
+//!   `gemini`) behind one `Wire` seam, so the retry loop and the tool loop are
+//!   shared and only the shapes differ.
 //! - `history`: persisted rows <-> API-shaped messages.
 //! - `observer`: plain-stdout output.
 //! - `responses`: one-shot Responses API request (used by compaction).
 //! - `retry`: the one retry policy every provider request shares, including the
 //!   `Failure` classification (429 / 5xx / timeout / connection / context-length /
 //!   auth) that also carries the advice shown to the user.
-//! - `stream`: HTTP send plus JSON/SSE decoding.
+//! - `stream`: HTTP send plus SSE framing and the shared stream assembly.
 //! - `turn`: the tool-calling loop.
-//! - `wire`: request/response JSON shapes.
+//!
+//! The dialect is a value (`chat_protocol::Dialect`) stored on the session, not a
+//! guess made per request: a resumed session must speak the protocol it was created
+//! with, and a fallback to another vendor switches it deliberately.
 
 pub mod cache;
 mod cancel;
 mod complete;
+mod dialect;
 mod history;
 mod observer;
 mod responses;
@@ -26,11 +34,10 @@ pub mod retry;
 mod stream;
 pub mod subagent;
 mod turn;
-mod wire;
 
 pub use chat_protocol::{
-    ChatMessage, ChatObserver, FunctionCall, Role, SessionOptions, SubagentEvent, SubagentInfo,
-    ThinkingKwargs, TokenUsage, ToolCall, UsageTotals,
+    ChatMessage, ChatObserver, Dialect, FunctionCall, Role, SessionOptions, SubagentEvent,
+    SubagentInfo, ThinkingKwargs, TokenUsage, ToolCall, UsageTotals,
 };
 pub use cancel::CancelToken;
 pub use complete::complete;
@@ -49,7 +56,7 @@ pub use tools::SubagentScope;
 pub use turn::{ApprovalFlow, FallbackTarget, Steering, fallbacks, run_turn, run_turn_with, set_fallbacks};
 
 #[cfg(test)]
-pub(crate) use stream::{Assembled, StreamReader};
+pub(crate) use stream::Assembled;
 
 pub fn system_prompt() -> String {
     String::from(

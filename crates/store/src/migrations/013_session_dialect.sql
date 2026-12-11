@@ -1,0 +1,17 @@
+-- Which provider wire format this session speaks.
+--
+-- Stored on the session rather than looked up from
+-- `~/.agents/credential/config.json` at request time for the same reason
+-- `base_url` is: a resumed session must talk to the endpoint it was created
+-- against, in that endpoint's own protocol, even after the user edits or renames
+-- a provider entry. A dialect switch is a new session row (the rule `/provider`
+-- already follows).
+--
+-- The default is the shape every pre-existing row spoke, so this migration is
+-- purely additive: an old database resumes exactly as before.
+--
+-- Values are the canonical spellings in `chat_protocol::Dialect::as_str` —
+-- `openai`, `anthropic`, `gemini`. An unrecognised value is read as `openai`
+-- rather than rejected, because the column is user-visible and a typo must not
+-- make a session unusable.
+ALTER TABLE sessions ADD COLUMN dialect TEXT NOT NULL DEFAULT 'openai';

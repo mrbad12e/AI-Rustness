@@ -87,6 +87,13 @@ pub struct SubagentTarget {
     /// local server, or a provider whose key the host could not read).
     pub api_key: String,
     pub model: String,
+    /// The wire format the child's provider speaks.
+    ///
+    /// Carried rather than inherited: a child on a *different* provider must speak
+    /// that provider's protocol, and a child on the parent's keeps the parent's. The
+    /// host resolves it from the credentials file, so this crate still knows nothing
+    /// about `~/.agents`.
+    pub dialect: chat_protocol::Dialect,
     /// The persona to record on the session row, empty for none.
     pub agent: String,
     /// The instructions the sub-agent runs under.
@@ -374,6 +381,7 @@ pub async fn run_subagent(
             provider: &target.provider,
             base_url: &target.base_url,
             model: &target.model,
+            dialect: target.dialect.as_str(),
             cwd: &cwd,
             system_prompt: &prompt,
             options_json: &options.to_json(),

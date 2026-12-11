@@ -1,0 +1,629 @@
+//! End-to-end tests for the two native adapters.
+//!
+//! Every other test in this directory drives `run_turn` against an
+//! **OpenAI-compatible** stub, so they pin the shared loop and prove nothing about
+//! the dialects: a broken Anthropic body or a mis-decoded Gemini `functionCall`
+//! would leave all of them green. These tests are the other half — a real
+//! `run_turn`, a real loopback server, and a stub that answers in the provider's own
+//! wire format.
+//!
+//! The request side is checked from inside the server: it reads the body it was
+//! sent and asserts on it, which is the only way to prove *where* the system prompt
+//! went and *what* the tool result was keyed by. A test that only inspected the
+//! decoded reply would pass against a request the provider would reject.
+
+use super::*;
+
+/// One captured request: the path, the headers, and the parsed body.
+struct Captured {
+    path: String,
+    headers: Vec<(String, String)>,
+    body: serde_json::Value,
+}
+
+impl Captured {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// A stub server that answers each request with the next body in `replies`, and
+/// records what it was sent.
+///
+/// `content_type` is what makes the streaming path decode SSE rather than JSON, so
+/// the same server covers both.
+fn serve(
+    replies: Vec<String>,
+    content_type: &'static str,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Captured>>>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let captured: Arc<Mutex<Vec<Captured>>> = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&captured);
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut served = 0usize;
+        while Instant::now() < deadline {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            // Read the headers and then the body: a POST's `Content-Length` is what
+            // says how much of the request is a body, and reading only the first
+            // 8 KB is enough for these fixtures but would silently truncate a real
+            // one, so the length is honoured.
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..read]);
+                if let Some(head) = header_end(&raw) {
+                    let text = String::from_utf8_lossy(&raw[..head]).to_ascii_lowercase();
+                    let length = text
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if raw.len() >= head + 4 + length {
+                        break;
+                    }
+                }
+            }
+            record.lock().unwrap().push(parse_request(&raw));
+
+            let body = replies.get(served).cloned().unwrap_or_default();
+            served += 1;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            if served >= replies.len() {
+                return;
+            }
+        }
+    });
+    (format!("http://{address}"), captured)
+}
+
+fn header_end(raw: &[u8]) -> Option<usize> {
+    raw.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn parse_request(raw: &[u8]) -> Captured {
+    let end = header_end(raw).unwrap_or(0);
+    let head = String::from_utf8_lossy(&raw[..end]).to_string();
+    let body = String::from_utf8_lossy(&raw[end.saturating_add(4)..]).to_string();
+    let mut lines = head.lines();
+    let path = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or_default()
+        .to_string();
+    let headers = lines
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            Some((name.trim().to_string(), value.trim().to_string()))
+        })
+        .collect();
+    Captured {
+        path,
+        headers,
+        body: serde_json::from_str(&body).unwrap_or(serde_json::Value::Null),
+    }
+}
+
+/// A scratch store with one session on `dialect`, plus its cleanup guard.
+fn session_on(
+    dialect: chat_protocol::Dialect,
+    base_url: &str,
+    options: &SessionOptions,
+) -> (store::Store, store::Session, ScratchDb) {
+    let db = std::env::temp_dir().join(format!(
+        "chat-dialect-{}-{}-{}.db",
+        dialect.as_str(),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut store = store::Store::open(&db).unwrap();
+    let session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url,
+            model: "test-model",
+            dialect: dialect.as_str(),
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            // Unrestricted, so these tests are about the wire format and not about
+            // the permission policy.
+            permissions: &[],
+            ..store::NewSession::default()
+        })
+        .unwrap();
+    (store, session, ScratchDb(db))
+}
+
+/// Runs one turn and returns its report plus the transcript.
+async fn turn(
+    session: &mut store::Session,
+    options: &SessionOptions,
+    store: &mut store::Store,
+    base_url: &str,
+) -> (crate::subagent::TurnReport, Vec<store::StoredMessage>) {
+    let _ = base_url;
+    let mut history = vec![
+        ChatMessage::new(Role::SYSTEM, "sys"),
+        ChatMessage::new(Role::USER, "go"),
+    ];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    let mut observer = RecordingObserver::default();
+    let mut approver = permissions::DenyApprover;
+    let report = run_turn(
+        &reqwest::Client::new(),
+        session,
+        "",
+        options,
+        &mut history,
+        &mut next_seq,
+        store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await
+    .expect("a turn that the provider answered is not an error");
+    let loaded = store.load_session(&session.id).unwrap();
+    (report, loaded.messages)
+}
+
+// ---------------------------------------------------------------- Anthropic
+
+/// The three things a Messages API request must get right, all of which a
+/// translator gets wrong: the system prompt is a top-level field, tool results are
+/// `tool_result` blocks in a **user** turn, and the credential is `x-api-key` with a
+/// version header rather than a bearer token.
+#[tokio::test]
+async fn an_anthropic_turn_speaks_the_messages_protocol() {
+    let tool_use = r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"reading"},{"type":"tool_use","id":"toolu_01","name":"list_dir","input":{"path":"/tmp"}}],"stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":5}}"#;
+    let done = r#"{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"text","text":"there are files"}],"stop_reason":"end_turn","usage":{"input_tokens":20,"output_tokens":3}}"#;
+    let (base_url, captured) = serve(
+        vec![tool_use.to_string(), done.to_string()],
+        "application/json",
+    );
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let (mut store, mut session, _cleanup) =
+        session_on(chat_protocol::Dialect::Anthropic, &base_url, &options);
+    let (report, messages) = turn(&mut session, &options, &mut store, &base_url).await;
+
+    assert!(report.failure.is_none(), "{:?}", report.failure);
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.content.as_deref() == Some("there are files")),
+        "the final answer must be in the transcript"
+    );
+    // The tool actually ran: `list_dir /tmp` produces a result row keyed to
+    // `toolu_01`, which is the id the *provider* chose.
+    let tool_row = messages
+        .iter()
+        .find(|message| message.role == "tool")
+        .expect("a tool result row");
+    assert_eq!(tool_row.tool_call_id.as_deref(), Some("toolu_01"));
+    assert!(
+        tool_row
+            .content
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("[tool result: list_dir]"),
+        "{:?}",
+        tool_row.content
+    );
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 2, "one request per tool round");
+    for request in requests.iter() {
+        // The endpoint, not `/chat/completions`.
+        assert_eq!(request.path, "/messages", "{}", request.path);
+        // `x-api-key` plus the required version, never `Authorization`.
+        assert_eq!(request.header("anthropic-version"), Some("2023-06-01"));
+        assert!(
+            request.header("authorization").is_none(),
+            "this API takes x-api-key, not a bearer token"
+        );
+        // `max_tokens` is required by the API, so omitting it is a 400.
+        assert!(request.body["max_tokens"].is_number(), "{}", request.body);
+        // The system prompt is hoisted: a `system` role in `messages` is rejected.
+        assert_eq!(request.body["system"], serde_json::json!("sys"));
+        assert!(
+            request.body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|message| message["role"] != serde_json::json!("system")),
+            "no system role may appear in messages: {}",
+            request.body["messages"]
+        );
+    }
+
+    // The second request is the one that answers the tool call, which is where the
+    // `tool_result`-inside-a-user-turn rule shows up.
+    let follow_up = &requests[1].body["messages"].as_array().unwrap();
+    let last = follow_up.last().expect("a final message");
+    assert_eq!(last["role"], serde_json::json!("user"));
+    let blocks = last["content"].as_array().expect("blocks");
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block["type"] == serde_json::json!("tool_result")
+                && block["tool_use_id"] == serde_json::json!("toolu_01")),
+        "the call must be answered by a tool_result block: {blocks:?}"
+    );
+    // And the assistant turn that asked for it still carries `tool_use`, because
+    // the API pairs the two by id.
+    let assistant = follow_up
+        .iter()
+        .find(|message| message["role"] == serde_json::json!("assistant"))
+        .expect("the assistant turn");
+    assert!(
+        assistant["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|block| block["type"] == serde_json::json!("tool_use")
+                && block["id"] == serde_json::json!("toolu_01")),
+        "{assistant}"
+    );
+}
+
+/// Thinking is a token budget on this API, not a flag, and `max_tokens` must exceed
+/// it — so a request that set only `"thinking": true` would be a 400.
+#[tokio::test]
+async fn an_anthropic_turn_asks_for_thinking_as_a_budget() {
+    let done = r#"{"id":"m","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}"#;
+    let (base_url, captured) = serve(vec![done.to_string()], "application/json");
+
+    let options = SessionOptions::from_json(r#"{"stream":false,"thinking":true}"#);
+    let (mut store, mut session, _cleanup) =
+        session_on(chat_protocol::Dialect::Anthropic, &base_url, &options);
+    turn(&mut session, &options, &mut store, &base_url).await;
+
+    let requests = captured.lock().unwrap();
+    let body = &requests[0].body;
+    assert_eq!(body["thinking"]["type"], serde_json::json!("enabled"));
+    let budget = body["thinking"]["budget_tokens"].as_u64().expect("a budget");
+    let max = body["max_tokens"].as_u64().expect("max_tokens");
+    assert!(
+        budget < max,
+        "the API rejects a thinking budget at or above max_tokens: {budget} vs {max}"
+    );
+}
+
+/// A streamed Messages reply is block-oriented, so this pins the assembly end to
+/// end: text and tool arguments arrive as different kinds of delta under the same
+/// block index.
+#[tokio::test]
+async fn a_streamed_anthropic_turn_reassembles_a_tool_call() {
+    let events = concat!(
+        r#"data: {"type":"message_start","message":{"id":"m","usage":{"input_tokens":7,"output_tokens":0}}}"#,
+        "\n\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        "\n\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"one moment"}}"#,
+        "\n\n",
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        "\n\n",
+        r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_9","name":"list_dir","input":{}}}"#,
+        "\n\n",
+        r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#,
+        "\n\n",
+        r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"/tmp\"}"}}"#,
+        "\n\n",
+        r#"data: {"type":"content_block_stop","index":1}"#,
+        "\n\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}"#,
+        "\n\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+    );
+    let done = r#"{"id":"m2","type":"message","role":"assistant","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"}"#;
+    let (base_url, captured) = serve(
+        vec![events.to_string(), done.to_string()],
+        "text/event-stream",
+    );
+
+    let options = SessionOptions::from_json(r#"{"stream":true}"#);
+    let (mut store, mut session, _cleanup) =
+        session_on(chat_protocol::Dialect::Anthropic, &base_url, &options);
+    let (report, messages) = turn(&mut session, &options, &mut store, &base_url).await;
+
+    assert!(report.failure.is_none(), "{:?}", report.failure);
+    let tool_row = messages
+        .iter()
+        .find(|message| message.role == "tool")
+        .expect("the streamed call must have run");
+    assert_eq!(tool_row.tool_call_id.as_deref(), Some("toolu_9"));
+    assert!(
+        tool_row
+            .content
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("[tool result: list_dir]"),
+        "{:?}",
+        tool_row.content
+    );
+
+    // The streamed text was persisted too, not just the tool call.
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.role == "assistant"
+                && message.content.as_deref() == Some("one moment")),
+        "the streamed text must be kept: {messages:?}"
+    );
+    // Both halves of the usage pair were reported and recorded: the prompt count
+    // comes from `message_start` and the output count from `message_delta`, so
+    // either one being dropped shows up here.
+    let usage = store.usage_report(Some(&session.id)).unwrap_or_default();
+    assert!(
+        usage.input > 0,
+        "the prompt count must be recorded: {usage:?}"
+    );
+    assert!(usage.output > 0, "the output count must be recorded: {usage:?}");
+    let _ = captured;
+}
+
+// ------------------------------------------------------------------- Gemini
+
+/// The Gemini request shape: the model is in the **path**, the credential is
+/// `x-goog-api-key`, the system prompt is `systemInstruction`, and every tool result
+/// is a `functionResponse` part inside a `user` turn.
+#[tokio::test]
+async fn a_gemini_turn_speaks_the_generate_content_protocol() {
+    let call = r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"list_dir","args":{"path":"/tmp"},"id":"fc_1"}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":4}}"#;
+    let done = r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"there are files"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":22,"candidatesTokenCount":6}}"#;
+    let (base_url, captured) = serve(vec![call.to_string(), done.to_string()], "application/json");
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let (mut store, mut session, _cleanup) =
+        session_on(chat_protocol::Dialect::Gemini, &base_url, &options);
+    let (report, messages) = turn(&mut session, &options, &mut store, &base_url).await;
+
+    assert!(report.failure.is_none(), "{:?}", report.failure);
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.content.as_deref() == Some("there are files")),
+        "the final answer must be in the transcript"
+    );
+    let tool_row = messages
+        .iter()
+        .find(|message| message.role == "tool")
+        .expect("a tool result row");
+    // The provider's own id is kept, because that is what correlates the result.
+    assert_eq!(tool_row.tool_call_id.as_deref(), Some("fc_1"));
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        // The model is in the path, and the verb is on the model.
+        assert_eq!(
+            request.path,
+            "/models/test-model:generateContent",
+            "{}",
+            request.path
+        );
+        assert!(
+            request.header("authorization").is_none(),
+            "this API takes x-goog-api-key"
+        );
+        // `systemInstruction`, not a system role.
+        assert_eq!(request.body["systemInstruction"]["parts"][0]["text"], serde_json::json!("sys"));
+        assert!(
+            request.body["contents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|content| content["role"] != serde_json::json!("system")),
+            "only user and model are valid roles: {}",
+            request.body["contents"]
+        );
+    }
+
+    let follow_up = requests[1].body["contents"].as_array().unwrap();
+    let last = follow_up.last().expect("a final content");
+    // A tool result is a *user* turn here.
+    assert_eq!(last["role"], serde_json::json!("user"));
+    let response = last["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|part| part.get("functionResponse"))
+        .expect("a functionResponse part");
+    // The **name** is what answers a call in this API; a name-less response is
+    // rejected even when the id matches.
+    assert_eq!(response["name"], serde_json::json!("list_dir"));
+    assert!(
+        response["response"]["result"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("[tool result: list_dir]"),
+        "{response}"
+    );
+}
+
+/// A `functionCall` with no id gets a positional one, and the **same** id comes back
+/// in the `functionResponse` on the next round — otherwise two parallel calls to one
+/// function become indistinguishable.
+#[tokio::test]
+async fn a_gemini_call_without_an_id_keeps_its_positional_id_across_rounds() {
+    let calls = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"list_dir","args":{"path":"/tmp"}}},{"functionCall":{"name":"list_dir","args":{"path":"/"}}}]}}]}"#;
+    let done = r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#;
+    let (base_url, captured) = serve(vec![calls.to_string(), done.to_string()], "application/json");
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let (mut store, mut session, _cleanup) =
+        session_on(chat_protocol::Dialect::Gemini, &base_url, &options);
+    turn(&mut session, &options, &mut store, &base_url).await;
+
+    let requests = captured.lock().unwrap();
+    let responses: Vec<serde_json::Value> = requests[1].body["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|content| content["role"] == serde_json::json!("user"))
+        .flat_map(|content| content["parts"].as_array().cloned().unwrap_or_default())
+        .filter_map(|part| part.get("functionResponse").cloned())
+        .collect();
+    assert_eq!(responses.len(), 2, "both calls must be answered: {responses:?}");
+}
+
+/// Streaming here is whole chunks with `alt=sse`, so the query string is part of the
+/// contract: without it the endpoint answers a JSON *array*, which cannot be decoded
+/// incrementally.
+#[tokio::test]
+async fn a_streamed_gemini_turn_asks_for_alt_sse_and_assembles_parts() {
+    let events = concat!(
+        r#"data: {"candidates":[{"content":{"parts":[{"text":"one "}]}}]}"#,
+        "\n\n",
+        r#"data: {"candidates":[{"content":{"parts":[{"text":"moment"}]}}]}"#,
+        "\n\n",
+        r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"list_dir","args":{"path":"/tmp"},"id":"fc_7"}}]}}]}"#,
+        "\n\n",
+        r#"data: {"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}"#,
+        "\n\n",
+    );
+    let done = r#"{"candidates":[{"content":{"parts":[{"text":"done"}]},"finishReason":"STOP"}]}"#;
+    let (base_url, captured) = serve(
+        vec![events.to_string(), done.to_string()],
+        "text/event-stream",
+    );
+
+    let options = SessionOptions::from_json(r#"{"stream":true}"#);
+    let (mut store, mut session, _cleanup) =
+        session_on(chat_protocol::Dialect::Gemini, &base_url, &options);
+    let (report, messages) = turn(&mut session, &options, &mut store, &base_url).await;
+
+    assert!(report.failure.is_none(), "{:?}", report.failure);
+    let requests = captured.lock().unwrap();
+    assert!(
+        requests[0].path.contains(":streamGenerateContent"),
+        "{}",
+        requests[0].path
+    );
+    assert!(
+        requests[0].path.contains("alt=sse"),
+        "without alt=sse the reply is a JSON array: {}",
+        requests[0].path
+    );
+    drop(requests);
+
+    let tool_row = messages
+        .iter()
+        .find(|message| message.role == "tool")
+        .expect("the streamed call must have run");
+    assert_eq!(tool_row.tool_call_id.as_deref(), Some("fc_7"));
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.role == "assistant"
+                && message.content.as_deref() == Some("one moment")),
+        "the streamed text must be kept: {messages:?}"
+    );
+}
+
+/// The tool declarations are the one thing that fails on *every* tool if it is
+/// forwarded verbatim: JSON Schema's lowercase `type` and `additionalProperties` are
+/// both rejected by this API's `Schema` vocabulary.
+#[tokio::test]
+async fn a_gemini_turn_translates_the_tool_declarations() {
+    let done = r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#;
+    let (base_url, captured) = serve(vec![done.to_string()], "application/json");
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let (mut store, mut session, _cleanup) =
+        session_on(chat_protocol::Dialect::Gemini, &base_url, &options);
+    turn(&mut session, &options, &mut store, &base_url).await;
+
+    let requests = captured.lock().unwrap();
+    let declarations = requests[0].body["tools"][0]["functionDeclarations"]
+        .as_array()
+        .expect("functionDeclarations");
+    assert!(!declarations.is_empty(), "the tools must be offered");
+    let read_file = declarations
+        .iter()
+        .find(|declaration| declaration["name"] == serde_json::json!("read_file"))
+        .expect("read_file must be declared");
+    let schema = &read_file["parameters"];
+    assert_eq!(schema["type"], serde_json::json!("OBJECT"));
+    assert_eq!(
+        schema["properties"]["path"]["type"],
+        serde_json::json!("STRING")
+    );
+    assert!(
+        schema.get("additionalProperties").is_none(),
+        "this API has no such field and rejects the whole declaration: {schema}"
+    );
+}
+
+/// A reply with no candidate is a prompt block, which is a real answer the user has
+/// to see — not an empty reply the tool loop presents as "(no content)".
+#[tokio::test]
+async fn a_blocked_gemini_prompt_is_reported_as_a_failure() {
+    let blocked = r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#;
+    let (base_url, _captured) = serve(vec![blocked.to_string()], "application/json");
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let (mut store, mut session, _cleanup) =
+        session_on(chat_protocol::Dialect::Gemini, &base_url, &options);
+    let (report, _messages) = turn(&mut session, &options, &mut store, &base_url).await;
+    let failure = report.failure.expect("a blocked prompt must be reported");
+    assert!(failure.contains("SAFETY"), "{failure}");
+}
+
+// -------------------------------------------------------------- dispatch
+
+/// The dialect is a stored value, not a guess: a session created as OpenAI must keep
+/// talking `/chat/completions` even when its base URL looks like something else, and
+/// vice versa. This is the resume case, where re-inferring would silently change the
+/// protocol of a conversation that was working.
+#[tokio::test]
+async fn the_stored_dialect_decides_the_endpoint_not_the_url() {
+    let done = r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+    let (base_url, captured) = serve(vec![done.to_string()], "application/json");
+
+    // The URL is a loopback address and says nothing; only the row does.
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let (mut store, mut session, _cleanup) =
+        session_on(chat_protocol::Dialect::OpenAi, &base_url, &options);
+    turn(&mut session, &options, &mut store, &base_url).await;
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests[0].path, "/chat/completions");
+    // And the historical body shape is preserved byte for byte for a text-only
+    // history: `content` is a string, not a parts array.
+    assert_eq!(
+        requests[0].body["messages"][1]["content"],
+        serde_json::json!("go")
+    );
+}

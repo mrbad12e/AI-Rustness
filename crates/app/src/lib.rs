@@ -126,3 +126,7 @@ mod cost_report_tests;
 #[cfg(test)]
 #[path = "../test/project_config.rs"]
 mod project_tests;
+
+#[cfg(test)]
+#[path = "../test/config_dialect.rs"]
+mod config_dialect_tests;

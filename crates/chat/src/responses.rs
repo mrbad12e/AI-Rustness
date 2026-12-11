@@ -15,13 +15,14 @@
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use chat_protocol::SessionOptions;
+use chat_protocol::{ChatMessage, Role, SessionOptions};
 use context::SUMMARY_MAX_OUTPUT_TOKENS;
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
 use store::Session;
 
+use crate::cancel::CancelToken;
 use crate::retry::{retry_after_seconds, wait_before_retry, Failure};
 
 /// Body of a Responses API request. Only the three fields the endpoint needs
@@ -53,6 +54,22 @@ pub async fn complete_responses(
     input: &str,
     usage: &mut Option<chat_protocol::TokenUsage>,
 ) -> Result<String> {
+    // The Responses API is an OpenAI invention. Anthropic's Messages API and
+    // Gemini's `generateContent` have no `/responses` equivalent, so posting there
+    // would produce a 404 that reads as "the provider is down" rather than "this
+    // endpoint does not exist". Those dialects summarize through their own
+    // tool-less shape instead, which is the same request `/dream` makes.
+    if !crate::complete::has_responses_api(chat_protocol::Dialect::parse(&session.dialect)) {
+        return crate::complete::complete(
+            client,
+            session,
+            api_key,
+            &[ChatMessage::new(Role::USER, input)],
+            &CancelToken::default(),
+            usage,
+        )
+        .await;
+    }
     let options = SessionOptions::from_json(&session.options_json).with_retry_overrides_from_env();
     let max_attempts = options.effective_retry_attempts();
     let max_wait = options

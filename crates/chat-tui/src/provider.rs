@@ -6,7 +6,13 @@ use tui::SessionChoice;
 /// input instead of adding another modal screen to the `tui` crate.
 pub(super) enum ProviderFlow {
     /// Choose a saved provider by index, or `N` to add one.
-    ChooseProvider(Vec<(String, String, String)>),
+    ///
+    /// Each entry is `(name, base_url, key, dialect)`: the dialect rides along so
+    /// the model step can write a session row in the right protocol. It has to be
+    /// captured when the provider is *chosen*, not re-derived from the base URL at
+    /// switch time, because a credentials file may pin a dialect that the URL alone
+    /// would not imply.
+    ChooseProvider(Vec<(String, String, String, chat::Dialect)>),
     AddName,
     AddBaseUrl { name: String },
     AddKey { name: String, base_url: String },
@@ -15,8 +21,28 @@ pub(super) enum ProviderFlow {
         provider: String,
         base_url: String,
         api_key: String,
+        dialect: chat::Dialect,
         models: Vec<(String, Option<usize>)>,
     },
+}
+
+impl ProviderFlow {
+    /// The model list step for `provider`, keeping the dialect it was chosen with.
+    pub(super) fn choose_model(
+        provider: &str,
+        base_url: &str,
+        api_key: &str,
+        dialect: chat::Dialect,
+        models: Vec<(String, Option<usize>)>,
+    ) -> Self {
+        ProviderFlow::ChooseModel {
+            provider: provider.to_string(),
+            base_url: base_url.to_string(),
+            api_key: api_key.to_string(),
+            dialect,
+            models,
+        }
+    }
 }
 
 /// Starts `/provider`: lists the saved providers, or prompts for the first one.
@@ -40,15 +66,20 @@ pub(super) fn start_provider_flow(app: &mut App) -> Result<Option<ProviderFlow>>
     }
 
     // HashMap order is unspecified; sort so indices stay stable.
-    let mut providers: Vec<(String, String, String)> = cfg
+    let mut providers: Vec<(String, String, String, chat::Dialect)> = cfg
         .into_iter()
-        .map(|(name, provider)| (name, provider.base_url, provider.key))
+        .map(|(name, provider)| {
+            let dialect = provider.dialect();
+            (name, provider.base_url, provider.key, dialect)
+        })
         .collect();
     providers.sort_by(|left, right| left.0.cmp(&right.0));
 
     let mut text = String::from("Available providers:\n");
-    for (index, (name, _, _)) in providers.iter().enumerate() {
-        text.push_str(&format!("  [{}] {}\n", index, name));
+    for (index, (name, _, _, dialect)) in providers.iter().enumerate() {
+        // The protocol is shown because it is no longer invisible: the same host
+        // reached as `openai` or `anthropic` produces very different requests.
+        text.push_str(&format!("  [{}] {} ({})\n", index, name, dialect.label()));
     }
     text.push_str("  [N] Add another provider\n\nType an index or N (type 'cancel' to abort):");
     app.apply(Update::Info(text));
@@ -85,8 +116,11 @@ impl ChatSession<'_> {
 
                 match text.parse::<usize>() {
                     Ok(index) => match providers.get(index) {
-                        Some((name, base_url, key)) => {
-                            fetch_models_flow(client, name, base_url, key, self.app()).await
+                        Some((name, base_url, key, dialect)) => {
+                            fetch_models_flow(
+                                client, name, base_url, key, *dialect, self.app(),
+                            )
+                            .await
                         }
                         None => {
                             self.error(format!("Invalid provider index {}.", index));
@@ -129,12 +163,19 @@ impl ChatSession<'_> {
                         return Ok(None);
                     }
                 }
-                fetch_models_flow(client, &name, &base_url, key, self.app()).await
+                // A provider written just now records its own dialect; reading it back
+                // rather than inferring twice keeps one authority for the decision.
+                let dialect = crate::config::load_config()
+                    .ok()
+                    .and_then(|config| config.get(&name).map(|provider| provider.dialect()))
+                    .unwrap_or_else(|| chat::Dialect::infer(&base_url));
+                fetch_models_flow(client, &name, &base_url, key, dialect, self.app()).await
             }
             ProviderFlow::ChooseModel {
                 provider,
                 base_url,
                 api_key: key,
+                dialect,
                 models,
             } => {
                 let index: usize = text.parse().unwrap_or(0);
@@ -144,6 +185,7 @@ impl ChatSession<'_> {
                         provider,
                         base_url,
                         api_key: key,
+                        dialect,
                         models,
                     }));
                 };
@@ -151,14 +193,16 @@ impl ChatSession<'_> {
                 self.adopt_provider_model(
                     &provider,
                     &base_url,
+                    dialect,
                     &model,
                     context_window,
                     key.clone(),
                 )?;
                 self.next_seq = 1;
                 self.info(format!(
-                    "Switched to provider '{}', model '{}' (new session {}).",
+                    "Switched to provider '{}' ({}), model '{}' (new session {}).",
                     self.session.provider,
+                    chat::Dialect::parse(&self.session.dialect).label(),
                     self.session.model,
                     crate::short_session_id(&self.session.id)
                 ));
@@ -169,11 +213,16 @@ impl ChatSession<'_> {
 }
 
 /// Fetches a provider's models and starts the model-selection step.
+///
+/// `dialect` is carried into the flow rather than re-derived later: the model step
+/// creates the session row, and that row is the authority on which protocol the
+/// endpoint is spoken in.
 pub(super) async fn fetch_models_flow(
     client: &Client,
     provider: &str,
     base_url: &str,
     api_key: &str,
+    dialect: chat::Dialect,
     app: &mut App,
 ) -> Result<Option<ProviderFlow>> {
     match fetch_models_timeout(client, base_url, api_key).await {
@@ -199,12 +248,9 @@ pub(super) async fn fetch_models_flow(
             }
             text.push_str("\nChoose model index to chat (default 0, 'cancel' to abort):");
             app.apply(Update::Info(text));
-            Ok(Some(ProviderFlow::ChooseModel {
-                provider: provider.to_string(),
-                base_url: base_url.to_string(),
-                api_key: api_key.to_string(),
-                models,
-            }))
+            Ok(Some(ProviderFlow::choose_model(
+                provider, base_url, api_key, dialect, models,
+            )))
         }
         Err(error) => {
             app.apply(Update::Error(format!(

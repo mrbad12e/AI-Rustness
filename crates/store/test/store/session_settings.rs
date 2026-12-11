@@ -92,6 +92,7 @@ fn update_provider_switches_the_session_endpoint_and_model() {
 			"anthropic",
 			"https://api.anthropic.com",
 			"claude-3-5-sonnet",
+			"anthropic",
 		)
 		.unwrap();
 
@@ -99,12 +100,26 @@ fn update_provider_switches_the_session_endpoint_and_model() {
 	assert_eq!(loaded.session.provider, "anthropic");
 	assert_eq!(loaded.session.base_url, "https://api.anthropic.com");
 	assert_eq!(loaded.session.model, "claude-3-5-sonnet");
+	// The dialect is written with the endpoint: a fallback that switches vendor
+	// must switch the protocol too, or a resumed session sends one vendor's body
+	// to the other's URL.
+	assert_eq!(loaded.session.dialect, "anthropic");
+}
+
+/// A session created without a dialect — every caller before dialects existed —
+/// speaks the OpenAI shape, and an empty spelling is stored as that rather than as
+/// an empty column.
+#[test]
+fn a_session_without_a_dialect_is_openai() {
+	let mut store = Store::open_in_memory().unwrap();
+	let session = new_session(&mut store, "model-a");
+	assert_eq!(session.dialect, "openai");
 }
 
 #[test]
 fn update_provider_on_a_missing_session_is_an_error() {
 	let mut store = Store::open_in_memory().unwrap();
-	let result = store.update_provider("nonexistent", "p", "http://x", "m");
+	let result = store.update_provider("nonexistent", "p", "http://x", "m", "openai");
 	assert!(result.is_err());
 }
 
