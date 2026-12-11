@@ -222,6 +222,7 @@ mod mentions;
 mod todos;
 mod decision_prompt;
 mod decision_rendering;
+mod permission_rendering;
 mod frame;
 mod attribution;
 mod subagents;

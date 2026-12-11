@@ -122,7 +122,7 @@ presents results its own way:
 `Invoke` is the only variant that needs a chat client, which is why it is handed
 back rather than rendered: `crates/commands` owns no HTTP. The TUI runs it
 through the same live loop as a typed message, so streaming, Esc cancellation,
-and the permission panel behave identically.
+and the permission band behave identically.
 
 `edit` runs `$VISUAL` → `$EDITOR` → `vi` (`editor_command`, `:841`); the TUI must
 release raw mode and the alternate screen first, which it does through

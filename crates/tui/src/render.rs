@@ -37,7 +37,6 @@ use decision::{
     decision_modal, draw_decision_prompt, draw_decisions_pane, decisions_status,
 };
 use input::{draw_input, InputLayout};
-use permission::draw_permission;
 use shells::draw_shells;
 use subagents::{draw_subagents_pane, subagents_status};
 use todos::{draw_todos_pane, todos_pane_height, todos_status};
@@ -131,6 +130,7 @@ struct Screen {
     command_rows: usize,
     mention_rows: usize,
     prompt_rows: usize,
+    permission_rows: usize,
     status_y: usize,
     menu_start_y: usize,
     input_start_y: usize,
@@ -171,6 +171,17 @@ impl Screen {
                 rows.min(menu_capacity)
             })
             .unwrap_or(0);
+        // The permission band docks in the same rows as the decision prompt: a
+        // tool call waiting on an answer occupies the composer the way a
+        // question does, so it shares their `Rect` instead of floating over the
+        // transcript. A decision prompt, if both are somehow open, wins the rows.
+        let permission_rows = if prompt_rows > 0 {
+            0
+        } else {
+            app.permission_prompt()
+                .map(|prompt| prompt.height(width).min(menu_capacity))
+                .unwrap_or(0)
+        };
 
         let prompt_open = app.decision_prompt().is_some();
         let wide_enough = width >= TODO_PANE_MIN_WIDTH;
@@ -189,7 +200,7 @@ impl Screen {
         let scrollbar_width = usize::from(body_width >= SCROLLBAR_MIN_WIDTH);
         let text_width = body_width.saturating_sub(scrollbar_width).max(1);
 
-        let menu_rows = command_rows.max(mention_rows).max(prompt_rows);
+        let menu_rows = command_rows.max(mention_rows).max(prompt_rows).max(permission_rows);
         let status_y = height.saturating_sub(input_rows + 1 + menu_rows);
         Self {
             width,
@@ -198,6 +209,7 @@ impl Screen {
             command_rows,
             mention_rows,
             prompt_rows,
+            permission_rows,
             status_y,
             menu_start_y: status_y + 1,
             input_start_y: height.saturating_sub(input_rows),
@@ -449,8 +461,10 @@ impl Screen {
         if app.shell_picker().is_some() {
             draw_shells(out, app, self.width, self.status_y)?;
         }
-        if app.permission_prompt().is_some() {
-            draw_permission(out, app, self.width, self.status_y)?;
+        if let Some(prompt) = app.permission_prompt()
+            && self.permission_rows > 0
+        {
+            prompt.draw(out, self.width, self.menu_start_y, self.permission_rows)?;
         }
         if self.command_rows > 0 {
             draw_commands(out, app, self.width, self.menu_start_y, self.command_rows)?;
@@ -742,11 +756,6 @@ impl<'a> StatusBar<'a> {
         }
         if self.app.shell_picker().is_some() {
             return Some(Cow::Borrowed("Shells  ·  ↑/↓ move  ·  Ctrl-D kill  ·  Ctrl-B/Esc close"));
-        }
-        if self.app.permission_prompt().is_some() {
-            return Some(Cow::Borrowed(
-                "Permission  ·  y allow once  ·  a allow for this session  ·  n deny",
-            ));
         }
         if let Some(menu) = self.app.command_menu() {
             return Some(Cow::Owned(format!(

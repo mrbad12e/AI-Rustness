@@ -511,6 +511,9 @@ Permission required: command mkdir -p /tmp/x; sleep 1
   [y] allow once   [a] allow for this session   [n] deny:
 ```
 
+The REPL's spelling is shown above; the TUI draws the same three facts as a
+docked band — see [The built-in approvers](#the-built-in-approvers).
+
 The grant is inserted at index 0, which is why it overrides the `ask` that
 produced it. It lives on that session's row, so it does not leak into other
 sessions, and it is gone when you `/new`.
@@ -520,9 +523,38 @@ sessions, and it is gone when you `/new`.
 | Where | Approver | Behavior |
 | --- | --- | --- |
 | REPL (interactive) | `StdinApprover` | prompts on stdin, `y`/`a`/anything-else |
-| TUI | permission panel | `y` / `a` / `n`/Esc, keeps the UI responsive |
+| TUI | permission band | `y` / `a` / `n`/Esc, keeps the UI responsive |
 | `--prompt` (one-shot) | `DenyApprover` | every `ask` becomes a denial |
 | scheduled runs | `DenyApprover` | every `ask` becomes a denial |
+
+In the TUI the prompt is a band **docked above the input line**, like the
+`decision_ask` prompt, so it shares the screen with the transcript instead of
+covering it. A tool call with a long command, a session grant and a warning
+draws as:
+
+```
+Permission required · bash: command cargo test --workspace --all-features
+--no-fail-fast
+  allow for this session: command cargo
+  warning: the command invokes an interpreter
+[y] allow once   [a] allow for this session   [p] allow for this project   [n] deny
+```
+
+The command wraps rather than clipping, because the tail of a long command is
+the part being approved. On a terminal too short for the whole band, two rows are
+never given up — the first line, which names the call, and the keys, since a
+prompt that cannot say what it asks about or show `[n]` is worse than no prompt.
+The grant detail goes first, then the command tail; the **interpreter warning
+outranks both**, because hiding the line that says the grant reaches further than
+the command being read would invert the point of asking.
+
+The command wraps rather than clipping, because the tail of a long command is
+the part being approved. On a terminal too short for the whole band, two rows are
+never given up — the first line, which names the call, and the keys, since a
+prompt that cannot say what it asks about or show `[n]` is worse than no prompt.
+The grant detail goes first, then the command tail; the **interpreter warning
+outranks both**, because hiding the line that says the grant reaches further than
+the command being read would invert the point of asking.
 
 `DenyApprover` is the fail-closed default: a non-interactive run cannot answer a
 question, so it must not get the permissive outcome.
