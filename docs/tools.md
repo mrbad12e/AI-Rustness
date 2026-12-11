@@ -537,7 +537,16 @@ tools and `Ctrl-B` can see them.
 Note the asymmetry: on macOS every read is allowed, so read grants need no
 profile line at all. On both platforms `.git` is protected from writes.
 
-**Neither available** → `SandboxedCommand::new` returns an error and nothing
+**Windows — AppContainer + Job Object.** The child runs under a stable
+`my-rust-harness-sandbox` profile whose SID is granted the project, temp, the
+toolchain caches, skills and session grants with `icacls`; `%USERPROFILE%` is
+not granted, and no network capability is attached unless the session asked for
+one. A Job Object fixes the tree kill on timeout and the resource ceilings.
+Because the security-capabilities attribute cannot go through
+`std::process::Command`, the backend calls `CreateProcessW` itself. See
+[`sandbox.md`](sandbox.md#windows-appcontainer-and-a-job-object).
+
+**No backend available** → `SandboxedCommand::new` returns an error and nothing
 runs. There is deliberately no unsandboxed fallback: a plain spawn would hand a
 granted interpreter the real `$HOME`, the network, and every inherited secret,
 and it would do so silently. The type cannot represent an unsandboxed command,
