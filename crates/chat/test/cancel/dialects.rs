@@ -627,3 +627,95 @@ async fn the_stored_dialect_decides_the_endpoint_not_the_url() {
         serde_json::json!("go")
     );
 }
+
+// -------------------------------------------------------------- one-shot
+
+/// The one-shot `complete` path (an agent's generated system prompt) must speak the
+/// session's dialect. It is easy to forget: it builds its own request rather than
+/// going through `run_turn`, so before the dialects existed it hardcoded
+/// `/chat/completions` — which on an Anthropic session is a 404 that reads as an
+/// outage, in the middle of `/agents add`.
+#[tokio::test]
+async fn a_one_shot_completion_speaks_the_sessions_dialect() {
+    let anthropic_reply = r#"{"id":"m","type":"message","role":"assistant","content":[{"type":"text","text":"You are a reviewer."}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":4}}"#;
+    let (base_url, captured) = serve(vec![anthropic_reply.to_string()], "application/json");
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let (mut store, session, _cleanup) =
+        session_on(chat_protocol::Dialect::Anthropic, &base_url, &options);
+    let _ = &mut store;
+
+    let mut usage = None;
+    let text = crate::complete(
+        &reqwest::Client::new(),
+        &session,
+        "",
+        &[ChatMessage::new(Role::USER, "write a prompt")],
+        &CancelToken::default(),
+        &mut usage,
+    )
+    .await
+    .expect("the reply parses in this dialect");
+    assert_eq!(text, "You are a reviewer.");
+    // The counts come from `input_tokens`/`output_tokens`, not the OpenAI names.
+    let usage = usage.expect("usage is reported");
+    assert_eq!(usage.input, 5);
+    assert_eq!(usage.output, 4);
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests[0].path, "/messages");
+    assert_eq!(requests[0].header("anthropic-version"), Some("2023-06-01"));
+    // No tools are offered: this is the one-shot path, and a `tools` array here
+    // would invite a reply the caller cannot answer.
+    assert!(
+        requests[0].body.get("tools").is_none(),
+        "{}",
+        requests[0].body
+    );
+}
+
+/// Compaction (`/compact`, `/dream`, `/memorize`) posts to OpenAI's Responses API,
+/// which neither other provider has. Posting there anyway would produce a 404 that
+/// reads as "the provider is down" rather than "that endpoint does not exist", so the
+/// path falls back to the dialect's own tool-less chat shape.
+#[tokio::test]
+async fn compaction_uses_the_dialects_own_endpoint_when_there_is_no_responses_api() {
+    let gemini_reply = r#"{"candidates":[{"content":{"parts":[{"text":"the summary"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":40,"candidatesTokenCount":6}}"#;
+    let (base_url, captured) = serve(vec![gemini_reply.to_string()], "application/json");
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let (mut store, session, _cleanup) =
+        session_on(chat_protocol::Dialect::Gemini, &base_url, &options);
+    let _ = &mut store;
+
+    let mut usage = None;
+    let text = crate::complete_responses(
+        &reqwest::Client::new(),
+        &session,
+        "",
+        "summarize this conversation",
+        &mut usage,
+    )
+    .await
+    .expect("the fallback reply parses");
+    assert_eq!(text, "the summary");
+    assert_eq!(usage.map(|usage| usage.input), Some(40));
+
+    let requests = captured.lock().unwrap();
+    // The dialect's endpoint, *not* `/responses`.
+    assert_eq!(
+        requests[0].path, "/models/test-model:generateContent",
+        "{}",
+        requests[0].path
+    );
+    assert!(
+        !requests[0].path.contains("/responses"),
+        "this provider has no Responses API: {}",
+        requests[0].path
+    );
+    // The prompt travels as one user content, which is what a tool-less one-shot is.
+    assert_eq!(
+        requests[0].body["contents"][0]["parts"][0]["text"],
+        serde_json::json!("summarize this conversation")
+    );
+}

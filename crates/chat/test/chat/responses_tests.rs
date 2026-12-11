@@ -52,7 +52,6 @@ fn responses_request_matches_the_documented_body() {
     let request = crate::responses::ResponsesRequest {
         model: "qwen4-max",
         input: "Please briefly introduce artificial intelligence.",
-        max_output_tokens: context::SUMMARY_MAX_OUTPUT_TOKENS,
     };
     let json = serde_json::to_value(&request).unwrap();
     assert_eq!(json["model"], "qwen4-max");
@@ -60,9 +59,11 @@ fn responses_request_matches_the_documented_body() {
         json["input"],
         "Please briefly introduce artificial intelligence."
     );
-    assert_eq!(json["max_output_tokens"], context::SUMMARY_MAX_OUTPUT_TOKENS);
-    // Nothing else is sent: the endpoint rejects unknown control fields.
-    assert_eq!(json.as_object().unwrap().len(), 3);
+    // No output cap: providers disagree about `max_output_tokens`, and omitting it
+    // lets each model stop at its own ceiling. Nothing else is sent either: the
+    // endpoint rejects unknown control fields.
+    assert!(json.get("max_output_tokens").is_none(), "{}", json);
+    assert_eq!(json.as_object().unwrap().len(), 2);
 }
 
 

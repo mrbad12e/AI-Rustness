@@ -11,8 +11,8 @@ pub async fn compact_history(
 ) -> Result<()> {
     let before_tokens = context::estimate_tokens(history);
     // Compaction posts to the Responses API (`POST {base_url}/responses` with
-    // `model`, `input`, and `max_output_tokens`), so the callback receives the
-    // whole prompt as one string.
+    // `model` and `input`), so the callback receives the whole prompt as one
+    // string.
     //
     // The provider's counts come back through a channel rather than a captured
     // `&mut`: `context::compact` takes an `FnMut` returning a future, and a

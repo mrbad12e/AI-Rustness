@@ -5,18 +5,18 @@
 //!
 //! ```text
 //! POST https://{workspace}.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/responses
-//! {"model": "qwen4-max", "input": "...", "max_output_tokens": 1024}
+//! {"model": "qwen4-max", "input": "..."}
 //! ```
 //!
-//! The whole summarization prompt travels as one `input` string and the reply
-//! is capped by `max_output_tokens`, so a request can never grow past the
-//! budget it is trying to free.
+//! The whole summarization prompt travels as one `input` string. No output cap
+//! is sent: providers disagree about whether `max_output_tokens` is supported,
+//! and the reply is bounded afterwards by the stored-summary limit
+//! ([`context::SUMMARY_MAX_CHARS`]) instead.
 
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use chat_protocol::{ChatMessage, Role, SessionOptions};
-use context::SUMMARY_MAX_OUTPUT_TOKENS;
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
@@ -25,13 +25,19 @@ use store::Session;
 use crate::cancel::CancelToken;
 use crate::retry::{retry_after_seconds, wait_before_retry, Failure};
 
-/// Body of a Responses API request. Only the three fields the endpoint needs
-/// are sent: the model, the single `input` string, and the output cap.
+/// Body of a Responses API request. Only the two fields the endpoint needs are
+/// sent: the model and the single `input` string.
+///
+/// `max_output_tokens` is deliberately absent. Providers that implement the
+/// Responses API do not agree on the parameter — some reject it outright, which
+/// turns every `/compact` into a failed request — and omitting it lets each model
+/// stop at its own output ceiling. The reply is still bounded on our side by
+/// [`context::SUMMARY_MAX_CHARS`] before it is stored, so an unexpectedly long
+/// answer cannot defeat the compaction it was asked to perform.
 #[derive(Serialize)]
 pub(crate) struct ResponsesRequest<'a> {
     pub(crate) model: &'a str,
     pub(crate) input: &'a str,
-    pub(crate) max_output_tokens: usize,
 }
 
 /// Sends one Responses API request and returns the assistant text.
@@ -82,7 +88,6 @@ pub async fn complete_responses(
     let payload = ResponsesRequest {
         model: &session.model,
         input,
-        max_output_tokens: SUMMARY_MAX_OUTPUT_TOKENS,
     };
 
     // Check the cache before sending. The key covers the model and the full
