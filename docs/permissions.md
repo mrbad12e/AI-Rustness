@@ -236,10 +236,11 @@ Read it as five groups, in evaluation order.
 
 ### 1. Tools allowed
 
-`read_file`, `read_lines`, `list_dir`, `find_files`, `grep`, `bash`,
+`read_file`, `read_lines`, `read_image`, `list_dir`, `find_files`, `grep`, `bash`,
 `background_exec`, `background_poll`, `background_kill`, every `todo_*`,
 `recall`, `note_add`, `note_search`, `memory_add`, `memory_search`, `web_fetch`,
-`web_search`.
+`web_search`. `read_image` is a read on the same path axis as `read_file`, and
+`generate_image` is **asked** because it writes a file at a path the model chose.
 
 The web tools are allowed so the session can be the leader of a research
 delegation. They use the harness's own HTTP client; `bash` stays

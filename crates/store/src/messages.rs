@@ -30,6 +30,11 @@ pub struct StoredMessage {
 	pub tool_name: Option<String>,
 	#[allow(dead_code)] // persisted for future display/audit; replay ignores it
 	pub is_error: bool,
+	/// Images this message carries, with their bytes. Empty for text rows.
+	///
+	/// Loaded with the row rather than fetched by the history builder, so a replay
+	/// is one load and the builder stays a pure function of the transcript.
+	pub assets: Vec<crate::StoredAsset>,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +94,21 @@ impl Store {
 	/// Appends a message and bumps `sessions.updated_at` in one transaction.
 	/// The first user message also becomes the session title.
 	pub fn append_message(&mut self, session_id: &str, seq: i64, msg: &NewMessage<'_>) -> Result<()> {
+		self.append_message_with_assets(session_id, seq, msg, &[])
+	}
+
+	/// Appends a message and links the images it carries, in one transaction.
+	///
+	/// Separate from [`Store::append_message`] so the many text-only call sites are
+	/// untouched: an image row and its links must appear together, or a replay would
+	/// find a caption with no picture.
+	pub fn append_message_with_assets(
+		&mut self,
+		session_id: &str,
+		seq: i64,
+		msg: &NewMessage<'_>,
+		assets: &[crate::AssetRef],
+	) -> Result<()> {
 		let tx = self.conn.transaction()?;
 		tx.execute(
 			"INSERT INTO messages
@@ -107,7 +127,11 @@ impl Store {
 				msg.is_error as i64
 			],
 		)
-		.with_context(|| format!("appending {} message at seq {}", msg.role, seq))?;
+					.with_context(|| format!("appending {} message at seq {}", msg.role, seq))?;
+
+		for asset in assets {
+			Self::link_asset(&tx, session_id, seq, asset)?;
+		}
 
 		tx.execute(
 			"UPDATE sessions SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -147,9 +171,12 @@ impl Store {
 				tool_call_id: row.get(5)?,
 				tool_name: row.get(6)?,
 				is_error: row.get::<_, i64>(7)? != 0,
+				assets: Vec::new(),
 			})
 		})?;
-		rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+		let mut messages = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+		self.attach_assets(session_id, &mut messages)?;
+		Ok(messages)
 	}
 
 	/// Every user turn, including turns hidden by a compaction, oldest first.
@@ -216,9 +243,12 @@ impl Store {
 				tool_call_id: row.get(5)?,
 				tool_name: row.get(6)?,
 				is_error: row.get::<_, i64>(7)? != 0,
+				assets: Vec::new(),
 			})
 		})?;
-		rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+		let mut messages = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+		self.attach_assets(session_id, &mut messages)?;
+		Ok(messages)
 	}
 
 	/// Deletes the user message at `seq` and everything after it. Rewinding to
@@ -347,6 +377,7 @@ impl Store {
 				tool_call_id: Some(call_id),
 				tool_name: Some(name),
 				is_error: true,
+				assets: Vec::new(),
 			});
 			next_seq += 1;
 		}

@@ -27,7 +27,10 @@ use store::{NewMessage, NewSession, Session, Store};
 pub const FORMAT: &str = "my-rust-harness.transcript";
 /// Bumped only when the JSON shape changes incompatibly. An importer accepts
 /// older versions and refuses newer ones.
-pub const VERSION: u32 = 1;
+///
+/// 2 added `images`: the field is additive and an older importer would silently
+/// drop a picture, which is the kind of loss a version bump exists to refuse.
+pub const VERSION: u32 = 2;
 
 /// What an export wrote, for the caller's confirmation line.
 #[derive(Debug, Clone)]
@@ -57,6 +60,9 @@ struct ImportedMessage {
     tool_call_id: Option<String>,
     tool_name: Option<String>,
     is_error: bool,
+    /// Image parts as `data:` URLs, verbatim from the wire message. Empty for a
+    /// Markdown import, which cannot carry bytes.
+    images: Vec<String>,
 }
 
 struct Decoded {
@@ -120,7 +126,8 @@ pub fn import(
     let path = expand_tilde(path);
     let text = fs::read_to_string(&path)
         .with_context(|| format!("reading {}", path.display()))?;
-    let decoded = decode(&text).map_err(|error| anyhow!("{error}"))?;
+    let mut decoded = decode(&text).map_err(|error| anyhow!("{error}"))?;
+    let mut warnings = std::mem::take(&mut decoded.warnings);
 
     let cwd = std::env::current_dir()
         .map(|dir| dir.canonicalize().unwrap_or(dir).display().to_string())
@@ -154,7 +161,27 @@ pub fn import(
             is_error: message.is_error,
         };
         let seq = 1 + offset as i64;
-        if let Err(error) = store.append_message(&session.id, seq, &row) {
+        // The bytes are written before the row, so the link can never point at
+        // a file that was never stored. A decode failure drops that one image
+        // with a warning rather than failing the whole import: the transcript is
+        // still the thing the user asked for.
+        let mut assets = Vec::new();
+        for url in &message.images {
+            match decode_data_url(url) {
+                Some((mime, data)) => match store.put_asset(&data, &mime, &path.display().to_string()) {
+                    Ok(asset) => assets.push(asset),
+                    Err(error) => warnings.push(format!(
+                        "could not store an image from {}: {error:#}",
+                        path.display()
+                    )),
+                },
+                None => warnings.push(format!(
+                    "skipped an image from {}: not a base64 data URL",
+                    path.display()
+                )),
+            }
+        }
+        if let Err(error) = store.append_message_with_assets(&session.id, seq, &row, &assets) {
             // The session and any rows already written must not survive a
             // failure: a partial transcript is a corrupt session, not a smaller
             // import.
@@ -174,7 +201,7 @@ pub fn import(
     Ok(ImportOutcome {
         session,
         messages: imported,
-        warnings: decoded.warnings,
+        warnings,
     })
 }
 
@@ -253,6 +280,7 @@ fn render_markdown(session: &Session, messages: &[&ChatMessage]) -> String {
                 out.push('\n');
                 out.push_str(content);
                 out.push_str("\n\n");
+                push_image_note(&mut out, message);
                 out.push_str("<!-- harness:transcript end -->\n\n");
             }
             "assistant" => {
@@ -262,6 +290,7 @@ fn render_markdown(session: &Session, messages: &[&ChatMessage]) -> String {
                     out.push('\n');
                     out.push_str(content);
                     out.push_str("\n\n");
+                    push_image_note(&mut out, message);
                     out.push_str("<!-- harness:transcript end -->\n\n");
                 }
                 for call in message.tool_calls.iter().flatten() {
@@ -295,6 +324,33 @@ fn render_markdown(session: &Session, messages: &[&ChatMessage]) -> String {
 
 fn push_marker(out: &mut String, role: &str) {
     out.push_str(&format!("<!-- harness:transcript message={role} -->"));
+}
+
+/// Markdown names the pictures rather than carrying them: a base64 data URL in a
+/// document is unreadable, and the format's import path is already lossy about
+/// tool activity. JSON is the lossless export.
+fn push_image_note(out: &mut String, message: &ChatMessage) {
+    let images = message.parts.iter().filter(|part| part.is_image()).count();
+    if images > 0 {
+        out.push_str(&format!(
+            "_[{images} image(s) attached; not included in a Markdown export — use JSON to keep them]_\n\n"
+        ));
+    }
+}
+
+/// Splits a `data:<mime>;base64,<payload>` URL into its type and bytes.
+fn decode_data_url(url: &str) -> Option<(String, Vec<u8>)> {
+    use base64::Engine;
+    let rest = url.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mime = meta.strip_suffix(";base64")?;
+    if mime.is_empty() {
+        return None;
+    }
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .ok()?;
+    Some((mime.to_string(), data))
 }
 
 /// A fence longer than any backtick run in the body, so a tool output that
@@ -368,6 +424,10 @@ struct JsonSession {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct JsonMessage {
     role: String,
+    /// Image parts as `data:` URLs. Additive since version 2; absent in older
+    /// files, which is exactly a transcript with no pictures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    images: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -394,6 +454,16 @@ fn render_json(session: &Session, messages: &[&ChatMessage]) -> Result<String> {
             };
             JsonMessage {
                 role: message.role.as_str().to_string(),
+                images: message
+                    .parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        chat_protocol::ContentPart::ImageUrl { image_url } => {
+                            Some(image_url.url.clone())
+                        }
+                        chat_protocol::ContentPart::Text { .. } => None,
+                    })
+                    .collect(),
                 content: message.content.clone(),
                 tool_calls: message.tool_calls.clone(),
                 tool_call_id: message.tool_call_id.clone(),
@@ -456,6 +526,7 @@ fn decode_json(text: &str) -> Result<Decoded, String> {
             tool_call_id: message.tool_call_id,
             tool_name,
             is_error: message.is_error || derived_error,
+            images: message.images,
         });
     }
     Ok(Decoded {
@@ -543,6 +614,7 @@ fn flush(current: &mut Option<(&'static str, String)>, messages: &mut Vec<Import
         tool_call_id: None,
         tool_name: None,
         is_error: false,
+        images: Vec::new(),
     });
 }
 

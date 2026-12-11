@@ -660,19 +660,25 @@ pub(super) async fn run_turn_inner<'a>(
             if let Some(counter) = counter.as_mut() {
                 counter.record();
             }
-            let result = if delegated {
-                Box::pin(delegate(
-                    client,
-                    session,
-                    api_key,
-                    store,
-                    observer,
-                    &args,
-                    tool_names,
-                    cancel,
-                    approval,
-                ))
-                .await
+            // The second half is the `read_image` payload, if this call produced
+            // one. A tool returns a string, so the bytes travel out of band and
+            // the runner below appends them as a user part: see `docs/images.md`.
+            let (result, image) = if delegated {
+                (
+                    Box::pin(delegate(
+                        client,
+                        session,
+                        api_key,
+                        store,
+                        observer,
+                        &args,
+                        tool_names,
+                        cancel,
+                        approval,
+                    ))
+                    .await,
+                    None,
+                )
             } else if is_mcp {
                 // An MCP call is awaited for the same reason a delegation is:
                 // `execute_tool` is synchronous and runs on a blocking worker
@@ -683,32 +689,36 @@ pub(super) async fn run_turn_inner<'a>(
                 // The per-call timeout is the only bound on a hung server:
                 // `CancelToken` is checked at tool boundaries, so a `tools/call`
                 // that never answers would otherwise ignore Esc entirely.
-                match mcp::hub() {
-                    None => Err(
-                        "mcp: no MCP client is installed in this process".to_string()
-                    ),
-                    Some(hub) => {
-                        match tokio::time::timeout(
-                            mcp::MCP_CALL_TIMEOUT,
-                            hub.call(&tool_name, &args),
-                        )
-                        .await
-                        {
-                            Ok(result) => result,
-                            Err(_) => Err(format!(
-                                "mcp: {} did not answer within {}s; the server may be hung",
-                                tool_name,
-                                mcp::MCP_CALL_TIMEOUT.as_secs()
-                            )),
+                (
+                    match mcp::hub() {
+                        None => Err(
+                            "mcp: no MCP client is installed in this process".to_string()
+                        ),
+                        Some(hub) => {
+                            match tokio::time::timeout(
+                                mcp::MCP_CALL_TIMEOUT,
+                                hub.call(&tool_name, &args),
+                            )
+                            .await
+                            {
+                                Ok(result) => result,
+                                Err(_) => Err(format!(
+                                    "mcp: {} did not answer within {}s; the server may be hung",
+                                    tool_name,
+                                    mcp::MCP_CALL_TIMEOUT.as_secs()
+                                )),
+                            }
                         }
-                    }
-                }
+                    },
+                    None,
+                )
             } else {
                 // Run blocking tool work off the async worker so the UI can
                 // paint the request while a slow command runs. The note scope is
                 // set inside the blocking task because that is the thread
                 // `execute_tool` actually runs on.
                 let name = tool_name.clone();
+                let reads_image = name == "read_image";
                 // The tool gets the same resolved path the policy just approved,
                 // so the file checked and the file opened cannot differ. Only a
                 // path argument is rewritten (see `with_resolved_paths`).
@@ -717,18 +727,30 @@ pub(super) async fn run_turn_inner<'a>(
                 let owner = todo_owner.clone();
                 let label = todo_label.clone();
                 match tokio::task::spawn_blocking(move || {
-                    tools::with_background_owner(Some(&owner), || {
+                    let result = tools::with_background_owner(Some(&owner), || {
                         tools::with_decision_owner(Some(&owner), Some(&label), || {
                             tools::with_todo_owner(Some(&owner), Some(&label), || {
                                 tools::with_note_scope(Some(&run), || execute_tool(&name, &args))
                             })
                         })
-                    })
+                    });
+                    // Read the bytes on the same worker that just validated the
+                    // file, so the path the policy approved and the bytes attached
+                    // cannot differ. A read that fails here is not a turn failure:
+                    // the tool already reported what it found.
+                    let image = if result.is_ok() && reads_image {
+                        args.get("path")
+                            .and_then(Value::as_str)
+                            .and_then(|path| tools::load_image(path).ok())
+                    } else {
+                        None
+                    };
+                    (result, image)
                 })
                 .await
                 {
-                    Ok(result) => result,
-                    Err(error) => Err(format!("tool task failed: {}", error)),
+                    Ok(pair) => pair,
+                    Err(error) => (Err(format!("tool task failed: {}", error)), None),
                 }
             };
             let is_error = result.is_err();
@@ -806,6 +828,45 @@ pub(super) async fn run_turn_inner<'a>(
             *next_seq += 1;
 
             history.push(ChatMessage::tool_result(call.id, result_str));
+
+            // The image a `read_image` call just validated. It travels as a user
+            // message rather than a tool part: that is the shape every supported
+            // provider accepts, and it keeps `role: "tool"` a string row.
+            if let Some(image) = image {
+                let caption = format!(
+                    "[image from read_image: {} ({})]",
+                    image.path,
+                    image.label()
+                );
+                let assets: Vec<store::AssetRef> =
+                    match store.put_asset(&image.data, &image.mime, &image.path) {
+                        Ok(asset) => vec![asset],
+                        Err(error) => {
+                            observer.warning(&format!(
+                                "could not keep the image, so it will not survive a resume: {error:#}"
+                            ));
+                            Vec::new()
+                        }
+                    };
+                observer.info(&format!(
+                    "attached {} ({}) so the model can look at it",
+                    image.path,
+                    image.label()
+                ));
+                history.push(ChatMessage::with_image(
+                    Role::USER,
+                    caption.clone(),
+                    &image.mime,
+                    &image.data,
+                ));
+                store.append_message_with_assets(
+                    &session.id,
+                    *next_seq,
+                    &NewMessage::user(&caption),
+                    &assets,
+                )?;
+                *next_seq += 1;
+            }
         }
         // Loop again so the model sees the tool results.
     }

@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 agents = { path = "../agents" }
 anyhow.workspace = true
+base64.workspace = true
 chat = { path = "../chat" }
 chat-protocol = { path = "../chat-protocol" }
 commands = { path = "../commands" }

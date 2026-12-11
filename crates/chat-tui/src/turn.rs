@@ -189,8 +189,14 @@ pub(super) enum Submission<'a> {
         text: &'a str,
         display: Option<&'a str>,
     },
-    /// A prompt the caller composed, sent verbatim.
-    Composed { prompt: &'a str, display: &'a str },
+    /// A prompt the caller composed, sent verbatim. `images` are the pictures an
+    /// `@image.png` in the *task* attached; they ride with the composed prompt
+    /// because the mention was expanded before the skill wrapped it.
+    Composed {
+        prompt: &'a str,
+        display: &'a str,
+        images: &'a [repl::PendingImage],
+    },
 }
 
 impl Submission<'_> {
@@ -264,8 +270,10 @@ pub(super) async fn run_ui_turn(
                 )
                 .await
             }
-            Submission::Composed { prompt, .. } => {
-                repl::submit_turn(
+            Submission::Composed {
+                prompt, images, ..
+            } => {
+                repl::submit_turn_with_images(
                     client,
                     session,
                     api_key,
@@ -274,6 +282,7 @@ pub(super) async fn run_ui_turn(
                     next_seq,
                     store,
                     prompt,
+                    images,
                     &mut observer,
                     &mut approver,
                     steering,

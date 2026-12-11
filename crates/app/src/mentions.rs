@@ -21,8 +21,8 @@ use agents::AgentStore;
 use store::Session;
 
 pub use mentions::{
-    AgentInfo, Expanded, McpInfo, MentionEntry, SkillInfo, ToolInfo, collect_entries,
-    expand_mentions_all, expand_mentions_full, expand_mentions_with,
+    AgentInfo, Expanded, ImageRef, MAX_IMAGE_BYTES, McpInfo, MentionEntry, SkillInfo, ToolInfo,
+    collect_entries, expand_mentions_all, expand_mentions_full, expand_mentions_with,
 };
 
 /// Expands mentions relative to `base`, resolving `@<name>` against the

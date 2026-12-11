@@ -93,6 +93,14 @@ pub fn thresholds() -> Thresholds {
 
 /// Roughly four characters per token, the usual English/code estimate.
 const CHARS_PER_TOKEN: usize = 4;
+/// A conservative per-image estimate for the gauge.
+///
+/// OpenAI's high-detail formula is a base plus one 170-token unit per 512×512
+/// tile, so a 1024×1024 image is ~765 tokens and a 4k screenshot is well over
+/// 1k. Without a decoder the dimensions are unknown, so the estimate assumes a
+/// large image: over-reporting a budget is recoverable, under-reporting is how a
+/// turn hits a hard context error mid-conversation.
+const IMAGE_TOKENS: usize = 1_200;
 /// Input budget for a single summarization request (keeps one request inside
 /// most context windows even when the whole transcript is much larger).
 const SUMMARY_INPUT_CHARS: usize = 48_000;
@@ -105,21 +113,29 @@ const MESSAGE_CHARS: usize = 2_000;
 
 /// Clip for one tool call argument or result, which is rendered as a single
 /// line of the form `- bash: cargo test → ok`.
-const TOOL_CHARS: usize = 240;
+///
+/// Large enough to keep a full compiler or test error intact: the exact error
+/// text is one of the things the next session cannot recover, and clipping it to
+/// a couple of hundred characters used to leave the summarizer with the first
+/// half of the message.
+const TOOL_CHARS: usize = 600;
 
 /// Most file paths carried over as observed facts.
-const MAX_FILES: usize = 12;
+///
+/// Generous, because the point of the brief is correctness and the next session
+/// has no other way back to a path that was opened once.
+const MAX_FILES: usize = 40;
 /// Most commands carried over as observed facts.
-const MAX_COMMANDS: usize = 8;
+const MAX_COMMANDS: usize = 20;
 
-pub const SUMMARY_SYSTEM_PROMPT: &str = "You compress a coding-assistant conversation into a short brief that the assistant can continue from. Keep only what it needs to keep working: what the user wants, what was decided, and what is left.\n\nReply with ONLY the lines below, and leave a line out entirely when it does not apply. No prose, no headings, no preamble.\n- GOAL: <what the user is trying to achieve, one sentence>\n- DONE: <something now finished, one line each, at most 3>\n- NEXT: <something still outstanding, one line each, at most 3>\n- DECISION: <a choice made and why, one line each, at most 3>\n- BLOCKER: <an unresolved error or open question, one line each, at most 2>\n\nRules: keep each line under 100 characters. Drop anything the user did not ask for, any description of how a tool works, and any restatement of the transcript. Files and commands are collected separately, so do not list them yourself.";
+pub const SUMMARY_SYSTEM_PROMPT: &str = "You write the resume brief that a coding assistant will continue from after its older messages are dropped. The assistant will never see the transcript again, so anything you leave out is lost. Correctness matters far more than brevity: be specific, and write facts rather than narration.\n\nReply with only the sections that apply, one item per line, no preamble, and no headings other than these:\n- GOAL: what the user is trying to achieve, including any acceptance condition they stated\n- STATE: what the work is doing right now: the current approach, the constraint that shaped it, and anything surprising learned (a wrong assumption, a version quirk, a provider limit)\n- DONE: what is finished, what verified it, and what was left unfinished or reverted\n- NEXT: the next concrete steps in order; name the file or command for each\n- FILES: where the important code lives, one per line as `path` — what it contains and why it matters. Include `file:line`, type or function names when you know them. Leave out files that were only glanced at\n- DECISION: a choice made and the reason, including approaches rejected and why\n- BLOCKER: an unresolved error, failing test or open question, with the exact error text\n- COMMAND: a command whose exact spelling matters (a filter that reproduces a failure, an unusual flag). Skip plain build, test, lint and git commands: the project's AGENTS.md or README already documents those\n\nRules: keep identifiers, paths, error strings, versions and flags verbatim. Do not describe how a tool works, do not restate the transcript, and do not mention the compaction itself. Prefer several specific lines over one vague one. A detailed brief that is correct beats a short one that loses context.";
 
 /// Output cap for one summarization request, sent as `max_output_tokens`.
 ///
 /// A two-page brief is plenty; the previous 131_072-token cap let one summary
 /// grow larger than the history it was replacing, which defeated the point of
 /// compacting.
-pub const SUMMARY_MAX_OUTPUT_TOKENS: usize = 2_048;
+pub const SUMMARY_MAX_OUTPUT_TOKENS: usize = 8_192;
 
 /// Result of a successful compaction.
 #[derive(Debug, Clone)]
@@ -252,7 +268,13 @@ pub fn estimate_tokens(history: &[ChatMessage]) -> usize {
                         .sum()
                 })
                 .unwrap_or(0);
-            (content + calls) / CHARS_PER_TOKEN + 4
+            // An image has no characters to count, and providers bill it far above
+            // its byte size: OpenAI charges a base plus one unit per 512×512 tile.
+            // The dimensions are not known here (no decoder, deliberately), so this
+            // is the conservative high-detail estimate for a large image. It drives
+            // the gauge and the pre-send warning, never a bill.
+            let images = message.parts.iter().filter(|part| part.is_image()).count();
+            (content + calls) / CHARS_PER_TOKEN + 4 + images * IMAGE_TOKENS
         })
         .sum()
 }
@@ -293,17 +315,43 @@ pub fn plan(
 /// `max_output_tokens` would otherwise let a "summary" be larger than the
 /// history it replaced. Truncating here keeps a bad provider from undoing the
 /// compaction it was asked to perform.
-pub const SUMMARY_MAX_CHARS: usize = 8_000;
+pub const SUMMARY_MAX_CHARS: usize = 32_000;
+
+/// Opening line of the summary message. Kept as a constant because a later
+/// compaction has to recognise the previous summary by its shape.
+pub const SUMMARY_PREFIX: &str = "Summary of the conversation so far (older messages were compacted):";
 
 /// Canonical summary message inserted into history (and replayed on resume).
 pub fn summary_message(summary: &str) -> ChatMessage {
     ChatMessage::new(
         Role::SYSTEM,
         format!(
-            "Summary of the conversation so far (older messages were compacted):\n{}",
+            "{}\n{}",
+            SUMMARY_PREFIX,
             clip(summary.trim(), SUMMARY_MAX_CHARS)
         ),
     )
+}
+
+/// The compaction summary already present in `history`, without its header.
+///
+/// [`transcript`] skips system rows, and the summary is a system row, so without
+/// this the second compaction of a session would summarize only what happened
+/// since the first and silently drop everything the first one preserved.
+/// `apply` puts the summary directly after the standing system prompt, and
+/// resumed sessions rebuild it with [`summary_message`], so matching the header
+/// finds it in both cases.
+pub fn previous_summary(history: &[ChatMessage]) -> Option<String> {
+    history
+        .iter()
+        .filter(|message| message.is_system())
+        .filter_map(|message| message.content.as_deref())
+        .find_map(|content| {
+            content
+                .strip_prefix(SUMMARY_PREFIX)
+                .map(|rest| rest.trim().to_string())
+        })
+        .filter(|summary| !summary.is_empty())
 }
 
 /// Applies a summary to the transcript: the leading system prompt, the summary,
@@ -409,8 +457,16 @@ fn render_message(
     results: &std::collections::HashMap<&str, String>,
 ) -> String {
     let content = clip(message.content.as_deref().unwrap_or(""), MESSAGE_CHARS);
+    // A part cannot be summarized as text, but dropping the message entirely would
+    // make the summary claim the turn was empty. One marker line is the honest form.
+    let images = message.parts.iter().filter(|part| part.is_image()).count();
+    let marker = if images == 0 {
+        String::new()
+    } else {
+        format!(" [{} image(s) attached]", images)
+    };
     match message.role.as_str() {
-        "user" => format!("USER: {}", content),
+        "user" => format!("USER: {}{}", content, marker),
         "assistant" => {
             let mut rendered = if content.trim().is_empty() {
                 "ASSISTANT:".to_string()
@@ -470,7 +526,14 @@ fn tool_label(call: &ToolCall) -> String {
 /// than asking the model to repeat them) also means the TUI's expanded view and
 /// the model see the same summary.
 pub fn with_facts(summary: &str, messages: &[ChatMessage]) -> String {
-    let facts = fact_lines(messages);
+    with_prior_facts(summary, messages, "")
+}
+
+/// [`with_facts`] plus the facts a previous summary already recorded, so a
+/// second compaction does not lose the files and commands of the first span
+/// just because the model chose not to repeat them.
+fn with_prior_facts(summary: &str, messages: &[ChatMessage], previous: &str) -> String {
+    let facts = fact_lines(messages, previous);
     if facts.is_empty() {
         summary.to_string()
     } else if summary.trim().is_empty() {
@@ -480,14 +543,13 @@ pub fn with_facts(summary: &str, messages: &[ChatMessage]) -> String {
     }
 }
 
-/// The files this chunk touched and the commands it ran, so the model does not
-/// have to spend summary lines on them.
+/// The files the summarized span touched and the commands worth remembering.
 ///
 /// These are observed facts, not model judgement: a path appears because a tool
 /// opened or wrote it, and a command appears because the shell or a program tool
 /// ran it. Extracted mechanically so they cannot be hallucinated, dropped, or
 /// reformatted differently on every compaction.
-fn fact_lines(messages: &[ChatMessage]) -> String {
+fn fact_lines(messages: &[ChatMessage], previous: &str) -> String {
     let mut files: Vec<String> = Vec::new();
     let mut commands: Vec<String> = Vec::new();
     for message in messages {
@@ -515,7 +577,13 @@ fn fact_lines(messages: &[ChatMessage]) -> String {
                 }
                 "bash" => {
                     if let Some(command) = field("command") {
-                        push_unique(&mut commands, command, MAX_COMMANDS);
+                        // A plain build or test is already documented in the
+                        // project's AGENTS.md; repeating it crowds out the one
+                        // command that actually matters (a failing filter, an
+                        // unusual flag).
+                        if !is_routine_command(&command) {
+                            push_unique(&mut commands, command, MAX_COMMANDS);
+                        }
                     }
                 }
                 // A delegated task is the child's own instruction, not something
@@ -524,6 +592,16 @@ fn fact_lines(messages: &[ChatMessage]) -> String {
                 _ => {}
             }
         }
+    }
+
+    // The previous brief's facts go in after this span's, so a cap that is
+    // reached drops the oldest path rather than the work just done.
+    let (prior_files, prior_commands) = carried_facts(previous);
+    for path in prior_files {
+        push_unique(&mut files, path, MAX_FILES);
+    }
+    for command in prior_commands {
+        push_unique(&mut commands, command, MAX_COMMANDS);
     }
 
     let mut out = String::new();
@@ -538,6 +616,47 @@ fn fact_lines(messages: &[ChatMessage]) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Commands whose exact spelling the next session can recover from the
+/// project's own documentation: a plain build, test, check, lint, format or run.
+///
+/// Exact matches only, deliberately: `cargo test` adds nothing `AGENTS.md` does
+/// not already say, while `cargo test -p store` or a single-test filter is a
+/// fact the next session cannot derive.
+fn is_routine_command(command: &str) -> bool {
+    const ROUTINE: [&str; 8] = [
+        "cargo build",
+        "cargo test",
+        "cargo check",
+        "cargo clippy",
+        "cargo fmt",
+        "cargo run",
+        "cargo doc",
+        "make",
+    ];
+    let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    ROUTINE.contains(&normalized.as_str())
+}
+
+/// Reads the fact lines out of a previous summary, so they survive a second
+/// compaction instead of depending on the model repeating them.
+fn carried_facts(previous: &str) -> (Vec<String>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut commands = Vec::new();
+    for line in previous.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("FILES TOUCHED: ") {
+            for path in rest.split(',').map(str::trim).filter(|path| !path.is_empty()) {
+                push_unique(&mut files, path.to_string(), MAX_FILES);
+            }
+        } else if let Some(rest) = line.strip_prefix("COMMANDS RUN: ") {
+            for command in rest.split(';').map(str::trim).filter(|cmd| !cmd.is_empty()) {
+                push_unique(&mut commands, command.to_string(), MAX_COMMANDS);
+            }
+        }
+    }
+    (files, commands)
 }
 
 fn push_unique(items: &mut Vec<String>, value: String, max: usize) {
@@ -569,7 +688,7 @@ fn clip_line(text: &str, max: usize) -> String {
 ///
 /// Sizes are measured with the same rendering [`transcript`] uses, so a chunk
 /// cannot overflow the budget because its tool results were counted twice.
-fn chunks(messages: &[ChatMessage]) -> Vec<Vec<ChatMessage>> {
+fn chunks(messages: &[ChatMessage], budget: usize) -> Vec<Vec<ChatMessage>> {
     let empty = std::collections::HashMap::new();
     let mut chunks = Vec::new();
     let mut current: Vec<ChatMessage> = Vec::new();
@@ -581,7 +700,7 @@ fn chunks(messages: &[ChatMessage]) -> Vec<Vec<ChatMessage>> {
         } else {
             render_message(message, &empty).chars().count() + 1
         };
-        if !current.is_empty() && size + length > SUMMARY_INPUT_CHARS {
+        if !current.is_empty() && size + length > budget {
             chunks.push(std::mem::take(&mut current));
             size = 0;
         }
@@ -616,10 +735,22 @@ where
 
     let start = usize::from(history.first().is_some_and(|message| message.is_system()));
 
+    // A previous summary is the starting point, not something to replace: the
+    // older messages it describes are already gone, so folding the new span in
+    // is the only way they survive. Its fact lines are carried mechanically as
+    // well, because the model may not repeat them.
+    let previous = previous_summary(history);
+    let previous_text = previous.clone().unwrap_or_default();
+
     // Fold large prefixes in several requests so the summarizer itself does not
-    // overflow the window it is trying to free.
-    let mut carried: Option<String> = None;
-    for chunk in chunks(&history[..split]) {
+    // overflow the window it is trying to free. The previous brief rides in the
+    // prompt, so the transcript budget must leave room for it: a full summary
+    // plus a full chunk would otherwise overflow the window itself.
+    let overhead = SUMMARY_SYSTEM_PROMPT.chars().count() + previous_text.chars().count() + 512;
+    let budget = SUMMARY_INPUT_CHARS.saturating_sub(overhead).max(MESSAGE_CHARS);
+
+    let mut carried: Option<String> = previous;
+    for chunk in chunks(&history[..split], budget) {
         let input = summary_input(carried.as_deref(), &chunk);
         let summary = summarize(input).await?;
         let summary = summary.trim().to_string();
@@ -628,7 +759,7 @@ where
         }
         // The facts accumulate across chunks: the last chunk only knows the
         // files it saw, but the summary has to cover the whole span.
-        carried = Some(with_facts(&summary, &history[..split]));
+        carried = Some(with_prior_facts(&summary, &history[..split], &previous_text));
     }
     let summary = carried.ok_or_else(|| anyhow!("nothing to summarize"))?;
 

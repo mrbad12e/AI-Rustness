@@ -9,7 +9,7 @@ fn migrations_apply_once_and_survive_reopen() {
 			.conn
 			.pragma_query_value(None, "user_version", |row| row.get(0))
 			.unwrap();
-		assert_eq!(version, 11);
+		assert_eq!(version, 12);
 	}
 	{
 		let store = Store::open(tmp.db()).unwrap();
@@ -17,7 +17,7 @@ fn migrations_apply_once_and_survive_reopen() {
 			.conn
 			.pragma_query_value(None, "user_version", |row| row.get(0))
 			.unwrap();
-		assert_eq!(version, 11);
+		assert_eq!(version, 12);
 	}
 }
 

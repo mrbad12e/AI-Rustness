@@ -48,6 +48,7 @@ fn filesystem_server() -> McpInfo {
 
 mod paths;
 mod agent_mentions;
+mod images;
 mod mcp_mentions;
 mod tokens;
 mod ranking;

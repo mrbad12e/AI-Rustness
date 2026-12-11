@@ -253,6 +253,7 @@ fn poll_until_settled(id: &str) -> String {
 
 mod str_replace_tools;
 mod file_tools;
+mod image_tools;
 mod bash_tools;
 mod sandbox_tools;
 mod web_tools;

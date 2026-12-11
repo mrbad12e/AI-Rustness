@@ -56,6 +56,9 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		// ---- tool axis ----
 		Rule::allow_tool("read_file"),
 		Rule::allow_tool("read_lines"),
+		// Reading a picture is a read on the same path axis as `read_file`, checked
+		// by `action_for_tool`; the tool name is not a second decision.
+		Rule::allow_tool("read_image"),
 		Rule::allow_tool("list_dir"),
 		Rule::allow_tool("find_files"),
 		Rule::allow_tool("grep"),
@@ -98,6 +101,9 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		// `bash` is still sandboxed, with no network unless the session approved one.
 		Rule::allow_tool("web_fetch"),
 		Rule::allow_tool("web_search"),
+		// Generating writes a file at a path the model chose, so it asks: it is a
+		// writer with a cost attached, not a read of something already there.
+		Rule::ask_tool("generate_image"),
 		// A future tool has to be named; do not let it inherit "allow".
 		Rule::ask_tool("*"),
 		// The target axis for web tools. A sub-agent's own rules must repeat this:

@@ -36,7 +36,8 @@ root.
 | Linux | `bwrap`, preceded by `prlimit` when a ceiling is set | yes |
 | Linux, opt-in | Landlock (`HARNESS_SANDBOX_BACKEND=landlock`) | yes |
 | macOS | `sandbox-exec` (seatbelt) | no |
-| anything else (for example Windows) | **refused** | n/a |
+| Windows | AppContainer profile + Job Object | yes |
+| anything else | **refused** | n/a |
 
 Which Linux backend a command gets is decided once, by `choose_backend`, and
 `availability()` goes through the same function, so `/doctor` cannot promise a
@@ -47,6 +48,43 @@ through `SandboxedCommand::new`, and an unsandboxed command would hand a granted
 interpreter the real `$HOME`, the network and every inherited secret — silently.
 So on a target with no backend every call returns an error naming the platforms
 that do work; the type itself cannot represent an unconfined command.
+
+### Windows: AppContainer and a Job Object
+
+Windows has no `bwrap`/`sandbox-exec` equivalent, so `crates/tools/src/sandbox/windows.rs`
+builds the confinement from two primitives:
+
+- **AppContainer** is the filesystem and network boundary. A profile named
+  `my-rust-harness-sandbox` is created once per process and its SID is granted
+  access to the launch directory (`modify`), `%TEMP%` (`modify`), the session's
+  directory grants, and `~/.agents/skills`, `CARGO_HOME` and `RUSTUP_HOME`
+  read-only. `%USERPROFILE%` gets no grant, so `~/.ssh`, `~/.aws` and
+  `~/.agents/config.json` are denied. The child is created with no
+  `internetClient` capability, so it cannot open a socket; `request_access`
+  with `network: true` adds the `internetClient` and
+  `privateNetworkClientServer` capability SIDs.
+- **Job Object** is the lifecycle and resource boundary. It carries
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (the `--die-with-parent` equivalent),
+  `ACTIVE_PROCESS` and process/job memory limits from the same
+  `HARNESS_SANDBOX_*` variables, and `TerminateJobObject` kills the whole tree on
+  a timeout. The process is created `CREATE_SUSPENDED`, assigned to the job, then
+  resumed, so a fast command cannot exit before the assignment.
+
+The grants are ACL entries added with `icacls`, so **they persist on the
+user's directories** after the process exits; the stable profile name means a
+later run reuses them instead of duplicating them. That is a real side effect,
+not a bug, and it means a **one-turn grant is not one-turn on Windows**: the ACE
+outlives the approval, exactly like a session or project grant. Revoke it with
+`icacls <dir> /remove:g *<profile-sid>` if that matters. Grants are additive,
+like Landlock's rules: a read-only grant inside a writable directory cannot
+narrow it.
+
+`std::process::Command` is not used to start the child. An AppContainer token is
+a `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` process attribute, and
+`CommandExt::raw_attribute` is still unstable, so the backend builds the
+attribute list, pipes, environment block and quoted command line itself and
+calls `CreateProcessW`. `ChildProcess` in `sandbox.rs` hides the difference from
+`run`/`run_output`/`spawn_output`, which keep their signatures.
 
 ## Two boundaries
 
@@ -232,6 +270,14 @@ than claiming a ceiling the platform ignores.
 `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `COLORTERM`, `LANG`,
 `LANGUAGE`, `TZ`, `CARGO_HOME`, `RUSTUP_HOME`, plus every `LC_*`.
 
+Windows needs a different list (`SANDBOX_ENV_WINDOWS` and
+`apply_sandbox_env_windows`): `SystemRoot`, `windir`, `SystemDrive`, `ComSpec`,
+`PATHEXT`, `TEMP`/`TMP`, `USERPROFILE`, `ProgramFiles*`, `ProgramData` and the
+same `CARGO_HOME`/`RUSTUP_HOME`/`LC_*` entries. Without `SystemRoot` and
+`ComSpec` even `cmd.exe` cannot start. `USERPROFILE` is passed as a path even
+though the AppContainer denies the directory, because tools expect the variable
+to exist.
+
 The harness process carries provider tokens and session sockets; a granted
 interpreter can print any variable it inherits. So `KAGGLE_API_TOKEN`,
 `SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`, `XAUTHORITY`, `DISPLAY`, and
@@ -360,6 +406,11 @@ command can then reach anything the host can.
 - **macOS.** `sandbox-exec` gets the environment allowlist, but the seatbelt
   profile still allows all reads; the whitelist root and the resource limits are
   Linux/bwrap only.
+- **Windows ACLs.** The AppContainer grants are persistent ACEs on the granted
+  directories. A directory granted once stays readable/writable by that profile
+  until the ACE is removed by hand. The backend also cannot hide `/proc`
+  equivalents or prevent a granted interpreter from running another program; it
+  bounds what that program can touch.
 - **A compromised `bwrap` or kernel.** The sandbox is only as strong as the
   namespace primitives it uses.
 
@@ -377,6 +428,8 @@ command can then reach anything the host can.
 | no-backend refusal | `SandboxedCommand::new`, `availability`, `PLATFORM_UNSUPPORTED` |
 | backend choice | `Backend`, `choose_backend`, `resolve_backend` |
 | Landlock | `landlock_ruleset`, `attach_landlock`, `landlock_abi` |
+| Windows backend | `sandbox/windows.rs` — `Profile`, `grant_paths`, `spawn`, `WinChild` |
+| Windows child handle | `ChildProcess` in `sandbox.rs` |
 | policy | `crates/permissions/src/rules/defaults.rs` |
 | grant-to-policy bridge | `crates/chat/src/turn/policy.rs` — `policy_for_session` |
 | tests | `crates/tools/test/tools.rs` (sandbox section) |

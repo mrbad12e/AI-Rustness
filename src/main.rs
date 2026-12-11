@@ -2,6 +2,7 @@ mod subagent;
 
 use std::env;
 use std::error::Error;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process;
 use std::time::Duration;
@@ -19,7 +20,11 @@ use store::{NewSession, Store};
 struct Cli {
     db: Option<PathBuf>,
     list: bool,
+    /// `--gc-assets` deletes image files no message references, then exits.
+    gc_assets: bool,
     resume: Option<String>,
+    /// `--continue` resolves to the newest session started in this directory.
+    continue_session: bool,
     rename: Option<(String, String)>,
     delete: Option<String>,
     thinking: Option<bool>,
@@ -27,7 +32,6 @@ struct Cli {
     provider: Option<String>,
     prompt: Option<String>,
     choose: bool,
-    tui: bool,
     /// `--schedules` lists jobs; `--schedule-add <name>` defines one.
     schedules: bool,
     schedule_add: Option<String>,
@@ -49,7 +53,9 @@ fn usage() -> &'static str {
 
 Options:
   -l, --list                  List saved sessions and exit
+      --gc-assets             Delete image files no message references, and exit
   -r, --resume <ID>           Resume a session by id prefix or 'latest'
+  -c, --continue              Continue the newest session started in this directory
       --rename <ID> <TITLE>   Rename a session and exit
       --delete <ID>           Delete a session (and its messages) and exit
       --thinking              Enable extended thinking (the default)
@@ -58,7 +64,6 @@ Options:
       --no-stream             Disable streamed responses
       --provider <NAME>       Use a saved provider for a new session
       --prompt <TEXT>         Send one prompt, save the turn, and exit
-      --tui                   Use the full-screen terminal UI
       --choose                Show the provider/model menus even if a model is saved
       --db <PATH>             Database path (default: $HOME/.agents/harness.db)
       --schedules             List scheduled jobs and their last runs
@@ -95,7 +100,9 @@ fn parse_args() -> Result<Cli, String> {
                         "--resume requires an id, prefix, or 'latest'".to_string()
                     })?);
             }
+            "--continue" | "-c" => cli.continue_session = true,
             "--list" | "-l" => cli.list = true,
+            "--gc-assets" => cli.gc_assets = true,
             "--schedules" => cli.schedules = true,
             "--schedule-enable" => {
                 cli.schedule_enable =
@@ -151,7 +158,6 @@ fn parse_args() -> Result<Cli, String> {
             "--stream" => cli.stream = Some(true),
             "--no-stream" => cli.stream = Some(false),
             "--choose" => cli.choose = true,
-            "--tui" => cli.tui = true,
             "--provider" => {
                 cli.provider = Some(
                     args.next()
@@ -202,9 +208,12 @@ fn parse_args() -> Result<Cli, String> {
         }
     }
 
+    if cli.resume.is_some() && cli.continue_session {
+        return Err("--resume and --continue both name the session to open".to_string());
+    }
     let actions = [
         cli.list,
-        cli.resume.is_some(),
+        cli.resume.is_some() || cli.continue_session,
         cli.rename.is_some(),
         cli.delete.is_some(),
     ]
@@ -212,19 +221,18 @@ fn parse_args() -> Result<Cli, String> {
     .filter(|active| *active)
     .count();
     if actions > 1 {
-        return Err("choose only one of --list, --resume, --rename, --delete".to_string());
+        return Err(
+            "choose only one of --list, --resume/--continue, --rename, --delete".to_string()
+        );
     }
-    if cli.resume.is_some() && (cli.provider.is_some() || cli.choose) {
-        return Err("--provider and --choose only apply to new sessions, not --resume".to_string());
+    if (cli.resume.is_some() || cli.continue_session) && (cli.provider.is_some() || cli.choose) {
+        return Err(
+            "--provider and --choose only apply to new sessions, not --resume/--continue"
+                .to_string(),
+        );
     }
     if cli.prompt.is_some() && (cli.list || cli.rename.is_some() || cli.delete.is_some()) {
         return Err("--prompt cannot be combined with --list, --rename, or --delete".to_string());
-    }
-    if cli.tui && cli.prompt.is_some() {
-        return Err("choose one of --tui or --prompt".to_string());
-    }
-    if cli.tui && (cli.list || cli.rename.is_some() || cli.delete.is_some()) {
-        return Err("--tui cannot be combined with --list, --rename, or --delete".to_string());
     }
     if cli.provider.as_deref().is_some_and(str::is_empty) {
         return Err("--provider must not be empty".to_string());
@@ -338,7 +346,55 @@ fn install_project_config() -> app::project::Loaded {
     if let Some(ttl) = chat::cache::ttl() {
         eprintln!("config: response caching enabled (TTL {}s)", ttl.as_secs());
     }
+    install_image_provider(&loaded.config);
     loaded
+}
+
+/// Hands `generate_image` its endpoint, model and default directory.
+///
+/// The key comes from `~/.agents/credential/config.json`, resolved by the
+/// provider name the `[image]` section names — never from the project file, which
+/// is safe to commit. A provider that is missing or unreadable is reported and
+/// leaves the tool in its "not configured" state rather than failing the run: a
+/// project that only adds a price table must keep working.
+fn install_image_provider(config: &app::project::ProjectConfig) {
+    let Some(setting) = &config.image else {
+        return;
+    };
+    let providers = match app::config::load_config() {
+        Ok(providers) => providers,
+        Err(error) => {
+            eprintln!("! image: could not read the provider config: {error}");
+            return;
+        }
+    };
+    let Some(provider) = providers.get(&setting.provider) else {
+        eprintln!(
+            "! image: no provider named '{}' in ~/.agents/credential/config.json; \
+             generate_image is unavailable",
+            setting.provider
+        );
+        return;
+    };
+    // A relative directory is relative to the launch directory, the same rule every
+    // other tool path follows; resolving it here means the tool never has to guess.
+    let dir = std::path::Path::new(&setting.dir);
+    let dir = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::path::Path::new(&chat::launch_dir()).join(dir)
+    };
+    tools::configure_images(Some(tools::ImageConfig {
+        base_url: provider.base_url.clone(),
+        api_key: provider.key.clone(),
+        model: setting.model.clone(),
+        size: setting.size.clone(),
+        dir,
+    }));
+    eprintln!(
+        "config: image generation via {} ({}, {})",
+        setting.provider, setting.model, setting.size
+    );
 }
 
 /// Resolve a schedule by exact name (names are unique), for the management flags.
@@ -654,7 +710,7 @@ async fn choose_new_target(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let cli = match parse_args() {
+    let mut cli = match parse_args() {
         Ok(cli) => cli,
         Err(error) => {
             eprintln!("error: {}\n\n{}", error, usage());
@@ -665,6 +721,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let client = reqwest::Client::new();
     let db_path = database_path(&cli)?;
     let mut store = Store::open(&db_path)?;
+    // `--continue` names no id: it means "the newest conversation started here".
+    // Resolved against the canonical working directory, the same spelling
+    // `create_session` stores, so a resumed session only matches when the tools
+    // would resolve against the same tree. Sub-agent children are excluded:
+    // they are stored sessions, but not ones the user opened.
+    if cli.continue_session {
+        let cwd = env::current_dir()?.canonicalize()?.display().to_string();
+        let id = store.latest_root_session_in(&cwd)?.ok_or_else(|| {
+            format!("no saved session to continue in {} (start one, or use --resume <id>)", cwd)
+        })?;
+        cli.resume = Some(id);
+    }
     // The model's knowledge tools (`recall`, `note_*`, `memory_*`) reach the same
     // database. Set before any session runs; a second call is a no-op.
     tools::set_knowledge_db(&db_path);
@@ -704,6 +772,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     if cli.list {
         print_sessions(&store)?;
+        return Ok(());
+    }
+    // Explicit rather than automatic: the sweep deletes files, and a second
+    // database in the same directory shares the asset store. A user who wants the
+    // space back asks for it (see `docs/images.md`).
+    if cli.gc_assets {
+        let removed = store.gc_assets()?;
+        println!("Reclaimed {} unused image asset file(s).", removed);
         return Ok(());
     }
 
@@ -894,7 +970,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .await?;
             }
             None => {
-                if cli.tui {
+                // The full-screen UI needs a terminal; a piped stdin (scripted
+                // runs, tests) keeps the line REPL rather than failing at the
+                // first draw.
+                if std::io::stdin().is_terminal() {
                     chat_tui::run_chat(
                         &client,
                         &loaded.session,
@@ -1012,33 +1091,33 @@ async fn main() -> Result<(), Box<dyn Error>> {
             )
             .await?;
         }
-        None => {
-            if cli.tui {
-                chat_tui::run_chat(
-                    &client,
-                    &session,
-                    &target.api_key,
-                    &cfg,
-                    &mut store,
-                    options,
-                    history,
-                    next_seq,
-                )
-                .await?;
-            } else {
-                run_chat(
-                    &client,
-                    &session,
-                    &mut target.api_key,
-                    &cfg,
-                    &mut store,
-                    options,
-                    history,
-                    next_seq,
-                )
-                .await?;
+                    None => {
+                if std::io::stdin().is_terminal() {
+                    chat_tui::run_chat(
+                        &client,
+                        &session,
+                        &target.api_key,
+                        &cfg,
+                        &mut store,
+                        options,
+                        history,
+                        next_seq,
+                    )
+                    .await?;
+                } else {
+                    run_chat(
+                        &client,
+                        &session,
+                        &mut target.api_key,
+                        &cfg,
+                        &mut store,
+                        options,
+                        history,
+                        next_seq,
+                    )
+                    .await?;
+                }
             }
-        }
     }
 
     Ok(())

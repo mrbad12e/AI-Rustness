@@ -1,13 +1,19 @@
 use std::io::{self, Read};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
+#[cfg(not(windows))]
+use std::process::Child;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use permissions::AccessGrant;
+
+#[cfg(windows)]
+#[path = "sandbox/windows.rs"]
+mod windows;
 
 /// Directories the user approved for this session, layered on top of the
 /// always-writable launch directory and `/tmp`. Process-wide because tools run
@@ -418,7 +424,11 @@ pub fn availability() -> Result<String, String> {
             }
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        windows::availability()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         Err(PLATFORM_UNSUPPORTED.to_string())
     }
@@ -427,8 +437,8 @@ pub fn availability() -> Result<String, String> {
 /// The one sentence every no-backend path returns. It names the platforms that
 /// do work, because "operation not supported" tells a user nothing they can act
 /// on — and this refusal must never be mistaken for a transient failure.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const PLATFORM_UNSUPPORTED: &str = "sandbox unavailable: this platform has no sandbox backend, so the command was not run; use Linux (bubblewrap) or macOS (sandbox-exec)";
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+const PLATFORM_UNSUPPORTED: &str = "sandbox unavailable: this platform has no sandbox backend, so the command was not run; use Linux (bubblewrap), macOS (sandbox-exec) or Windows (AppContainer)";
 
 impl SandboxedCommand {
 	/// Builds a command with the current working directory as the writable project root.
@@ -448,13 +458,13 @@ impl SandboxedCommand {
     ) -> io::Result<Self> {
         let command = command.as_ref();
         let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
-        // `sandbox-exec` cannot apply these, so only the Linux branch reads them.
-        #[cfg(not(target_os = "linux"))]
+        // `sandbox-exec` cannot apply these, so only Linux and Windows read them.
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = limits;
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let project = std::env::current_dir()?.canonicalize()?;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let _ = (command, &args);
 
         #[cfg(target_os = "macos")]
@@ -617,13 +627,40 @@ impl SandboxedCommand {
             });
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(windows)]
+        {
+            // The command is only a carrier for the program, its arguments, its
+            // cwd and its allowlisted environment; `spawn_output` reads those
+            // back and starts it with `CreateProcessW` inside an AppContainer.
+            let project = std::env::current_dir()?.canonicalize()?;
+            let mut cmd = Command::new(command);
+            cmd.args(&args).current_dir(&project);
+            apply_sandbox_env_windows(&mut cmd);
+            // Fail closed here, not at spawn: `/doctor` and `new` must agree
+            // that the backend is usable before a turn is accepted.
+            windows::prepare(&project)?;
+            return Ok(Self {
+                command: cmd,
+                timeout: COMMAND_TIMEOUT,
+                limits,
+                // AppContainer denies `%USERPROFILE%` by withholding the grant;
+                // the path still exists but is inaccessible.
+                masked_home: std::env::home_dir()
+                    .filter(|home| home.is_dir())
+                    .map(|home| vec![home.display().to_string()])
+                    .unwrap_or_default(),
+                masked_runtime: Vec::new(),
+            });
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             // The silent-widening bug this branch used to be: a plain
             // `Command::new` with `sandboxed: false`. On a target without a
             // backend that was the *implemented* behaviour, so every `bash` call
             // ran with the real `$HOME`, the network, and the inherited
-            // environment while the docs said Windows was unsupported. Refuse.
+            // environment while the docs said the platform was unsupported.
+            // Refuse.
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 PLATFORM_UNSUPPORTED,
@@ -755,30 +792,40 @@ impl SandboxedCommand {
     /// — because "the job is unbounded" must not buy it a wider view of the
     /// machine than a bounded `bash` call gets.
     pub fn spawn_output(&mut self) -> io::Result<SpawnedCommand> {
-        self.command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = self.command.spawn()?;
-
-        let stdout = Arc::new(Mutex::new(Vec::new()));
-        let stderr = Arc::new(Mutex::new(Vec::new()));
-        let readers = Arc::new(AtomicUsize::new(0));
-
-        if let Some(pipe) = child.stdout.take() {
-            readers.fetch_add(1, Ordering::SeqCst);
-            read_in_background(pipe, Arc::clone(&stdout), Arc::clone(&readers));
+        // Windows cannot go through `Command::spawn`: the AppContainer token is
+        // a process attribute, so `sandbox/windows.rs` owns the pipes and calls
+        // `CreateProcessW` itself. Every other target keeps the std path.
+        #[cfg(windows)]
+        {
+            return windows::spawn(&mut self.command, self.limits);
         }
-        if let Some(pipe) = child.stderr.take() {
-            readers.fetch_add(1, Ordering::SeqCst);
-            read_in_background(pipe, Arc::clone(&stderr), Arc::clone(&readers));
+        #[cfg(not(windows))]
+        {
+            self.command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = self.command.spawn()?;
+
+            let stdout = Arc::new(Mutex::new(Vec::new()));
+            let stderr = Arc::new(Mutex::new(Vec::new()));
+            let readers = Arc::new(AtomicUsize::new(0));
+
+            if let Some(pipe) = child.stdout.take() {
+                readers.fetch_add(1, Ordering::SeqCst);
+                read_in_background(pipe, Arc::clone(&stdout), Arc::clone(&readers));
+            }
+            if let Some(pipe) = child.stderr.take() {
+                readers.fetch_add(1, Ordering::SeqCst);
+                read_in_background(pipe, Arc::clone(&stderr), Arc::clone(&readers));
+            }
+            Ok(SpawnedCommand {
+                child: ChildProcess { inner: child },
+                stdout,
+                stderr,
+                readers,
+            })
         }
-        Ok(SpawnedCommand {
-            child,
-            stdout,
-            stderr,
-            readers,
-        })
     }
 
     /// The error a command killed by its own timeout produces.
@@ -863,19 +910,62 @@ fn read_in_background(
     });
 }
 
+/// The child behind a [`SpawnedCommand`].
+///
+/// A newtype rather than a bare `Child` because the Windows backend cannot use
+/// `std::process::Command`: an AppContainer token is a process attribute and
+/// `CommandExt::raw_attribute` is still unstable, so `sandbox/windows.rs` calls
+/// `CreateProcessW` and owns raw handles instead.
+pub struct ChildProcess {
+    #[cfg(not(windows))]
+    inner: Child,
+    #[cfg(windows)]
+    inner: windows::WinChild,
+}
+
+impl ChildProcess {
+    pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        self.inner.try_wait()
+    }
+
+    pub fn id(&self) -> u32 {
+        self.inner.id()
+    }
+
+    /// Kills the whole process tree and reaps the child.
+    pub fn kill_tree(&mut self) {
+        #[cfg(not(windows))]
+        {
+            // Own process group, so the group id covers everything the command
+            // started; `--new-session`/`process_group(0)` made it the leader.
+            let _ = Command::new("kill")
+                .args(["-KILL", &format!("-{}", self.inner.id())])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = self.inner.kill();
+            let _ = self.inner.wait();
+        }
+        #[cfg(windows)]
+        {
+            self.inner.kill();
+        }
+    }
+}
+
 /// A started command whose streams are being captured, owned by whoever will
 /// reap it — a tool call reading to completion, or the background registry.
 pub struct SpawnedCommand {
-    pub child: Child,
+    pub child: ChildProcess,
     pub stdout: Arc<Mutex<Vec<u8>>>,
     pub stderr: Arc<Mutex<Vec<u8>>>,
     pub readers: Arc<AtomicUsize>,
 }
 
 impl SpawnedCommand {
-    /// Kills the whole process group and reaps the shell.
+    /// Kills the whole process tree and reaps the shell.
     pub fn kill(&mut self) {
-        kill_process_group(&mut self.child);
+        self.child.kill_tree();
     }
 
     /// Waits at most `DRAIN_GRACE` for the reader threads, then hands back what
@@ -957,23 +1047,6 @@ fn exit_error(status: std::process::ExitStatus, stderr: &str) -> io::Error {
         format!("{detail}: {stderr}")
     };
     io::Error::new(io::ErrorKind::Other, message)
-}
-
-/// Kills the command's process group so background children do not survive a
-/// timeout. On Linux bwrap is a session leader (`--new-session`), so the group
-/// id it was spawned with covers everything it started; the macOS `sandbox-exec`
-/// path opts into its own group in `SandboxedCommand::new`.
-fn kill_process_group(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{}", child.id())])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// Convenience: build and run a sandboxed command, capturing its stdout.
@@ -1306,6 +1379,7 @@ fn add_landlock_rule(
 		.map_err(landlock_error)
 }
 
+#[cfg(target_os = "linux")]
 fn landlock_error(error: impl std::fmt::Display) -> io::Error {
 	io::Error::new(io::ErrorKind::Other, format!("landlock: {error}"))
 }
@@ -1528,6 +1602,60 @@ fn apply_sandbox_env(cmd: &mut Command) {
     }
     for (name, value) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("LC_") {
+            cmd.env(&name, value);
+        }
+    }
+}
+
+/// Variables a sandboxed Windows command may inherit.
+///
+/// Deliberately not the Unix list: Windows cannot start even `cmd.exe` without
+/// `SystemRoot` and `ComSpec`, and its shell tooling keys off `PATHEXT`,
+/// `ProgramFiles*` and `SystemDrive`. `USERPROFILE` is passed as a *path* even
+/// though the AppContainer denies the directory, because tools expect the
+/// variable to exist; nothing under it is reachable.
+#[cfg(windows)]
+const SANDBOX_ENV_WINDOWS: &[&str] = &[
+    "SystemRoot",
+    "windir",
+    "SystemDrive",
+    "ComSpec",
+    "PATHEXT",
+    "PATH",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "HOME",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramData",
+    "CommonProgramFiles",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+];
+
+/// Replaces the child environment with [`SANDBOX_ENV_WINDOWS`] plus `LC_*`.
+///
+/// The harness carries provider keys, so a deny-list would have to name every
+/// secret and a new one would leak until it was added. The environment block is
+/// rebuilt from these pairs in `sandbox/windows.rs`.
+#[cfg(windows)]
+fn apply_sandbox_env_windows(cmd: &mut Command) {
+    cmd.env_clear();
+    for &name in SANDBOX_ENV_WINDOWS {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    for (name, value) in std::env::vars_os() {
+        if name.to_string_lossy().to_uppercase().starts_with("LC_") {
             cmd.env(&name, value);
         }
     }

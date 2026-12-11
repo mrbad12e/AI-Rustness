@@ -8,7 +8,13 @@ mod observer;
 mod options;
 mod usage;
 
-pub use message::{ChatMessage, FunctionCall, Role, ThinkingKwargs, ToolCall};
+pub use message::{
+    ChatMessage, ContentPart, FunctionCall, ImageUrl, Role, ThinkingKwargs, ToolCall,
+};
+
+#[cfg(test)]
+#[path = "../test/wire.rs"]
+mod wire_tests;
 pub use observer::{ChatObserver, SubagentEvent, SubagentInfo};
 pub use options::{
     DEFAULT_REQUEST_TIMEOUT_SECS, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_MAX_WAIT_SECS,

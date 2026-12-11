@@ -314,3 +314,50 @@ fn a_fenced_tool_output_cannot_close_its_own_markdown_fence() {
     // A body with a 3-backtick run must be wrapped in at least 4.
     assert!(text.contains("````text"), "{text}");
 }
+
+#[test]
+fn an_image_survives_a_json_export_and_import() {
+    let mut scratch = temp_store();
+    let base = session(&mut scratch.store);
+    let target = scratch.path().join("pictures.json");
+
+    let mut history = message_history();
+    history.push(ChatMessage::with_image(
+        Role::USER,
+        "[image: shot.png]",
+        "image/png",
+        &[1, 2, 3],
+    ));
+    transcript::export(&base, &history, Format::Json, Some(&target), scratch.path()).unwrap();
+
+    let outcome = transcript::import(&mut scratch.store, &base, "{}", &target).unwrap();
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    let loaded = scratch.store.load_session(&outcome.session.id).unwrap();
+    let row = loaded
+        .messages
+        .iter()
+        .find(|message| !message.assets.is_empty())
+        .expect("the imported session kept the image");
+    assert_eq!(row.assets[0].asset.mime, "image/png");
+    assert_eq!(row.assets[0].data.as_deref(), Some(&[1, 2, 3][..]));
+}
+
+#[test]
+fn a_markdown_export_names_an_image_instead_of_dropping_it_silently() {
+    let mut scratch = temp_store();
+    let base = session(&mut scratch.store);
+    let target = scratch.path().join("pictures.md");
+    let mut history = message_history();
+    history.push(ChatMessage::with_image(
+        Role::USER,
+        "see this",
+        "image/png",
+        &[1],
+    ));
+
+    transcript::export(&base, &history, Format::Markdown, Some(&target), scratch.path())
+        .unwrap();
+    let text = std::fs::read_to_string(&target).unwrap();
+    assert!(text.contains("1 image(s) attached"), "{text}");
+    assert!(text.contains("use JSON to keep them"), "{text}");
+}

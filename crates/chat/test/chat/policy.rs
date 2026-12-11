@@ -12,6 +12,19 @@ fn tool_calls_map_to_permission_actions() {
     let path = json!({"path": "src/main.rs"});
     assert_eq!(action("read_file", &path), Action::read_file("src/main.rs"));
     assert_eq!(action("read_lines", &path), Action::read_file("src/main.rs"));
+    // A picture is a read of that file; leaving the arm out would let the tool
+    // axis's allow carry a path the read rules never saw.
+    assert_eq!(action("read_image", &path), Action::read_file("src/main.rs"));
+    // Generation is a write only when the call names a path; otherwise it writes
+    // into the configured directory, which this layer cannot know.
+    assert_eq!(
+        action("generate_image", &json!({"prompt": "x", "path": "out.png"})),
+        Action::write_file("out.png")
+    );
+    assert_eq!(
+        action_for_tool("generate_image", &json!({"prompt": "x"}), false),
+        None
+    );
     assert_eq!(action("write_file", &path), Action::write_file("src/main.rs"));
     assert_eq!(action("str_replace", &path), Action::write_file("src/main.rs"));
 

@@ -13,6 +13,7 @@ fn stored(seq: i64, role: &str, content: Option<&str>) -> StoredMessage {
         tool_call_id: None,
         tool_name: None,
         is_error: false,
+        assets: Vec::new(),
     }
 }
 

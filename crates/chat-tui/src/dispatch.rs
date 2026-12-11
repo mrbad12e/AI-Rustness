@@ -484,6 +484,7 @@ async fn run_clear_command(
             Submission::Composed {
                 prompt: &prompt,
                 display: "/clear — writing HANDOFF.md",
+                images: &[],
             },
             &state.steering,
             &state.cancel,
@@ -663,6 +664,13 @@ async fn run_skill_invocation(
     for warning in &expanded.warnings {
         chat.app().apply(Update::Warning(warning.clone()));
     }
+    // A skill task may name `@image.png`; the same reader the typed path uses, so
+    // the composed prompt does not keep an `[image attached: …]` line with no
+    // picture behind it.
+    let (images, image_warnings) = repl::read_pending_images(&expanded.images);
+    for warning in image_warnings {
+        chat.app().apply(Update::Warning(warning));
+    }
     let invocation = invocation.with_task(expanded.text);
     chat.info(format!(
         "Running skill '{}' from {}.",
@@ -678,6 +686,7 @@ async fn run_skill_invocation(
             Submission::Composed {
                 prompt: &prompt,
                 display: &display,
+                images: &images,
             },
             &state.steering,
             &state.cancel,

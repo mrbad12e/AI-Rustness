@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 agents = { path = "../agents" }
+base64.workspace = true
 glob.workspace = true
 permissions = { path = "../permissions" }
 reqwest = { workspace = true, features = ["blocking"] }
@@ -13,6 +14,23 @@ serde_json.workspace = true
 store = { path = "../store" }
 todo = { path = "../todo" }
 decision = { path = "../decision" }
+
+# The Windows backend: an AppContainer profile plus a Job Object. `std::process`
+# cannot attach a security-capabilities attribute (the extension is still
+# unstable), so `sandbox/windows.rs` calls `CreateProcessW` itself. See
+# `docs/sandbox.md`.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemServices",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 # The Landlock backend (Linux only): unprivileged, self-imposed filesystem and
 # network restrictions for hosts where `bwrap` is not installed. See

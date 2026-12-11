@@ -363,6 +363,117 @@ async fn compact_reports_nothing_to_do() {
     assert!(compacted.is_none());
 }
 
+#[test]
+fn previous_summary_finds_the_compaction_brief() {
+    let history = vec![
+        message("system", "You are a test."),
+        summary_message("GOAL: ship the parser.\nDONE: wrote the lexer."),
+        message("user", "next"),
+        message("assistant", "ok"),
+    ];
+    let previous = previous_summary(&history).unwrap();
+    assert!(previous.contains("GOAL: ship the parser."), "{previous}");
+    assert!(!previous.contains(SUMMARY_PREFIX), "the header is stripped: {previous}");
+
+    // A session with no summary, or a system message that merely mentions the
+    // words, is not a summary.
+    assert!(previous_summary(&conversation()).is_none());
+    assert!(previous_summary(&[message(
+        "system",
+        "Do not say Summary of the conversation so far (older messages were compacted): unless asked."
+    )])
+    .is_none());
+}
+
+/// Compacting twice must accumulate. The first brief's text and the facts it
+/// recorded reach the summarizer and the next stored summary; before this test
+/// the second compaction dropped everything the first had preserved.
+#[tokio::test]
+async fn compact_folds_the_previous_summary_instead_of_replacing_it() {
+    let history = vec![
+        message("system", "You are a test."),
+        summary_message("GOAL: ship the parser.\nFILES TOUCHED: src/lexer.rs"),
+        message("user", "first question"),
+        message("assistant", "first answer"),
+        message("user", "second question"),
+        message("assistant", "second answer"),
+        message("user", "third question"),
+        message("assistant", "third answer"),
+    ];
+
+    let mut seen_input = String::new();
+    let compacted = compact(&history, 2, |input| {
+        seen_input = input;
+        async { Ok("GOAL: ship the parser.\nNEXT: wire the AST.".to_string()) }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert!(
+        seen_input.contains("Summary so far:\nGOAL: ship the parser."),
+        "the previous brief must reach the summarizer: {seen_input}"
+    );
+    assert!(
+        seen_input.contains("USER: first question"),
+        "the new span must be folded in too: {seen_input}"
+    );
+    // The prior summary is a system row, so it is not replayed as transcript.
+    assert!(!seen_input.contains("USER: GOAL: ship the parser."), "{seen_input}");
+    // Facts recorded by the earlier compaction survive even though the model
+    // never repeated them.
+    assert!(
+        compacted.summary.contains("FILES TOUCHED: src/lexer.rs"),
+        "the first brief's files must be carried: {}",
+        compacted.summary
+    );
+    assert!(compacted.summary.contains("NEXT: wire the AST."), "{}", compacted.summary);
+    assert_eq!(compacted.history[1].role, Role::SYSTEM);
+    assert!(
+        compacted.history[1].content.as_deref().unwrap().contains("GOAL: ship the parser."),
+        "the stored summary replaces the old one: {:?}",
+        compacted.history[1].content
+    );
+}
+
+#[test]
+fn routine_build_and_test_commands_are_not_carried() {
+    let history = vec![
+        message("user", "verify"),
+        ChatMessage::from_response(
+            Role::ASSISTANT,
+            None,
+            vec![
+                ToolCall::function("c1", "bash", r#"{"command":"cargo build"}"#),
+                ToolCall::function("c2", "bash", r#"{"command":"cargo test"}"#),
+            ],
+        ),
+    ];
+    let stored = with_facts("GOAL: verify the change.", &history);
+    assert!(
+        !stored.contains("COMMANDS RUN:"),
+        "plain build/test commands are already documented: {stored}"
+    );
+
+    let with_filter = vec![
+        message("user", "verify"),
+        ChatMessage::from_response(
+            Role::ASSISTANT,
+            None,
+            vec![ToolCall::function(
+                "c1",
+                "bash",
+                r#"{"command":"cargo test -p store latest_root"}"#,
+            )],
+        ),
+    ];
+    let stored = with_facts("GOAL: verify the change.", &with_filter);
+    assert!(
+        stored.contains("COMMANDS RUN: cargo test -p store latest_root"),
+        "a command the next session cannot derive must survive: {stored}"
+    );
+}
+
 #[tokio::test]
 async fn compact_rejects_an_empty_summary() {
     let history = conversation();

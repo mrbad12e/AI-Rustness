@@ -1876,7 +1876,7 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
             Ok(Handled::Done)
         }
         Some(Command::Mouse(_)) => {
-            println!("Mouse capture is only meaningful in the TUI (--tui).");
+            println!("Mouse capture is only meaningful in the full-screen UI.");
             Ok(Handled::Done)
         }
         Some(Command::History) => {

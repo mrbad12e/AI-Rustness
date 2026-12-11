@@ -1,7 +1,7 @@
 # Tools
 
-What the model can actually *do*: the tool registry, the 23 built-in tools, the
-sandbox that confines them, and the three process-wide knobs they read.
+What the model can actually *do*: the tool registry, the built-in tools, the
+sandbox that confines them, and the process-wide knobs they read.
 
 Companion document: [`permissions.md`](permissions.md) — what the tools are
 *allowed* to do. This one is about the tools themselves.
@@ -117,6 +117,7 @@ goes back to the model as tool output, so it should read as an explanation.
 | --- | --- | --- |
 | `read_file` | `path` | UTF-8 only; the whole file, paged only above ~39k chars |
 | `read_lines` | `path`, `start`, `end` | 1-based, inclusive; prefers over `sed -n`/`head`/`tail` |
+| `read_image` | `path` | PNG/JPEG/GIF/WebP up to 8 MB; the turn attaches the bytes as a user part |
 
 Both reads share one budget, `READ_MAX_CHARS` (39k) — just under the global
 clip, because hitting that clip drops the middle of the result without saying
@@ -346,6 +347,7 @@ read-only hole inside a writable parent wins.
 | --- | --- | --- |
 | `web_search` | `query`, `max_results` (5) | scrapes `html.duckduckgo.com/html/` |
 | `web_fetch` | `url`, `max_bytes` (8192) | truncates the *download* |
+| `generate_image` | `prompt`, `path`, `size`, `model` | writes a file and returns its path; `ask_tool` by default |
 
 Both use `reqwest::blocking` with `user_agent("my-rust-harness/0.1.0")`, and both
 are **denied** by the default profile.
@@ -535,7 +537,16 @@ tools and `Ctrl-B` can see them.
 Note the asymmetry: on macOS every read is allowed, so read grants need no
 profile line at all. On both platforms `.git` is protected from writes.
 
-**Neither available** → `SandboxedCommand::new` returns an error and nothing
+**Windows — AppContainer + Job Object.** The child runs under a stable
+`my-rust-harness-sandbox` profile whose SID is granted the project, temp, the
+toolchain caches, skills and session grants with `icacls`; `%USERPROFILE%` is
+not granted, and no network capability is attached unless the session asked for
+one. A Job Object fixes the tree kill on timeout and the resource ceilings.
+Because the security-capabilities attribute cannot go through
+`std::process::Command`, the backend calls `CreateProcessW` itself. See
+[`sandbox.md`](sandbox.md#windows-appcontainer-and-a-job-object).
+
+**No backend available** → `SandboxedCommand::new` returns an error and nothing
 runs. There is deliberately no unsandboxed fallback: a plain spawn would hand a
 granted interpreter the real `$HOME`, the network, and every inherited secret,
 and it would do so silently. The type cannot represent an unsandboxed command,

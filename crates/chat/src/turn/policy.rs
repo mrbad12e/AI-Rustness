@@ -38,10 +38,19 @@ pub(crate) fn action_for_tool(tool_name: &str, args: &Value, resolve: bool) -> O
         }
     };
     match tool_name {
-        "read_file" | "read_lines" => Some(Action::read_file(path("path", ""))),
+        "read_file" | "read_lines" | "read_image" => {
+            Some(Action::read_file(path("path", "")))
+        }
         "list_dir" | "grep" => Some(Action::read_file(path("path", "."))),
         "find_files" => Some(Action::read_file(path("base", "."))),
         "write_file" | "str_replace" => Some(Action::write_file(path("path", ""))),
+        // Generation writes at a path the model chose. Without one it writes into
+        // the configured directory, which this layer cannot know, so the tool-axis
+        // `ask_tool("generate_image")` is the whole decision — naming a path here
+        // is what lets a project's write rules apply to the file it creates.
+        "generate_image" => {
+            (!arg("path").is_empty()).then(|| Action::write_file(path("path", "")))
+        }
         "bash" => Some(Action::run_command(arg("command"))),
         // A background job runs the same command line through the same sandbox,
         // so it is checked against the same program rules. Omitting this arm
