@@ -5,6 +5,11 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# For `ResponseFormat` only, exactly like `Dialect`: the dream pass declares the
+# schema it wants, and the schema must live beside the parser that reads the reply
+# or the two drift. `chat-protocol` has no HTTP, async, storage or tool deps, so
+# this does not drag the chat client in.
+chat-protocol = { path = "../chat-protocol" }
 permissions = { path = "../permissions" }
 rusqlite.workspace = true
 serde_json.workspace = true

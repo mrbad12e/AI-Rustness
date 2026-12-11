@@ -47,6 +47,9 @@ ignored `Retry-After`.
    half-streamed reply will be retried.
 3. `wire_for` in `dialect/mod.rs`: one arm. The compiler points at it.
 4. The `Authorization` variant, if the credential is not a bearer token.
+5. If the provider spells structured output some fourth way, `Request::format` is
+   already handed to your `plan` — translate `chat_protocol::ResponseFormat` there
+   and nothing outside the module changes.
 
 Everything else — `run_turn`, `complete`, the one-shot summarizer, delegation — goes
 through `wire_for` and needs no change. **If a call site needs a `match` on
@@ -161,7 +164,83 @@ keys on those bytes; only an image-bearing message is rebuilt as a parts array.
 
 ---
 
+## Structured output
+
+A caller can ask for a reply that follows a JSON Schema. `chat_protocol::ResponseFormat`
+is the only thing a call site knows; each dialect spells it, because the three
+providers disagree about everything except the idea:
+
+| Dialect | Request field | Notes |
+| --- | --- | --- |
+| OpenAI chat completions | `response_format` | `{"type":"json_schema","json_schema":{"name","strict","schema"}}`; `name` is **required** |
+| OpenAI Responses API | `text.format` | the same inner object, **not** a top-level `response_format` — different nesting, not a rename |
+| Anthropic | `output_config.format` | `{"type":"json_schema","schema":…}`; no `name`, and **no schema-less mode at all** |
+| Gemini | `generationConfig.responseMimeType` + `responseSchema` | the capitalised `Schema` vocabulary the tool declarations already use |
+
+Three rules hold it together:
+
+- **A schema is required, always.** OpenAI and Gemini both have a JSON mode without
+  one; Anthropic does not, so a schema-less request would have to be silently dropped
+  for one provider of three. Rather than a feature that quietly does nothing
+  somewhere, `ResponseFormat` always carries a schema.
+- **Strict is opt-in.** `ResponseFormat::new` sets `strict: true`, which on OpenAI
+  *requires* every property to be `required` — a schema with a genuinely optional
+  field (a `reason` only a discard carries) cannot use it. `ResponseFormat::lenient`
+  sends `strict: false`, and the callers that use it keep a conservative parser.
+- **Nothing in the tool loop asks for one.** A tool-calling turn feeds a tool call
+  back, so a schema-constrained reply has nothing the loop can execute. Every
+  `Some(format)` call site is a one-shot completion that parses the answer itself.
+
+Translation happens inside the dialect, so a caller writes plain JSON Schema:
+
+- `gemini::to_schema` — capitalised type names, `additionalProperties` dropped (it
+  does not exist there and is a `400` on every tool spec otherwise).
+- `anthropic::json_schema_for` — repairs the two things its compiler refuses, both
+  recursively: an object with `properties` but no `required` (gets `required: []`),
+  and an open object (gets `additionalProperties: false`).
+
+### When an endpoint does not support it
+
+`response_format` is opt-in per provider in practice: an OpenAI-compatible gateway,
+an older model, or a preview endpoint may reject the field while everything else
+works. `complete` and `complete_responses_as` therefore **re-ask once without the
+format** when the failure names the format field (`dialect::format_rejected`: a
+`400`/`404`/`422` whose body mentions `response_format`, `json_schema`,
+`output_config`, `responseMimeType`, `responseSchema` or `text.format`). A `400` that
+mentions something else is **not** retried — a wrong model name would fail
+identically, twice as slowly.
+
+That fallback shape is a `200` with an error body on some gateways, so the status is
+what decides: a `200` carrying an error object is a decode failure, which is never
+retried.
+
+The cache key covers the schema (`ResponseFormat::cache_key`), so a request that
+asked for JSON is never served an entry cached for prose — and a response that came
+back *without* the schema is not cached under the schema's key.
+
+### The one caller today
+
+`/dream` (`crates/app/src/dream.rs`) declares `store::verdict_format()`: a lenient
+schema whose field names are exactly the ones `store::parse_json_verdicts` already
+reads. The schema lives beside the parser in `crates/store/src/dream.rs` because the
+two must agree — a renamed field would be a reply that complies perfectly and parses
+to nothing, which `/dream` reports as a failed pass.
+`crates/app/test/knowledge/schema.rs` pins that agreement.
+
+`/memorize` and `/compact` still ask in prose: their plans are multi-line rewrites
+whose fields are free text, so the schema would add little over the line format they
+already parse.
+
+---
+
 ## One-shot paths
+
+Two functions serve every non-conversational request:
+
+| Function | Used by |
+| --- | --- |
+| `complete` | one-shot, tool-less: an agent's generated system prompt |
+| `complete_responses` | one-shot against `/responses`: `/compact`, `/dream`, `/memorize`, a scheduled `propose` run |
 
 `crates/chat/src/responses.rs` posts to OpenAI's Responses API
 (`POST {base}/responses`) for `/compact`, `/dream` and `/memorize`. **Neither other
@@ -169,6 +248,11 @@ provider has an equivalent endpoint**, so `complete_responses` checks the sessio
 dialect and falls back to `complete` — the dialect's own tool-less chat shape — for
 Anthropic and Gemini. Guessing a `/responses` URL there would produce a 404 that
 reads as "the provider is down" rather than "that endpoint does not exist".
+
+`complete_responses_as` is the same call with a `ResponseFormat`; `complete_responses`
+is that with `None`, so no existing caller changed shape. A caller that wants a
+machine-readable answer uses the `_as` form and its schema is built by whichever
+endpoint the session ends up on.
 
 `crates/chat/src/complete.rs` (agent system-prompt generation) speaks the session's
 dialect directly, and its cache key includes the dialect so two protocols cannot
@@ -184,9 +268,11 @@ asked what it has, and a provider reached through a gateway exposes it there.
 | Where | What it pins |
 | --- | --- |
 | `crates/chat/test/chat/stream_tests.rs` | per-dialect SSE assembly: fragment keys, block indices, whole `parts`, usage from two events, error frames, positional ids |
-| `crates/chat/test/cancel/dialects.rs` | a real `run_turn` against a loopback server per protocol — path, auth header, where the system prompt went, what a tool result is keyed by, translated tool declarations, `alt=sse`, a blocked prompt |
+| `crates/chat/test/cancel/dialects.rs` | a real `run_turn` against a loopback server per protocol — path, auth header, where the system prompt went, what a tool result is keyed by, translated tool declarations, `alt=sse`, a blocked prompt; plus the three schema spellings, and the re-ask without a schema when one is refused |
 | `crates/chat-protocol/src/dialect.rs` | the spellings, the URL guess, explicit-vs-legacy resolution |
+| `crates/chat-protocol/src/format.rs` | the response-format name alphabet, and that the cache key covers the schema |
 | `crates/app/test/config_dialect.rs` | the credential-file rules: legacy constant, explicit type, missing field, typo |
+| `crates/app/test/knowledge/schema.rs` | the dream schema's fields versus the parser that reads the reply |
 | `crates/store/test/store/migrations.rs` | an older database gains the column as `openai` |
 
 `crates/chat/test/cancel/dialects.rs` is the one to extend when a provider misbehaves:

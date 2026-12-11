@@ -165,6 +165,10 @@ pub(super) async fn run_turn_inner<'a>(
             history,
             options,
             &offered,
+            // The chat turn never asks for a schema: a tool loop feeds a tool call
+            // back, and a provider answering in a fixed JSON shape would have
+            // nothing to execute. Structured output belongs to the one-shots.
+            None,
             active_api_key.as_str(),
         ) {
             Ok(plan) => Some(plan),

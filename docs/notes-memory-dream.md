@@ -228,15 +228,26 @@ It is appended at history-build time from the files, every time. That is why:
    skipping notes already covered by memory;
 2. sends them, with related existing memories, in a **single tool-less
    request** — so a scheduled run cannot act on the world;
-3. asks for one verdict per note:
-   `PROMOTE <n> | <kind> | <fact>`, `MERGE <n> INTO <id> | <kind> | <fact>`,
-   or `DISCARD <n> | <reason>`;
+3. asks for one verdict per note, as JSON:
+   `{"verdicts": [{"note": "1", "action": "promote", "kind": "fact", "body": "…"}]}`;
 4. applies the verdicts: promote creates a memory file and supersedes the
    note; merge rewrites an existing memory file; discard leaves the note
    alone.
 
 It never hard-deletes anything, and a reply it cannot parse is an **error**,
 not a silent no-op.
+
+The JSON shape is also declared to the provider as a **response schema**, so a
+provider that honours them cannot return a valid-but-unreadable answer. Three
+endpoints spell that three ways (OpenAI's `response_format`, Anthropic's
+`output_config.format`, Gemini's `responseMimeType` + `responseSchema`); the call
+site only knows `store::verdict_format()`, and
+[`docs/providers.md`](providers.md#structured-output) covers the translation and
+what happens when an endpoint refuses it.
+
+The format is deliberately **lenient**, not OpenAI's `strict`: a promotion has no
+`reason` and a discard has no `body`, so requiring every field would force the model
+to invent values. Only `note` and `action` are required.
 
 ### How to run it
 
@@ -255,11 +266,22 @@ It reports `Dreamed over N note(s): X promoted, Y merged, Z discarded.` or
 
 ### Why it might fail with a format error
 
-The requested answer is the line format above. JSON is accepted as a fallback
-(an array, a `{"verdicts": …}` wrapper, a fenced block, or a compact
-`{"1": "promote"}` map). If the model returns neither, the pass fails with the
-reply printed. That is intentional: guessing here would write wrong facts into
-permanent memory. Re-run it; a second attempt usually conforms.
+The requested answer is the JSON object above, and it is declared to the provider as
+a response schema where the endpoint supports one. Two fallbacks keep that from
+being a hard dependency:
+
+- An endpoint that rejects the schema (`400` naming `response_format`,
+  `output_config`, `responseSchema`, …) is re-asked **once** without it, so the
+  schema degrades instead of the feature breaking.
+- The parser also accepts the line form `PROMOTE <n> | <kind> | <fact>`,
+  `MERGE <n> INTO <id> | <kind> | <fact>`, `DISCARD <n> | <reason>`, which is what
+  the prompt documents for a provider that refused the schema.
+
+The JSON parser is likewise tolerant of what models actually send: an array, a
+`{"verdicts": …}` wrapper, a fenced block, or a compact `{"1": "promote"}` map. If a
+reply fits none of those, the pass fails with the reply printed. That is intentional:
+guessing here would write wrong facts into permanent memory. Re-run it; a second
+attempt usually conforms.
 
 ### Scope choice when promoting
 

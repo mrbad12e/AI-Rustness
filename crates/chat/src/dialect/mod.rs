@@ -29,7 +29,7 @@
 //! streaming decoder has to be a trait object anyway (its lifetime borrows the
 //! observer).
 
-use chat_protocol::{ChatMessage, ChatObserver, Dialect, TokenUsage};
+use chat_protocol::{ChatMessage, ChatObserver, Dialect, ResponseFormat, TokenUsage};
 use serde_json::Value;
 use tools::ToolSpec;
 
@@ -57,6 +57,14 @@ pub(crate) struct Request<'a> {
     pub tools: &'a [ToolSpec],
     /// `auto` or `required` — the harness's own vocabulary, translated per dialect.
     pub tool_choice: &'a str,
+    /// The schema a machine-readable reply must have, or `None` for prose.
+    ///
+    /// A schema and tools are mutually exclusive in spirit rather than by rule:
+    /// a caller that wants a parsed answer has no tool loop to feed it back into,
+    /// which is why every caller of this field is a one-shot path (`complete`,
+    /// `complete_responses`). Passing both is allowed and each dialect spells it,
+    /// but `run_turn` never does.
+    pub format: Option<&'a ResponseFormat>,
     pub api_key: &'a str,
 }
 
@@ -150,12 +158,55 @@ pub(crate) fn wire_for(dialect: Dialect) -> &'static dyn Wire {
     }
 }
 
+/// Whether a provider refused the request *because of the output format*, rather
+/// than because the request was wrong in general.
+///
+/// This exists because not every endpoint speaks structured output. The three
+/// dialects all spell it and this harness sends all three, but an
+/// OpenAI-compatible gateway (vLLM, LM Studio, a corporate proxy), an older
+/// Anthropic model, and a Gemini preview endpoint may each answer a `400` naming
+/// the field they do not know — while everything else about the request is fine.
+/// `/dream` and `/memorize` cannot afford to fail there: their parsers already
+/// tolerate a prose or fenced-JSON answer, so the request is re-issued once
+/// without the schema and the tolerant path takes over.
+///
+/// The match is on the *field names* rather than on the status alone, because a
+/// plain `400` must not be retried: a bad model name would then be sent twice and
+/// still fail, and the user would wait twice as long for the same error.
+pub(crate) fn format_rejected(failure: &Failure) -> bool {
+    // Anything that is not a generic `Other` is already classified as something
+    // more specific — a rate limit, a bad key, a context overflow — and none of
+    // those is a schema the endpoint does not know.
+    let Failure::Other { status, body } = failure else {
+        return false;
+    };
+    if !matches!(*status, 400 | 404 | 422) {
+        return false;
+    }
+    let body = body.to_ascii_lowercase();
+    const FIELDS: [&str; 6] = [
+        "response_format",
+        "json_schema",
+        "output_config",
+        "responsemimetype",
+        "responseschema",
+        "text.format",
+    ];
+    FIELDS.iter().any(|field| body.contains(field))
+}
+
 /// Builds one round's request from a turn's live state.
 ///
 /// A free function rather than a method on `Wire` because every dialect needs the
 /// same five session-derived values plus the same options, and threading six
 /// arguments through three `plan` implementations is how they drift. The turn loop
 /// calls this once per tool round; `plan` is what re-builds the body on a retry.
+///
+/// `format` is the structured-output schema, and it is `None` for the chat turn:
+/// a tool loop feeds a *tool call* back, so asking for a schema there would have
+/// the provider answer in a shape the loop cannot execute. Every caller that
+/// passes `Some` is a one-shot completion that parses the reply itself.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dialect_plan(
     wire: &dyn Wire,
     model: &str,
@@ -163,6 +214,7 @@ pub(crate) fn dialect_plan(
     history: &[ChatMessage],
     options: &chat_protocol::SessionOptions,
     tools: &[ToolSpec],
+    format: Option<&ResponseFormat>,
     api_key: &str,
 ) -> Result<Box<dyn Plan>, Failure> {
     wire.plan(Request {
@@ -173,6 +225,7 @@ pub(crate) fn dialect_plan(
         thinking: options.thinking,
         tools,
         tool_choice: &options.tool_choice,
+        format,
         api_key,
     })
 }

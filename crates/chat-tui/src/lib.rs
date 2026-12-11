@@ -196,6 +196,7 @@ impl LoopState {
                     &session,
                     &api_key,
                     &history,
+                    None,
                     &chat::CancelToken::default(),
                     &mut None,
                 )

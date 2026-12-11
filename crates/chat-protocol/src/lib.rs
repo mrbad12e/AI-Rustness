@@ -8,12 +8,14 @@
 //! layer above the wire has to be able to name it.
 
 mod dialect;
+mod format;
 mod message;
 mod observer;
 mod options;
 mod usage;
 
 pub use dialect::Dialect;
+pub use format::ResponseFormat;
 pub use message::{
     ChatMessage, ContentPart, FunctionCall, ImageUrl, Role, ThinkingKwargs, ToolCall,
 };

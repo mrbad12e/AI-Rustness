@@ -36,8 +36,8 @@ pub mod subagent;
 mod turn;
 
 pub use chat_protocol::{
-    ChatMessage, ChatObserver, Dialect, FunctionCall, Role, SessionOptions, SubagentEvent,
-    SubagentInfo, ThinkingKwargs, TokenUsage, ToolCall, UsageTotals,
+    ChatMessage, ChatObserver, Dialect, FunctionCall, ResponseFormat, Role, SessionOptions,
+    SubagentEvent, SubagentInfo, ThinkingKwargs, TokenUsage, ToolCall, UsageTotals,
 };
 pub use cancel::CancelToken;
 pub use complete::complete;
@@ -46,7 +46,7 @@ pub use history::{
     launch_dir, with_launch_dir,
 };
 pub use observer::PrintObserver;
-pub use responses::complete_responses;
+pub use responses::{complete_responses, complete_responses_as};
 pub use subagent::{
     MAX_SUBAGENT_DEPTH, NoSubagentHost, StepCounter, SubagentHost,
     SubagentReport, SubagentRequest, SubagentTarget, TurnReport, current_depth, run_subagent,

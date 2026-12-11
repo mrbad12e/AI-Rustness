@@ -107,11 +107,28 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
     // Extended thinking is `thinkingConfig`; this API takes a *token budget*, so
     // the harness's boolean becomes a budget rather than being dropped. The value
     // matches the Anthropic dialect's so the two do not feel different to use.
+    //
+    // Structured output shares `generationConfig` with it, which is why this is
+    // built as one object rather than inserted twice — a second `insert` for
+    // `generationConfig` would silently clobber the thinking budget.
+    let mut generation = Map::new();
     if request.thinking {
-        body.insert(
-            "generationConfig".into(),
-            json!({"thinkingConfig": {"includeThoughts": true, "thinkingBudget": 8192}}),
+        generation.insert(
+            "thinkingConfig".into(),
+            json!({"includeThoughts": true, "thinkingBudget": 8192}),
         );
+    }
+    if let Some(format) = request.format {
+        // Two fields, both required: `responseMimeType` is what makes the reply
+        // JSON rather than prose, and `responseSchema` is what makes it *this*
+        // JSON. This is the same translated vocabulary the tool declarations use
+        // — capitalised type names, no `additionalProperties` — because it is
+        // literally the same `Schema` type on this API.
+        generation.insert("responseMimeType".into(), json!("application/json"));
+        generation.insert("responseSchema".into(), to_schema(format.schema()));
+    }
+    if !generation.is_empty() {
+        body.insert("generationConfig".into(), Value::Object(generation));
     }
 
     Ok(Box::new(GeminiPlan {

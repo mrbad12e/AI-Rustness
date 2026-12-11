@@ -113,6 +113,21 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
             json!({"type": "enabled", "budget_tokens": THINKING_BUDGET.min(MAX_TOKENS / 2)}),
         );
     }
+    if let Some(format) = request.format {
+        // `output_config.format` — *not* `output_format`, which is the SDK helper
+        // name: the wire field is nested, and the SDK turns `output_format` into
+        // this. A schema is always required here (there is no schema-less JSON mode
+        // on this API), which is why `ResponseFormat` always carries one.
+        body.insert(
+            "output_config".into(),
+            json!({
+                "format": {
+                    "type": "json_schema",
+                    "schema": json_schema_for(format.schema()),
+                }
+            }),
+        );
+    }
 
     Ok(Box::new(AnthropicPlan {
         url: endpoint(request.base_url, request.model, request.stream),
@@ -122,6 +137,63 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
             version: API_VERSION.to_string(),
         },
     }))
+}
+
+/// A JSON Schema prepared for this API's `output_config.format`.
+///
+/// The vocabulary is the same one the harness already emits for OpenAI, but this
+/// API's schema compiler rejects two things a hand-written schema often has, and
+/// both produce a `400` rather than a degraded answer:
+///
+/// - An **object with `properties` but no `required`** is invalid here, even
+///   though plain JSON Schema allows it. The fix is one line — an empty array — and
+///   it is applied rather than reported, because a caller writing "these fields,
+///   all optional" means something the API can express with `required: []`.
+/// - `additionalProperties: true` is refused: a schema has to say which keys exist.
+///   Every object the harness emits sets `false` already, so this only fires on a
+///   caller who asked for an open object, and the strict `false` is the closer one.
+///
+/// A `nil`-ish schema is replaced with an empty strict object so the request is
+/// always valid.
+pub(crate) fn json_schema_for(schema: &Value) -> Value {
+    match schema {
+        Value::Object(_) => {
+            let mut out = schema.clone();
+            harden(&mut out);
+            out
+        }
+        _ => json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false}),
+    }
+}
+
+/// Applies this API's two structural rules to every object in `value`, recursively.
+fn harden(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for child in map.values_mut() {
+                harden(child);
+            }
+            let is_object = map.get("type").and_then(Value::as_str) == Some("object")
+                || map.contains_key("properties");
+            if is_object {
+                if map.contains_key("properties") && !map.contains_key("required") {
+                    map.insert("required".to_string(), json!([]));
+                }
+                match map.get("additionalProperties") {
+                    Some(Value::Bool(true)) | None => {
+                        map.insert("additionalProperties".to_string(), json!(false));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                harden(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The `messages` array: this dialect's hardest conversion.

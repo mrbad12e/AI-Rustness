@@ -35,6 +35,8 @@ pub(crate) struct ChatRequest {
     pub tools: Option<Vec<ApiTool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<Value>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -195,6 +197,19 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
         },
         tools: (!tools.is_empty()).then_some(tools),
         tool_choice: Some(request.tool_choice.to_string()),
+        response_format: request.format.map(|format| {
+            // The one spelling this dialect has. `name` is required — a missing one
+            // is a 400 rather than a default — and `strict: true` is what turns
+            // "please answer in JSON" into a guarantee.
+            json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": format.name(),
+                    "strict": format.is_strict(),
+                    "schema": format.schema(),
+                }
+            })
+        }),
     })
     .map_err(|error| Failure::malformed(format!("could not build the request body: {error}")))?;
 

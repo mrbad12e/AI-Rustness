@@ -68,9 +68,21 @@ pub async fn run_dream(
 
     let prompt = store::build_prompt(&candidates);
     let input = format!("{}\n\n{}", store::DREAM_SYSTEM_PROMPT, prompt);
-    let reply = chat::complete_responses(client, session, api_key, &input, usage)
-        .await
-        .context("requesting the curation pass")?;
+    // A schema, not a request for JSON in prose. The pass already refuses to guess
+    // at a reply it cannot read, so the failure it must not have is a *valid* line
+    // in the wrong shape; a provider that honours the schema cannot produce one.
+    // Three endpoints spell this three ways — the format value is the only thing
+    // this call site knows, and the dialect translates it.
+    let reply = chat::complete_responses_as(
+        client,
+        session,
+        api_key,
+        &input,
+        Some(&store::verdict_format()),
+        usage,
+    )
+    .await
+    .context("requesting the curation pass")?;
 
     let verdicts = store::parse_verdicts(&reply, &candidates);
     if verdicts.is_empty() {
