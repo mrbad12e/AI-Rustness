@@ -181,6 +181,138 @@ async fn a_denial_is_an_error_and_is_audited() {
 }
 
 #[tokio::test]
+async fn os_managed_without_an_interactive_session_runs_nothing() {
+    // `os-managed` mode does not ask a human — the host's policy decides — so the
+    // eligibility check is the approver's `admin_interactive`. A scheduled run,
+    // `--prompt` and a child all keep the trait default of `false`, which is why
+    // this refuses without needing a second flag.
+    let mut store = store();
+    // A real session row, because the audit table references it: a refusal that
+    // says it was recorded must actually have been recorded.
+    let session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: "http://localhost/v1",
+            model: "model-a",
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: "{}",
+            context_window: 0,
+            permissions: &[],
+            ..store::NewSession::default()
+        })
+        .unwrap();
+    let settings = AdminSettings {
+        enabled: true,
+        mode: "os-managed".to_string(),
+        package_manager: "apt-get".to_string(),
+        ..AdminSettings::default()
+    };
+    // `FixedAdmin` does not override `admin_interactive`, so this is exactly the
+    // state of a run with nobody attached.
+    let mut approver = FixedAdmin(Some(AdminOutcome::OsManagedCompleted));
+    let mut observer = Quiet;
+    let cancel = crate::cancel::CancelToken::default();
+
+    let error = answer(
+        &session,
+        &settings,
+        "call-1",
+        &args(),
+        &mut approver,
+        &mut observer,
+        &mut store,
+        &cancel,
+    )
+    .await
+    .expect_err("nothing may run without an interactive session");
+    assert!(error.contains("status=unavailable"), "{error}");
+    // The refusal is audited: an unattended run asking for root is exactly what
+    // the trail exists to show.
+    let history = store.admin_history(10).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].outcome, "unavailable");
+}
+
+#[tokio::test]
+async fn os_managed_with_an_unknown_package_manager_never_reaches_the_host() {
+    let mut store = store();
+    let session = session_at("/tmp", "sys");
+    let settings = AdminSettings {
+        enabled: true,
+        mode: "os-managed".to_string(),
+        package_manager: "apk".to_string(),
+        ..AdminSettings::default()
+    };
+    let mut approver = FixedAdmin(Some(AdminOutcome::OsManagedCompleted));
+    let mut observer = Quiet;
+    let cancel = crate::cancel::CancelToken::default();
+
+    let error = answer(
+        &session,
+        &settings,
+        "call-1",
+        &args(),
+        &mut approver,
+        &mut observer,
+        &mut store,
+        &cancel,
+    )
+    .await
+    .expect_err("a manager this build cannot drive is refused");
+    assert!(error.contains("apk"), "{error}");
+    // Nothing reached the audit trail, because nothing was requested of the host.
+    assert!(store.admin_history(10).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_cancelled_os_managed_request_starts_no_command() {
+    /// An interactive approver, which is what would let the managed path run.
+    struct InteractiveAdmin;
+
+    impl Approver for InteractiveAdmin {
+        fn poll(&mut self, _request: &ApprovalRequest<'_>) -> Option<Approval> {
+            Some(Approval::Deny)
+        }
+
+        fn poll_admin(&mut self, _request: &AdminRequest) -> Option<AdminOutcome> {
+            None
+        }
+
+        fn admin_interactive(&self) -> bool {
+            true
+        }
+    }
+
+    let mut store = store();
+    let session = session_at("/tmp", "sys");
+    let settings = AdminSettings {
+        enabled: true,
+        mode: "os-managed".to_string(),
+        package_manager: "apt-get".to_string(),
+        ..AdminSettings::default()
+    };
+    let mut approver = InteractiveAdmin;
+    let mut observer = Quiet;
+    let cancel = crate::cancel::CancelToken::default();
+    cancel.cancel();
+
+    let error = answer(
+        &session,
+        &settings,
+        "call-1",
+        &args(),
+        &mut approver,
+        &mut observer,
+        &mut store,
+        &cancel,
+    )
+    .await
+    .expect_err("a cancelled turn must not start a privileged command");
+    assert!(error.contains("status=cancelled"), "{error}");
+}
+
+#[tokio::test]
 async fn a_disabled_feature_refuses_before_anyone_is_asked() {
     // The default settings. Nothing is enabled, so the approver is never
     // consulted, no band is raised and no audit row is written — which is the

@@ -6,6 +6,13 @@ use decision::{DecisionReply, DecisionRequest, DecisionResponder};
 pub(super) struct StdinApprover;
 
 impl Approver for StdinApprover {
+    /// The line REPL has a person on the other end of stdin, so `os-managed`
+    /// mode may start a privileged run here. `--prompt` and a schedule use
+    /// `DenyApprover` and keep the trait's `false`.
+    fn admin_interactive(&self) -> bool {
+        true
+    }
+
     fn poll_admin(
         &mut self,
         request: &permissions::admin::AdminRequest,

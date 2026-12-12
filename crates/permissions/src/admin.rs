@@ -18,6 +18,13 @@
 //!   sub-agent refuses without a second check.
 //! - **The project cannot enable it.** [`AdminSettings`] is read from the user's
 //!   own file only; a repository's config may not switch administration on.
+//!
+//! Two modes exist. [`AdminMode::Manual`] asks the user, who performs the
+//! operation themselves. [`AdminMode::OsManaged`] has the harness run the exact
+//! operation through the host's own privileged interface (`sudo -n`) — a fixed
+//! argv this crate's caller builds, never a shell — so the host's policy, not
+//! the harness, decides whether it may happen. Neither mode gives the model a
+//! command to run: there is still no field for one.
 
 use serde::{Deserialize, Serialize};
 
@@ -193,21 +200,34 @@ impl AdminRequest {
 pub enum AdminMode {
     /// The user performs the operation themselves and reports the outcome.
     Manual,
+    /// The harness runs the exact operation through the host's privileged
+    /// interface, and the host's own policy authorizes it.
+    OsManaged,
 }
 
 impl AdminMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Manual => "manual",
+            Self::OsManaged => "os-managed",
         }
     }
 
-    /// Parses the config's `mode`. Only `manual` exists, so anything else is
-    /// reported rather than silently treated as manual.
+    /// Parses the config's `mode`. An unknown spelling is reported by the loader
+    /// rather than silently treated as one of these.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "" | "manual" | "user" => Some(Self::Manual),
+            "os-managed" | "os_managed" | "os" | "managed" | "sudo" => Some(Self::OsManaged),
             _ => None,
+        }
+    }
+
+    /// One sentence for `/admin`, so the mode is never just a token on screen.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Manual => "the user performs the operation themselves",
+            Self::OsManaged => "the harness runs it; the host's sudo policy decides",
         }
     }
 }
@@ -231,6 +251,11 @@ pub struct AdminSettings {
     /// so a user who only writes `enabled = true` still gets a working
     /// allowlist rather than a feature that silently does nothing.
     pub allowed_operations: Vec<String>,
+    /// Which package manager `os-managed` mode uses for `install_package`:
+    /// `auto` (or empty, detected from `/etc/os-release`), `apt-get`, `dnf`,
+    /// `pacman` or `zypper`. It names a *program*, never a command line, and it
+    /// is read from the user's file only, like the rest of this section.
+    pub package_manager: String,
 }
 
 /// How long a request waits by default: five minutes is long enough to read the
@@ -244,6 +269,7 @@ impl Default for AdminSettings {
             mode: AdminMode::Manual.as_str().to_string(),
             request_timeout_secs: ADMIN_TIMEOUT_DEFAULT_SECS,
             allowed_operations: Vec::new(),
+            package_manager: String::new(),
         }
     }
 }
@@ -348,6 +374,11 @@ pub enum AdminOutcome {
     UserReportedCompleted,
     /// The user tried and it failed.
     UserReportedFailed,
+    /// The host ran the operation itself (`os-managed`) and it exited zero.
+    OsManagedCompleted,
+    /// The host ran the operation itself (`os-managed`) and it failed, or the
+    /// host's policy refused it.
+    OsManagedFailed,
     /// No interactive session is attached, so there is nobody to ask.
     Unavailable,
 }
@@ -360,6 +391,8 @@ impl AdminOutcome {
             Self::Cancelled => "cancelled",
             Self::UserReportedCompleted => "user_reported_completed",
             Self::UserReportedFailed => "user_reported_failed",
+            Self::OsManagedCompleted => "os_managed_completed",
+            Self::OsManagedFailed => "os_managed_failed",
             Self::Unavailable => "unavailable",
         }
     }
@@ -370,15 +403,23 @@ impl AdminOutcome {
             Self::Denied | Self::Unavailable => "denied",
             Self::Cancelled => "cancelled",
             Self::UserReportedCompleted | Self::UserReportedFailed => "reviewed",
+            // Not `reviewed`: nobody reviewed it. The host's policy decided, and
+            // the log must not make that look like a person's approval.
+            Self::OsManagedCompleted | Self::OsManagedFailed => "os_managed",
         }
     }
 
-    /// Whether a human actually performed it.
+    /// Whether somebody actually performed it (the user, or the host).
     pub fn completed(self) -> bool {
         matches!(
             self,
-            Self::UserReportedCompleted | Self::UserReportedFailed
+            Self::UserReportedCompleted | Self::UserReportedFailed | Self::OsManagedCompleted
         )
+    }
+
+    /// Whether the host ran it for us, so the result is verified by its exit code.
+    pub fn os_managed(self) -> bool {
+        matches!(self, Self::OsManagedCompleted | Self::OsManagedFailed)
     }
 }
 

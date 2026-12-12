@@ -220,6 +220,13 @@ impl TuiApprover {
 }
 
 impl permissions::Approver for TuiApprover {
+    /// A full-screen session has a user looking at it, so `os-managed` mode may
+    /// start a privileged run here. It is deliberately not a flag the caller can
+    /// pass in: only a front end that can actually reach a person opts in.
+    fn admin_interactive(&self) -> bool {
+        true
+    }
+
     /// Raises the administrative band and waits for the user.
     ///
     /// The two phases are driven by the keys: `r` keeps the band up (the caller's

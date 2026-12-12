@@ -337,12 +337,22 @@ fn install_project_config() -> app::project::Loaded {
         eprintln!("! {warning}");
     }
     let admin_enabled = admin.settings.enabled;
+    let admin_mode = admin.settings.mode();
     tools::set_admin_settings(admin.settings);
     if admin_enabled {
-        eprintln!(
-            "config: administrative requests enabled (manual mode) — request_admin asks you, \
-             runs nothing itself, and grants the model no privilege"
-        );
+        match admin_mode {
+            permissions::AdminMode::Manual => eprintln!(
+                "config: administrative requests enabled (manual mode) — request_admin asks you, \
+                 runs nothing itself, and grants the model no privilege"
+            ),
+            // The sentence names the authority, because in this mode the harness
+            // really does run the command: what bounds it is the sudoers rule and
+            // nothing else.
+            permissions::AdminMode::OsManaged => eprintln!(
+                "config: administrative requests enabled (os-managed) — request_admin runs the \
+                 exact operation with `sudo -n`; only a rule in your sudo policy can allow it"
+            ),
+        }
     }
     // The compaction thresholds are process-wide for the same reason: the gauge,
     // the level and the compaction itself must all consult one set.

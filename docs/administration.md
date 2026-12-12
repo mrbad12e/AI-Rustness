@@ -14,8 +14,10 @@ settings) and `crates/app/src/admin.rs` (the config reader and `/admin`).
 
 That is why there is no `sudo` passthrough, no generic privileged shell, and no
 field in the request that could carry a command. The model names an operation and
-a target; the user decides whether to act, does it in their own terminal, and says
-what happened.
+a target; in the default **manual** mode the user decides whether to act, does it
+in their own terminal, and says what happened. In **os-managed** mode the harness
+runs that one fixed operation through the host's privileged interface, and the
+host's own policy allows or refuses it (see [os-managed mode](#os-managed-mode)).
 
 ## The four capability levels
 
@@ -59,7 +61,19 @@ The user reports they performed this. You still have no administrative authority
 verify by re-running the command that needed it.
 ```
 
-`verified=false` is the point. The harness has no way to know whether the package
+In os-managed mode the host ran the command, so its exit status is evidence:
+
+```
+operation=install_package target=libssl-dev status=os_managed_completed verified=true
+
+<the command's output, clipped to 4000 characters>
+
+The host ran `sudo -n apt-get install -y --no-install-recommends libssl-dev` and it
+succeeded. You still hold no administrative authority: confirm what is now
+available by re-running the command that was blocked.
+```
+
+`verified=false` is the point in manual mode. The harness has no way to know whether the package
 is installed; the model finds out the same way it found the problem — by running
 the command again. A refusal, a cancellation and a timeout all come back as a
 `[tool error: request_admin]`, with the advice that this is a decision, not a
@@ -90,8 +104,9 @@ fail closed without a second code path. `--prompt` and schedules use
 ```toml
 [administration]
 enabled = true
-mode = "manual"
-request_timeout_secs = 300
+mode = "manual"                # or "os-managed"
+request_timeout_secs = 300      # also bounds an os-managed run
+package_manager = "auto"        # apt-get | dnf | pacman | zypper; os-managed only
 allowed_operations = ["install_package", "restart_service"]
 ```
 
@@ -112,7 +127,12 @@ loop, the tool catalog and `/admin` must agree.
   operations.
 - A list that names only unknown operations narrows to **nothing**; a typo must
   never widen what may be asked for.
-- The timeout is clamped to 10..=3600 seconds.
+- The timeout is clamped to 10..=3600 seconds, and in os-managed mode it is also
+  the run's time limit.
+- `package_manager` names one *program*. `auto` (or a missing value) reads
+  `/etc/os-release`; a value this build cannot drive is reported at startup and
+  refuses every os-managed request, because a quiet fallback would run a manager
+  the user did not choose.
 - A malformed `[administration]` section leaves administration disabled with a
   warning; the rest of the file is read separately and still applies.
 
@@ -142,6 +162,58 @@ After `r`:
   never answers cannot leave a turn hanging forever.
 - The REPL asks the same two questions on stdin. EOF at either point is a refusal.
 
+## os-managed mode
+
+Level 2 of the original design: the harness stays an unprivileged requester and
+hands the operation to a trusted system component that does its own
+authorization. On Linux that component is `sudo` with a `sudoers` policy.
+
+Nothing about the request changes: the model still sends an operation and a
+target. What changes is who performs it, and who decides.
+
+```text
+model: request_admin(install_package, libssl-dev)
+  └─ the harness builds one fixed argv:  sudo -n apt-get install -y --no-install-recommends libssl-dev
+       └─ sudo reads /etc/sudoers.d/*:  allowed without a password?  run it  :  refuse
+```
+
+- **The argv is built by the harness.** `[administration] package_manager` picks
+the program; every argument is fixed per operation and the target is one word,
+re-validated by the builder. No shell is involved, so there is no quoting to get
+wrong. `install_package` becomes `apt-get install -y --no-install-recommends
+<pkg>`, `dnf install -y <pkg>`, `pacman -S --noconfirm --needed <pkg>` or
+`zypper --non-interactive install <pkg>`; `restart_service` is `systemctl
+--no-ask-password restart <svc>` on every distribution.
+- **`-n` is the security property, not a convenience.** `sudo -n` never asks for a
+password. It fails at once when the policy would prompt, so the harness cannot
+collect a credential, no password reaches the transcript or SQLite, and the
+authentication boundary stays between the user and the operating system. The
+environment is cleared except `PATH`, `LANG` and `LC_ALL`; stdin is closed.
+- **No confirmation band.** The authorization already happened, in the `sudoers`
+file, at a time when the user was not talking to a model. A second prompt would
+imply the harness is the authority. The transcript still shows the tool call and
+a warning line naming the exact command before it runs.
+- **A run needs an interactive session.** `Approver::admin_interactive` defaults
+to `false`; only the TUI and the line REPL answer `true`. So `--prompt`, a
+schedule and a sub-agent cannot start a privileged run even when the policy would
+allow it, and the model is told so.
+- **Verification is real.** The result carries `verified=true` only when the
+host's command exited zero; otherwise it is a tool error carrying the clipped
+output, and the advice names the `sudoers` rule the user would have to add.
+
+A minimal policy — only the two commands this harness builds, only without a
+password:
+
+```text
+# /etc/sudoers.d/my-harness   (edit with visudo -f)
+Cmnd_Alias HARNESS_ADMIN = /usr/bin/apt-get install -y --no-install-recommends *, \
+                           /usr/bin/systemctl --no-ask-password restart *
+yourname ALL=(root) NOPASSWD: HARNESS_ADMIN
+```
+
+If the rule is absent, `sudo` exits non-zero with "a password is required" and
+the model reports that instead of pretending the package is installed.
+
 ## The audit trail
 
 One row per request, written after the outcome is known:
@@ -151,9 +223,11 @@ admin_requests(id, session_id, tool_call_id, operation, target, reason,
                decision, outcome, created_at)
 ```
 
-`decision` is `reviewed`, `denied` or `cancelled`; `outcome` is
-`user_reported_completed`, `user_reported_failed`, `denied` or `unavailable`.
-There is no `approved` spelling, because nothing is granted. Nothing secret goes
+`decision` is `reviewed`, `denied`, `cancelled` or `os_managed`; `outcome` is
+`user_reported_completed`, `user_reported_failed`, `os_managed_completed`,
+`os_managed_failed`, `denied` or `unavailable`. There is no `approved` spelling,
+because nothing is granted to the model — and `os_managed` is deliberately not
+`reviewed`, because no person reviewed that one. Nothing secret goes
 in the row: the harness never sees the user's terminal, their password or the
 administrator's output.
 
@@ -166,9 +240,9 @@ view, not a tamper-proof system log.
 - **No password handling.** The authentication boundary is user ↔ operating
   system. The model never sees a credential, and no credential is stored in
   SQLite or in a transcript.
-- **No OS-managed privileged operations.** A future level would hand narrowly
-  defined operations to a trusted system component that does its own
-  authorization. That is a separate security review, not a flag.
+- **No third-party privileged helper.** os-managed mode uses `sudo`, which is
+  already on the host and already audited by the OS. A background daemon with a
+  socket would be another attack surface for no new capability.
 - **No generic privileged execution.** A single confirmation does not communicate
   the effects of an arbitrary script, so the level is not offered.
 
@@ -177,7 +251,11 @@ view, not a tamper-proof system log.
 The negative cases live where the refusal is: `crates/permissions/test/permissions/admin.rs`
 (validation, eligibility, settings, replies), `crates/chat/test/chat/admin.rs`
 (a child cannot ask, a disabled feature refuses, a denial is an error and is
-audited), `crates/tools/test/tools/admin_tools.rs` (the dispatcher refuses the
-name; the schema has no command field), `crates/store/test/store/admin.rs` (the
-audit table) and `crates/tui/test/tui/admin_prompt.rs` (the band, its two phases,
-control-character stripping, and a short terminal).
+audited, os-managed runs nothing without an interactive session and never starts
+on a cancelled turn), `crates/tools/test/tools/admin_tools.rs` (the dispatcher
+refuses the name; the schema has no command field), `crates/store/test/store/admin.rs`
+(the audit table) and `crates/tui/test/tui/admin_prompt.rs` (the band, its two
+phases, control-character stripping, and a short terminal). The os-managed argv,
+package-manager detection and runner live with the code: `crates/tools/src/admin.rs`
+(`[cfg(test)] mod tests`), which runs `/bin/sh` plans so it needs no `sudo` and no
+package manager.

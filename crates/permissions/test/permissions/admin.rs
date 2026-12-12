@@ -153,7 +153,13 @@ fn the_timeout_is_clamped_so_a_typo_cannot_wait_forever() {
 fn an_unknown_mode_is_reported_rather_than_guessed() {
 	assert_eq!(AdminMode::parse("manual"), Some(AdminMode::Manual));
 	assert_eq!(AdminMode::parse(""), Some(AdminMode::Manual));
-	assert_eq!(AdminMode::parse("os-managed"), None);
+	assert_eq!(AdminMode::parse("os-managed"), Some(AdminMode::OsManaged));
+	// Both spellings of the same mode, and the name the wire uses.
+	assert_eq!(AdminMode::parse("os_managed"), Some(AdminMode::OsManaged));
+	assert_eq!(AdminMode::parse("managed"), Some(AdminMode::OsManaged));
+	// A mode nobody implemented is not guessed into one that runs commands.
+	assert_eq!(AdminMode::parse("automatic"), None);
+	assert_eq!(AdminMode::as_str(AdminMode::OsManaged), "os-managed");
 }
 
 #[test]
@@ -167,6 +173,20 @@ fn the_audit_decision_never_reads_as_an_approval() {
 	assert_eq!(AdminOutcome::Unavailable.decision(), "denied");
 	assert!(AdminOutcome::UserReportedCompleted.completed());
 	assert!(!AdminOutcome::Denied.completed());
+}
+
+#[test]
+fn an_os_managed_outcome_is_recorded_as_the_host_deciding() {
+	// Not `reviewed`: nobody reviewed it, and the log must not make a policy
+	// decision look like a person's approval.
+	assert_eq!(AdminOutcome::OsManagedCompleted.decision(), "os_managed");
+	assert_eq!(AdminOutcome::OsManagedFailed.decision(), "os_managed");
+	assert_eq!(AdminOutcome::OsManagedCompleted.as_str(), "os_managed_completed");
+	assert_eq!(AdminOutcome::OsManagedFailed.as_str(), "os_managed_failed");
+	assert!(AdminOutcome::OsManagedCompleted.completed());
+	assert!(AdminOutcome::OsManagedCompleted.os_managed());
+	assert!(!AdminOutcome::OsManagedFailed.completed());
+	assert!(!AdminOutcome::UserReportedCompleted.os_managed());
 }
 
 #[test]

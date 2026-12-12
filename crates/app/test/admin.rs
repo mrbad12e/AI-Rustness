@@ -78,19 +78,48 @@ fn a_project_file_is_never_consulted() {
 
 #[test]
 fn an_unknown_mode_and_unknown_operations_are_reported() {
-    let home = home();
-    write_config(
-        &home,
-        "[administration]\nenabled = true\nmode = \"os-managed\"\n\
+	let home = home();
+	write_config(
+		&home,
+		"[administration]\nenabled = true\nmode = \"automatic\"\n\
          allowed_operations = [\"install_package\", \"format_disk\"]\n",
-    );
-    let loaded = crate::admin::load(Some(&home));
-    assert!(loaded.settings.is_enabled());
-    let warnings = loaded.warnings.join("\n");
-    assert!(warnings.contains("os-managed"), "{warnings}");
-    assert!(warnings.contains("format_disk"), "{warnings}");
-    // Only the known operation survives, so a typo narrows rather than widens.
-    assert_eq!(loaded.settings.operations(), vec![permissions::AdminOperation::InstallPackage]);
+	);
+	let loaded = crate::admin::load(Some(&home));
+	assert!(loaded.settings.is_enabled());
+	let warnings = loaded.warnings.join("\n");
+	assert!(warnings.contains("automatic"), "{warnings}");
+	assert!(warnings.contains("os-managed"), "the warning must name the modes that exist: {warnings}");
+	assert!(warnings.contains("format_disk"), "{warnings}");
+	// Only the known operation survives, so a typo narrows rather than widens.
+	assert_eq!(loaded.settings.operations(), vec![permissions::AdminOperation::InstallPackage]);
+}
+
+#[test]
+fn os_managed_mode_and_a_known_package_manager_load_cleanly() {
+	let home = home();
+	write_config(
+		&home,
+		"[administration]\nenabled = true\nmode = \"os-managed\"\npackage_manager = \"apt-get\"\n",
+	);
+	let loaded = crate::admin::load(Some(&home));
+	assert!(loaded.settings.is_enabled());
+	assert_eq!(loaded.settings.mode(), permissions::AdminMode::OsManaged);
+	assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+}
+
+#[test]
+fn an_unknown_package_manager_is_reported_at_startup() {
+	// The request would fail at the moment it matters, so the mistake is named
+	// while the user can still fix the file.
+	let home = home();
+	write_config(
+		&home,
+		"[administration]\nenabled = true\nmode = \"os-managed\"\npackage_manager = \"apk\"\n",
+	);
+	let loaded = crate::admin::load(Some(&home));
+	let warnings = loaded.warnings.join("\n");
+	assert!(warnings.contains("apk"), "{warnings}");
+	assert!(warnings.contains("apt-get"), "{warnings}");
 }
 
 #[test]
@@ -108,6 +137,31 @@ fn no_home_means_disabled_with_a_reason() {
     let loaded = crate::admin::load(None);
     assert!(!loaded.settings.is_enabled());
     assert!(loaded.warnings[0].contains("HOME"));
+}
+
+#[test]
+fn an_os_managed_report_names_who_authorizes_the_run() {
+	let home = home();
+	write_config(
+		&home,
+		"[administration]\nenabled = true\nmode = \"os-managed\"\npackage_manager = \"apt-get\"\n",
+	);
+	let loaded = crate::admin::load(Some(&home));
+	let store = store::Store::open(std::path::Path::new(":memory:")).unwrap();
+	let report = crate::admin::report(
+		&store,
+		&loaded.settings,
+		&loaded.path,
+		None,
+		&crate::admin::Report::Status,
+	)
+	.unwrap()
+	.join("\n");
+	assert!(report.contains("os-managed"), "{report}");
+	// The authority is the host's policy, and the report must say so rather than
+	// leaving the reader to guess who runs the command.
+	assert!(report.contains("Privileged runs     sudo -n"), "{report}");
+	assert!(report.contains("sudoers policy decides"), "{report}");
 }
 
 #[test]
@@ -138,10 +192,14 @@ fn the_report_says_what_is_enabled_and_shows_the_audit_trail() {
     )
     .unwrap()
     .join("\n");
-    assert!(empty.contains("Enabled             yes"), "{empty}");
-    assert!(empty.contains("Subagents           disabled"), "{empty}");
-    assert!(empty.contains("No administrative request has been recorded."), "{empty}");
-    assert!(empty.contains("never receives"), "{empty}");
+    	assert!(empty.contains("Enabled             yes"), "{empty}");
+	assert!(empty.contains("Subagents           disabled"), "{empty}");
+	assert!(empty.contains("No administrative request has been recorded."), "{empty}");
+	assert!(empty.contains("never receives"), "{empty}");
+	// Manual mode names who performs the operation, and says nothing about a
+	// privileged run, because in this mode there is none.
+	assert!(empty.contains("the user performs the operation themselves"), "{empty}");
+	assert!(!empty.contains("Privileged runs"), "{empty}");
 
     store
         .record_admin_request(

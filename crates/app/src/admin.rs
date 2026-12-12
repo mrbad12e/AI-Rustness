@@ -97,8 +97,27 @@ pub fn load(home: Option<&Path>) -> LoadedAdmin {
 	let mut warnings = Vec::new();
 	if permissions::AdminMode::parse(&settings.mode).is_none() {
 		warnings.push(format!(
-			"administration: unknown mode '{}'; 'manual' is the only supported mode",
+			"administration: unknown mode '{}'; the supported modes are 'manual' and \
+			 'os-managed'",
 			settings.mode
+		));
+	}
+	// `os-managed` runs a fixed command, so a manager this build cannot drive is
+	// a request that would fail at the moment it matters. Reported at startup
+	// rather than then, because the user can still fix the file.
+	let manager = settings.package_manager.trim();
+	if !manager.is_empty()
+		&& !manager.eq_ignore_ascii_case("auto")
+		&& tools::PackageManager::parse(manager).is_none()
+	{
+		warnings.push(format!(
+			"administration: package_manager '{manager}' is not one this build knows (auto, {}); \
+			 os-managed requests will be refused until it is fixed",
+			tools::PackageManager::ALL
+				.iter()
+				.map(|manager| manager.as_str())
+				.collect::<Vec<_>>()
+				.join(", ")
 		));
 	}
 	let unknown = settings.unknown_operations();
@@ -148,7 +167,16 @@ pub fn report(
 		"Enabled             {}",
 		if settings.enabled { "yes" } else { "no" }
 	));
-	lines.push(format!("Mode                {}", settings.mode().as_str()));
+	lines.push(format!(
+		"Mode                {} ({})",
+		settings.mode().as_str(),
+		settings.mode().describe()
+	));
+	if settings.mode() == permissions::AdminMode::OsManaged {
+		lines.push(
+			"Privileged runs     sudo -n; the host's sudoers policy decides".to_string(),
+		);
+	}
 	lines.push(format!(
 		"Request timeout     {}s",
 		settings.timeout_secs()

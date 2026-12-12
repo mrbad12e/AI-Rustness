@@ -206,6 +206,18 @@ pub trait Approver: Send {
 	fn poll_admin(&mut self, _request: &crate::admin::AdminRequest) -> Option<crate::admin::AdminOutcome> {
 		Some(crate::admin::AdminOutcome::Unavailable)
 	}
+
+	/// Whether a human is attached who could answer an administrative request.
+	///
+	/// `os-managed` mode does not ask anybody: the host's policy decides whether
+	/// the operation may run. But a run with nobody attached — `--prompt`, a
+	/// schedule, a sub-agent — must still not be able to *start* one, so the
+	/// default is `false` and only the two interactive front ends opt in. That is
+	/// the same fail-closed shape as [`Approver::poll_admin`]: forgetting to
+	/// implement it refuses, it does not grant.
+	fn admin_interactive(&self) -> bool {
+		false
+	}
 }
 
 /// An approver for non-interactive runs: every `ask` becomes a denial.
