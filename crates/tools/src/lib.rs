@@ -50,6 +50,19 @@ pub use images::{
 	ImageConfig, LoadedImage, MAX_IMAGE_BYTES, configure_images, image_config, load_image,
 };
 pub use knowledge::{set_knowledge_db, with_note_scope};
+
+/// Classify successful result bodies (without the transcript header) for both
+/// turn hints and historical /doctor counts. Errors are not empty searches.
+pub fn empty_search(name: &str, body: &str) -> bool {
+	match name {
+		"recall" => body.starts_with("No stored message matches '") || body.starts_with("No messages are indexed yet"),
+		"note_search" => body.starts_with("No note matches '"),
+		"memory_search" => body.starts_with("No memory matches '"),
+		"semantic_search" => body.starts_with("No semantic match for '"),
+		"grep" => body.starts_with("No matches found."),
+		_ => false,
+	}
+}
 pub use memory::set_memory_roots;
 pub use semantic::{SemanticConfig, configure_semantic, semantic_config};
 pub use disabled::{disabled_tools, is_tool_disabled, set_disabled_tools};

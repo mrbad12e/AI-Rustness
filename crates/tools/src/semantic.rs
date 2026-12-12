@@ -45,7 +45,7 @@ pub struct SemanticConfig {
 }
 
 impl SemanticConfig {
-	fn source(&self) -> EmbeddingSource {
+	pub fn source(&self) -> EmbeddingSource {
 		EmbeddingSource::new(&self.base_url, &self.model)
 	}
 }

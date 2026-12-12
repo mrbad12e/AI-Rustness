@@ -271,7 +271,9 @@ async fn an_anthropic_turn_speaks_the_messages_protocol() {
         // `max_tokens` is required by the API, so omitting it is a 400.
         assert!(request.body["max_tokens"].is_number(), "{}", request.body);
         // The system prompt is hoisted: a `system` role in `messages` is rejected.
-        assert_eq!(request.body["system"], serde_json::json!("sys"));
+        let system = request.body["system"].as_str().unwrap();
+        assert!(system.starts_with("sys\n\nTool selection"));
+        assert_eq!(system.matches("Tool selection").count(), 1);
         assert!(
             request.body["messages"]
                 .as_array()
@@ -455,7 +457,9 @@ async fn a_gemini_turn_speaks_the_generate_content_protocol() {
             "this API takes x-goog-api-key"
         );
         // `systemInstruction`, not a system role.
-        assert_eq!(request.body["systemInstruction"]["parts"][0]["text"], serde_json::json!("sys"));
+        let system = request.body["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+        assert!(system.starts_with("sys\n\nTool selection"));
+        assert_eq!(system.matches("Tool selection").count(), 1);
         assert!(
             request.body["contents"]
                 .as_array()

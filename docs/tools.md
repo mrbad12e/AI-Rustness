@@ -6,6 +6,27 @@ sandbox that confines them, and the process-wide knobs they read.
 Companion document: [`permissions.md`](permissions.md) — what the tools are
 *allowed* to do. This one is about the tools themselves.
 
+## Tool selection and diagnostics
+
+`chat::tool_guidance` adds a short selection guide to the outgoing system message
+for each tool turn, including resumed sessions, custom personas and children. It
+uses the final offered list, not the entire registry. It does not replace the
+persona, change permissions, or persist another copy of the guide on resume.
+
+An empty keyword search can suggest `semantic_search` once per corpus per turn,
+only if a current vector from the configured source exists. Run-scoped note
+searches never suggest a broader search. A grep miss can suggest `find_files`;
+a shell timeout can suggest background work, never an automatic retry. Hints
+are part of the ordinary tool result, visible on replay. No extra model or
+embedding call is made to choose them.
+
+`/doctor` samples the latest 500 stored tool results across the database, not
+500 user turns. Per tool it shows leader/child counts (including errors), total
+errors and recognized empty searches (`grep`, `recall`, `note_search`,
+`memory_search`, `semantic_search`). Empties are inferred from successful
+result prefixes, not relevance judgments. Compare similar workloads before and
+after a change; these counts alone cannot establish task success.
+
 ## TL;DR
 
 | You want… | Look at |

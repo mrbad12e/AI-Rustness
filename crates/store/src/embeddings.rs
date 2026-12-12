@@ -155,6 +155,15 @@ pub fn text_sha256(text: &str) -> String {
 }
 
 impl Store {
+	/// Cheap readiness check for search suggestions; never fetch vector blobs.
+	pub fn has_current_vector(&self, kind: EmbeddingKind, source: &EmbeddingSource) -> Result<bool> {
+		Ok(self.conn.query_row(
+			"SELECT EXISTS(SELECT 1 FROM embeddings WHERE row_kind = ?1
+			 AND source = ?2 AND text_sha256 IS NOT NULL)",
+			params![kind.as_str(), source.as_str()], |row| row.get(0),
+		)?)
+	}
+
 	/// The number of stored vectors, and how many of them are stale.
 	///
 	/// Two numbers, not one: "nothing is indexed" and "everything is stale" have

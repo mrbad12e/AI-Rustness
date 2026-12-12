@@ -69,12 +69,40 @@ pub struct Local<'a> {
     pub home: Option<&'a Path>,
 }
 
+pub(crate) fn tool_usage(store: &Store) -> Check {
+    let rows = match store.recent_tool_results(500) {
+        Ok(rows) => rows,
+        Err(e) => return Check::warn("Tool usage", e.to_string()),
+    };
+    let mut totals = std::collections::BTreeMap::<&str, [usize; 4]>::new();
+    for name in ["recall", "note_search", "memory_search", "semantic_search"] {
+        totals.entry(name).or_default();
+    }
+    for (name, child, error, text) in &rows {
+        let counts = totals.entry(name).or_default();
+        counts[usize::from(*child)] += 1;
+        if *error {
+            counts[2] += 1;
+        } else if let Some(body) = text.strip_prefix(&format!("[tool result: {name}]\n"))
+            && tools::empty_search(name, body)
+        {
+            counts[3] += 1;
+        }
+    }
+    let mut detail = format!("last {} results across sessions (leader/child/errors/empty searches)", rows.len());
+    for (name, [leader, child, errors, empty]) in totals {
+        detail.push_str(&format!("\n    {name}: {leader}/{child}/{errors}/{empty}"));
+    }
+    Check::ok("Tool usage", detail)
+}
+
 /// Runs every check that does not need the network.
 pub fn local_checks(local: &Local<'_>) -> Vec<Check> {
     vec![
         check_sandbox(),
         check_providers(local.config, local.active),
         check_database(local.store),
+        tool_usage(local.store),
         check_mcp(local.project, local.home),
     ]
 }

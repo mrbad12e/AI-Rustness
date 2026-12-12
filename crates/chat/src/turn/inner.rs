@@ -107,6 +107,8 @@ pub(super) async fn run_turn_inner<'a>(
     // sites that mean "something went wrong" and read into `TurnReport` at the
     // end; the cancellation break sets nothing because `cancelled` already says it.
     let mut failure: Option<String> = None;
+    let mut guidance = crate::tool_guidance::Guidance::new(&offered, store);
+    let extra = guidance.prompt(!session.parent_id.is_empty());
 
     // Every (tool, target) this turn has already refused, with the reason. It
     // outlives the round on purpose: the rules it is judged against do not
@@ -158,19 +160,14 @@ pub(super) async fn run_turn_inner<'a>(
         // `plan` is called inside the closure, not before it, so a retry cannot
         // re-send a body built for an endpoint the previous attempt already left.
         let mut plan_failure: Option<Failure> = None;
-        let plan = match dialect::dialect_plan(
-            wire,
-            session.model.as_str(),
-            clean_base,
-            history,
-            options,
-            &offered,
-            // The chat turn never asks for a schema: a tool loop feeds a tool call
-            // back, and a provider answering in a fixed JSON shape would have
-            // nothing to execute. Structured output belongs to the one-shots.
-            None,
-            active_api_key.as_str(),
-        ) {
+        let planned = crate::tool_guidance::with_prompt(history, &extra, |messages| {
+            dialect::dialect_plan(
+                wire, session.model.as_str(), clean_base, messages, options, &offered,
+                None, // Structured output belongs to the tool-less one-shots.
+                active_api_key.as_str(),
+            )
+        });
+        let plan = match planned {
             Ok(plan) => Some(plan),
             Err(failure) => {
                 // A body that will not serialize is not a provider failure and
@@ -788,11 +785,15 @@ pub(super) async fn run_turn_inner<'a>(
                     Err(error) => (Err(format!("tool task failed: {}", error)), None),
                 }
             };
+            let hint = guidance.hint(&call.function.name, &args, result.as_deref());
             let is_error = result.is_err();
             let mut result_str = match result {
                 Ok(text) => format!("[tool result: {}]\n{}", call.function.name, text),
                 Err(e) => format!("[tool error: {}]\n{}", call.function.name, e),
             };
+            if let Some(hint) = hint {
+                result_str.push_str(&format!("\n\n[Harness hint] {hint}"));
+            }
             // This call started before the cancel request and ran to
             // completion: it cannot be interrupted, so the model is told that
             // its output is whole but may be unwanted, instead of the report

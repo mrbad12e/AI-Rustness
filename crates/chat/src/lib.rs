@@ -34,6 +34,7 @@ pub mod retry;
 mod stream;
 pub mod subagent;
 mod turn;
+mod tool_guidance;
 
 pub use chat_protocol::{
     ChatMessage, ChatObserver, Dialect, FunctionCall, ResponseFormat, Role, SessionOptions,
