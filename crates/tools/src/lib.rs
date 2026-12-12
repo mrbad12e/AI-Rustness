@@ -46,6 +46,7 @@ pub use dispatch::execute_tool;
 pub use dispatch::clip_tool_output;
 pub use dispatch::render_subagent_list;
 pub(crate) use images::{generate_image, read_image};
+pub use images::adapter::ImageAdapter;
 pub use images::{
 	ImageConfig, LoadedImage, MAX_IMAGE_BYTES, configure_images, image_config, load_image,
 };

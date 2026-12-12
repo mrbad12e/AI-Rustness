@@ -199,6 +199,17 @@ pub struct ImageSetting {
     /// no second credential.
     pub provider: String,
     pub model: String,
+    /// Which adapter speaks to the endpoint. Defaults to `openai`, the shape every
+    /// OpenAI-compatible image server copies.
+    #[serde(default)]
+    pub adapter: tools::ImageAdapter,
+    /// Overrides the provider's `base_url` for image generation.
+    ///
+    /// Needed when an image endpoint is not on the chat host: NVIDIA hosts chat on
+    /// `integrate.api.nvidia.com` and images on `ai.api.nvidia.com/v1/genai`, and the
+    /// credential file holds one base per provider. Absent means "the provider's".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
     /// `WIDTHxHEIGHT`. Defaults to a square 1024.
     #[serde(default = "default_image_size")]
     pub size: String,

@@ -10,12 +10,19 @@
 //! Generating writes a file and returns its path. The base64 never becomes a tool
 //! result: the clip would corrupt it, and the model should look at the artifact
 //! with `read_image` rather than pay to have it in the transcript twice.
+//!
+//! The three request/response shapes live in [`adapter`]: an OpenAI-compatible
+//! endpoint, a serverless runner (Replicate's predictions API) and NVIDIA NIM's native
+//! `genai` route. This module owns everything that is the same for all three — the
+//! prompt checks, naming the file, checking that the bytes are a picture.
+
+pub(crate) mod adapter;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use serde::{Deserialize, Serialize};
+use adapter::ImageAdapter;
 
 /// The producer side's configuration, installed once by the binary at startup.
 ///
@@ -27,6 +34,8 @@ use serde::{Deserialize, Serialize};
 pub struct ImageConfig {
 	/// The image endpoint's API base, for example `https://api.openai.com/v1`.
 	pub base_url: String,
+	/// Which adapter speaks to `base_url`.
+	pub adapter: ImageAdapter,
 	pub api_key: String,
 	pub model: String,
 	/// Default `WxH` when a call does not name one.
@@ -54,10 +63,6 @@ pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The prompt length a provider will usually accept.
 pub const MAX_PROMPT_CHARS: usize = 8_000;
-
-/// How long one generation may take. Image models routinely need a minute; a
-/// turn must not hang forever on a provider that never answers.
-const GENERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// A validated image read from disk.
 #[derive(Debug, Clone)]
@@ -133,27 +138,6 @@ pub(super) fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
 	None
 }
 
-#[derive(Serialize)]
-struct GenerationRequest<'a> {
-	model: &'a str,
-	prompt: &'a str,
-	size: &'a str,
-	n: u8,
-	response_format: &'a str,
-}
-
-#[derive(Deserialize)]
-struct GenerationResponse {
-	#[serde(default)]
-	data: Vec<GeneratedImage>,
-}
-
-#[derive(Deserialize)]
-struct GeneratedImage {
-	#[serde(default)]
-	b64_json: Option<String>,
-}
-
 /// `generate_image`: one request, one file, one path.
 pub(super) fn generate_image(
 	prompt: &str,
@@ -184,53 +168,13 @@ pub(super) fn generate_image(
 
 	let model = model.unwrap_or(&config.model);
 	let size = size.unwrap_or(&config.size);
-	let url = format!(
-		"{}/images/generations",
-		config.base_url.trim_end_matches('/')
-	);
-	let body = GenerationRequest {
-		model,
-		prompt,
-		size,
-		n: 1,
-		response_format: "b64_json",
-	};
 	let client = reqwest::blocking::Client::builder()
 		.user_agent("my-rust-harness/0.1.0")
-		.timeout(GENERATION_TIMEOUT)
+		.timeout(adapter::GENERATION_TIMEOUT)
 		.build()
 		.map_err(|error| format!("generate_image: failed to build client: {}", error))?;
-	let response = client
-		.post(&url)
-		.bearer_auth(&config.api_key)
-		.json(&body)
-		.send()
-		.map_err(|error| format!("generate_image: {}: {}", url, error))?;
-	let status = response.status();
-	let text = response
-		.text()
-		.map_err(|error| format!("generate_image: read body: {}", error))?;
-	if !status.is_success() {
-		// The provider's own message is the only thing that explains a 400 from an
-		// image endpoint, so it is quoted (clipped) rather than replaced.
-		let detail: String = text.chars().take(600).collect();
-		return Err(format!("generate_image: HTTP {} from {}: {}", status, url, detail));
-	}
-	let parsed: GenerationResponse = serde_json::from_str(&text)
-		.map_err(|error| format!("generate_image: unexpected response shape: {}", error))?;
-	let encoded = parsed
-		.data
-		.first()
-		.and_then(|image| image.b64_json.as_deref())
-		.ok_or_else(|| {
-			"generate_image: the response carried no image data (a provider that returns \
-			 only URLs is not supported; ask for base64 output)"
-				.to_string()
-		})?;
-	use base64::Engine;
-	let data = base64::engine::general_purpose::STANDARD
-		.decode(encoded)
-		.map_err(|error| format!("generate_image: response is not valid base64: {}", error))?;
+	let data = adapter::generate(&client, config, model, prompt, size)
+		.map_err(|error| format!("generate_image: {error}"))?;
 	let mime = sniff_image(&data)
 		.ok_or_else(|| "generate_image: the provider returned bytes that are not an image".to_string())?;
 
@@ -251,7 +195,7 @@ pub(super) fn generate_image(
 		.map_err(|error| format!("generate_image: writing {}: {}", target.display(), error))?;
 
 	Ok(format!(
-		"generated image: {} ({}, {}x{})\n\
+		"generated image: {} ({}, {}, model {})\n\
 		 [the image is not attached to the conversation; call read_image on that path to look at it]\n\
 		 [generation is billed per image by the provider and is not counted by /cost]",
 		target.display(),
@@ -259,6 +203,24 @@ pub(super) fn generate_image(
 		size,
 		model
 	))
+}
+
+/// `WIDTHxHEIGHT` as two positive integers.
+///
+/// Only the NIM adapter needs numbers; the OpenAI adapter passes the string through
+/// for the provider to judge, so a typo there keeps its provider error.
+pub(super) fn parse_size(size: &str) -> Result<(u32, u32), String> {
+	let (width, height) = size
+		.split_once(['x', 'X'])
+		.ok_or_else(|| format!("'size' must be WIDTHxHEIGHT, got '{size}'"))?;
+	let width = width.trim().parse::<u32>().ok().filter(|value| *value > 0);
+	let height = height.trim().parse::<u32>().ok().filter(|value| *value > 0);
+	match (width, height) {
+		(Some(width), Some(height)) => Ok((width, height)),
+		_ => Err(format!(
+			"'size' must be two positive integers like 1024x1024, got '{size}'"
+		)),
+	}
 }
 
 /// `generated/<slug>-<millis>.<ext>`, so two generations never collide and the

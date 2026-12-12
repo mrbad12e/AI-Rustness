@@ -397,7 +397,11 @@ fn install_image_provider(config: &app::project::ProjectConfig) {
         std::path::Path::new(&chat::launch_dir()).join(dir)
     };
     tools::configure_images(Some(tools::ImageConfig {
-        base_url: provider.base_url.clone(),
+        base_url: setting
+            .base_url
+            .clone()
+            .unwrap_or_else(|| provider.base_url.clone()),
+        adapter: setting.adapter,
         api_key: provider.key.clone(),
         model: setting.model.clone(),
         size: setting.size.clone(),
