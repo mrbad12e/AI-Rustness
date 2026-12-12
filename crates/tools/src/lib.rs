@@ -63,7 +63,7 @@ pub fn empty_search(name: &str, body: &str) -> bool {
 		_ => false,
 	}
 }
-pub use memory::set_memory_roots;
+pub use memory::{set_memory_roots, set_system_memory_root};
 pub use semantic::{SemanticConfig, configure_semantic, semantic_config};
 pub use disabled::{disabled_tools, is_tool_disabled, set_disabled_tools};
 pub use spec::{

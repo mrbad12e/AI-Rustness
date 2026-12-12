@@ -50,6 +50,7 @@ pub use dream::{
 pub use memory::{
 	EntryEdit, MEMORY_DIR, MEMORY_INJECT_MAX_CHARS, MEMORY_SUMMARY_CHARS, MEMORY_TRASH_DIR, Memory,
 	index_chars, MemoryFile, MemoryHit, MemoryStore, memory_dir, render_memory_block, short_id,
+	system_memory_dir,
 };
 pub use notes::{NOTE_MAX_CHARS, Note, NoteHit};
 pub use recall::RecallHit;

@@ -382,7 +382,7 @@ fn run_memory_command(chat: &mut ChatSession<'_>, action: commands::MemoryAction
             Err(error) => chat.error(format!("Could not read memory: {:#}", error)),
         },
         commands::MemoryAction::Path => {
-            for scope in ["project", "global"] {
+            for scope in ["system", "project", "global"] {
                 match store::memory_dir(scope, &chat::launch_dir()) {
                     Ok(dir) => chat.info(format!("{} memory: {}", scope, dir.display())),
                     Err(error) => chat.error(format!("{} memory: {:#}", scope, error)),

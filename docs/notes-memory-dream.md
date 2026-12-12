@@ -145,16 +145,37 @@ searchable — the durable copy is now the memory entry.
 A small set of reviewed facts, each stored as its own Markdown file with YAML
 front matter:
 
-| scope | directory |
-| --- | --- |
-| `project` | `<launch-dir>/.agents/memory/*.md` |
-| `global` | `$HOME/.agents/memory/*.md` |
+| scope | directory | writable from a session |
+| --- | --- | --- |
+| `system` | `/etc/my-harness/memory/*.md` | no |
+| `project` | `<launch-dir>/.agents/memory/*.md` | yes |
+| `global` | `$HOME/.agents/memory/*.md` | yes |
 
 - The body is plain Markdown, so you can read and edit it in any editor.
 - The header is optional. A file containing only prose is read as a plain fact.
 - Older `.json` files are still read; editing one rewrites it as Markdown.
 - The **directory decides the scope**, so moving a file changes its scope.
 - The readable file is the source of truth; there is no index to get stale.
+
+### Machine-wide knowledge (the `system` scope)
+
+System entries are installed for the whole machine by an administrator, under
+`/etc/my-harness/memory/`. Every session reads them, and they are injected
+**before** project and global entries, with a `[system:<kind>]` label so the
+model can tell an administrator's fact from one the user recorded.
+
+- A session never writes them. `memory_add` does not accept `system`, and
+  `/memory edit` or `/memory remove` refuses a system entry with a message that
+  names its file. Install or change them as an administrator: create a Markdown
+  file in that directory in the same format as any other entry.
+- `HARNESS_SYSTEM_MEMORY_DIR` sets a different directory, so an installer or a
+  test can stage the files without touching `/etc`.
+- A missing or unreadable directory means "no system memory". It does not stop
+  a session and does not hide the project's own entries.
+- `memory_search` and semantic search include system entries, because they are
+  read-only reads of the same corpus.
+- `/memorize` leaves system entries out of the set it proposes changes to, but
+  counts their size against the prompt budget.
 
 ### Why it is short
 
@@ -177,7 +198,8 @@ Three equivalent routes:
 
 2. **Use the tool's arguments explicitly** if you want control:
    `memory_add` takes `body` (required), `scope` (`project` / `global`,
-   default `global`), `kind`, and `subject`.
+   default `global`), `kind`, and `subject`. It does not accept `system`:
+   machine-wide entries are administrator-installed.
 
 3. **Edit the file yourself** — create `docs`-free Markdown at
    `.agents/memory/anything.md`:
@@ -198,7 +220,7 @@ Three equivalent routes:
 
 ```
 /memory                    # list entries, budget usage, and file paths
-/memory path               # print the project and global directories
+/memory path               # print the system, project and global directories
 /memory edit <id> <text>   # rewrite the body in place (keeps the file)
 /memory edit <id>          # print the file path so you can edit it yourself
 /memory remove <id>        # delete the entry

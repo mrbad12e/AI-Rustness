@@ -631,6 +631,7 @@ through `OnceLock`s set once at startup:
 | --- | --- | --- | --- |
 | `set_knowledge_db(path)` | `KNOWLEDGE_DB` | `src/main.rs:696` | `recall`, `note_*` |
 | `set_memory_roots(project, home)` | `MEMORY_ROOTS` | `src/main.rs:701` | `memory_*` |
+| `set_system_memory_root(dir)` | `SYSTEM_MEMORY_ROOT` | `src/main.rs:702` | `memory_*` (machine-wide, read-only) |
 | `configure_semantic(config)` | `semantic::CONFIG` | `app::semantic::install` | `semantic_search` |
 | `sandbox::set_access_grants` / `add_access_grant` | `ACCESS_GRANTS` | `chat::run_turn` | `bash`, `request_access` |
 

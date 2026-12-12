@@ -74,7 +74,7 @@ Three layers, one table:
 | --- | --- | --- |
 | `transcript` | nonblank user requests and assistant answers without tool calls | the content |
 | `notes` | `notes.body` | `subject`, blank line, body |
-| `memory` | `<project>/.agents/memory/*.md` | `subject`, `[kind]`, body |
+| `memory` | `<project>/.agents/memory/*.md`, `~/.agents/memory/*.md`, and the read-only `/etc/my-harness/memory/*.md` | `subject`, `[kind]`, body |
 
 The subject and kind are included for notes and memory because `note_search`
 searches the body only and `memory_search` the subject plus body: a query naming
@@ -205,7 +205,9 @@ second bill for one corpus.
   the same row forever.
 - **Memory has no trigger.** It is files, so `missing_memory_embeddings` compares
   the on-disk text's hash against the stored one. A hand-edit is picked up by that
-  comparison and nothing else.
+  comparison and nothing else. Machine-wide (`system`) entries are indexed with the
+  rest: a vector is a read, and indexing them never writes their source files. A
+  change an administrator makes is picked up by the same hash comparison.
 - **The `embeddings` triggers reference the table**, so a test that rolls the
   schema back has to drop them first (`crates/store/test/store/migrations.rs`).
 - **Tests must not call `configure_semantic`**, exactly like `configure_images`:

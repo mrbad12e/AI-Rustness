@@ -47,23 +47,47 @@ pub struct MemoryStore {
     project: String,
     /// The directory that owns the global `memory/` (normally `$HOME`).
     home: Option<PathBuf>,
+    /// The machine-wide directory, when system knowledge should be included.
+    ///
+    /// `None` is what [`MemoryStore::with_home`] leaves, so a test that points
+    /// `home` at a temp directory cannot accidentally read the host's `/etc`.
+    /// Production paths use [`MemoryStore::new`], which fills the default in.
+    system: Option<PathBuf>,
 }
 
 impl MemoryStore {
-    /// Memory for `project`: its own entries plus every global one from `$HOME`.
+    /// Memory for `project`: machine-wide entries, its own entries, and every
+    /// global one from `$HOME`.
     pub fn new(project: impl Into<String>) -> Self {
         Self {
             project: project.into(),
             home: None,
+            system: Some(system_memory_dir()),
         }
     }
 
     /// The same, with the global scope read from `home` instead of `$HOME`.
+    ///
+    /// System knowledge is left out unless [`MemoryStore::with_system_root`] adds
+    /// it, so the temp `home` a test passes is the whole input.
     pub fn with_home(project: impl Into<String>, home: impl Into<PathBuf>) -> Self {
         Self {
             project: project.into(),
             home: Some(home.into()),
+            system: None,
         }
+    }
+
+    /// Read machine-wide entries from `dir` instead of the default `/etc` path.
+    pub fn with_system_root(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.system = Some(dir.into());
+        self
+    }
+
+    /// Leave machine-wide entries out of [`MemoryStore::all`].
+    pub fn without_system(mut self) -> Self {
+        self.system = None;
+        self
     }
 
     pub fn project(&self) -> &str {
@@ -83,18 +107,36 @@ impl MemoryStore {
 
     /// Write an entry, choosing the directory from the scope: `project` goes under
     /// the project, `global` under `home`.
+    ///
+    /// `system` has no writable directory on purpose: machine-wide knowledge is
+    /// installed by an administrator, not by a model turn. The message says how to
+    /// provision it instead of merely refusing, so an error is actionable.
     fn dir_for(&self, scope: &str) -> Result<PathBuf> {
         match scope {
             "global" => self.global_dir(),
             "project" => self.project_dir(),
-            other => anyhow::bail!("unknown memory scope '{other}'; use 'global' or 'project'"),
+            "system" => anyhow::bail!(
+                "system memory is read-only: install entries under {}; a session writes only 'project' or 'global' memory",
+                self.system_dir()
+                    .map(|dir| dir.display().to_string())
+                    .unwrap_or_else(|| SYSTEM_MEMORY_DEFAULT_DIR.to_string())
+            ),
+            other => anyhow::bail!(
+                "unknown memory scope '{other}'; use 'system', 'global' or 'project'"
+            ),
         }
     }
 
-    /// Every applicable entry: project-scoped first, then globals, each in file
-    /// order. A file that cannot be parsed is skipped rather than failing the
-    /// whole set: one malformed entry must not cost the user their other memories.
-    /// Use [`MemoryStore::all_reported`] when the user should see the breakage.
+    /// The machine-wide directory this store reads, if system entries are in play.
+    pub fn system_dir(&self) -> Option<PathBuf> {
+        self.system.clone()
+    }
+
+    /// Every applicable entry: machine-wide first (they apply to every session),
+    /// then project-scoped, then globals, each in file order. A file that cannot be
+    /// parsed is skipped rather than failing the whole set: one malformed entry must
+    /// not cost the user their other memories. Use [`MemoryStore::all_reported`]
+    /// when the user should see the breakage.
     pub fn all(&self) -> Vec<Memory> {
         self.all_reported().0
     }
@@ -104,6 +146,9 @@ impl MemoryStore {
     pub fn all_reported(&self) -> (Vec<Memory>, Vec<String>) {
         let mut memories = Vec::new();
         let mut unreadable = Vec::new();
+        if let Some(dir) = self.system_dir() {
+            read_scope(&dir, "system", "", &mut memories, &mut unreadable);
+        }
         if !self.project.trim().is_empty() {
             if let Ok(dir) = self.project_dir() {
                 read_scope(&dir, "project", &self.project, &mut memories, &mut unreadable);
@@ -145,6 +190,11 @@ impl MemoryStore {
         let body = body.trim();
         if body.is_empty() {
             anyhow::bail!("memory body must not be empty");
+        }
+        if scope.trim() == "system" {
+            // Checked before the duplicate scan so the answer is about authority,
+            // not about whether a matching entry happens to exist.
+            self.dir_for("system")?;
         }
         let scope = normalize_scope(scope)?;
         let project = if scope == "project" {
@@ -221,6 +271,7 @@ impl MemoryStore {
         let memory = self
             .find(id)?
             .ok_or_else(|| anyhow::anyhow!("no memory matches '{id}'; run /memory to see the ids"))?;
+        self.ensure_writable(&memory)?;
         let path = PathBuf::from(&memory.path);
         // Re-read from disk so unknown keys and the original header survive the
         // rewrite: an edit must not drop a field this version does not know about.
@@ -285,6 +336,7 @@ impl MemoryStore {
         let memory = self
             .find(id)?
             .ok_or_else(|| anyhow::anyhow!("no memory matches '{id}'; run /memory to see the ids"))?;
+        self.ensure_writable(&memory)?;
         let path = PathBuf::from(&memory.path);
         let parent = path
             .parent()
@@ -317,6 +369,7 @@ impl MemoryStore {
         let memory = self
             .find(id)?
             .ok_or_else(|| anyhow::anyhow!("no memory matches '{id}'; run /memory to see the ids"))?;
+        self.ensure_writable(&memory)?;
         fs::remove_file(&memory.path)
             .with_context(|| format!("removing {}", memory.path))?;
         Ok(memory)
@@ -380,6 +433,23 @@ impl MemoryStore {
     pub fn count(&self) -> usize {
         self.all().len()
     }
+
+    /// Refuse to change an entry that belongs to the machine rather than the user.
+    ///
+    /// The file lives in `/etc` (or another administrator-owned directory), so a
+    /// model turn or `/memory` must not rewrite it even by accident. Retiring,
+    /// editing and deleting all pass through here so no one of them can widen the
+    /// rule the others enforce.
+    fn ensure_writable(&self, memory: &Memory) -> Result<()> {
+        if memory.scope != "system" {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "memory {} is system-scoped and read-only; an administrator manages it at {}",
+            short_id(&memory.id),
+            memory.path
+        )
+    }
 }
 
 pub(super) fn search_entries(
@@ -430,9 +500,12 @@ pub(super) fn search_entries(
 
 pub(super) fn normalize_scope(scope: &str) -> Result<String> {
     match scope.trim() {
+        "system" => Ok("system".to_string()),
         "global" => Ok("global".to_string()),
         "project" => Ok("project".to_string()),
-        other => anyhow::bail!("unknown memory scope '{other}'; use 'global' or 'project'"),
+        other => anyhow::bail!(
+            "unknown memory scope '{other}'; use 'system', 'global' or 'project'"
+        ),
     }
 }
 

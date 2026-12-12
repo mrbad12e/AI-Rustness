@@ -767,6 +767,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // explicitly so a test (or a future `--run-schedules` job with a different
     // cwd) can point them somewhere else without mutating the process environment.
     tools::set_memory_roots(chat::launch_dir(), home_dir()?);
+    // Machine-wide knowledge installed by an administrator. Separate from the
+    // roots above so a tools test never reads the host's `/etc`.
+    tools::set_system_memory_root(store::system_memory_dir());
     // Delegation needs the provider table and the agent directory, neither of
     // which the chat crate owns. Installed before any turn can ask for it.
     subagent::install();

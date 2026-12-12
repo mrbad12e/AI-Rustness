@@ -608,7 +608,7 @@ impl<'a> ReplContext<'a> {
                 }
             }
             commands::MemoryAction::Path => {
-                for scope in ["project", "global"] {
+                for scope in ["system", "project", "global"] {
                     match store::memory_dir(scope, &chat::launch_dir()) {
                         Ok(dir) => observer.info(&format!("{} memory: {}", scope, dir.display())),
                         Err(error) => observer.error(&format!("{} memory: {:#}", scope, error)),
