@@ -146,6 +146,45 @@ pub struct EmbeddingSetting {
     pub provider: String,
     /// The embedding model, e.g. `text-embedding-3-small`.
     pub model: String,
+    /// Whether every request must carry an `input_type`.
+    ///
+    /// Omitted for a symmetric model such as OpenAI's `text-embedding-3-*`, which
+    /// takes the text alone. NVIDIA's NIM embedding models are *asymmetric* and
+    /// reject a request that omits it (`'input_type' parameter is required for
+    /// asymmetric models`), so they need `auto` here: `passage` while indexing and
+    /// `query` while searching, which is what the model was trained for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_type: Option<EmbeddingInputType>,
+}
+
+/// What an asymmetric embedding endpoint expects in `input_type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EmbeddingInputType {
+    /// `passage` for an indexed row, `query` for a search query.
+    Auto,
+    /// Always `query`, for a model that only accepts that side.
+    Query,
+    /// Always `passage`.
+    Passage,
+}
+
+impl EmbeddingInputType {
+    /// The value to send for the document side of the index.
+    pub fn for_document(self) -> &'static str {
+        match self {
+            Self::Auto | Self::Passage => "passage",
+            Self::Query => "query",
+        }
+    }
+
+    /// The value to send for a search query.
+    pub fn for_query(self) -> &'static str {
+        match self {
+            Self::Auto | Self::Query => "query",
+            Self::Passage => "passage",
+        }
+    }
 }
 
 /// The `[image]` section: a provider already configured for chat, plus the model

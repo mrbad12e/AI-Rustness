@@ -38,6 +38,10 @@ pub struct SemanticConfig {
 	pub base_url: String,
 	pub api_key: String,
 	pub model: String,
+	/// The `input_type` a query must carry, for an asymmetric endpoint such as
+	/// NVIDIA's NIM embedding models. `None` leaves the field out entirely, which is
+	/// what a symmetric model (OpenAI's) expects.
+	pub input_type: Option<String>,
 }
 
 impl SemanticConfig {
@@ -74,6 +78,10 @@ const MAX_EMBED_CHARS: usize = 8_000;
 struct EmbeddingRequest<'a> {
 	model: &'a str,
 	input: &'a [String],
+	/// Present only for an asymmetric endpoint; a symmetric model rejects a field it
+	/// does not define, so the key is omitted rather than sent as `null`.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	input_type: Option<&'a str>,
 }
 
 #[derive(serde::Deserialize)]
@@ -99,6 +107,7 @@ fn embed_one(config: &SemanticConfig, text: &str) -> Result<Vec<f32>, String> {
 	let body = EmbeddingRequest {
 		model: &config.model,
 		input: &[text.to_string()],
+		input_type: config.input_type.as_deref(),
 	};
 	let client = reqwest::blocking::Client::builder()
 		.user_agent("my-rust-harness/0.1.0")

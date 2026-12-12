@@ -73,6 +73,10 @@ pub struct EmbeddingConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    /// `None` means the request carries no `input_type`, which is what a symmetric
+    /// model (OpenAI's) expects. An asymmetric endpoint (NVIDIA NIM) rejects that
+    /// with a 400, so its `[embedding]` section sets `input_type = "auto"`.
+    pub input_type: Option<crate::project::EmbeddingInputType>,
 }
 
 impl EmbeddingConfig {
@@ -115,6 +119,7 @@ pub fn config_from(setting: &crate::project::EmbeddingSetting, providers: &confi
         base_url: provider.base_url.clone(),
         api_key: provider.key.clone(),
         model: setting.model.clone(),
+        input_type: setting.input_type,
     })
 }
 
@@ -143,6 +148,11 @@ pub fn install(
         base_url: config.base_url.clone(),
         api_key: config.api_key.clone(),
         model: config.model.clone(),
+        // The tool only ever embeds a *query*, so it is given that side of the
+        // choice: the document side belongs to `/embed`.
+        input_type: config
+            .input_type
+            .map(|input_type| input_type.for_query().to_string()),
     }));
     Ok(Some(config))
 }
@@ -167,6 +177,28 @@ pub fn embeddable_text(text: &str) -> Option<String> {
 struct EmbeddingRequest<'a> {
     model: &'a str,
     input: &'a [String],
+    /// Omitted unless the `[embedding]` section asked for it, because a symmetric
+    /// endpoint (OpenAI) rejects a field it does not define.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_type: Option<&'a str>,
+}
+
+impl<'a> EmbeddingRequest<'a> {
+    /// The body for one batch. `query` is true for a search query and false for a
+    /// row being indexed; it only matters when the endpoint is asymmetric.
+    fn new(config: &'a EmbeddingConfig, input: &'a [String], query: bool) -> Self {
+        Self {
+            model: &config.model,
+            input,
+            input_type: config.input_type.map(|input_type| {
+                if query {
+                    input_type.for_query()
+                } else {
+                    input_type.for_document()
+                }
+            }),
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -189,15 +221,18 @@ pub(crate) struct EmbeddingDatum {
 ///
 /// Batched, because a provider charges per request as well as per token and a
 /// one-at-a-time pass over a few hundred rows takes minutes. The caller supplies the
-/// client so `/embed` and a test use the same code path.
+/// client so `/embed` and a test use the same code path. `query` says which side of
+/// an asymmetric model this text belongs to (`semantic_search` is a query, `/embed`
+/// is a document).
 pub async fn embed_texts(
     client: &Client,
     config: &EmbeddingConfig,
     texts: &[String],
+    query: bool,
 ) -> Result<Vec<Vec<f32>>> {
     let mut out = Vec::with_capacity(texts.len());
     for batch in texts.chunks(BATCH_SIZE) {
-        out.extend(embed_batch(client, config, batch).await?);
+        out.extend(embed_batch(client, config, batch, query).await?);
     }
     Ok(out)
 }
@@ -206,15 +241,13 @@ async fn embed_batch(
     client: &Client,
     config: &EmbeddingConfig,
     texts: &[String],
+    query: bool,
 ) -> Result<Vec<Vec<f32>>> {
     if texts.is_empty() {
         return Ok(Vec::new());
     }
     let url = format!("{}/embeddings", config.base_url.trim_end_matches('/'));
-    let body = EmbeddingRequest {
-        model: &config.model,
-        input: texts,
-    };
+    let body = EmbeddingRequest::new(config, texts, query);
     let response = client
         .post(&url)
         .bearer_auth(&config.api_key)
@@ -366,7 +399,7 @@ pub async fn index_kind(
         report.skipped = batch.len();
         return Ok(report);
     }
-    let vectors = embed_texts(client, config, &texts).await?;
+    let vectors = embed_texts(client, config, &texts, false).await?;
     for (candidate, values) in batch.iter().zip(vectors.iter()) {
         let target = EmbeddingTarget {
             kind,
@@ -404,7 +437,9 @@ pub async fn search(
     let Some(text) = embeddable_text(query) else {
         return Ok(Vec::new());
     };
-    let mut vectors = embed_texts(client, config, std::slice::from_ref(&text)).await?;
+    // A search query is the `query` side of an asymmetric model; the index holds
+    // `passage` vectors.
+    let mut vectors = embed_texts(client, config, std::slice::from_ref(&text), true).await?;
     let Some(query_vector) = vectors.pop() else {
         return Ok(Vec::new());
     };

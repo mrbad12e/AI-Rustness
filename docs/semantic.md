@@ -49,6 +49,20 @@ The key is **not** here. It is read from `credential/config.json` by provider
 name, which is the directory the sandbox masks — the same split `[image]` uses,
 and the same reason: `.agents/config.toml` is safe to commit and diff.
 
+A **symmetric** model such as OpenAI's takes the text alone. An **asymmetric**
+one — NVIDIA's NIM embedding models are the common case — rejects the request
+without an `input_type`, and the two sides mean different things: an indexed row
+is a `passage`, a search is a `query`. Set `input_type = "auto"` and each request
+gets the side it belongs to; `query` or `passage` pins one side for a model that
+only accepts that. Leave it out for a model that has never heard of the field.
+
+```toml
+[embedding]
+provider = "nvidia"
+model = "nvidia/nemotron-3.5-embed-8b"  # exactly as the provider's /models lists it
+input_type = "auto"
+```
+
 A malformed or unknown provider is a startup warning, not a refusal: a project
 that got one key wrong must still be able to run a session.
 

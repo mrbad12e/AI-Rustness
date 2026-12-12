@@ -26,6 +26,7 @@ fn setting() -> EmbeddingSetting {
 	EmbeddingSetting {
 		provider: "local".to_string(),
 		model: "embed-small".to_string(),
+		input_type: None,
 	}
 }
 
@@ -179,6 +180,41 @@ fn an_embedding_config_is_built_without_a_home_directory() {
 	let config = semantic::config_from(&setting(), &providers("http://localhost/v1", "k")).unwrap();
 	assert_eq!(config.provider, "local");
 	assert_eq!(config.api_key, "k");
+	// Absent `input_type` is the symmetric-model default, not an error: OpenAI's
+	// endpoint rejects a field it does not define.
+	assert_eq!(config.input_type, None);
+}
+
+#[test]
+fn an_asymmetric_endpoint_gets_the_side_of_the_request_it_asked_for() {
+	// NVIDIA's NIM embedding models reject a request that omits `input_type`
+	// ("'input_type' parameter is required for asymmetric models"), while OpenAI's
+	// `text-embedding-3-*` reject the field itself. One optional key, three
+	// behaviours, and the document/query split is what makes `auto` correct: an
+	// indexed row is a `passage`, a search is a `query`.
+	let mut config =
+		semantic::config_from(&setting(), &providers("http://localhost/v1", "k")).unwrap();
+	let texts = vec!["a fact".to_string()];
+	let body = |config: &semantic::EmbeddingConfig, query: bool| {
+		serde_json::to_value(semantic::EmbeddingRequest::new(config, &texts, query)).unwrap()
+	};
+
+	// No configured side: the key is absent, not null.
+	let plain = body(&config, false);
+	assert!(plain.get("input_type").is_none(), "{plain}");
+
+	config.input_type = Some(crate::project::EmbeddingInputType::Auto);
+	assert_eq!(body(&config, false)["input_type"], "passage");
+	assert_eq!(body(&config, true)["input_type"], "query");
+
+	// A model that only accepts one side can be pinned to it.
+	config.input_type = Some(crate::project::EmbeddingInputType::Query);
+	assert_eq!(body(&config, false)["input_type"], "query");
+	assert_eq!(body(&config, true)["input_type"], "query");
+
+	config.input_type = Some(crate::project::EmbeddingInputType::Passage);
+	assert_eq!(body(&config, false)["input_type"], "passage");
+	assert_eq!(body(&config, true)["input_type"], "passage");
 }
 
 // ---- the vector-to-text pairing ----
