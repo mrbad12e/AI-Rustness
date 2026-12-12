@@ -48,7 +48,10 @@ fn an_older_database_gains_the_dialect_column_as_openai() {
 				 DROP TRIGGER IF EXISTS notes_embeddings_delete;
 				 DROP TRIGGER IF EXISTS messages_embeddings_stale;
 				 DROP TRIGGER IF EXISTS messages_embeddings_delete;
-				 DROP TABLE embeddings;
+				                 DROP TABLE embeddings;
+				 -- Migration 16's table has to go too: the rollback is meant to leave a
+				 -- version-12 database, not one that merely claims to be.
+				 DROP TABLE admin_requests;
 				 ALTER TABLE sessions DROP COLUMN dialect;
 				 PRAGMA user_version = 12;",
 			)

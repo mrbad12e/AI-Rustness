@@ -19,8 +19,10 @@
 //! - `vector`: encode/decode and cosine similarity, with no dependency.
 //! - `schedule`: scheduled jobs and their run log.
 //! - `usage`: provider-reported token counts, one row per request.
+//! - `admin`: the audit trail of administrative requests (grants nothing).
 //! - `migrate`: append-only schema versions.
 
+mod admin;
 mod assets;
 mod connection;
 mod dream;
@@ -35,6 +37,7 @@ mod sessions;
 mod usage;
 pub mod vector;
 
+pub use admin::{ADMIN_HISTORY_LIMIT, AdminRecord};
 pub use assets::{AssetRef, StoredAsset, asset_path, content_id};
 pub use connection::Store;
 pub use embeddings::{

@@ -6,6 +6,15 @@ use decision::{DecisionReply, DecisionRequest, DecisionResponder};
 pub(super) struct StdinApprover;
 
 impl Approver for StdinApprover {
+    fn poll_admin(
+        &mut self,
+        request: &permissions::admin::AdminRequest,
+    ) -> Option<permissions::admin::AdminOutcome> {
+        // Answered in one call: the REPL is line-oriented, so there is no event
+        // loop to keep live while a person reads the request.
+        Some(self.ask_admin(request))
+    }
+
     fn poll(&mut self, request: &ApprovalRequest<'_>) -> Option<Approval> {
         println!("\nPermission required: {}", request.summary());
         let grant = request.grant_summary();
@@ -29,6 +38,50 @@ impl Approver for StdinApprover {
             "p" | "project" => Approval::Project,
             _ => Approval::Deny,
         })
+    }
+}
+
+impl StdinApprover {
+    /// Asks about one administrative request, in two phases.
+    ///
+    /// `r` means "I will do it", not "allowed": the second phase is where the
+    /// user reports whether the operation worked. EOF at either phase is a
+    /// refusal, because a closed stdin is not consent.
+    fn ask_admin(
+        &mut self,
+        request: &permissions::admin::AdminRequest,
+    ) -> permissions::admin::AdminOutcome {
+        use permissions::admin::AdminOutcome;
+        println!("\nAdministrative action requested: {}", request.summary());
+        println!("  reason: {}", request.reason);
+        println!(
+            "  You perform this yourself. The agent gets no privileged shell and no stored \
+             approval, and this covers one request."
+        );
+        print!("  [r] review and perform it   [n] deny: ");
+        let _ = io::stdout().flush();
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).unwrap_or(0) == 0 {
+            return AdminOutcome::Denied;
+        }
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "r" | "review" | "y" | "yes" => {}
+            _ => return AdminOutcome::Denied,
+        }
+        println!(
+            "  Do it in your own terminal now, then say what happened."
+        );
+        print!("  [c] done   [f] attempted, failed   [Enter] cancel: ");
+        let _ = io::stdout().flush();
+        let mut outcome = String::new();
+        if io::stdin().read_line(&mut outcome).unwrap_or(0) == 0 {
+            return AdminOutcome::Cancelled;
+        }
+        match outcome.trim().to_ascii_lowercase().as_str() {
+            "c" | "done" | "y" | "yes" => AdminOutcome::UserReportedCompleted,
+            "f" | "failed" | "n" | "no" => AdminOutcome::UserReportedFailed,
+            _ => AdminOutcome::Cancelled,
+        }
     }
 }
 

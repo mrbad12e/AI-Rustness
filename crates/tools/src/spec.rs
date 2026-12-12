@@ -132,6 +132,11 @@ pub fn tools() -> &'static [ToolSpec] {
 				json!({"type":"object","properties":{"path":{"type":"string","description":"Existing directory to grant. Omit when asking for network access."},"access":{"type":"string","enum":["read","write"],"description":"'read' (default) or 'write' (read and write)."},"network":{"type":"boolean","description":"Set true to grant network access instead of a directory. Defaults to false."}},"required":[],"additionalProperties":false}),
 			),
 			ToolSpec::new(
+				"request_admin",
+				"Ask the user to perform one system administration operation you cannot do yourself, for example installing a missing development package that a build needs. This does NOT give you a privileged shell and runs no command: it shows the user a request, they decide whether to act, and you get back whether they report it done. Use it after a command failed for a missing dependency, then retry the command to check. It is unavailable in a sub-agent, a scheduled job and a non-interactive run, and it must be enabled by the user in ~/.agents/config.toml; when it is refused, say what the user should install or restart.",
+				json!({"type":"object","properties":{"operation":{"type":"string","enum":["install_package","restart_service"],"description":"The kind of operation to ask for."},"target":{"type":"string","description":"The bare package or service name, for example libssl-dev or postgresql. No command, no arguments, no path."},"reason":{"type":"string","description":"One sentence saying why the operation is needed, in terms of the work you are doing."}},"required":["operation","target","reason"],"additionalProperties":false}),
+			),
+			ToolSpec::new(
 				"web_search",
 				"Search the web with DuckDuckGo and return a list of results.",
 				json!({"type":"object","properties":{"query":{"type":"string","description":"Search query."},"max_results":{"type":"integer","description":"Maximum results to return. Defaults to 5."}},"required":["query"],"additionalProperties":false}),
@@ -234,12 +239,15 @@ pub fn tools() -> &'static [ToolSpec] {
 ///
 /// `subagent` so delegation cannot recurse (`chat::MAX_SUBAGENT_DEPTH == 1` is
 /// the second lock); `request_access`, `decision_ask` and `multiple_ask`
-/// because nobody is watching this run to answer them; `list_subagents` because
+/// because nobody is watching this run to answer them; `request_admin` because a
+/// delegated child must not be able to ask a human for root operations — a
+/// capability the turn loop also refuses structurally; `list_subagents` because
 /// a child runs a fixed persona; the `background_*` family because a job the
 /// child left running would outlive its turn and hold the leader's grants.
 pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
 	"subagent",
 	"request_access",
+	"request_admin",
 	"decision_ask",
 	"multiple_ask",
 	"list_subagents",

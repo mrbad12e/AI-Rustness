@@ -100,6 +100,7 @@ mod stream_tests;
 mod steering;
 mod responses_tests;
 mod usage_tests;
+mod admin;
 mod grants;
 mod settings;
 mod handoff;

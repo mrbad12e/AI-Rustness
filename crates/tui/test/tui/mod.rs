@@ -223,6 +223,7 @@ mod todos;
 mod decision_prompt;
 mod decision_rendering;
 mod permission_rendering;
+mod admin_prompt;
 mod frame;
 mod attribution;
 mod subagents;

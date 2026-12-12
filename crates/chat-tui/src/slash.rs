@@ -146,6 +146,7 @@ impl ChatSession<'_> {
             Command::Mcp(action) => return Ok(CommandOutcome::Mcp(action)),
             Command::Schedule(action) => return Ok(CommandOutcome::Schedule(action)),
             Command::Cost(action) => return Ok(CommandOutcome::Cost(action)),
+            Command::Admin(action) => return Ok(CommandOutcome::Admin(action)),
             Command::Decide(n) => return Ok(CommandOutcome::Decide(n)),
             Command::Unknown(name) => {
                 self.error(format!("Unknown command '{}'. Try /help.", name));
@@ -305,6 +306,9 @@ pub(super) enum CommandOutcome {
     /// Report token usage and its estimated cost; the caller owns the store and
     /// reads the price table from the project config.
     Cost(commands::CostAction),
+    /// Report administrative-request settings and their audit trail; the caller
+    /// owns the store and reads the user's config file.
+    Admin(commands::AdminAction),
     /// Answer the pending decision by its number; the caller calls
     /// `decision::decision_api().answer_by_number(n)`.
     Decide(usize),

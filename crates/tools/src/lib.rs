@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 use decision::{decision_api, DecisionApi, Waited};
 use todo::{todo_api, TodoApi, TodoFilter};
 
+mod admin;
 mod decisions;
 mod disabled;
 mod dispatch;
@@ -66,6 +67,7 @@ pub fn empty_search(name: &str, body: &str) -> bool {
 }
 pub use memory::{set_memory_roots, set_system_memory_root};
 pub use semantic::{SemanticConfig, configure_semantic, semantic_config};
+pub use admin::{admin_enabled, admin_result, admin_settings, set_admin_settings};
 pub use disabled::{disabled_tools, is_tool_disabled, set_disabled_tools};
 pub use spec::{
 	subagent_tools, subagent_tools_scoped, subagent_tools_with, tools, SubagentScope, ToolSpec,

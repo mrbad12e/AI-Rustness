@@ -61,6 +61,8 @@ pub struct App {
     agent_form: Option<AgentForm>,
     /// A model tool call waiting on an `ask` permission rule.
     permission: Option<PermissionPrompt>,
+    /// A `request_admin` call waiting on the user.
+    admin: Option<AdminPrompt>,
     /// The decision the turn is blocked on, while `decision_ask` waits.
     decision_prompt: Option<DecisionPrompt>,
     /// Cursor into the modal's numbered options; reset to 0 when a prompt opens.
@@ -132,6 +134,7 @@ impl App {
             shells_panel: None,
             agent_form: None,
             permission: None,
+            admin: None,
             decision_prompt: None,
             decision_cursor: 0,
             decision_ticks: std::collections::BTreeSet::new(),

@@ -142,6 +142,16 @@ fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
 		"background_poll" => background::poll(args.text_or("id", ""))?,
 		"background_kill" => background::kill(args.text("id")?)?,
 		"request_access" => request_access(args)?,
+		// Answered by the session's turn loop, which owns the approver and the audit
+		// log. Refused here as well as intercepted there: the dispatcher is public, and
+		// "the caller never does that" is not a boundary.
+		"request_admin" => {
+			return Err(ToolOutput::err(
+				"request_admin is answered by the session's turn loop, which asks the user: \
+				 it cannot run through the tool dispatcher, and it never grants a privileged shell"
+					.to_string(),
+			))
+		}
 		"web_search" => {
 			let query = args.text("query")?;
 			let max_results = args.count("max_results", 5);

@@ -37,6 +37,7 @@ use crate::cancel::CancelToken;
 use crate::retry::Failure;
 use crate::subagent::{StepCounter, TurnReport};
 
+pub(crate) mod admin;
 mod inner;
 mod policy;
 mod state;

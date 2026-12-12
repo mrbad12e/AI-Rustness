@@ -417,6 +417,7 @@ impl App {
     /// Whether an overlay is open. The docked TODO pane is not one.
     pub fn has_overlay(&self) -> bool {
         self.permission.is_some()
+            || self.admin.is_some()
             || self.decision_prompt.is_some()
             || self.agent_form.is_some()
             || self.picker.is_some()
@@ -426,6 +427,49 @@ impl App {
     /// The open permission prompt, if a tool is waiting for an answer.
     pub fn permission_prompt(&self) -> Option<&PermissionPrompt> {
         self.permission.as_ref()
+    }
+
+    /// The open administrative prompt, if `request_admin` is waiting.
+    pub fn admin_prompt(&self) -> Option<&AdminPrompt> {
+        self.admin.as_ref()
+    }
+
+    /// Opens an administrative prompt, taking the screen from other overlays.
+    ///
+    /// The permission band is closed here on purpose: only one of the two can be
+    /// answered at a time, and a `y` meant for a tool call must never land on an
+    /// administrative request (or the reverse).
+    pub fn show_admin_request(
+        &mut self,
+        operation: impl Into<String>,
+        target: impl Into<String>,
+        reason: impl Into<String>,
+    ) {
+        self.permission = None;
+        self.decision_prompt = None;
+        self.picker = None;
+        self.shells_panel = None;
+        self.agent_form = None;
+        self.command_dismissed = true;
+        self.mention_dismissed = true;
+        self.admin = Some(AdminPrompt {
+            operation: AdminPrompt::sanitize(&operation.into()),
+            target: AdminPrompt::sanitize(&target.into()),
+            reason: AdminPrompt::sanitize(&reason.into()),
+            stage: AdminStage::Reviewing,
+        });
+    }
+
+    /// Closes the administrative prompt once it has been answered.
+    pub fn clear_admin_prompt(&mut self) {
+        self.admin = None;
+    }
+
+    /// Moves an open administrative prompt to its second phase (`r`).
+    pub fn admin_begin_waiting(&mut self) {
+        if let Some(prompt) = self.admin.as_mut() {
+            prompt.begin_waiting();
+        }
     }
 
     /// Opens a permission prompt, taking the screen from other overlays.

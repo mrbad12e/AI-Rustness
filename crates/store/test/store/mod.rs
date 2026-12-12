@@ -51,6 +51,7 @@ fn new_session(store: &mut Store, model: &str) -> Session {
 const ASSISTANT_CALLS: &str = r#"[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"x\"}"}}]"#;
 
 
+mod admin;
 mod assets;
 mod migrations;
 mod session_settings;

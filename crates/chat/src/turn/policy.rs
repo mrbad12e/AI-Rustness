@@ -63,6 +63,11 @@ pub(crate) fn action_for_tool(tool_name: &str, args: &Value, resolve: bool) -> O
         // A directory request is answered by the user, not by the path policy;
         // `run_turn` supplies the display action from the grant instead.
         "request_access" => None,
+        // An administrative request names a package or service, not a path or a
+        // command, and the turn loop intercepts it before this is consulted. It
+        // deliberately has no rule representation: a policy cannot grant, and
+        // therefore cannot cache, administrative authority.
+        "request_admin" => None,
         // TODO items live in session memory, not on disk, so they use a
         // synthetic `todo:todos` target under the normal read/write kinds.
         "todo_list" => Some(Action::read_file(TODO_TARGET)),

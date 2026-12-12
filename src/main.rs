@@ -327,6 +327,23 @@ fn install_project_config() -> app::project::Loaded {
             );
         }
     }
+    // Administrative requests are process-wide, and read from the **user's** file
+    // only: a project may narrow access, never grant it, and "the model may ask a
+    // human to install packages" is not a setting a checked-out repository should
+    // be able to turn on. A refusal here is silent because the model is told the
+    // feature is disabled when it tries to use it.
+    let admin = app::admin::load(home.as_deref());
+    for warning in &admin.warnings {
+        eprintln!("! {warning}");
+    }
+    let admin_enabled = admin.settings.enabled;
+    tools::set_admin_settings(admin.settings);
+    if admin_enabled {
+        eprintln!(
+            "config: administrative requests enabled (manual mode) — request_admin asks you, \
+             runs nothing itself, and grants the model no privilege"
+        );
+    }
     // The compaction thresholds are process-wide for the same reason: the gauge,
     // the level and the compaction itself must all consult one set.
     let thresholds = app::project::thresholds(&loaded.config);

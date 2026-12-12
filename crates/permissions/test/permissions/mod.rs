@@ -1,6 +1,7 @@
 use super::*;
 
 
+mod admin;
 mod skills_grant;
 mod defaults;
 mod shell;

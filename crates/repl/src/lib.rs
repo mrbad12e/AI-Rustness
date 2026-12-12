@@ -841,6 +841,33 @@ impl<'a> ReplContext<'a> {
         Ok(())
     }
 
+    /// `/admin [status|history]`: the settings in effect and the audit trail.
+    fn admin(&self, action: commands::AdminAction) -> Result<()> {
+        if let commands::AdminAction::Unknown(message) = action {
+            println!("{message}");
+            return Ok(());
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let loaded = app::admin::load(home.as_deref());
+        let report = match action {
+            commands::AdminAction::History => app::admin::Report::History,
+            _ => app::admin::Report::Status,
+        };
+        for line in app::admin::report(
+            self.store,
+            &loaded.settings,
+            &loaded.path,
+            Some(&self.session.id),
+            &report,
+        )? {
+            println!("{line}");
+        }
+        for warning in &loaded.warnings {
+            println!("! {warning}");
+        }
+        Ok(())
+    }
+
     /// `/cost [total|prices]`: what this session (or the whole database) spent.
     fn cost(&self, action: commands::CostAction) -> Result<()> {
         let mut observer = self.observer();
@@ -1167,6 +1194,7 @@ pub async fn run_chat(
                 Handled::Import(path) => ctx.import(&path)?,
                 Handled::Schedule(action) => ctx.schedule(action).await?,
                 Handled::Cost(action) => ctx.cost(action)?,
+                Handled::Admin(action) => ctx.admin(action)?,
                 Handled::Mcp(action) => {
                     // `run_chat` is already async, so this must be awaited: a
                     // nested `Runtime::new().block_on` panicked with "Cannot

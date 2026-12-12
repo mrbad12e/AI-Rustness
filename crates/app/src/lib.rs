@@ -7,6 +7,7 @@
 //! front ends a real dependency rather than reaching into `main`'s private
 //! modules, and keeps `main` itself as only CLI wiring.
 
+pub mod admin;
 pub mod config;
 pub mod cost;
 pub mod cost_report;
@@ -84,6 +85,10 @@ pub fn remember_active(provider: &str, base_url: &str, model: &str) {
 #[cfg(test)]
 #[path = "../test/active.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../test/admin.rs"]
+mod admin_tests;
 
 #[cfg(test)]
 #[path = "../test/mention_adapter.rs"]

@@ -15,6 +15,7 @@ use crate::app::{
 };
 use crate::markdown::{Span, Style};
 
+mod admin;
 mod agent_form;
 mod commands;
 mod decision;
@@ -175,12 +176,18 @@ impl Screen {
         // tool call waiting on an answer occupies the composer the way a
         // question does, so it shares their `Rect` instead of floating over the
         // transcript. A decision prompt, if both are somehow open, wins the rows.
+        //
+        // An administrative request uses the same slot: only one of the two can
+        // ever be open (each closes the other), and giving it its own rows would
+        // mean two bands competing for the same place above the composer.
         let permission_rows = if prompt_rows > 0 {
             0
+        } else if let Some(prompt) = app.permission_prompt() {
+            prompt.height(width).min(menu_capacity)
+        } else if let Some(prompt) = app.admin_prompt() {
+            prompt.height(width).min(menu_capacity)
         } else {
-            app.permission_prompt()
-                .map(|prompt| prompt.height(width).min(menu_capacity))
-                .unwrap_or(0)
+            0
         };
 
         let prompt_open = app.decision_prompt().is_some();
@@ -462,6 +469,14 @@ impl Screen {
             draw_shells(out, app, self.width, self.status_y)?;
         }
         if let Some(prompt) = app.permission_prompt()
+            && self.permission_rows > 0
+        {
+            prompt.draw(out, self.width, self.menu_start_y, self.permission_rows)?;
+        }
+        // Drawn after the permission band and never at the same time as it: the
+        // two prompts close each other, so this only picks the one that is open.
+        if app.permission_prompt().is_none()
+            && let Some(prompt) = app.admin_prompt()
             && self.permission_rows > 0
         {
             prompt.draw(out, self.width, self.menu_start_y, self.permission_rows)?;

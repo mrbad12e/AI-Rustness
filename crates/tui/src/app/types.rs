@@ -980,6 +980,14 @@ pub enum Update {
         warning: String,
     },
     Decisions(Decisions),
+    /// An administrative request is waiting for a key; answered with
+    /// [`Action::Admin`].
+    AdminRequest {
+        /// The operation, already spelled as a human phrase (`install system package`).
+        operation: String,
+        target: String,
+        reason: String,
+    },
     /// The decision the turn is blocked on, answered with [`Action::Decide`] or
     /// [`Action::DecideFree`].
     DecisionPrompt(DecisionPrompt),
@@ -992,6 +1000,57 @@ pub struct PermissionPrompt {
     pub summary: String,
     pub grant: String,
     pub warning: String,
+}
+
+/// A `request_admin` prompt waiting for a key.
+///
+/// Deliberately not a [`PermissionPrompt`] with other words: the answers are
+/// different (there is no `allow for this session`, because an administrative
+/// approval covers one request and grants nothing), and the band says so. The
+/// two phases are the point — the user first agrees to act, then reports what
+/// happened — so the key set changes with [`AdminStage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminPrompt {
+    /// The operation as a phrase, e.g. `install system package`.
+    pub operation: String,
+    /// The package or service name, validated before it reached here.
+    pub target: String,
+    /// The model's reason, with control characters removed.
+    pub reason: String,
+    pub stage: AdminStage,
+}
+
+/// Which phase a [`AdminPrompt`] is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminStage {
+    /// `[r] review and perform it` / `[n] deny`.
+    Reviewing,
+    /// The user accepted; `[c]` / `[f]` / Esc reports the outcome.
+    Waiting,
+}
+
+impl AdminPrompt {
+    /// Whether the user has not yet agreed to act.
+    pub fn reviewing(&self) -> bool {
+        self.stage == AdminStage::Reviewing
+    }
+
+    /// Moves to the second phase, after `r`. A no-op when already waiting.
+    pub fn begin_waiting(&mut self) {
+        self.stage = AdminStage::Waiting;
+    }
+
+    /// Strips control characters from model-supplied text.
+    ///
+    /// The text is about to be drawn into a terminal that interprets escape
+    /// sequences, and it was written by a model: a `\x1b[2J` in a "reason" would
+    /// clear the screen the user is reading the request on. Newlines and tabs
+    /// survive, because they only affect layout inside the band.
+    pub fn sanitize(text: &str) -> String {
+        text.chars()
+            .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+            .collect()
+    }
 }
 
 /// The TODO list as the pane draws it.
@@ -1209,6 +1268,8 @@ pub enum Action {
     ToggleMouseCapture,
     /// Answer an open permission prompt.
     Permission(Approval),
+    /// Answer an open administrative request with the key the user pressed.
+    Admin(permissions::AdminReply),
     /// Answer the open decision modal with the 0-based option index.
     Decide(usize),
     /// Answer the open decision modal with free text typed on the input line.

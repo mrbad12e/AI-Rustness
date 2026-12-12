@@ -264,3 +264,4 @@ mod semantic_tools;
 mod decision_tools;
 mod subagent_tools;
 mod background_tools;
+mod admin_tools;

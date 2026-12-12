@@ -21,8 +21,12 @@
 //! );
 //! ```
 
+pub mod admin;
 mod rules;
 
+pub use admin::{
+	AdminContext, AdminMode, AdminOperation, AdminOutcome, AdminReply, AdminRequest, AdminSettings,
+};
 pub use rules::{
 	default_session_rules, expand_tilde, home_dir, resolve_path, scoped_path_rules,
 	skill_read_rules, AccessGrant, Action, ActionKind, Approval, ApprovalRequest, Approver,

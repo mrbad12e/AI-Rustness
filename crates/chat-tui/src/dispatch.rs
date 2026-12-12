@@ -313,6 +313,10 @@ async fn run_command(
             run_schedule_command(chat, client, &action).await;
             Ok(SubmissionResult::Continue)
         }
+        CommandOutcome::Admin(action) => {
+            run_admin_command(chat, &action);
+            Ok(SubmissionResult::Continue)
+        }
         CommandOutcome::Cost(action) => {
             let home = std::env::var_os("HOME").map(PathBuf::from);
             let id = chat.row().id.clone();
@@ -766,6 +770,37 @@ async fn run_mcp_command(
         McpAction::Unknown(message) => chat.info(message),
     }
     SubmissionResult::Continue
+}
+
+/// `/admin [status|history]`: the settings in effect and the audit trail.
+///
+/// Rendered as one replacing block like `/schedule` and `/cost`, because a
+/// repeated report used to stack and bury the conversation.
+fn run_admin_command(chat: &mut super::ChatSession<'_>, action: &commands::AdminAction) {
+    if let commands::AdminAction::Unknown(message) = action {
+        chat.error(message.clone());
+        return;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let loaded = app::admin::load(home.as_deref());
+    let report = match action {
+        commands::AdminAction::History => app::admin::Report::History,
+        _ => app::admin::Report::Status,
+    };
+    let id = chat.row().id.clone();
+    match app::admin::report(
+        chat.store(),
+        &loaded.settings,
+        &loaded.path,
+        Some(&id),
+        &report,
+    ) {
+        Ok(mut lines) => {
+            lines.extend(loaded.warnings.iter().map(|warning| format!("! {warning}")));
+            push_schedule_report(chat.app(), &lines);
+        }
+        Err(error) => chat.error(format!("Could not report administration: {:#}", error)),
+    }
 }
 
 /// `/schedule`: `run` is the only verb that needs the model, and it goes through

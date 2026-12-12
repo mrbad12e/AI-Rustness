@@ -189,23 +189,81 @@ pub struct TuiApprover {
     answers: std::sync::mpsc::Receiver<permissions::Approval>,
     /// `(tool, summary)` of the prompt currently displayed, if any.
     asked: Option<(String, String)>,
+    /// Keys pressed on the administrative band (`r`, `n`, `c`, `f`, Esc).
+    admin_answers: std::sync::mpsc::Receiver<permissions::AdminReply>,
+    /// The request whose band is currently displayed, if any.
+    admin_asked: Option<permissions::AdminRequest>,
 }
 
 impl TuiApprover {
-    pub fn new(tx: Sender<Update>) -> (Self, std::sync::mpsc::Sender<permissions::Approval>) {
+    pub fn new(
+        tx: Sender<Update>,
+    ) -> (
+        Self,
+        std::sync::mpsc::Sender<permissions::Approval>,
+        std::sync::mpsc::Sender<permissions::AdminReply>,
+    ) {
         let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+        let (admin_tx, admin_rx) = std::sync::mpsc::channel();
         (
             Self {
                 tx,
                 answers: answer_rx,
                 asked: None,
+                admin_answers: admin_rx,
+                admin_asked: None,
             },
             answer_tx,
+            admin_tx,
         )
     }
 }
 
 impl permissions::Approver for TuiApprover {
+    /// Raises the administrative band and waits for the user.
+    ///
+    /// The two phases are driven by the keys: `r` keeps the band up (the caller's
+    /// prompt has already moved to "waiting") and returns `None`, `n` and Esc deny
+    /// or cancel, and `c`/`f` report the outcome. A reply that would be wrong for
+    /// the phase is refused by the band's own key handling, so this stays a plain
+    /// mapping rather than a second state machine.
+    fn poll_admin(
+        &mut self,
+        request: &permissions::AdminRequest,
+    ) -> Option<permissions::AdminOutcome> {
+        use permissions::{AdminOutcome, AdminReply};
+        if let Ok(reply) = self.admin_answers.try_recv() {
+            match reply {
+                AdminReply::Review => return None,
+                AdminReply::Denied => {
+                    self.admin_asked = None;
+                    return Some(AdminOutcome::Denied);
+                }
+                AdminReply::Cancelled => {
+                    self.admin_asked = None;
+                    return Some(AdminOutcome::Cancelled);
+                }
+                AdminReply::Completed => {
+                    self.admin_asked = None;
+                    return Some(AdminOutcome::UserReportedCompleted);
+                }
+                AdminReply::Failed => {
+                    self.admin_asked = None;
+                    return Some(AdminOutcome::UserReportedFailed);
+                }
+            }
+        }
+        if self.admin_asked.as_ref() != Some(request) {
+            self.admin_asked = Some(request.clone());
+            let _ = self.tx.send(Update::AdminRequest {
+                operation: request.operation.label().to_string(),
+                target: request.target.clone(),
+                reason: request.reason.clone(),
+            });
+        }
+        None
+    }
+
     fn poll(
         &mut self,
         request: &permissions::ApprovalRequest<'_>,

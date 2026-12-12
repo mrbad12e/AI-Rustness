@@ -145,6 +145,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "show tokens spent this session (or in the database) and their estimated cost",
     },
     CommandSpec {
+        name: "/admin",
+        arguments: "[status|history]",
+        description: "show whether administrative requests are enabled, and their audit trail",
+    },
+    CommandSpec {
         name: "/new",
         arguments: "",
         description: "start a fresh conversation session",
@@ -808,6 +813,35 @@ pub enum CostAction {
     Unknown(String),
 }
 
+/// What `/admin` should print.
+///
+/// Parsed here so both front ends agree, and so a typo is a usage message rather
+/// than a narrower report the user did not ask for.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AdminAction {
+    /// Whether administration is enabled, and the newest requests.
+    #[default]
+    Status,
+    /// More of the newest requests.
+    History,
+    /// A verb this version does not know, with the message to print.
+    Unknown(String),
+}
+
+impl AdminAction {
+    /// Parses the text after `/admin`.
+    pub fn parse(rest: &str) -> Self {
+        match rest.trim() {
+            "" | "status" | "show" => AdminAction::Status,
+            "history" | "log" | "requests" => AdminAction::History,
+            other => AdminAction::Unknown(format!(
+                "unknown /admin command '{}'. Try /admin or /admin history.",
+                other
+            )),
+        }
+    }
+}
+
 impl CostAction {
     /// Parses the text after `/cost`.
     ///
@@ -888,6 +922,10 @@ pub enum Command {
     /// Carries the parsed scope only; the store and the price table stay with the
     /// caller.
     Cost(CostAction),
+    /// `/admin [status|history]` — whether administrative requests are enabled,
+    /// and the audit trail. Carries the parsed scope only; the store and the
+    /// settings stay with the caller.
+    Admin(AdminAction),
     /// `/decide <n>` — answer the pending question with option `n` (0 = show it).
     Decide(usize),
     New,
@@ -985,6 +1023,9 @@ pub enum Handled {
     /// Report token usage and its estimated cost; the caller owns the store and
     /// reads the price table from the project config.
     Cost(CostAction),
+    /// Report administrative-request settings and their audit trail; the caller
+    /// owns the store and the user's config file.
+    Admin(AdminAction),
     /// Answer the pending decision: `n` is the 1-based option number, and
     /// `0`/`None` means "show what is waiting". The caller owns the decision
     /// store and calls `decision::decision_api()`.
@@ -1057,6 +1098,7 @@ impl Command {
             // The whole remainder, unsplit: `task="review the diff"` contains spaces.
             "/schedule" => Command::Schedule(ScheduleAction::parse(&input[name.len()..])),
             "/cost" => Command::Cost(CostAction::parse(&input[name.len()..])),
+            "/admin" => Command::Admin(AdminAction::parse(&input[name.len()..])),
             "/agents" => Command::Agent(AgentSubcommand::parse(parts)),
             "/decide" => Command::Decide(Command::parse_decide(parts)),
             other => Command::Unknown(other.to_string()),
@@ -2036,6 +2078,7 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
         Some(Command::Mcp(action)) => Ok(Handled::Mcp(action)),
         Some(Command::Schedule(action)) => Ok(Handled::Schedule(action)),
         Some(Command::Cost(action)) => Ok(Handled::Cost(action)),
+        Some(Command::Admin(action)) => Ok(Handled::Admin(action)),
         Some(Command::New) => {
             println!("Starting a new conversation session.");
             Ok(Handled::New)

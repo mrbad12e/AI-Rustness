@@ -194,6 +194,18 @@ impl ApprovalRequest<'_> {
 /// "not answered yet"; the caller yields and polls again.
 pub trait Approver: Send {
 	fn poll(&mut self, request: &ApprovalRequest<'_>) -> Option<Approval>;
+
+	/// Resolves an administrative request: `None` while the user is still
+	/// deciding, `Some(outcome)` once they are done.
+	///
+	/// The default **refuses**. Administration is the one capability an approver
+	/// must opt into explicitly: the schedules, `--prompt` runs and sub-agent runs
+	/// reuse [`DenyApprover`](crate::DenyApprover), and a default of "allowed" here
+	/// would hand an unattended 3am job the ability to ask for root operations with
+	/// nobody there to answer. `Unavailable` says exactly that in the transcript.
+	fn poll_admin(&mut self, _request: &crate::admin::AdminRequest) -> Option<crate::admin::AdminOutcome> {
+		Some(crate::admin::AdminOutcome::Unavailable)
+	}
 }
 
 /// An approver for non-interactive runs: every `ask` becomes a denial.

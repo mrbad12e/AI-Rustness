@@ -94,7 +94,7 @@ pub(super) fn poll_ui(
                         break;
                     }
                     // No turn is running here, so there is nothing to answer.
-                    Some(Action::Permission(_)) => {}
+                    Some(Action::Permission(_)) | Some(Action::Admin(_)) => {}
                     // A decision modal only exists while a turn is running; if it
                     // is somehow open now, ignore it until a turn picks it up.
                     Some(Action::Decide(_)) | Some(Action::DecideFree(_)) | Some(Action::DecideMulti(_)) => {}
@@ -252,7 +252,7 @@ pub(super) async fn run_ui_turn(
         tx: updates_tx.clone(),
         current_child: None,
     };
-    let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
+    let (mut approver, permission_tx, admin_tx) = TuiApprover::new(updates_tx.clone());
     // Answers `decision_ask` on this turn's thread; cleared at the end so a later
     // non-interactive run does not inherit it.
     let decision_responder = TuiDecisionResponder::new(updates_tx.clone());
@@ -378,6 +378,9 @@ pub(super) async fn run_ui_turn(
                                 }
                                 Some(Action::Permission(answer)) => {
                                     let _ = permission_tx.send(answer);
+                                }
+                                Some(Action::Admin(reply)) => {
+                                    let _ = admin_tx.send(reply);
                                 }
                                 Some(Action::Decide(n)) => {
                                     let _ = decision_tx.send(n);
@@ -737,7 +740,7 @@ pub(super) async fn run_ui_review(
         tx: updates_tx.clone(),
         current_child: None,
     };
-    let (mut approver, permission_tx) = TuiApprover::new(updates_tx.clone());
+    let (mut approver, permission_tx, admin_tx) = TuiApprover::new(updates_tx.clone());
     let decision_responder = TuiDecisionResponder::new(updates_tx.clone());
     let decision_tx = decision_responder.1.clone();
     decision::decision_api().set_responder(Some(decision_responder.0.clone()));
@@ -786,6 +789,9 @@ pub(super) async fn run_ui_review(
                                 }
                                 Some(Action::Permission(answer)) => {
                                     let _ = permission_tx.send(answer);
+                                }
+                                Some(Action::Admin(reply)) => {
+                                    let _ = admin_tx.send(reply);
                                 }
                                 Some(Action::Decide(n)) => {
                                     let _ = decision_tx.send(n);

@@ -225,6 +225,31 @@ impl App {
                 }
             }
         }
+        if let Some(prompt) = self.admin.as_ref() {
+            // Esc cancels in both phases, and it is the only key that does
+            // without a decision: a band that cannot be dismissed would hold the
+            // turn's only input route hostage.
+            let reply = match key.code {
+                KeyCode::Esc => Some(if prompt.reviewing() {
+                    permissions::AdminReply::Denied
+                } else {
+                    permissions::AdminReply::Cancelled
+                }),
+                KeyCode::Char(c) => permissions::AdminReply::from_key(c, prompt.reviewing()),
+                _ => None,
+            };
+            let Some(reply) = reply else {
+                // A key that means nothing in this phase is swallowed, not passed
+                // to the composer: typing into the input while a request is open
+                // would put the answer somewhere nobody reads it.
+                return None;
+            };
+            match reply {
+                permissions::AdminReply::Review => self.admin_begin_waiting(),
+                _ => self.clear_admin_prompt(),
+            }
+            return Some(Action::Admin(reply));
+        }
         if self.permission.is_some() {
             let answer = match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => Approval::Once,

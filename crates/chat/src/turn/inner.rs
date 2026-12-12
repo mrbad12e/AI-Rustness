@@ -687,6 +687,42 @@ pub(super) async fn run_turn_inner<'a>(
                 continue;
             }
 
+            // An administrative request is answered by a human, so it is handled
+            // here rather than in `execute_tool`: the dispatcher is shared with
+            // batch and blocking callers that have no approver, and it refuses the
+            // name outright. Nothing it returns grants a capability — the result is
+            // what a witness can say and nothing more.
+            if tool_name == admin::ADMIN_TOOL {
+                if let Some(counter) = counter.as_mut() {
+                    counter.record();
+                }
+                let result = Box::pin(admin::answer(
+                    session,
+                    tools::admin_settings(),
+                    &call.id,
+                    &args,
+                    approval,
+                    observer,
+                    store,
+                    cancel,
+                ))
+                .await;
+                let is_error = result.is_err();
+                let result_str = match result {
+                    Ok(text) => format!("[tool result: {}]\n{}", call.function.name, text),
+                    Err(error) => format!("[tool error: {}]\n{}", call.function.name, error),
+                };
+                observer.tool_result(&call.function.name, &result_str, is_error);
+                store.append_message(
+                    &session.id,
+                    *next_seq,
+                    &NewMessage::tool(&call.id, &call.function.name, &result_str, is_error),
+                )?;
+                *next_seq += 1;
+                history.push(ChatMessage::tool_result(call.id, result_str));
+                continue;
+            }
+
             // A delegation is handled here rather than in `execute_tool`, which is
             // synchronous and cannot await the nested run. It is boxed for the
             // same reason `run_turn_with` is: the callee is this function.

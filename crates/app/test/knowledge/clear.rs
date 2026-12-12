@@ -46,14 +46,17 @@ fn finish_appends_the_facts_and_reports_the_size() {
         vec![chat_protocol::ToolCall::function(
             "1",
             "bash",
-            r#"{"command":"cargo build"}"#,
+            // A *non-routine* command: `cargo build` alone is filtered out of the
+            // facts (the project's AGENTS.md already documents it), so asserting
+            // on it measured the filter rather than the append.
+            r#"{"command":"cargo build -p store"}"#,
         )],
     )];
     let outcome = crate::handoff::clear_finish(&launch, &crate::handoff::fact_sections(&history)).unwrap();
     assert!(outcome.facts_appended);
     assert!(outcome.chars > 0);
     let on_disk = handoff::read(&launch);
-    assert!(on_disk.contains("cargo build"), "{on_disk}");
+    assert!(on_disk.contains("cargo build -p store"), "{on_disk}");
 }
 
 

@@ -18,7 +18,7 @@ use crate::TuiApprover;
 /// arrives on, and the sender the UI would answer with.
 fn harness() -> (TuiApprover, Sender<Approval>, Receiver<Update>) {
     let (updates_tx, updates) = std::sync::mpsc::channel();
-    let (approver, answers) = TuiApprover::new(updates_tx);
+    let (approver, answers, _admin) = TuiApprover::new(updates_tx);
     (approver, answers, updates)
 }
 
