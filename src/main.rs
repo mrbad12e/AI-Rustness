@@ -347,6 +347,18 @@ fn install_project_config() -> app::project::Loaded {
         eprintln!("config: response caching enabled (TTL {}s)", ttl.as_secs());
     }
     install_image_provider(&loaded.config);
+    // The embedding endpoint for the optional semantic search, installed before any
+    // turn can call `semantic_search`. A failure here is a warning, not a refusal: the
+    // keyword tools are the default path and a bad `[embedding]` section must not stop
+    // a session.
+    match app::semantic::install(
+        std::path::Path::new(&chat::launch_dir()),
+        std::env::var_os("HOME").map(std::path::PathBuf::from).as_deref(),
+    ) {
+        Ok(Some(config)) => eprintln!("config: semantic search via {}", config.describe()),
+        Ok(None) => {}
+        Err(error) => eprintln!("! embedding: {error:#}; semantic_search is unavailable"),
+    }
     loaded
 }
 
@@ -385,7 +397,11 @@ fn install_image_provider(config: &app::project::ProjectConfig) {
         std::path::Path::new(&chat::launch_dir()).join(dir)
     };
     tools::configure_images(Some(tools::ImageConfig {
-        base_url: provider.base_url.clone(),
+        base_url: setting
+            .base_url
+            .clone()
+            .unwrap_or_else(|| provider.base_url.clone()),
+        adapter: setting.adapter,
         api_key: provider.key.clone(),
         model: setting.model.clone(),
         size: setting.size.clone(),
@@ -615,6 +631,10 @@ struct NewTarget {
     api_key: String,
     model: String,
     context_window: Option<usize>,
+    /// The wire format the chosen provider speaks, resolved from its `type` and
+    /// base URL. Carried into the session row so every later request speaks the
+    /// protocol the endpoint actually implements.
+    dialect: chat::Dialect,
 }
 
 /// Resolves the provider/model for a new session.
@@ -656,12 +676,20 @@ async fn choose_new_target(
     let Some(provider_name) = chosen_provider else {
         let (provider, base_url, api_key) = choose_provider(cfg)?;
         let chosen = choose_model(client, &base_url, &api_key).await?;
+        // A provider added just now may not be in `cfg` yet: `choose_provider`
+        // writes it, so the dialect is whatever it wrote. Reading it back rather
+        // than inferring again keeps one authority for the decision.
+        let dialect = cfg
+            .get(&provider)
+            .map(|provider| provider.dialect())
+            .unwrap_or_else(|| chat::Dialect::infer(&base_url));
         return Ok(NewTarget {
             provider,
             base_url,
             api_key,
             model: chosen.id,
             context_window: chosen.context_window,
+            dialect,
         });
     };
 
@@ -673,6 +701,7 @@ async fn choose_new_target(
     })?;
     let base_url = provider.base_url.clone();
     let api_key = provider.key.clone();
+    let dialect = provider.dialect();
 
     // The model: the config wins, then the last-used model *on this provider* (a
     // model saved for a different provider is not a preference here), then a menu.
@@ -705,6 +734,7 @@ async fn choose_new_target(
         api_key,
         model,
         context_window,
+        dialect,
     })
 }
 
@@ -741,6 +771,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // explicitly so a test (or a future `--run-schedules` job with a different
     // cwd) can point them somewhere else without mutating the process environment.
     tools::set_memory_roots(chat::launch_dir(), home_dir()?);
+    // Machine-wide knowledge installed by an administrator. Separate from the
+    // roots above so a tools test never reads the host's `/etc`.
+    tools::set_system_memory_root(store::system_memory_dir());
     // Delegation needs the provider table and the agent directory, neither of
     // which the chat crate owns. Installed before any turn can ask for it.
     subagent::install();
@@ -872,6 +905,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 base_url: cred.base_url.clone(),
                 model,
                 api_key: cred.key.clone(),
+                // A fallback may be a different vendor, so its protocol travels
+                // with it; the turn loop switches the session's dialect and
+                // endpoint together.
+                dialect: cred.dialect(),
             });
         }
         if !resolved.is_empty() {
@@ -1052,6 +1089,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         provider: &target.provider,
         base_url: &target.base_url,
         model: &target.model,
+        dialect: target.dialect.as_str(),
         cwd: &cwd,
         system_prompt: &system_prompt,
         options_json: &options_json,

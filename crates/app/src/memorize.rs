@@ -146,8 +146,14 @@ pub fn orient(memory: &MemoryStore) -> Orientation {
     // The *uncapped* size: `render_memory_block` stops adding lines once the budget
     // is spent, so measuring it would always report "within budget" and the pass
     // would never know the set it is being asked to fix is already overflowing.
+    // System entries count here because they consume the same budget, but they are
+    // left out of the editable set below: `/memorize` must not propose a change that
+    // `MemoryStore` will refuse when the plan is applied.
     let block_chars = store::index_chars(&entries);
-    let mut entries = entries;
+    let mut entries: Vec<_> = entries
+        .into_iter()
+        .filter(|memory| memory.scope != "system")
+        .collect();
     // Bounded after sorting so the *same* entries are always considered for a
     // given set: a pass whose input shuffles cannot be reproduced.
     entries.sort_by(|left, right| left.id.cmp(&right.id));

@@ -34,6 +34,15 @@ impl App {
         self.busy
     }
 
+    /// A busy /new interrupts first; dispatch it once the turn releases the session.
+    pub fn take_pending_new(&mut self) -> bool {
+        !self.busy && std::mem::take(&mut self.pending_new)
+    }
+
+    pub fn pending_new(&self) -> bool {
+        self.pending_new
+    }
+
     /// Whether the current turn has started writing its answer.
     pub fn streaming_answer(&self) -> bool {
         self.answer_started

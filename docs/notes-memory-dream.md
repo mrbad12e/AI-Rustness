@@ -145,16 +145,37 @@ searchable — the durable copy is now the memory entry.
 A small set of reviewed facts, each stored as its own Markdown file with YAML
 front matter:
 
-| scope | directory |
-| --- | --- |
-| `project` | `<launch-dir>/.agents/memory/*.md` |
-| `global` | `$HOME/.agents/memory/*.md` |
+| scope | directory | writable from a session |
+| --- | --- | --- |
+| `system` | `/etc/my-harness/memory/*.md` | no |
+| `project` | `<launch-dir>/.agents/memory/*.md` | yes |
+| `global` | `$HOME/.agents/memory/*.md` | yes |
 
 - The body is plain Markdown, so you can read and edit it in any editor.
 - The header is optional. A file containing only prose is read as a plain fact.
 - Older `.json` files are still read; editing one rewrites it as Markdown.
 - The **directory decides the scope**, so moving a file changes its scope.
 - The readable file is the source of truth; there is no index to get stale.
+
+### Machine-wide knowledge (the `system` scope)
+
+System entries are installed for the whole machine by an administrator, under
+`/etc/my-harness/memory/`. Every session reads them, and they are injected
+**before** project and global entries, with a `[system:<kind>]` label so the
+model can tell an administrator's fact from one the user recorded.
+
+- A session never writes them. `memory_add` does not accept `system`, and
+  `/memory edit` or `/memory remove` refuses a system entry with a message that
+  names its file. Install or change them as an administrator: create a Markdown
+  file in that directory in the same format as any other entry.
+- `HARNESS_SYSTEM_MEMORY_DIR` sets a different directory, so an installer or a
+  test can stage the files without touching `/etc`.
+- A missing or unreadable directory means "no system memory". It does not stop
+  a session and does not hide the project's own entries.
+- `memory_search` and semantic search include system entries, because they are
+  read-only reads of the same corpus.
+- `/memorize` leaves system entries out of the set it proposes changes to, but
+  counts their size against the prompt budget.
 
 ### Why it is short
 
@@ -177,7 +198,8 @@ Three equivalent routes:
 
 2. **Use the tool's arguments explicitly** if you want control:
    `memory_add` takes `body` (required), `scope` (`project` / `global`,
-   default `global`), `kind`, and `subject`.
+   default `global`), `kind`, and `subject`. It does not accept `system`:
+   machine-wide entries are administrator-installed.
 
 3. **Edit the file yourself** — create `docs`-free Markdown at
    `.agents/memory/anything.md`:
@@ -198,7 +220,7 @@ Three equivalent routes:
 
 ```
 /memory                    # list entries, budget usage, and file paths
-/memory path               # print the project and global directories
+/memory path               # print the system, project and global directories
 /memory edit <id> <text>   # rewrite the body in place (keeps the file)
 /memory edit <id>          # print the file path so you can edit it yourself
 /memory remove <id>        # delete the entry
@@ -228,15 +250,26 @@ It is appended at history-build time from the files, every time. That is why:
    skipping notes already covered by memory;
 2. sends them, with related existing memories, in a **single tool-less
    request** — so a scheduled run cannot act on the world;
-3. asks for one verdict per note:
-   `PROMOTE <n> | <kind> | <fact>`, `MERGE <n> INTO <id> | <kind> | <fact>`,
-   or `DISCARD <n> | <reason>`;
+3. asks for one verdict per note, as JSON:
+   `{"verdicts": [{"note": "1", "action": "promote", "kind": "fact", "body": "…"}]}`;
 4. applies the verdicts: promote creates a memory file and supersedes the
    note; merge rewrites an existing memory file; discard leaves the note
    alone.
 
 It never hard-deletes anything, and a reply it cannot parse is an **error**,
 not a silent no-op.
+
+The JSON shape is also declared to the provider as a **response schema**, so a
+provider that honours them cannot return a valid-but-unreadable answer. Three
+endpoints spell that three ways (OpenAI's `response_format`, Anthropic's
+`output_config.format`, Gemini's `responseMimeType` + `responseSchema`); the call
+site only knows `store::verdict_format()`, and
+[`docs/providers.md`](providers.md#structured-output) covers the translation and
+what happens when an endpoint refuses it.
+
+The format is deliberately **lenient**, not OpenAI's `strict`: a promotion has no
+`reason` and a discard has no `body`, so requiring every field would force the model
+to invent values. Only `note` and `action` are required.
 
 ### How to run it
 
@@ -255,11 +288,22 @@ It reports `Dreamed over N note(s): X promoted, Y merged, Z discarded.` or
 
 ### Why it might fail with a format error
 
-The requested answer is the line format above. JSON is accepted as a fallback
-(an array, a `{"verdicts": …}` wrapper, a fenced block, or a compact
-`{"1": "promote"}` map). If the model returns neither, the pass fails with the
-reply printed. That is intentional: guessing here would write wrong facts into
-permanent memory. Re-run it; a second attempt usually conforms.
+The requested answer is the JSON object above, and it is declared to the provider as
+a response schema where the endpoint supports one. Two fallbacks keep that from
+being a hard dependency:
+
+- An endpoint that rejects the schema (`400` naming `response_format`,
+  `output_config`, `responseSchema`, …) is re-asked **once** without it, so the
+  schema degrades instead of the feature breaking.
+- The parser also accepts the line form `PROMOTE <n> | <kind> | <fact>`,
+  `MERGE <n> INTO <id> | <kind> | <fact>`, `DISCARD <n> | <reason>`, which is what
+  the prompt documents for a provider that refused the schema.
+
+The JSON parser is likewise tolerant of what models actually send: an array, a
+`{"verdicts": …}` wrapper, a fenced block, or a compact `{"1": "promote"}` map. If a
+reply fits none of those, the pass fails with the reply printed. That is intentional:
+guessing here would write wrong facts into permanent memory. Re-run it; a second
+attempt usually conforms.
 
 ### Scope choice when promoting
 
@@ -301,6 +345,12 @@ model calls `note_search` / `recall`.
 | Memory | yes, every history build | `.agents/memory/*.md` | per launch dir + `$HOME` |
 | Notes | no (needs `note_search`) | `notes` table | per database |
 | Transcript recall | no (needs `recall`) | `messages` + FTS | per database |
+| Semantic search | no (needs `semantic_search`, and `/embed`) | `embeddings` table | per database |
+
+The last row is the optional one: it ranks by cosine similarity instead of by
+term, so it reaches a paraphrase the three keyword paths miss. It is off unless
+`.agents/config.toml` has an `[embedding]` section, and the three paths above are
+unchanged whether it is on or not. See [`semantic.md`](semantic.md).
 
 Caveats that break sharing:
 

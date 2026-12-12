@@ -47,8 +47,8 @@ that and walks away gets something that **cannot edit a file**.
 ### Why `propose` is safe by construction
 
 `propose` does not decide not to act. It calls `chat::complete_responses`, whose
-request body is `{model, input, max_output_tokens}` — **there is no `tools` field at
-all**. A prompt instruction can be argued with by a model; an absent field cannot.
+request body is `{model, input}` — **there is no `tools` field at all**. A prompt
+instruction can be argued with by a model; an absent field cannot.
 
 The proposal is stored in `schedule_runs.proposal` and printed by `run` and `log`. It
 is never applied.

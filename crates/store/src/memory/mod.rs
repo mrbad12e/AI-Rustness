@@ -7,8 +7,14 @@
 //!
 //! | scope | file |
 //! | --- | --- |
+//! | `system` | `/etc/my-harness/memory/*.md` (read-only) |
 //! | `project` | `<project>/.agents/memory/*.md` |
 //! | `global` | `<home>/.agents/memory/*.md` |
+//!
+//! System entries are installed for the whole machine by an administrator. A
+//! session reads and injects them but never writes them: [`MemoryStore::add`],
+//! `update` and `remove` refuse a system entry. `HARNESS_SYSTEM_MEMORY_DIR` moves
+//! the directory for an installer or a test.
 //!
 //! Every file is a [`MemoryFile`]: YAML front matter (`id`, `kind`, `subject`, …)
 //! followed by the fact in plain Markdown. The body is the point, so it stays

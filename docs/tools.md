@@ -6,6 +6,35 @@ sandbox that confines them, and the process-wide knobs they read.
 Companion document: [`permissions.md`](permissions.md) — what the tools are
 *allowed* to do. This one is about the tools themselves.
 
+## Tool selection and diagnostics
+
+`chat::tool_guidance` adds a short selection guide to the outgoing system message
+for each tool turn, including resumed sessions, custom personas and children. It
+uses the final offered list, not the entire registry. It does not replace the
+persona, change permissions, or persist another copy of the guide on resume.
+
+An empty keyword search can suggest `semantic_search` once per corpus per turn,
+only if a current vector from the configured source exists. Run-scoped note
+searches never suggest a broader search. A grep miss can suggest `find_files`;
+a shell timeout can suggest background work, never an automatic retry. Hints
+are part of the ordinary tool result, visible on replay. No extra model or
+embedding call is made to choose them.
+
+Two additional hints watch for repetition within one leader or child turn:
+three consecutive identical literal misses suggest changing the query within
+its scope; two identical successful `read_file` or `read_lines` results of at
+least 16 KiB suggest a narrower range if `read_lines` is offered. Changed
+arguments (including page boundaries), changed read contents, errors and
+intervening results break the streak. Each hint fires at most once per turn.
+The tracker keeps a fingerprint and a saturating counter, not the file text.
+
+`/doctor` samples the latest 500 stored tool results across the database, not
+500 user turns. Per tool it shows leader/child counts (including errors), total
+errors and recognized empty searches (`grep`, `recall`, `note_search`,
+`memory_search`, `semantic_search`). Empties are inferred from successful
+result prefixes, not relevance judgments. Compare similar workloads before and
+after a change; these counts alone cannot establish task success.
+
 ## TL;DR
 
 | You want… | Look at |
@@ -14,6 +43,7 @@ Companion document: [`permissions.md`](permissions.md) — what the tools are
 | To add a tool | [Adding a tool](#adding-a-tool) |
 | To understand `bash` safety | [The sandbox](#the-sandbox) |
 | To give a command access to another directory | [`request_access`](#request_access-and-directory-grants) |
+| To find a row by meaning instead of by words | [`semantic_search`](semantic.md) |
 | To know why an output was cut off | [Output clipping](#output-clipping) |
 | To know why a tool said "no database configured" | [The three knobs](#the-three-process-wide-knobs) |
 
@@ -409,6 +439,7 @@ synthetic target.
 | `note_search` | `query`, `limit` (10) | `notes` + FTS | yes |
 | `memory_add` | `body`, `kind`, `scope`, `subject` | Markdown files | **no** |
 | `memory_search` | `query`, `limit` (10) | Markdown files | **no** |
+| `semantic_search` | `query`, `kind`, `limit` (8) | the embedding index | yes (+ network) |
 
 ### Delegation
 
@@ -447,6 +478,16 @@ The full model — notes as inbox, memory as permanent record, `/dream` as the
 sorting pass — is documented in [`notes-memory-dream.md`](notes-memory-dream.md).
 That document is the authority on the knowledge layer; this one only records
 which tool maps to which store.
+
+`semantic_search` is the optional fourth one: it ranks by cosine similarity
+instead of by term, so it finds a paraphrase. It needs an `[embedding]` section in
+`.agents/config.toml` and a filled index (`/embed`), and with either missing it
+refuses with a sentence naming the keyword tool for the same corpus rather than
+returning an empty result — "no match" and "this layer is off" have to stay
+distinguishable, or the model concludes the fact is not stored. There is no
+target axis for it: the one network call it may make goes to the configured
+embedding endpoint, a destination this layer cannot name without duplicating
+`app`'s config reading. Design: [`semantic.md`](semantic.md).
 
 ## Output clipping
 
@@ -590,6 +631,8 @@ through `OnceLock`s set once at startup:
 | --- | --- | --- | --- |
 | `set_knowledge_db(path)` | `KNOWLEDGE_DB` | `src/main.rs:696` | `recall`, `note_*` |
 | `set_memory_roots(project, home)` | `MEMORY_ROOTS` | `src/main.rs:701` | `memory_*` |
+| `set_system_memory_root(dir)` | `SYSTEM_MEMORY_ROOT` | `src/main.rs:702` | `memory_*` (machine-wide, read-only) |
+| `configure_semantic(config)` | `semantic::CONFIG` | `app::semantic::install` | `semantic_search` |
 | `sandbox::set_access_grants` / `add_access_grant` | `ACCESS_GRANTS` | `chat::run_turn` | `bash`, `request_access` |
 
 Each setter returns `bool`, and **only the first call takes effect**. That is a

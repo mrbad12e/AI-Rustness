@@ -91,6 +91,18 @@ impl<'a> NewMessage<'a> {
 }
 
 impl Store {
+	/// Recent tool results across sessions, newest first. Read only the prefix for
+	/// classifying empty searches; never load entire command logs for /doctor.
+	pub fn recent_tool_results(&self, limit: u32) -> Result<Vec<(String, bool, bool, String)>> {
+		let mut stmt = self.conn.prepare(
+			"SELECT m.tool_name, s.parent_id <> '', m.is_error, substr(coalesce(m.content,''),1,128)
+			 FROM messages m JOIN sessions s ON s.id = m.session_id
+			 WHERE m.role = 'tool' AND m.tool_name IS NOT NULL ORDER BY m.id DESC LIMIT ?1"
+		)?;
+		let rows = stmt.query_map([limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+		Ok(rows.collect::<rusqlite::Result<_>>()?)
+	}
+
 	/// Appends a message and bumps `sessions.updated_at` in one transaction.
 	/// The first user message also becomes the session title.
 	pub fn append_message(&mut self, session_id: &str, seq: i64, msg: &NewMessage<'_>) -> Result<()> {

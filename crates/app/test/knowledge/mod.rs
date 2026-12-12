@@ -63,3 +63,4 @@ mod curation;
 mod orient;
 mod plan;
 mod report;
+mod schema;

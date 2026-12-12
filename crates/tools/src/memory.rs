@@ -15,11 +15,28 @@ impl MemoryRoots {
 	}
 
 	fn store(&self) -> store::MemoryStore {
-		store::MemoryStore::with_home(self.project(), self.1.clone())
+		let memory = store::MemoryStore::with_home(self.project(), self.1.clone());
+		match SYSTEM_MEMORY_ROOT.get() {
+			Some(dir) => memory.with_system_root(dir.clone()),
+			None => memory,
+		}
 	}
 }
 
 pub(super) static MEMORY_ROOTS: OnceLock<MemoryRoots> = OnceLock::new();
+
+/// The machine-wide memory directory the tools read, when the binary installed one.
+///
+/// Separate from [`MEMORY_ROOTS`] so a tools test that only sets project and home
+/// cannot read the host's `/etc`. The binary sets it at startup; without it the
+/// tools simply do not see system entries.
+pub(super) static SYSTEM_MEMORY_ROOT: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Point the memory tools at a machine-wide directory. Only the first call has an
+/// effect, like [`set_memory_roots`].
+pub fn set_system_memory_root(dir: impl Into<std::path::PathBuf>) -> bool {
+	SYSTEM_MEMORY_ROOT.set(dir.into()).is_ok()
+}
 
 /// Point the memory tools at `project` and `home`. Only the first call has an
 /// effect, so one test cannot redirect another mid-run.

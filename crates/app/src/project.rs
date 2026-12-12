@@ -123,6 +123,68 @@ pub struct ProjectConfig {
     /// `credential/config.json` under `provider`, never here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<ImageSetting>,
+    /// Where embeddings come from, for the optional semantic search.
+    ///
+    /// Omitted means there is no semantic layer at all: nothing is embedded, nothing
+    /// is stored, and FTS5 / the memory substring scan keep answering as they always
+    /// did. That default is the design — an embedding index costs money per token and
+    /// needs a network endpoint, so it is opt-in rather than a knob most users turn
+    /// off. The key lives in `credential/config.json` under `provider`, never here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<EmbeddingSetting>,
+}
+
+/// The `[embedding]` section: which endpoint produces vectors, and with which model.
+///
+/// `model` is required because embedding models are named per provider and a guessed
+/// default returns a 404 that reads as "the provider is down". `provider` names an
+/// entry in `~/.agents/credential/config.json`, whose `base_url` and key are reused —
+/// one credential for chat and embeddings, which is usually already true.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmbeddingSetting {
+    /// Provider name as `~/.agents/credential/config.json` spells it.
+    pub provider: String,
+    /// The embedding model, e.g. `text-embedding-3-small`.
+    pub model: String,
+    /// Whether every request must carry an `input_type`.
+    ///
+    /// Omitted for a symmetric model such as OpenAI's `text-embedding-3-*`, which
+    /// takes the text alone. NVIDIA's NIM embedding models are *asymmetric* and
+    /// reject a request that omits it (`'input_type' parameter is required for
+    /// asymmetric models`), so they need `auto` here: `passage` while indexing and
+    /// `query` while searching, which is what the model was trained for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_type: Option<EmbeddingInputType>,
+}
+
+/// What an asymmetric embedding endpoint expects in `input_type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EmbeddingInputType {
+    /// `passage` for an indexed row, `query` for a search query.
+    Auto,
+    /// Always `query`, for a model that only accepts that side.
+    Query,
+    /// Always `passage`.
+    Passage,
+}
+
+impl EmbeddingInputType {
+    /// The value to send for the document side of the index.
+    pub fn for_document(self) -> &'static str {
+        match self {
+            Self::Auto | Self::Passage => "passage",
+            Self::Query => "query",
+        }
+    }
+
+    /// The value to send for a search query.
+    pub fn for_query(self) -> &'static str {
+        match self {
+            Self::Auto | Self::Query => "query",
+            Self::Passage => "passage",
+        }
+    }
 }
 
 /// The `[image]` section: a provider already configured for chat, plus the model
@@ -137,6 +199,17 @@ pub struct ImageSetting {
     /// no second credential.
     pub provider: String,
     pub model: String,
+    /// Which adapter speaks to the endpoint. Defaults to `openai`, the shape every
+    /// OpenAI-compatible image server copies.
+    #[serde(default)]
+    pub adapter: tools::ImageAdapter,
+    /// Overrides the provider's `base_url` for image generation.
+    ///
+    /// Needed when an image endpoint is not on the chat host: NVIDIA hosts chat on
+    /// `integrate.api.nvidia.com` and images on `ai.api.nvidia.com/v1/genai`, and the
+    /// credential file holds one base per provider. Absent means "the provider's".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
     /// `WIDTHxHEIGHT`. Defaults to a square 1024.
     #[serde(default = "default_image_size")]
     pub size: String,
@@ -262,6 +335,9 @@ impl ProjectConfig {
         }
         if other.image.is_some() {
             self.image = other.image;
+        }
+        if other.embedding.is_some() {
+            self.embedding = other.embedding;
         }
         if other.compaction.is_some() {
             self.compaction = other.compaction;

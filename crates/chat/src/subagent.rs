@@ -87,6 +87,13 @@ pub struct SubagentTarget {
     /// local server, or a provider whose key the host could not read).
     pub api_key: String,
     pub model: String,
+    /// The wire format the child's provider speaks.
+    ///
+    /// Carried rather than inherited: a child on a *different* provider must speak
+    /// that provider's protocol, and a child on the parent's keeps the parent's. The
+    /// host resolves it from the credentials file, so this crate still knows nothing
+    /// about `~/.agents`.
+    pub dialect: chat_protocol::Dialect,
     /// The persona to record on the session row, empty for none.
     pub agent: String,
     /// The instructions the sub-agent runs under.
@@ -374,6 +381,7 @@ pub async fn run_subagent(
             provider: &target.provider,
             base_url: &target.base_url,
             model: &target.model,
+            dialect: target.dialect.as_str(),
             cwd: &cwd,
             system_prompt: &prompt,
             options_json: &options.to_json(),
@@ -726,19 +734,9 @@ pub(crate) fn compose_subagent_prompt(
             tools::SubagentScope::All => "Both local and web tools are available.",
         }
     ));
-    prompt.push_str(
-        "\n\nKnowledge handoff (shared with the leader and the other sub-agents):\n\
-         - Your tools include `recall`, `note_search`, `note_add`, `memory_add`, `memory_search`, \
-         and the `todo_*` tools; they are kept even when your lane is narrow.\n\
-         - Before re-deriving something, run `note_search` with `scope:\"run\"` to read what this \
-         delegation has already recorded, and `recall` to search earlier sessions.\n\
-         - Before you finish, record durable findings with `note_add` (a file:line, a decision, a \
-         gotcha) so the leader and later sub-agents can reuse them. Use `memory_add` only for a \
-         stable, broadly useful fact; notes are the default.\n\
-         - Use `todo_add`/`todo_toggle` to track a multi-step run. Your TODO list belongs to this \
-         sub-session: it is separate from the leader's plan and from a sibling's, so do not assume \
-         your items are visible to them (use `note_add` for shared findings).\n",
-    );
+    // Per-tool triggers are added at request time from the filtered list.
+    prompt.push_str("\n\nKnowledge handoff: notes are shared with the leader and siblings. \
+        Your TODO list belongs to this sub-session. Leave memory promotion to the leader.\n");
     // A skill lives at an absolute path outside the launch directory, so a child
     // told to follow one by name cannot find it by guessing. The permission rule
     // that lets it read the file is only half the feature; the host supplies this

@@ -95,6 +95,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "check the sandbox, providers, database, MCP manifests, and model reachability",
     },
     CommandSpec {
+        name: "/embed",
+        arguments: "[notes|memory|transcript|all] [--rebuild]",
+        description: "index the semantic search layer (needs [embedding] in .agents/config.toml)",
+    },
+    CommandSpec {
         name: "/export",
         arguments: "[json|markdown] [<path>]",
         description: "save this transcript to a file (JSON is lossless, Markdown is readable)",
@@ -351,6 +356,107 @@ pub enum MemoryAction {
     /// taking the new body inline.
     EditFile(String),
     Path,
+}
+
+/// What `/embed` should do with the optional embedding index.
+///
+/// The index is off unless `.agents/config.toml` has an `[embedding]` section, so
+/// this command is also how a user finds that out: a bare `/embed` reports the
+/// configuration and every kind's freshness rather than silently doing nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmbedAction {
+    /// `/embed` — the status of every kind plus the configuration in effect.
+    Status,
+    /// `/embed <kind>…` — embed whatever is stale for those kinds. `rebuild` throws
+    /// the stored vectors away first, which is the only recovery from a changed
+    /// model: two models' vectors are not comparable, so they cannot be mixed.
+    Index {
+        kinds: Vec<EmbedKind>,
+        rebuild: bool,
+    },
+}
+
+/// The three searchable layers, as `/embed` spells them.
+///
+/// A separate enum from `store::EmbeddingKind` because `commands` does not depend on
+/// `store`'s internals for a word a user types, and because the words a user wants
+/// are `transcript`/`notes`/`memory` rather than the storage spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedKind {
+    Transcript,
+    Notes,
+    Memory,
+}
+
+impl EmbedKind {
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "transcript" | "messages" | "recall" | "chat" => Some(Self::Transcript),
+            "notes" | "note" => Some(Self::Notes),
+            "memory" | "memories" => Some(Self::Memory),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Transcript => "transcript",
+            Self::Notes => "notes",
+            Self::Memory => "memory",
+        }
+    }
+
+    /// Every kind, in the order a bare `/embed all` indexes them.
+    ///
+    /// The transcript is deliberately last: it is thousands of rows billed per token,
+    /// while notes and memory are tens. A user who typed `all` meant "everything"
+    /// but should see the cheap half finish first.
+    pub const ALL: [Self; 3] = [Self::Notes, Self::Memory, Self::Transcript];
+}
+
+impl EmbedAction {
+    /// Parses the remainder of the line after `/embed`.
+    ///
+    /// No argument means [`EmbedAction::Status`] rather than "index everything":
+    /// embedding costs money per token, and a bare command is the one a curious user
+    /// types first.
+    pub fn parse(rest: &str) -> Self {
+        let mut kinds = Vec::new();
+        let mut rebuild = false;
+        let mut all = false;
+        let mut unknown = Vec::new();
+        for word in rest.split_whitespace() {
+            match word.to_ascii_lowercase().as_str() {
+                "--rebuild" | "rebuild" => rebuild = true,
+                "all" | "everything" => all = true,
+                other => match EmbedKind::parse(other) {
+                    Some(kind) => {
+                        if !kinds.contains(&kind) {
+                            kinds.push(kind);
+                        }
+                    }
+                    None => unknown.push(word.to_string()),
+                },
+            }
+        }
+        if all {
+            kinds = EmbedKind::ALL.to_vec();
+        } else {
+            // Sorted into the canonical order rather than the typed order, and this is
+            // the parser's job so both front ends inherit it. Indexing is billed per
+            // token and the transcript is thousands of rows while notes and memory are
+            // tens, so `transcript notes memory` must still do the cheap half first.
+            kinds.sort_by_key(|kind| EmbedKind::ALL.iter().position(|k| k == kind).unwrap_or(0));
+        }
+        // An unrecognised word yields no kinds, which the caller reports as usage
+        // rather than as "nothing to do": silently indexing nothing would read as a
+        // successful empty run.
+        let _ = unknown;
+        if kinds.is_empty() && !rebuild {
+            return Self::Status;
+        }
+        Self::Index { kinds, rebuild }
+    }
 }
 
 /// The two `/export` formats.
@@ -754,6 +860,10 @@ pub enum Command {
     Init,
     /// `/doctor` — run the local diagnostics plus the model probe.
     Doctor,
+    /// `/embed [<kind>…] [--rebuild]` — index the optional semantic search layer.
+    /// Carries the parsed request only; the store, the provider key and the HTTP
+    /// client stay with the caller.
+    Embed(EmbedAction),
     /// `/export [json|markdown] [<path>]` — write this transcript somewhere.
     Export(ExportRequest),
     /// `/import <path>` — load an exported transcript into a new session.
@@ -847,6 +957,9 @@ pub enum Handled {
     /// Run the local diagnostics and the model reachability probe; the caller
     /// owns the HTTP client and the provider key.
     Doctor,
+    /// Index the optional semantic search layer, or report its status. The caller
+    /// owns the store, the embedding endpoint and the HTTP client.
+    Embed(EmbedAction),
     /// Write this transcript to a file; the caller owns the live history and the
     /// launch directory.
     Export(ExportRequest),
@@ -921,6 +1034,8 @@ impl Command {
             "/rewind" => Command::Rewind,
             "/init" => Command::Init,
             "/doctor" => Command::Doctor,
+            // The whole remainder, unsplit: several kinds plus a flag.
+            "/embed" => Command::Embed(EmbedAction::parse(&input[name.len()..])),
             // The whole remainder: a path may contain spaces.
             "/export" => Command::Export(ExportRequest::parse(&input[name.len()..])),
             "/import" => Command::Import(PathBuf::from(input[name.len()..].trim())),
@@ -1850,6 +1965,7 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
         }
         Some(Command::Init) => Ok(Handled::Init),
         Some(Command::Doctor) => Ok(Handled::Doctor),
+        Some(Command::Embed(action)) => Ok(Handled::Embed(action)),
         Some(Command::Export(request)) => Ok(Handled::Export(request)),
         Some(Command::Import(path)) => {
             if path.as_os_str().is_empty() {

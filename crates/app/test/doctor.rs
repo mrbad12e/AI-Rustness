@@ -13,6 +13,24 @@ use store::Store;
 use crate::config::{ActiveModel, AgentsConfig, ProviderConfig};
 use crate::doctor::{Check, Local, Status, local_checks, report_lines};
 
+#[test]
+fn tool_usage_splits_children_and_counts_only_successful_misses() {
+    use store::{NewSession, NewMessage};
+    let mut scratch = temp_store();
+    let db = &mut scratch.store;
+    assert!(crate::doctor::tool_usage(&db).detail.contains("last 0 results"));
+    let root = db.create_session(NewSession { options_json: "{}", ..Default::default() }).unwrap();
+    let child = db.create_session(NewSession { parent_id: &root.id, options_json: "{}", ..Default::default() }).unwrap();
+    let miss = "[tool result: recall]\nNo stored message matches 'q'";
+    for (id, seq, error) in [(&root.id, 1, false), (&child.id, 1, true), (&child.id, 2, false)] {
+        db.append_message(id, seq, &NewMessage::tool("id", "recall", miss, error)).unwrap();
+    }
+    db.append_message(&root.id, 2, &NewMessage::user(miss)).unwrap();
+    assert_eq!(db.recent_tool_results(1).unwrap().len(), 1);
+    let check = crate::doctor::tool_usage(&db);
+    assert!(check.detail.contains("recall: 1/2/1/2"), "{}", check.detail);
+}
+
 /// A scratch directory that deletes itself when the test ends.
 struct Scratch(PathBuf);
 

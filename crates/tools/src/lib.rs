@@ -22,6 +22,7 @@ mod images;
 mod knowledge;
 mod memory;
 mod search;
+mod semantic;
 mod spec;
 mod todos;
 mod web;
@@ -32,6 +33,7 @@ pub(crate) use file::*;
 pub(crate) use knowledge::*;
 pub(crate) use memory::*;
 pub(crate) use search::*;
+pub(crate) use semantic::*;
 pub(crate) use spec::*;
 pub(crate) use todos::*;
 pub(crate) use web::*;
@@ -44,11 +46,26 @@ pub use dispatch::execute_tool;
 pub use dispatch::clip_tool_output;
 pub use dispatch::render_subagent_list;
 pub(crate) use images::{generate_image, read_image};
+pub use images::adapter::ImageAdapter;
 pub use images::{
 	ImageConfig, LoadedImage, MAX_IMAGE_BYTES, configure_images, image_config, load_image,
 };
 pub use knowledge::{set_knowledge_db, with_note_scope};
-pub use memory::set_memory_roots;
+
+/// Classify successful result bodies (without the transcript header) for both
+/// turn hints and historical /doctor counts. Errors are not empty searches.
+pub fn empty_search(name: &str, body: &str) -> bool {
+	match name {
+		"recall" => body.starts_with("No stored message matches '") || body.starts_with("No messages are indexed yet"),
+		"note_search" => body.starts_with("No note matches '"),
+		"memory_search" => body.starts_with("No memory matches '"),
+		"semantic_search" => body.starts_with("No semantic match for '"),
+		"grep" => body.starts_with("No matches found."),
+		_ => false,
+	}
+}
+pub use memory::{set_memory_roots, set_system_memory_root};
+pub use semantic::{SemanticConfig, configure_semantic, semantic_config};
 pub use disabled::{disabled_tools, is_tool_disabled, set_disabled_tools};
 pub use spec::{
 	subagent_tools, subagent_tools_scoped, subagent_tools_with, tools, SubagentScope, ToolSpec,

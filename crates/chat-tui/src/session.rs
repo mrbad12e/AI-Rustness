@@ -184,8 +184,9 @@ impl ChatSession<'_> {
     pub(super) fn start_new(&mut self) -> Result<()> {
         self.create_session()?;
         self.reload_options();
-        self.adopt_screen();
+        // adopt_screen seeds the transcript from history, not from the session row.
         self.rebuild_history();
+        self.adopt_screen();
         Ok(())
     }
 
@@ -195,6 +196,7 @@ impl ChatSession<'_> {
         &mut self,
         provider: &str,
         base_url: &str,
+        dialect: chat::Dialect,
         model: &str,
         context_window: Option<usize>,
         api_key: String,
@@ -209,6 +211,9 @@ impl ChatSession<'_> {
             provider,
             base_url,
             model,
+            // The row is the authority on the protocol: switching provider in the
+            // TUI has to switch the wire with it.
+            dialect: dialect.as_str(),
             cwd: &cwd,
             system_prompt: &system_prompt,
             options_json: &options_json,
@@ -237,7 +242,16 @@ impl ChatSession<'_> {
             self.session.base_url.clone(),
             self.api_key.clone(),
         );
-        self.adopt_provider_model(&provider, &base_url, model, context_window, api_key)
+        // A model switch stays on the same endpoint, so its protocol is unchanged.
+        let dialect = chat::Dialect::parse(&self.session.dialect);
+        self.adopt_provider_model(
+            &provider,
+            &base_url,
+            dialect,
+            model,
+            context_window,
+            api_key,
+        )
     }
 
     /// Truncate the stored transcript and reload the history from it, so the

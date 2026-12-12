@@ -1,12 +1,31 @@
 //! Sending requests and decoding JSON or SSE responses.
+//!
+//! The transport is one retry loop shared by every dialect; only the *shapes* in
+//! it differ. [`crate::dialect::Wire`] supplies the URL, the body, the credential
+//! header, and two decoders (a whole JSON reply, and an SSE one), so the retry
+//! policy, the silence bounds and the cancel handling cannot drift between
+//! providers.
 
 use std::time::Duration;
 
 use chat_protocol::{ChatObserver, SessionOptions, TokenUsage, ToolCall};
 
 use crate::cancel::CancelToken;
+use crate::dialect::Wire;
 use crate::retry::{retry_after_seconds, wait_before_retry, Failure};
-use crate::wire::{ChatResponse, ChatResponseMessage, StreamChunk, StreamToolCall};
+
+/// The assistant reply, normalized out of whichever dialect produced it.
+///
+/// This is the one shape the rest of the crate reads: [`crate::run_turn`] persists
+/// it, reports it, and turns its tool calls into tool results. Keeping it
+/// dialect-neutral is what lets the three decoders share one tool loop.
+#[derive(Debug)]
+pub(crate) struct ChatResponseMessage {
+    pub content: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+    pub role: String,
+    pub reasoning_content: Option<String>,
+}
 
 /// Which blocks were already delivered through streaming deltas, and what the
 /// provider said the request cost.
@@ -30,7 +49,7 @@ fn describe_error(error: &(dyn std::error::Error + 'static)) -> String {
 }
 
 /// Format a JSON value for display in an error message.
-fn format_value(error: &serde_json::Value) -> String {
+pub(crate) fn format_value(error: &serde_json::Value) -> String {
     match error {
         serde_json::Value::Null => "null".to_string(),
         serde_json::Value::Bool(b) => b.to_string(),
@@ -132,6 +151,11 @@ impl Attempt {
 /// budget is a parameter at all: `options` carries the attempt count and the
 /// `Retry-After` clamp (see `SessionOptions::effective_retry_attempts`).
 ///
+/// `wire` is the dialect, used only to *decode* the reply: the caller already
+/// built the request through the same value ([`Wire::plan`]/[`Wire::authorize`]),
+/// so a retry cannot accidentally re-send an OpenAI body at an Anthropic endpoint
+/// — the closure rebuilds from the same plan every time.
+///
 /// Only what can safely be repeated is repeated ([`Failure::is_retryable`]): a
 /// connection failure, a timeout, `429`, and `5xx`. Once the response body has
 /// started streaming, a failure is returned instead of retried — deltas for the
@@ -152,6 +176,7 @@ impl Attempt {
 /// screen with no way out.
 pub(crate) async fn send_request<F>(
     build: F,
+    wire: &dyn Wire,
     stream: bool,
     thinking: bool,
     observer: &mut dyn ChatObserver,
@@ -238,7 +263,9 @@ where
             continue;
         }
 
-        return attempt.read(response, stream, thinking, observer).await;
+        return attempt
+            .read(response, wire, stream, thinking, observer)
+            .await;
     }
 
     Err(last_error)
@@ -300,6 +327,7 @@ impl Attempt {
     async fn read(
         &self,
         mut response: reqwest::Response,
+        wire: &dyn Wire,
         stream: bool,
         thinking: bool,
         observer: &mut dyn ChatObserver,
@@ -311,29 +339,30 @@ impl Attempt {
             .is_some_and(|value| value.contains("text/event-stream"));
 
         if stream && event_stream {
-            return self.read_stream(&mut response, thinking, observer).await;
+            return self
+                .read_stream(&mut response, wire, thinking, observer)
+                .await;
         }
 
-        // Servers that ignore `stream: true` still return ordinary JSON; parsing
-        // the body keeps those providers working.
+        // Servers that ignore `stream: true` still return one ordinary JSON body;
+        // parsing it keeps those providers working, and every dialect's decoder
+        // handles its own shape.
         let body = self.read_body(response).await?;
-        let parsed = serde_json::from_str::<ChatResponse>(&body).map_err(|error| {
-            Failure::malformed(format!(
-                "Failed to parse JSON response: {}\nRaw body: {}",
-                describe_error(&error),
-                body
-            ))
+        let (message, usage) = wire.decode(&body).map_err(|failure| {
+            // A decode failure is the provider's answer, not the transport's, so it
+            // is reported with the body it could not read.
+            match failure {
+                Failure::Malformed { detail } => Failure::malformed(format!(
+                    "{detail}\nRaw body: {}",
+                    clip_body_for_error(&body)
+                )),
+                other => other,
+            }
         })?;
-        let message = parsed
-            .choices
-            .into_iter()
-            .next()
-            .map(|choice| choice.message)
-            .ok_or_else(|| Failure::malformed("response has no choice"))?;
         Ok((
             message,
             StreamedOutput {
-                usage: parsed.usage.map(|usage| usage.to_usage()),
+                usage,
                 ..StreamedOutput::default()
             },
         ))
@@ -355,8 +384,13 @@ impl Attempt {
             })
     }
 
-    /// Reads an OpenAI-compatible SSE stream, forwarding deltas as they arrive and
-    /// accumulating the complete message for persistence and replay.
+    /// Reads an SSE stream, forwarding deltas as they arrive and accumulating the
+    /// complete message for persistence and replay.
+    ///
+    /// The line splitting, the silence bound and the failure classification are
+    /// shared; only the payload decoding is [`Wire::streamer`]'s. That split is
+    /// deliberate: three copies of this loop would be three places for the
+    /// cancellation and retry rules to drift.
     ///
     /// Every await on a chunk is bounded, so a stalled stream is reported as an
     /// interrupted reply instead of holding the turn forever. A failure here is
@@ -365,15 +399,12 @@ impl Attempt {
     async fn read_stream(
         &self,
         response: &mut reqwest::Response,
+        wire: &dyn Wire,
         thinking: bool,
         observer: &mut dyn ChatObserver,
     ) -> Result<(ChatResponseMessage, StreamedOutput), Failure> {
-        let mut reader = StreamReader {
-            buffer: Vec::new(),
-            assembled: Assembled::default(),
-            thinking,
-            observer,
-        };
+        let mut streamer = wire.streamer(thinking, observer);
+        let mut buffer: Vec<u8> = Vec::new();
 
         loop {
             let next = bounded(self.timeout, response.chunk()).await;
@@ -385,46 +416,110 @@ impl Attempt {
                 Ok(Err(error)) => {
                     return Err(Failure::interrupted(
                         describe_error(&error),
-                        reader.assembled.streamed(),
+                        streamer.started(),
                     ));
                 }
                 Err(detail) => {
-                    return Err(Failure::interrupted(detail, reader.assembled.streamed()));
+                    return Err(Failure::interrupted(detail, streamer.started()));
                 }
             };
             let Some(chunk) = chunk else {
-                // End of stream. A compliant server sent `[DONE]` first; a stream
-                // that just stops is treated the same way, because the two are
-                // indistinguishable once the body is exhausted.
+                // End of stream. A compliant server sent its terminator first; a
+                // stream that just stops is treated the same way, because the two
+                // are indistinguishable once the body is exhausted.
                 break;
             };
 
-            reader.buffer.extend_from_slice(&chunk);
-            while let Some(position) = reader.buffer.iter().position(|byte| *byte == b'\n') {
-                let line: Vec<u8> = reader.buffer.drain(..=position).collect();
-                reader.apply_line(&line).map_err(Failure::malformed)?;
+            buffer.extend_from_slice(&chunk);
+            while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=position).collect();
+                apply_sse_line(&line, &mut *streamer).map_err(Failure::malformed)?;
             }
         }
 
         // A compliant server terminates every event with a newline, but a final
         // unterminated line should still be processed.
-        if !reader.buffer.is_empty() {
-            let line = std::mem::take(&mut reader.buffer);
-            reader.apply_line(&line).map_err(Failure::malformed)?;
+        if !buffer.is_empty() {
+            let line = std::mem::take(&mut buffer);
+            apply_sse_line(&line, &mut *streamer).map_err(Failure::malformed)?;
         }
 
-        Ok(reader.finish())
+        Ok(streamer.finish())
     }
 }
 
-/// What one stream has produced so far.
+/// The longest body quoted in a decode failure.
+///
+/// The same rule the retry policy applies to an error response, applied here: a
+/// provider that answers `200` with something unreadable is not worth a
+/// transcript row, but the first few hundred characters are what makes it
+/// diagnosable.
+const ERROR_BODY_CHARS: usize = 500;
+
+fn clip_body_for_error(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.chars().count() <= ERROR_BODY_CHARS {
+        return trimmed.to_string();
+    }
+    let mut clipped: String = trimmed.chars().take(ERROR_BODY_CHARS).collect();
+    clipped.push_str("… (body truncated)");
+    clipped
+}
+
+/// Applies one SSE line to a dialect's streamer.
+///
+/// The framing is the same in all three dialects — `data: {json}` lines, `:`
+/// comments, an optional `[DONE]` sentinel — so it is parsed once here. `event:`
+/// lines are deliberately ignored: every payload in every dialect carries its own
+/// `type`, and trusting the payload means a provider that omits or renames the
+/// event name still decodes.
+pub(crate) fn apply_sse_line(line: &[u8], streamer: &mut dyn Streamer) -> Result<(), String> {
+    let line = String::from_utf8_lossy(line);
+    let line = line.trim_end_matches(['\r', '\n']);
+    if line.is_empty() || line.starts_with(':') {
+        return Ok(());
+    }
+    let Some(data) = line.strip_prefix("data:") else {
+        return Ok(());
+    };
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(());
+    }
+    streamer.payload(data)
+}
+
+/// One dialect's SSE decoder, fed one `data:` payload at a time.
+///
+/// Each implementation owns its own accumulation because the three providers
+/// disagree about how a reply arrives: OpenAI streams tool-call *fragments* keyed
+/// by index, Anthropic streams content *blocks* announced by a start event, and
+/// Gemini sends whole `parts` in every chunk.
+///
+/// `Send` because the TUI drives a whole turn from a spawned task; the observer it
+/// borrows is already `Send` (`ChatObserver: Send`), so this only rules out a
+/// decoder that secretly holds an `Rc`.
+pub(crate) trait Streamer: Send {
+    /// Folds one payload in, forwarding text and reasoning deltas to the observer.
+    fn payload(&mut self, data: &str) -> Result<(), String>;
+
+    /// Whether anything has reached the user yet. A stream that died before this
+    /// was true lost nothing and says so; one that died after it keeps its partial
+    /// output instead of being retried.
+    fn started(&self) -> bool;
+
+    /// Closes the streamed blocks and turns what arrived into the reply.
+    fn finish(self: Box<Self>) -> (ChatResponseMessage, StreamedOutput);
+}
+
+/// What one stream has produced so far, accumulated by every dialect.
 #[derive(Default)]
 pub(crate) struct Assembled {
     pub(crate) content: String,
     pub(crate) reasoning: String,
     pub(crate) tool_calls: Vec<ToolCall>,
-    /// Whether any assistant or reasoning delta arrived: a partial reply must
-    /// never be silently merged with a retry.
+    /// Whether any assistant delta arrived: a partial reply must never be silently
+    /// merged with a retry.
     pub(crate) assistant: bool,
     pub(crate) saw_reasoning: bool,
     /// Provider-reported tokens, kept across chunks because the chunk carrying
@@ -433,116 +528,81 @@ pub(crate) struct Assembled {
 }
 
 impl Assembled {
-    fn streamed(&self) -> bool {
-        self.assistant || self.saw_reasoning
-    }
-}
-
-/// One SSE stream being decoded line by line, forwarding deltas as they arrive.
-pub(crate) struct StreamReader<'a> {
-    pub(crate) buffer: Vec<u8>,
-    pub(crate) assembled: Assembled,
-    pub(crate) thinking: bool,
-    pub(crate) observer: &'a mut dyn ChatObserver,
-}
-
-impl StreamReader<'_> {
-    /// Applies one SSE line. A line that will not parse is the provider's fault,
-    /// and retrying the same bytes cannot fix it.
-    pub(crate) fn apply_line(&mut self, line: &[u8]) -> Result<(), String> {
-        let line = String::from_utf8_lossy(line);
-        let line = line.trim_end_matches(['\r', '\n']);
-        if line.is_empty() || line.starts_with(':') {
-            return Ok(());
+    /// Appends assistant text and forwards it.
+    pub(crate) fn push_text(&mut self, text: &str, observer: &mut dyn ChatObserver) {
+        if text.is_empty() {
+            return;
         }
-        let Some(data) = line.strip_prefix("data:") else {
-            return Ok(());
-        };
-        let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
-            return Ok(());
-        }
-
-        let chunk: StreamChunk = serde_json::from_str(data).map_err(|error| {
-            let preview: String = data.chars().take(200).collect();
-            format!(
-                "Failed to parse stream chunk: {}\n{preview}",
-                describe_error(&error)
-            )
-        })?;
-        if let Some(error) = chunk.error {
-            return Err(format!(
-                "Stream returned an error: {}",
-                format_value(&error)
-            ));
-        }
-
-        // Keep the last reported counts. A provider that repeats a running total
-        // per chunk must not have them summed, which is why this replaces.
-        if let Some(reported) = chunk.usage.map(|usage| usage.to_usage())
-            && reported.is_reported()
-        {
-            self.assembled.usage = Some(reported);
-        }
-
-        for choice in chunk.choices {
-            let delta = choice.delta;
-            if let Some(reasoning) = delta.reasoning_content.filter(|text| !text.is_empty()) {
-                self.assembled.reasoning.push_str(&reasoning);
-                if self.thinking {
-                    self.assembled.saw_reasoning = true;
-                    self.observer.thinking_delta(&reasoning);
-                }
-            }
-            if let Some(content) = delta.content.filter(|text| !text.is_empty()) {
-                self.assembled.content.push_str(&content);
-                self.assembled.assistant = true;
-                self.observer.assistant_delta(&content);
-            }
-            for call in delta.tool_calls {
-                self.extend_tool_call(call);
-            }
-        }
-        Ok(())
+        self.content.push_str(text);
+        self.assistant = true;
+        observer.assistant_delta(text);
     }
 
-    /// Folds one streamed fragment into the call at its index: ids, names and
-    /// arguments each arrive in one or more deltas.
-    fn extend_tool_call(&mut self, call: StreamToolCall) {
-        while self.assembled.tool_calls.len() <= call.index {
-            self.assembled
-                .tool_calls
+    /// Appends a reasoning delta. `thinking` gates only *reporting*: the text is
+    /// always kept, because the transcript persists it either way and a later
+    /// `/cost` or resume should not depend on a display toggle.
+    pub(crate) fn push_reasoning(
+        &mut self,
+        text: &str,
+        thinking: bool,
+        observer: &mut dyn ChatObserver,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        self.reasoning.push_str(text);
+        if thinking {
+            self.saw_reasoning = true;
+            observer.thinking_delta(text);
+        }
+    }
+
+    /// Keeps the last reported counts, and only when they say something. A provider
+    /// that repeats a running total per chunk must not have them summed, which is
+    /// why this replaces.
+    pub(crate) fn push_usage(&mut self, usage: TokenUsage) {
+        if usage.is_reported() {
+            self.usage = Some(usage);
+        }
+    }
+
+    /// The call at `index`, created blank if the provider has not introduced it.
+    ///
+    /// Positional because that is what all three dialects key their fragments by;
+    /// [`finish`] fills in an id and a type for a call the provider left without
+    /// one, rather than dropping work the model asked for.
+    pub(crate) fn call_slot(&mut self, index: usize) -> &mut ToolCall {
+        while self.tool_calls.len() <= index {
+            self.tool_calls
                 .push(ToolCall::function("", "", ""));
         }
-        let entry = &mut self.assembled.tool_calls[call.index];
-        if let Some(id) = call.id.filter(|id| !id.is_empty()) {
-            entry.id = id;
-        }
-        if let Some(kind) = call.type_field.filter(|kind| !kind.is_empty()) {
-            entry.type_field = kind;
-        }
-        if let Some(function) = call.function {
-            if let Some(name) = function.name {
-                entry.function.name.push_str(&name);
-            }
-            if let Some(arguments) = function.arguments {
-                entry.function.arguments.push_str(&arguments);
-            }
-        }
+        &mut self.tool_calls[index]
     }
 
-    /// Closes the streamed blocks and turns what arrived into the reply.
-    pub(crate) fn finish(mut self) -> (ChatResponseMessage, StreamedOutput) {
-        if self.assembled.saw_reasoning {
-            self.observer.thinking_end();
+    /// Closes the streamed blocks and builds the reply.
+    pub(crate) fn finish(
+        mut self,
+        observer: &mut dyn ChatObserver,
+    ) -> (ChatResponseMessage, StreamedOutput) {
+        if self.saw_reasoning {
+            observer.thinking_end();
         }
-        if self.assembled.assistant {
-            self.observer.assistant_end();
+        if self.assistant {
+            observer.assistant_end();
         }
-        // A provider that omits either field still produced a call, so it gets a
-        // positional id and the type this harness speaks rather than being dropped.
-        let tool_calls = std::mem::take(&mut self.assembled.tool_calls)
+        // A call with **no name** is not a call. A provider can reserve a slot and
+        // never fill it — a truncated fragment, or an empty `tool_calls` entry — and
+        // giving that phantom a positional id is what made it look executable: the
+        // turn stored `unknown tool: `, and every later request replayed an empty
+        // `function.name`, which providers reject with a 400 (`messages.N.
+        // tool_calls.0.function.name ... expected a non-empty string`) that no retry
+        // can fix. Dropping it loses no work, because nothing can run a nameless call.
+        //
+        // A call that omits only its id or type still did the work, so those are
+        // filled in below rather than dropped.
+        let tool_calls = std::mem::take(&mut self.tool_calls)
             .into_iter()
+            .filter(|call| !call.function.name.trim().is_empty())
             .enumerate()
             .map(|(index, mut call)| {
                 if call.id.is_empty() {
@@ -555,21 +615,35 @@ impl StreamReader<'_> {
             })
             .collect();
 
-        let content = std::mem::take(&mut self.assembled.content);
-        let reasoning = std::mem::take(&mut self.assembled.reasoning);
+        let content = std::mem::take(&mut self.content);
+        let reasoning = std::mem::take(&mut self.reasoning);
         (
             ChatResponseMessage {
                 content: (!content.is_empty()).then_some(content),
                 tool_calls,
-                refusal: None,
                 role: "assistant".to_string(),
                 reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
             },
             StreamedOutput {
-                assistant: self.assembled.assistant,
-                reasoning: self.assembled.saw_reasoning,
-                usage: self.assembled.usage,
+                assistant: self.assistant,
+                reasoning: self.saw_reasoning,
+                usage: self.usage,
             },
         )
     }
+}
+
+/// The pieces a dialect needs from a history message, extracted once so all three
+/// converters agree about what an image part contains.
+///
+/// A part is a `data:` URL (see `chat_protocol::ContentPart::image`), which the
+/// three APIs all want as `(mime type, base64 payload)` — two different field
+/// names each, but one split.
+pub(crate) fn split_data_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("data:")?;
+    let (mime, payload) = rest.split_once(";base64,")?;
+    if mime.is_empty() || payload.is_empty() {
+        return None;
+    }
+    Some((mime, payload))
 }

@@ -1,4 +1,7 @@
-use chat_protocol::Role;
+use chat_protocol::{Dialect, Role};
+
+use crate::dialect;
+use crate::stream::send_request;
 
 use super::*;
 
@@ -95,18 +98,17 @@ pub(super) async fn run_turn_inner<'a>(
             }
         }
     }
-    let api_tools: Vec<ApiTool> = offered
-        .iter()
-        .map(|t| ApiTool {
-            r#type: "function".to_string(),
-            function: t.clone(),
-        })
-        .collect();
+    // The tool specs are handed to the dialect as-is; each converts them into its
+    // own declaration shape at plan time (`input_schema` for Anthropic, the
+    // capitalised `Schema` vocabulary for Gemini). Building the OpenAI declaration
+    // list here would force the two other dialects to unbuild it.
 
     // Why the loop stopped short, if it did. Set at the two `break 'tool_round`
     // sites that mean "something went wrong" and read into `TurnReport` at the
     // end; the cancellation break sets nothing because `cancelled` already says it.
     let mut failure: Option<String> = None;
+    let mut guidance = crate::tool_guidance::Guidance::new(&offered, store);
+    let extra = guidance.prompt(!session.parent_id.is_empty());
 
     // Every (tool, target) this turn has already refused, with the reason. It
     // outlives the round on purpose: the rules it is judged against do not
@@ -142,35 +144,59 @@ pub(super) async fn run_turn_inner<'a>(
             observer.steering(&text);
         }
 
-        // Recomputed each iteration because a fallback switch changes
-        // `session.base_url` and therefore the endpoint.
+        // Recomputed each iteration, because a fallback switch changes
+        // `session.base_url`, `session.model` *and* `session.dialect` — a fallback
+        // may be a different vendor, not merely a different host, so the request has
+        // to be rebuilt in the other protocol rather than re-pointed.
+        let wire = dialect::wire_for(Dialect::parse(&session.dialect));
         let clean_base = session.base_url.trim_end_matches('/');
-        let chat_url = format!("{}/chat/completions", clean_base);
-
-        let payload = ChatRequest {
-            model: session.model.clone(),
-            messages: history.clone(),
-            stream: options.stream,
-            chat_template_kwargs: ThinkingKwargs {
-                thinking: options.thinking,
-            },
-            tools: Some(api_tools.clone()),
-            tool_choice: Some(options.tool_choice.clone()),
-        };
 
         // The request is rebuilt per attempt by `send_request`, which owns the
         // retry (`Failure::is_retryable` decides: a `429`/`5xx`, a timeout, or a
         // connection failure is retried; a failed stream is not, because its
         // deltas were already reported). The wait is interruptible by `cancel`, so
         // a wide retry budget cannot outlast Esc.
+        //
+        // `plan` is called inside the closure, not before it, so a retry cannot
+        // re-send a body built for an endpoint the previous attempt already left.
+        let mut plan_failure: Option<Failure> = None;
+        let planned = crate::tool_guidance::with_prompt(history, &extra, |messages| {
+            dialect::dialect_plan(
+                wire, session.model.as_str(), clean_base, messages, options, &offered,
+                None, // Structured output belongs to the tool-less one-shots.
+                active_api_key.as_str(),
+            )
+        });
+        let plan = match planned {
+            Ok(plan) => Some(plan),
+            Err(failure) => {
+                // A body that will not serialize is not a provider failure and
+                // retrying cannot fix it, so it ends the turn with the reason.
+                plan_failure = Some(failure);
+                None
+            }
+        };
+        let Some(plan) = plan else {
+            let error = plan_failure.expect("a missing plan always carries its failure");
+            let message = error.message("chat request");
+            failure = Some(message.clone());
+            observer.error(&message);
+            break 'tool_round;
+        };
+
         let (msg, streamed) = match Box::pin(send_request(
             || {
-                let mut request = client.post(&chat_url).json(&payload);
-                if !active_api_key.is_empty() {
-                    request = request.bearer_auth(&active_api_key);
-                }
+                let mut request = client
+                    .post(plan.url())
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .json(plan.body());
+                // The endpoint already says which dialect it speaks, so the reply is
+                // read by the *same* wire — a retry cannot change one without the
+                // other.
+                request = plan.auth().apply(request);
                 request
             },
+            wire,
             options.stream,
             options.thinking,
             observer,
@@ -201,12 +227,18 @@ pub(super) async fn run_turn_inner<'a>(
                         session.provider = next.provider.clone();
                         session.base_url = next.base_url.clone();
                         session.model = next.model.clone();
+                        // A fallback may be a different vendor, so the protocol
+                        // switches with the endpoint. Persisted together, because a
+                        // resumed session that kept the old dialect would send an
+                        // OpenAI body to an Anthropic URL.
+                        session.dialect = next.dialect.as_str().to_string();
                         active_api_key = next.api_key.clone();
                         if let Err(err) = store.update_provider(
                             &session.id,
                             &session.provider,
                             &session.base_url,
                             &session.model,
+                            &session.dialect,
                         ) {
                             observer.warning(&format!(
                                 "could not persist fallback switch: {err:#}"
@@ -630,6 +662,7 @@ pub(super) async fn run_turn_inner<'a>(
                 }
             }
             if let Some((_, _, reason)) = denial_key {
+                guidance.reset_streak();
                 let result_str = if repeat {
                     refused_result(&call.function.name, "already refused this turn")
                 } else {
@@ -753,11 +786,15 @@ pub(super) async fn run_turn_inner<'a>(
                     Err(error) => (Err(format!("tool task failed: {}", error)), None),
                 }
             };
+            let hint = guidance.hint(&call.function.name, &args, result.as_deref());
             let is_error = result.is_err();
             let mut result_str = match result {
                 Ok(text) => format!("[tool result: {}]\n{}", call.function.name, text),
                 Err(e) => format!("[tool error: {}]\n{}", call.function.name, e),
             };
+            if let Some(hint) = hint {
+                result_str.push_str(&format!("\n\n[Harness hint] {hint}"));
+            }
             // This call started before the cancel request and ran to
             // completion: it cannot be interrupted, so the model is told that
             // its output is whole but may be unwanted, instead of the report

@@ -192,6 +192,12 @@ fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
 			memory_add(scope, kind, body, subject)?
 		}
 		"memory_search" => memory_search(args.text("query")?, args.count("limit", 10))?,
+		"semantic_search" => {
+			let query = args.text("query")?;
+			let limit = args.count("limit", 8);
+			let kind = args.value.get("kind").and_then(Value::as_str);
+			semantic_search(query, limit, kind)?
+		}
 		"list_subagents" => list_subagents()?,
 		_ => return Err(ToolOutput::err(format!("unknown tool: {}", name))),
 	};

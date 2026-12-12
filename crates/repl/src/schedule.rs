@@ -88,11 +88,21 @@ impl<'a> ScheduleRun<'a> {
         })?;
 
         let options = chat::SessionOptions::default();
+        // A scheduled job has no session to inherit from, and `active.json` records
+        // only a provider, a URL and a model. The dialect is therefore resolved from
+        // whatever the credentials file says about that provider, falling back to the
+        // URL — the same rule every other new session follows, so an unattended job
+        // is not the one path that speaks the wrong protocol.
+        let dialect = app::config::load_config()
+            .ok()
+            .and_then(|config| config.get(&active.provider).map(|provider| provider.dialect()))
+            .unwrap_or_else(|| chat::Dialect::infer(&active.base_url));
         self.store
             .create_session(store::NewSession {
                 provider: &active.provider,
                 base_url: &active.base_url,
                 model: &active.model,
+                dialect: dialect.as_str(),
                 cwd: &cwd,
                 system_prompt: &prompt,
                 options_json: &options.to_json(),
@@ -175,8 +185,8 @@ impl<'a> ScheduleRun<'a> {
     async fn propose(&mut self, session_id: &mut Option<String>) -> Result<RunOutcome> {
         let session = self.ensure_session()?;
         *session_id = Some(session.id.clone());
-        // `complete_responses` sends `{model, input, max_output_tokens}` and no
-        // `tools` field at all, so this run cannot execute anything even if asked.
+        // `complete_responses` sends `{model, input}` and no `tools` field at
+        // all, so this run cannot execute anything even if asked.
         let mut usage = None;
         let input = format!(
             "You are running as an unattended scheduled job named '{}'. This run may only \

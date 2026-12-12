@@ -17,7 +17,7 @@ use chat::{SubagentHost, SubagentRequest, SubagentTarget};
 use permissions::{Action, ActionKind, Decision, Policy, Rule, Verdict};
 use store::Session;
 
-use app::config::{AgentsConfig, ProviderConfig, load_config};
+use app::config::{AgentsConfig, load_config};
 
 /// Resolves delegations against the saved providers and installed agents.
 pub struct HarnessSubagentHost {
@@ -44,14 +44,17 @@ impl HarnessSubagentHost {
     /// The provider a delegation should use: the request's choice, then the
     /// agent's preference, then the parent's.
     ///
-    /// Returns `(name, base_url)`; `base_url` is empty when the named provider is
-    /// not saved.
+    /// Returns `(name, base_url, dialect)`; `base_url` is empty when the named
+    /// provider is not saved. The dialect travels with the endpoint because a
+    /// child on a *different* provider speaks that provider's protocol — a
+    /// delegation to an Anthropic provider from an OpenAI-compatible parent would
+    /// otherwise POST its Messages body at `/chat/completions`.
     fn provider(
         &self,
         request: &SubagentRequest,
         agent: Option<&agents::Agent>,
         parent: &Session,
-    ) -> (String, String) {
+    ) -> (String, String, chat::Dialect) {
         let name = request
             .provider
             .clone()
@@ -60,12 +63,18 @@ impl HarnessSubagentHost {
 
         if name == parent.provider {
             // Same provider: keep the parent's base URL even if it is no longer in
-            // the config file (a resumed session can outlive a removed entry).
-            return (name, parent.base_url.clone());
+            // the config file (a resumed session can outlive a removed entry), and
+            // keep the parent's dialect for the same reason — the row is the
+            // authority on which protocol that endpoint speaks.
+            return (
+                name,
+                parent.base_url.clone(),
+                chat::Dialect::parse(&parent.dialect),
+            );
         }
         match self.config.get(&name) {
-            Some(ProviderConfig { base_url, .. }) => (name, base_url.clone()),
-            None => (name, String::new()),
+            Some(provider) => (name, provider.base_url.clone(), provider.dialect()),
+            None => (name, String::new(), chat::Dialect::OpenAi),
         }
     }
 
@@ -237,7 +246,7 @@ impl SubagentHost for HarnessSubagentHost {
             })?)
         };
 
-        let (provider, base_url) = self.provider(request, agent.as_ref(), parent);
+        let (provider, base_url, dialect) = self.provider(request, agent.as_ref(), parent);
         if base_url.trim().is_empty() {
             anyhow::bail!(
                 "provider '{provider}' is not in ~/.agents/config.json; add it with /provider or \
@@ -269,6 +278,7 @@ impl SubagentHost for HarnessSubagentHost {
             base_url,
             api_key,
             model,
+            dialect,
             agent: request.agent.clone(),
             system_prompt: agent
                 .as_ref()

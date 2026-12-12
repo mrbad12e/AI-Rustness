@@ -36,6 +36,7 @@ impl ChatSession<'_> {
                 Err(error) => self.error(format!("Could not initialize project: {}", error)),
             },
             Command::Doctor => return Ok(CommandOutcome::Doctor),
+            Command::Embed(action) => return Ok(CommandOutcome::Embed(action)),
             Command::Export(request) => return Ok(CommandOutcome::Export(request)),
             Command::Import(path) => return Ok(CommandOutcome::Import(path)),
             Command::Review(path) => return Ok(CommandOutcome::Review(path)),
@@ -273,6 +274,9 @@ pub(super) enum CommandOutcome {
     /// Run the local diagnostics plus the model probe; the caller owns the
     /// client and prints the report as one replacing block.
     Doctor,
+    /// Index the optional semantic search layer, or report its status; the caller
+    /// owns the store, the endpoint and the client.
+    Embed(commands::EmbedAction),
     /// Write this transcript to a file; carries the parsed request.
     Export(commands::ExportRequest),
     /// Start a new session from an exported transcript and adopt it; carries the

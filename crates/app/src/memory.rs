@@ -13,10 +13,11 @@ pub fn memory_report(memory: &store::MemoryStore) -> Result<Vec<String>> {
     if memories.is_empty() && unreadable.is_empty() {
         return Ok(vec![format!(
             "No curated memory. The model can add some with memory_add, or `/dream` can promote old notes. \
-             Entries are files under {} or $HOME/.agents/memory/.",
+             Entries are files under {}, $HOME/.agents/memory/, or {} (machine-wide, read-only).",
             store::memory_dir("project", &project)
                 .map(|dir| dir.display().to_string())
                 .unwrap_or_else(|_| ".agents/memory/".to_string()),
+            store::system_memory_dir().display(),
         )]);
     }
     let block = store::render_memory_block(&memories);

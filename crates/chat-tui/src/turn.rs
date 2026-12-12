@@ -39,6 +39,13 @@ pub(super) fn poll_ui(
     steering: Option<&Steering>,
 ) -> Polled {
     let mut polled = Polled::default();
+    if app.take_pending_new() {
+        // Flush the old turn before resetting its screen. Leave subsequent
+        // keyboard events for the new session.
+        drain_updates(updates, app);
+        polled.submit = Some("/new".to_string());
+        return polled;
+    }
 
     loop {
         match events.try_recv() {
@@ -325,9 +332,12 @@ pub(super) async fn run_ui_turn(
                                     if !cancelling {
                                         cancelling = true;
                                         cancel.cancel();
-                                        app.apply(Update::Info(
-                                            "Esc: cancelling at the next tool boundary…".to_string(),
-                                        ));
+                                        let message = if app.pending_new() {
+                                            "/new: stopping the current turn before starting a new session…"
+                                        } else {
+                                            "Esc: cancelling at the next tool boundary…"
+                                        };
+                                        app.apply(Update::Info(message.to_string()));
                                         grace_deadline = Some(
                                             std::time::Instant::now() + GRACE_PERIOD,
                                         );

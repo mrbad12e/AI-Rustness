@@ -15,6 +15,16 @@ pub struct Session {
 	pub provider: String,
 	pub base_url: String,
 	pub model: String,
+	/// Which provider wire format this session speaks, as
+	/// `chat_protocol::Dialect::as_str` spells it (`openai`, `anthropic`,
+	/// `gemini`).
+	///
+	/// A `String` rather than the enum for the reason this crate has no wire
+	/// types at all: `store` must not depend on the chat client, and the value is
+	/// only ever handed back to the code that already knows about dialects. An
+	/// unrecognised value reads as `openai`, so a typo cannot make a session
+	/// unusable.
+	pub dialect: String,
 	pub cwd: String,
 	pub system_prompt: String,
 	pub options_json: String,
@@ -59,6 +69,9 @@ pub struct NewSession<'a> {
 	pub provider: &'a str,
 	pub base_url: &'a str,
 	pub model: &'a str,
+	/// Which wire format the provider speaks. Empty means `openai`, which is what
+	/// every caller meant before dialects existed.
+	pub dialect: &'a str,
 	pub cwd: &'a str,
 	pub system_prompt: &'a str,
 	pub options_json: &'a str,
@@ -81,6 +94,7 @@ impl Default for NewSession<'_> {
 			provider: "",
 			base_url: "",
 			model: "",
+			dialect: "",
 			cwd: "",
 			system_prompt: "",
 			options_json: "{}",
@@ -104,11 +118,19 @@ impl Store {
 		let id = Uuid::now_v7().to_string();
 		let tx = self.conn.transaction()?;
 		let permissions_json = serde_json::to_string(new.permissions)?;
+		// An empty spelling means the historical default rather than an empty
+		// column: `Dialect::parse("")` reads as OpenAI, but storing "" would make
+		// the row's own value meaningless to a reader that shows it.
+		let dialect = if new.dialect.trim().is_empty() {
+			"openai"
+		} else {
+			new.dialect
+		};
 		tx.execute(
 			"INSERT INTO sessions
 			 (id, provider, base_url, model, cwd, system_prompt, options_json, context_window, permissions,
-			  parent_id, agent)
-			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+			  parent_id, agent, dialect)
+			 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
 			params![
 				id,
 				new.provider,
@@ -121,6 +143,7 @@ impl Store {
 				permissions_json,
 				new.parent_id,
 				new.agent,
+				dialect,
 			],
 		)
 		.context("inserting session")?;
@@ -278,22 +301,31 @@ impl Store {
 		Ok(())
 	}
 
-	/// Updates the session's provider, base URL, and model, so a fallback switch
-	/// persists and a resumed session keeps the provider it ended on. Returns
-	/// an error if the session does not exist.
+	/// Updates the session's provider, base URL, model and wire dialect, so a
+	/// fallback switch persists and a resumed session keeps the provider it ended
+	/// on — including the *protocol* that provider speaks, which is why the
+	/// dialect is written here rather than inferred on read: a fallback to a
+	/// different vendor is the one case where the endpoint's shape genuinely
+	/// changes mid-session. Returns an error if the session does not exist.
 	pub fn update_provider(
 		&mut self,
 		session_id: &str,
 		provider: &str,
 		base_url: &str,
 		model: &str,
+		dialect: &str,
 	) -> Result<()> {
+		let dialect = if dialect.trim().is_empty() {
+			"openai"
+		} else {
+			dialect
+		};
 		let changed = self.conn.execute(
 			"UPDATE sessions
-			 SET provider = ?1, base_url = ?2, model = ?3,
+			 SET provider = ?1, base_url = ?2, model = ?3, dialect = ?4,
 			     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-			 WHERE id = ?4",
-			params![provider, base_url, model, session_id],
+			 WHERE id = ?5",
+			params![provider, base_url, model, dialect, session_id],
 		)?;
 		if changed == 0 {
 			bail!("session {} not found", session_id);
@@ -382,7 +414,7 @@ impl Store {
 				"SELECT id, title, provider, base_url, model, cwd, system_prompt,
 				        options_json, context_summary, compacted_until,
 				        context_window, created_at, updated_at, permissions,
-				        sandbox_grants, parent_id, agent
+				        sandbox_grants, parent_id, agent, dialect
 				 FROM sessions WHERE id = ?1",
 				params![id],
 				|row| {
@@ -400,6 +432,7 @@ impl Store {
 						provider: row.get(2)?,
 						base_url: row.get(3)?,
 						model: row.get(4)?,
+						dialect: row.get(17)?,
 						cwd: row.get(5)?,
 						system_prompt: row.get(6)?,
 						options_json: row.get(7)?,

@@ -121,6 +121,11 @@ fn longest_words(text: &str, count: usize) -> String {
 /// The curation instructions. Kept explicit about what is *not* durable: the
 /// common failure is promoting a task-local detail ("the test I am running")
 /// into permanent context.
+///
+/// The JSON shape is the one `/dream` declares as a response schema (see
+/// `app::dream::verdict_format`): naming it here too means a provider that refused
+/// the schema still answers in the shape [`parse_json_verdicts`] reads. The line
+/// form stays documented and parsed for the same reason.
 pub const DREAM_SYSTEM_PROMPT: &str = "\
 You curate long-term memory for a coding assistant. You are given numbered notes \
 recorded during past working sessions, each with related memories that already exist.
@@ -140,11 +145,89 @@ Discard:
 - anything unverified, speculative, or that may already be stale
 - secrets, tokens, keys, or personal data — never promote these
 
-Reply with one line per note, no prose, in exactly this form:
+Reply with one JSON object and nothing else:
+
+{\"verdicts\": [{\"note\": \"<n>\", \"action\": \"promote\" | \"merge\" | \"discard\", \
+\"kind\": \"fact\" | \"gotcha\" | \"decision\", \"body\": \"<the durable fact, one or two \
+sentences>\", \"merge_into\": \"<memory-id, only for merge>\", \"reason\": \"<short reason, \
+only for discard>\"}]}
+
+`note` is the [n] number shown for the note. Omit a field that does not apply rather \
+than inventing a value. If JSON is not possible, the equivalent lines are accepted:
+
 PROMOTE <n> | <kind> | <the durable fact, one or two sentences>
 MERGE <n> INTO <memory-id> | <kind> | <the corrected fact>
 DISCARD <n> | <short reason>
 ";
+
+/// The schema [`DREAM_SYSTEM_PROMPT`] asks for, as a structured-output format.
+///
+/// It lives here, beside the parser, because the two have to agree: a schema that
+/// renamed `body` would produce a reply [`parse_json_verdicts`] silently skips, and
+/// the pass would report "no usable verdicts" against a model that complied
+/// perfectly. `crates/app/test/knowledge/schema.rs` pins that agreement.
+///
+/// **Lenient, not strict.** `strict` on OpenAI requires every property to be listed
+/// in `required`, which would force the model to invent a `reason` for a promotion
+/// and a `merge_into` for a discard. Only `note` and `action` are required here, so
+/// this is a [`chat_protocol::ResponseFormat::lenient`] format: the reply is guided
+/// rather than guaranteed, and the parser stays conservative precisely because of
+/// that.
+///
+/// The field names are the ones [`parse_json_verdicts`] already accepts (`note`,
+/// `action`, `kind`, `body`, `merge_into`, `reason`), so declaring a schema
+/// introduced no second vocabulary.
+pub fn verdict_format() -> chat_protocol::ResponseFormat {
+    chat_protocol::ResponseFormat::lenient(
+        "dream-verdicts",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "verdicts": {
+                    "type": "array",
+                    "description": "One decision per note that needs one.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "note": {
+                                "type": "string",
+                                "description": "The [n] number shown for the note in the prompt, \
+                                                or the note's id."
+                            },
+                            "action": {
+                                "type": "string",
+                                "enum": ["promote", "merge", "discard"],
+                                "description": "promote writes a new memory, merge corrects an \
+                                                existing one, discard leaves the note as a note."
+                            },
+                            "kind": {
+                                "type": "string",
+                                "description": "fact, gotcha or decision."
+                            },
+                            "body": {
+                                "type": "string",
+                                "description": "The durable fact, one or two sentences. Required \
+                                                for promote and merge."
+                            },
+                            "merge_into": {
+                                "type": "string",
+                                "description": "The id of the memory to correct. Only for merge."
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": "Why the note is not durable. Only for discard."
+                            }
+                        },
+                        "required": ["note", "action"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["verdicts"],
+            "additionalProperties": false
+        }),
+    )
+}
 
 /// Render the user message: the candidate notes and their related memories.
 pub fn build_prompt(candidates: &[Candidate]) -> String {

@@ -108,12 +108,12 @@ pub fn tools() -> &'static [ToolSpec] {
 			),
 			ToolSpec::new(
 				"bash",
-				"Run a shell command in the launch working directory. Each call starts a fresh shell, so a `cd` does not persist to the next bash call and the file tools never see it; change directory inside the same command (`cd sub && cargo test`) instead of relying on state. Use the dedicated file tools for reading and editing. Write access is limited to the launch directory and /tmp; call request_access first for any other directory. Commands are killed after 5 minutes by default; pass timeout_secs (1-3600) for a long build or test run, and the timeout applies only to this call. Put a long command's progress somewhere durable (`cmd 2>&1 | tee /tmp/x.log`) because on a timeout only the last 2000 chars of stderr are reported. stdin is closed. A process started here does not survive the call, so for a job of unknown duration (a huge copy, a dump) use background_exec instead. If a command backgrounds work anyway, redirect both streams (`cmd >/tmp/log 2>&1 &`) so the result is not delayed by the open pipe.",
+				"Use for foreground builds, tests, git and pipelines when the next step needs their result. Prefer background_exec for long jobs that can overlap other work. Run in the launch working directory. Each call starts a fresh shell, so a `cd` does not persist to the next bash call and the file tools never see it; change directory inside the same command (`cd sub && cargo test`) instead of relying on state. Use the dedicated file tools for reading and editing. Write access is limited to the launch directory and /tmp; call request_access first for any other directory. Commands are killed after 5 minutes by default; pass timeout_secs (1-3600) for a long build or test run, and the timeout applies only to this call. Put a long command's progress somewhere durable (`cmd 2>&1 | tee /tmp/x.log`) because on a timeout only the last 2000 chars of stderr are reported. stdin is closed. A process started here does not survive the call, so for a job of unknown duration (a huge copy, a dump) use background_exec instead. If a command backgrounds work anyway, redirect both streams (`cmd >/tmp/log 2>&1 &`) so the result is not delayed by the open pipe.",
 				json!({"type":"object","properties":{"command":{"type":"string","description":"Command line passed to bash -c."},"timeout_secs":{"type":"integer","description":"Seconds this command may run before it is killed. Defaults to 300; clamped to 1..=3600."}},"required":["command"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"background_exec",
-				"Start a shell command that keeps running after this call returns, for work whose duration you cannot estimate (a large rsync/cp, a database dump, a full test sweep). Same sandbox as bash: no network, no $HOME, no secrets, and it dies when the harness exits. The command MUST write its output to the .log/.txt path in `log` (e.g. `cmd >> /tmp/job.log 2>&1`) because only the last 2000 chars of each stream are reported. Poll it with background_poll every 5-10 minutes and do other work in between; it is killed after 45 minutes, and past that you must tell the user the exact command and log path and ask them to run it. It may only use directories granted for the session or the project, not a one-turn approval. If the job can finish inside 1 hour, `bash` with timeout_secs is simpler.",
+				"Prefer for long or unpredictable jobs (full test sweeps, bulk copies) while independent work continues. Redirect output to the .log/.txt path in `log` (e.g. `cmd >> /tmp/job.log 2>&1`); only the last 2000 chars per stream are reported. Check the job ID with background_poll before reporting completion; avoid busy polling. Same sandbox as bash, persistent grants only, no one-turn approvals. Jobs stop on harness exit or after 45 minutes. If the limit is reached, give the user the command and log path.",
 				json!({"type":"object","properties":{"command":{"type":"string","description":"Command line passed to bash -c. Redirect its output into the log path."},"log":{"type":"string","description":"Where the command writes its output; must end in .log or .txt, e.g. /tmp/copy.log"}},"required":["command","log"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
@@ -188,13 +188,18 @@ pub fn tools() -> &'static [ToolSpec] {
 			),
 			ToolSpec::new(
 				"memory_add",
-				"Promote a fact into curated memory, which IS injected into the system prompt of every later session. Use sparingly: it costs context permanently, so prefer note_add unless the fact is reviewed, stable, and broadly useful. Writes a Markdown file with YAML front matter under `<cwd>/.agents/memory/` (scope 'project') or `~/.agents/memory/` (scope 'global'), so the user can read and edit it directly; use scope 'project' for facts only true in this working directory.",
-				json!({"type":"object","properties":{"body":{"type":"string","description":"The fact, in one or two sentences."},"kind":{"type":"string","description":"Free-form label. Defaults to fact."},"scope":{"type":"string","enum":["global","project"],"description":"'global' everywhere, 'project' only in this directory. Defaults to global."},"subject":{"type":"string","description":"What the memory is about: file paths or symbols, so staleness can be re-checked."}},"required":["body"],"additionalProperties":false}),
+				"Promote a fact into curated memory, which IS injected into the system prompt of every later session. Use sparingly: it costs context permanently, so prefer note_add unless the fact is reviewed, stable, and broadly useful. Writes a Markdown file with YAML front matter under `<cwd>/.agents/memory/` (scope 'project') or `~/.agents/memory/` (scope 'global'), so the user can read and edit it directly; use scope 'project' for facts only true in this working directory. Machine-wide entries read from `/etc/my-harness/memory/` are shown in the prompt too, but they are administrator-installed and read-only; there is no writable 'system' scope.",
+				json!({"type":"object","properties":{"body":{"type":"string","description":"The fact, in one or two sentences."},"kind":{"type":"string","description":"Free-form label. Defaults to fact."},"scope":{"type":"string","enum":["global","project"],"description":"'global' everywhere, 'project' only in this directory. Defaults to global. The machine-wide 'system' scope is read-only and not accepted here."},"subject":{"type":"string","description":"What the memory is about: file paths or symbols, so staleness can be re-checked."}},"required":["body"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"memory_search",
-				"Search curated memory files. Applicable memory is already injected into your system prompt, so use this only to check for entries the prompt budget left out.",
+				"Look up established decisions and constraints in curated memory. Search full entries when a summary lacks detail or was omitted from the prompt.",
 				json!({"type":"object","properties":{"query":{"type":"string","description":"Words to look for; matched literally."},"limit":{"type":"integer","description":"Maximum notes to return. Defaults to 10."}},"required":["query"],"additionalProperties":false}),
+			),
+			ToolSpec::new(
+				"semantic_search",
+				"When recall or another literal search misses or wording differs, describe the concept to search indexed knowledge by meaning. Choose kind 'note' for discoveries, 'memory' for curated facts, or 'message' (default) for conversations. Not a source-code or run-scoped search. Requires [embedding] and a populated index; compare scores only within one result.",
+				json!({"type":"object","properties":{"query":{"type":"string","description":"What you are looking for, in your own words. Not keywords — a full sentence works better here than it does in the FTS tools."},"kind":{"type":"string","enum":["message","note","memory"],"description":"Which corpus: 'message' (the transcript, default), 'note' (notes), or 'memory' (curated memory files)."},"limit":{"type":"integer","description":"Maximum hits to return. Defaults to 8."}},"required":["query"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"subagent",
@@ -310,6 +315,7 @@ impl SubagentScope {
 		"note_search",
 		"memory_add",
 		"memory_search",
+		"semantic_search",
 		"todo_add",
 		"todo_list",
 		"todo_toggle",

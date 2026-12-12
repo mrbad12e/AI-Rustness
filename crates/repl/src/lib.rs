@@ -22,7 +22,7 @@ use app::prompt::{prompt, prompt_or_eof};
 use app::{prompt_parts, remember_active, short_session_id};
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod agent_cli;
@@ -381,6 +381,113 @@ pub async fn submit_turn_with_images(
     .await
 }
 
+/// The embedding endpoint for this run, or `None` when semantic search is off.
+///
+/// Reads the project config plus the provider table and installs the result for the
+/// `semantic_search` tool as a side effect, so `/embed` and the tool always agree
+/// about which endpoint they are talking to — a mismatch there would fill the index
+/// with vectors no query could ever match. `app` owns the installation because
+/// `repl` does not depend on `tools` and the tool's process-wide handle belongs to
+/// the crate that defines it.
+pub fn embedding_config(store: &Store) -> Option<app::semantic::EmbeddingConfig> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match app::semantic::install(Path::new(&chat::launch_dir()), home.as_deref()) {
+        Ok(config) => {
+            let _ = store;
+            config
+        }
+        Err(error) => {
+            eprintln!("warning: {error:#}");
+            None
+        }
+    }
+}
+
+/// The storage spelling of a `/embed` kind.
+pub fn embedding_kind(kind: commands::EmbedKind) -> store::EmbeddingKind {
+    match kind {
+        commands::EmbedKind::Transcript => store::EmbeddingKind::Message,
+        commands::EmbedKind::Notes => store::EmbeddingKind::Note,
+        commands::EmbedKind::Memory => store::EmbeddingKind::Memory,
+    }
+}
+
+/// Runs `/embed` and returns the lines to show, so the REPL and the TUI cannot
+/// disagree about what indexing reports.
+///
+/// The kinds are processed in [`commands::EmbedKind::ALL`] order rather than the order
+/// they were typed, so `all` finishes the cheap half (notes, memory) before the
+/// transcript even when the user wrote `transcript notes memory`. A failing kind does
+/// not stop the next: a transcript pass over a large database is far more likely to
+/// hit a rate limit than the notes pass before it, and reporting four lines where the
+/// first is an error is more useful than reporting one.
+pub async fn run_embed(
+    client: &Client,
+    store: &mut Store,
+    action: commands::EmbedAction,
+) -> Vec<String> {
+    let config = match embedding_config(store) {
+        Some(config) => config,
+        // Not configured is the default, so it reads as a fact plus the reason the
+        // keyword tools still work — not as an error.
+        None => return app::semantic::status_lines(store, None),
+    };
+    let (kinds, rebuild) = match action {
+        commands::EmbedAction::Status => {
+            return app::semantic::status_lines(store, Some(&config));
+        }
+        commands::EmbedAction::Index { kinds, rebuild } => (kinds, rebuild),
+    };
+    if kinds.is_empty() {
+        return vec![
+            "Usage: /embed [notes|memory|transcript|all] [--rebuild] — a bare /embed shows \
+             what is indexed and whether the layer is configured."
+                .to_string(),
+        ];
+    }
+    let mut lines = Vec::new();
+    // Re-derived in the canonical order rather than trusting the request: the parser
+    // already sorts, but a second front end (or a future caller) must not be able to
+    // index the transcript before the cheap half, and filtering `ALL` also removes
+    // duplicates, which would be a second bill for one corpus.
+    let ordered: Vec<commands::EmbedKind> = commands::EmbedKind::ALL
+        .into_iter()
+        .filter(|kind| kinds.contains(kind))
+        .collect();
+    let memories = store::MemoryStore::new(chat::launch_dir());
+    for kind in ordered {
+        let store_kind = embedding_kind(kind);
+        if rebuild {
+            match store.clear_embeddings(Some(store_kind)) {
+                Ok(removed) => lines.push(format!(
+                    "Dropped {removed} stored {} vector(s); they are being rebuilt now.",
+                    kind.as_str()
+                )),
+                Err(error) => lines.push(format!(
+                    "Could not drop the {} vectors: {}",
+                    kind.as_str(),
+                    error
+                )),
+            }
+        }
+        match app::semantic::index_kind(client, store, &config, store_kind, Some(&memories)).await {
+            Ok(report) => lines.push(report.describe()),
+            Err(error) => lines.push(format!("Could not index {}: {:#}", kind.as_str(), error)),
+        }
+    }
+    if rebuild {
+        // Rebuilding one kind leaves the others, which is deliberate: a model change
+        // needs every kind refreshed, so `/embed all --rebuild` is the one command
+        // that does it.
+        lines.push(
+            "Rebuild finished. Vectors from two models are not comparable, so a changed \
+             embedding model needs `/embed all --rebuild` to refresh every corpus."
+                .to_string(),
+        );
+    }
+    lines
+}
+
 /// The chat side of a REPL session: the live session, the transcript, and the
 /// pieces a command needs that `commands::CommandContext` does not carry.
 ///
@@ -439,6 +546,10 @@ impl<'a> ReplContext<'a> {
             provider: &current.provider,
             base_url: &current.base_url,
             model: &current.model,
+            // `/new` and `/clear` keep the same endpoint, so they keep its
+            // protocol: the row is the authority, even if the provider entry has
+            // since been edited or removed.
+            dialect: &current.dialect,
             cwd: &current.cwd,
             system_prompt: &system_prompt,
             options_json: &self.options.to_json(),
@@ -497,7 +608,7 @@ impl<'a> ReplContext<'a> {
                 }
             }
             commands::MemoryAction::Path => {
-                for scope in ["project", "global"] {
+                for scope in ["system", "project", "global"] {
                     match store::memory_dir(scope, &chat::launch_dir()) {
                         Ok(dir) => observer.info(&format!("{} memory: {}", scope, dir.display())),
                         Err(error) => observer.error(&format!("{} memory: {:#}", scope, error)),
@@ -645,6 +756,26 @@ impl<'a> ReplContext<'a> {
         for line in app::doctor::report_lines(&checks) {
             observer.info(&line);
         }
+        // The semantic layer is reported separately: it is off unless configured, and
+        // the freshness of each kind is what says whether a `/embed` is due.
+        for line in app::semantic::status_lines(
+            self.store,
+            embedding_config(self.store).as_ref(),
+        ) {
+            observer.info(&line);
+        }
+    }
+
+    /// `/embed [<kind>…] [--rebuild]`: index the optional semantic search layer.
+    ///
+    /// A bare `/embed` reports rather than indexes: embedding is billed per token, and
+    /// the bare command is the one a curious user types first.
+    async fn embed(&mut self, action: commands::EmbedAction) -> Result<()> {
+        let mut observer = self.observer();
+        for line in run_embed(self.client, self.store, action).await {
+            observer.info(&line);
+        }
+        Ok(())
     }
 
     /// `/export [json|markdown] [<path>]`: writes the live history to a file.
@@ -1031,6 +1162,7 @@ pub async fn run_chat(
                     Err(error) => println!("Could not initialize project: {}", error),
                 },
                 Handled::Doctor => ctx.doctor().await,
+                Handled::Embed(action) => ctx.embed(action).await?,
                 Handled::Export(request) => ctx.export(request)?,
                 Handled::Import(path) => ctx.import(&path)?,
                 Handled::Schedule(action) => ctx.schedule(action).await?,

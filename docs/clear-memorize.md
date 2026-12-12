@@ -34,7 +34,7 @@ new machinery: `context::transcript` already renders a bounded document,
 **The model never writes the file in one go.** It runs an ordinary *tool turn* and
 revises `HANDOFF.md` with `str_replace`, one section at a time. The session's own
 `ask_tool("str_replace")` rule (`permissions::default_session_rules`) makes the user
-approve each edit — in the REPL with a `y`, in the TUI in the permission panel.
+approve each edit — in the REPL with a `y`, in the TUI in the permission band.
 
 That is deliberate. The handoff is about to become the only record of the session, so
 a single blind `write_file` is exactly where a mistake is unrecoverable. Three

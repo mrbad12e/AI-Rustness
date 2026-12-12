@@ -85,3 +85,4 @@ mod memory_commands;
 mod mcp_commands;
 mod schedule_commands;
 mod cost_commands;
+mod embed_command;

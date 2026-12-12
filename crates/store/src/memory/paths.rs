@@ -3,6 +3,7 @@ use super::*;
 /// The directory a scope's files live in.
 pub fn memory_dir(scope: &str, project: &str) -> Result<PathBuf> {
     match scope {
+        "system" => Ok(system_memory_dir()),
         "global" => {
             let home = home_dir()?;
             Ok(home.join(MEMORY_DIR))
@@ -13,7 +14,32 @@ pub fn memory_dir(scope: &str, project: &str) -> Result<PathBuf> {
             }
             Ok(Path::new(project).join(MEMORY_DIR))
         }
-        other => anyhow::bail!("unknown memory scope '{other}'; use 'global' or 'project'"),
+        other => anyhow::bail!(
+            "unknown memory scope '{other}'; use 'system', 'global' or 'project'"
+        ),
+    }
+}
+
+/// Where machine-wide knowledge is installed by default.
+///
+/// `/etc` is the conventional place for configuration an administrator owns,
+/// and the command sandbox already mounts it read-only. The harness only ever
+/// reads this directory; nothing in a session writes to it.
+pub const SYSTEM_MEMORY_DEFAULT_DIR: &str = "/etc/my-harness/memory";
+
+/// The machine-wide memory directory.
+///
+/// `HARNESS_SYSTEM_MEMORY_DIR` overrides the default so an installer (or a test)
+/// can stage the files somewhere else without touching `/etc`. Like [`home_dir`],
+/// it is read here rather than passed in, because the tool layer has no `Store`
+/// and no session to carry the setting.
+///
+/// A missing directory is not an error: most machines have no system knowledge,
+/// and [`memory_files`] already treats a missing directory as "no entries".
+pub fn system_memory_dir() -> PathBuf {
+    match std::env::var("HARNESS_SYSTEM_MEMORY_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir.trim()),
+        _ => PathBuf::from(SYSTEM_MEMORY_DEFAULT_DIR),
     }
 }
 

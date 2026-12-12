@@ -88,6 +88,12 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		Rule::allow_tool("note_search"),
 		Rule::allow_tool("memory_add"),
 		Rule::allow_tool("memory_search"),
+		// Reading by meaning is a read of the same stores the tools above read, and it
+		// is refused with a sentence when no embedding endpoint is configured — so an
+		// `ask` here would prompt for a call that can only ever report "the layer is
+		// off". The request it makes goes to the configured embedding endpoint, which
+		// is the same kind of destination as `web_fetch`.
+		Rule::allow_tool("semantic_search"),
 		// Delegation is not a new capability: the sub-agent's own calls are checked
 		// against the rules below, so allowing the tool does not widen what this
 		// session may touch. Asking first made every delegation open a prompt, which

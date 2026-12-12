@@ -35,6 +35,7 @@ fn compose_subagent_prompt_includes_established_notes_block() {
         base_url: "http://localhost/v1".to_string(),
         api_key: String::new(),
         model: "model-a".to_string(),
+        dialect: chat_protocol::Dialect::OpenAi,
         agent: "explorer".to_string(),
         system_prompt: "You explore code.".to_string(),
         skills: String::new(),
@@ -67,6 +68,7 @@ fn the_child_prompt_frames_the_run_and_names_its_tools() {
         base_url: "http://localhost/v1".to_string(),
         api_key: String::new(),
         model: "model-a".to_string(),
+        dialect: chat_protocol::Dialect::OpenAi,
         agent: "explorer".to_string(),
         system_prompt: "You explore code.".to_string(),
         skills: String::new(),
@@ -88,10 +90,10 @@ fn the_child_prompt_frames_the_run_and_names_its_tools() {
     // The child is told which lane it is in and how to share findings.
     assert!(prompt.contains("Your lane:"), "{prompt}");
     assert!(prompt.contains("Knowledge handoff"), "{prompt}");
-    assert!(prompt.contains("note_search"), "{prompt}");
-    assert!(prompt.contains("scope:\"run\""), "{prompt}");
-    assert!(prompt.contains("note_add"), "{prompt}");
-    assert!(prompt.contains("todo_add"), "{prompt}");
+    // The fixture offers only read_file and grep. Request-time guidance
+    // covers handoff tools when offered, without hardcoding them here.
+    assert!(!prompt.contains("note_search"), "{prompt}");
+    assert!(!prompt.contains("note_add"), "{prompt}");
     // A child's TODO list is its own; sharing it was the bug that merged an
     // explorer's checklist into the leader's plan.
     assert!(prompt.contains("belongs to this sub-session"), "{prompt}");
@@ -113,6 +115,7 @@ fn a_persona_less_child_gets_a_standalone_prompt() {
         base_url: "http://localhost/v1".to_string(),
         api_key: String::new(),
         model: "model-a".to_string(),
+        dialect: chat_protocol::Dialect::OpenAi,
         agent: String::new(),
         system_prompt: String::new(),
         skills: String::new(),
@@ -136,6 +139,7 @@ fn the_child_prompt_names_installed_skills_when_the_host_supplies_them() {
         base_url: "http://localhost/v1".to_string(),
         api_key: String::new(),
         model: "model-a".to_string(),
+        dialect: chat_protocol::Dialect::OpenAi,
         agent: "explorer".to_string(),
         system_prompt: "You explore code.".to_string(),
         skills: String::new(),

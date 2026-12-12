@@ -103,12 +103,77 @@ provider = "openai"          # a name from ~/.agents/credential/config.json
 model    = "gpt-image-1"     # required: a guessed name is a confusing 404
 size     = "1024x1024"       # optional, this is the default
 dir      = "generated"       # optional, relative to the launch directory
+adapter  = "openai"          # optional: "openai" (default), "replicate", "nvidia"
+# base_url = "…"             # optional: overrides the provider's base_url
 ```
 
 The key and `base_url` come from the credential file, so an OpenAI-compatible image
 endpoint costs no second credential. No `[image]` section means the tool refuses with
 a sentence naming the section, rather than a 404. `src/main.rs` installs the config
 through `tools::configure_images` at startup.
+
+### Three adapters, never inferred from the URL
+
+`adapter` is a **stored value**, for the same reason the chat dialects are: one endpoint
+cannot be told from another by looking at it, and the shapes are unrelated rather than
+variations of one API. `crates/tools/src/images/adapter.rs` holds one arm per adapter.
+
+| `adapter` | Request | Picture arrives as |
+| --- | --- | --- |
+| `openai` | `POST <base>/images/generations`, `size` string, `response_format: b64_json` | `data[].b64_json` |
+| `replicate` | `POST <base>/models/<owner>/<name>/predictions`, `Prefer: wait=60` | an output URL, fetched; or a `data:` URL |
+| `nvidia` | `POST <base>/<model>`, `width`/`height` numbers | `artifacts[].base64` |
+
+NVIDIA hosts chat and images on **different hosts** (`integrate.api.nvidia.com` and
+`ai.api.nvidia.com/v1/genai`), and the credential file holds one base per provider, so
+an NVIDIA setup names both:
+
+```toml
+[image]
+provider = "nvidia"
+model    = "black-forest-labs/flux-3-image-klein"
+adapter  = "nvidia"
+base_url = "https://ai.api.nvidia.com/v1/genai"
+```
+
+A serverless runner needs a credential entry for its API (`base_url =
+"https://api.replicate.com/v1"`, key = the token):
+
+```toml
+[image]
+provider = "replicate"
+model    = "black-forest-labs/flux-schnell"   # owner/name, required by this adapter
+adapter  = "replicate"
+```
+
+`size` is still the only size setting: `nvidia` splits `1024x1024` into `width`/`height`
+and refuses a value that is not two positive integers; `openai` passes the string to the
+provider; `replicate` **ignores** it, because every Replicate model defines its own
+`input` schema and this adapter sends only the prompt. A model that needs other inputs
+is not supported yet. NVIDIA's hosted `flux.1-*` endpoints reached end of life on
+2026-12-06; `flux.2-klein-4b` and `flux-3-image-klein` answer today, and the provider's
+message is quoted when a model name is wrong.
+
+A prediction is a job: after `Prefer: wait=60` the reply is either the finished output
+or an id, and the tool polls `GET <base>/predictions/<id>` every 2 s until the same
+300 s deadline. A failed or canceled job reports the provider's own error text.
+
+**NVIDIA's OpenAI-compatible page is about self-hosted NIM, not the hosted key.**
+`docs.nvidia.com/nim/visual-genai/.../openai-image-generation` documents a container you
+run yourself: `POST http://localhost:8000/v1/images/generations` with `model`, `size`,
+`n: 1`, `response_format: b64_json`. The hosted catalog does **not** serve that path —
+`integrate.api.nvidia.com/v1/images/generations` and `ai.api.nvidia.com/v1/images/…`
+both answer 404, and the model's own `genai` endpoint rejects those fields with `422`
+(`extra_forbidden`). So:
+
+- **hosted key** → `adapter = "nvidia"` and `base_url = "https://ai.api.nvidia.com/v1/genai"`;
+- **your own NIM container** → keep the default `adapter = "openai"`, set
+  `base_url = "http://<host>:8000/v1"`, and use the container's model id. That path is
+exactly the OpenAI shape, so a local NIM needs no new adapter — only the endpoint
+override.
+
+The native NIM route streams unless JSON is requested, so the `nvidia` adapter sends
+`Accept: application/json`.
 
 **Permissions:** `read_image` is `allow_tool` on the same path axis as `read_file`;
 `generate_image` is `ask_tool` because it writes a file whose path the model chose.

@@ -260,6 +260,7 @@ mod web_tools;
 mod todo_tools;
 mod descriptions;
 mod knowledge_tools;
+mod semantic_tools;
 mod decision_tools;
 mod subagent_tools;
 mod background_tools;

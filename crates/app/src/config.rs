@@ -7,10 +7,29 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProviderConfig {
-    #[serde(rename = "type")]
+    /// Which wire format this provider speaks, in `chat_protocol::Dialect`'s
+    /// spelling (`openai`, `anthropic`, `gemini`).
+    ///
+    /// This field used to be written as `"openai-compatible"` and then ignored by
+    /// every request path. It now decides the URL, the auth header and the message
+    /// shape, so it is read — and an absent or legacy value is resolved from
+    /// `base_url` instead of being taken at its word (see
+    /// [`ProviderConfig::dialect`]).
+    #[serde(rename = "type", default)]
     pub provider_type: String,
     pub key: String,
     pub base_url: String,
+}
+
+impl ProviderConfig {
+    /// The dialect this provider must be spoken to in.
+    ///
+    /// An explicit `type` wins; the legacy `openai-compatible` every provider used
+    /// to be written as does not, because that spelling was a constant rather than
+    /// an opinion — see `Dialect::resolve`.
+    pub fn dialect(&self) -> chat_protocol::Dialect {
+        chat_protocol::Dialect::resolve(&self.provider_type, &self.base_url)
+    }
 }
 
 pub type AgentsConfig = HashMap<String, ProviderConfig>;
@@ -93,10 +112,28 @@ pub fn load_config() -> Result<AgentsConfig, Box<dyn Error>> {
     Ok(serde_json::from_str(&existing).unwrap_or_default())
 }
 
+/// Saves a provider, naming its wire format from the base URL.
+///
+/// The dialect is written explicitly rather than left to be inferred later: the
+/// user is asked for a name, a URL and a key, and `api.anthropic.com` is answer
+/// enough to know which protocol to speak. Writing it here also means the file
+/// states its own protocol, which is the thing the sandbox hides credentials
+/// behind — so an operator editing it can see and correct the choice.
 pub fn save_provider_config(
     provider_name: &str,
     base_url: &str,
     api_key: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    save_provider_config_as(provider_name, base_url, api_key, None)
+}
+
+/// [`save_provider_config`] with an explicit dialect, for a user who needs to
+/// force one on an OpenAI-compatible proxy. `None` infers it from `base_url`.
+pub fn save_provider_config_as(
+    provider_name: &str,
+    base_url: &str,
+    api_key: &str,
+    dialect: Option<chat_protocol::Dialect>,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let path = config_path()?;
     if let Some(parent) = path.parent() {
@@ -110,10 +147,14 @@ pub fn save_provider_config(
         HashMap::new()
     };
 
+    let dialect = dialect.unwrap_or_else(|| chat_protocol::Dialect::infer(base_url));
     cfg.insert(
         provider_name.to_string(),
         ProviderConfig {
-            provider_type: "openai-compatible".to_string(),
+            // The canonical spelling, not the old constant: this field now decides
+            // which protocol is spoken, so a wrong value is a 404 at the first turn
+            // rather than a silently ignored setting.
+            provider_type: dialect.as_str().to_string(),
             key: api_key.to_string(),
             base_url: base_url.to_string(),
         },

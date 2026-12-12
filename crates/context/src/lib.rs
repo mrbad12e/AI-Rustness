@@ -130,13 +130,6 @@ const MAX_COMMANDS: usize = 20;
 
 pub const SUMMARY_SYSTEM_PROMPT: &str = "You write the resume brief that a coding assistant will continue from after its older messages are dropped. The assistant will never see the transcript again, so anything you leave out is lost. Correctness matters far more than brevity: be specific, and write facts rather than narration.\n\nReply with only the sections that apply, one item per line, no preamble, and no headings other than these:\n- GOAL: what the user is trying to achieve, including any acceptance condition they stated\n- STATE: what the work is doing right now: the current approach, the constraint that shaped it, and anything surprising learned (a wrong assumption, a version quirk, a provider limit)\n- DONE: what is finished, what verified it, and what was left unfinished or reverted\n- NEXT: the next concrete steps in order; name the file or command for each\n- FILES: where the important code lives, one per line as `path` — what it contains and why it matters. Include `file:line`, type or function names when you know them. Leave out files that were only glanced at\n- DECISION: a choice made and the reason, including approaches rejected and why\n- BLOCKER: an unresolved error, failing test or open question, with the exact error text\n- COMMAND: a command whose exact spelling matters (a filter that reproduces a failure, an unusual flag). Skip plain build, test, lint and git commands: the project's AGENTS.md or README already documents those\n\nRules: keep identifiers, paths, error strings, versions and flags verbatim. Do not describe how a tool works, do not restate the transcript, and do not mention the compaction itself. Prefer several specific lines over one vague one. A detailed brief that is correct beats a short one that loses context.";
 
-/// Output cap for one summarization request, sent as `max_output_tokens`.
-///
-/// A two-page brief is plenty; the previous 131_072-token cap let one summary
-/// grow larger than the history it was replacing, which defeated the point of
-/// compacting.
-pub const SUMMARY_MAX_OUTPUT_TOKENS: usize = 8_192;
-
 /// Result of a successful compaction.
 #[derive(Debug, Clone)]
 pub struct Compacted {
@@ -311,10 +304,10 @@ pub fn plan(
 
 /// Hard cap on a stored summary.
 ///
-/// The output-token cap bounds the model's reply, but a gateway that ignores
-/// `max_output_tokens` would otherwise let a "summary" be larger than the
-/// history it replaced. Truncating here keeps a bad provider from undoing the
-/// compaction it was asked to perform.
+/// `/compact` no longer sends an output-token cap (providers disagree about
+/// `max_output_tokens`), so this is the only thing that keeps a "summary" from
+/// growing larger than the history it replaced. Truncating here keeps a runaway
+/// reply from undoing the compaction it was asked to perform.
 pub const SUMMARY_MAX_CHARS: usize = 32_000;
 
 /// Opening line of the summary message. Kept as a constant because a later

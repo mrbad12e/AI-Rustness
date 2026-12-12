@@ -21,6 +21,7 @@ pub mod models;
 pub mod project;
 pub mod prompt;
 pub mod schedule;
+pub mod semantic;
 pub mod transcript;
 
 use store::Store;
@@ -126,3 +127,7 @@ mod cost_report_tests;
 #[cfg(test)]
 #[path = "../test/project_config.rs"]
 mod project_tests;
+
+#[cfg(test)]
+#[path = "../test/config_dialect.rs"]
+mod config_dialect_tests;

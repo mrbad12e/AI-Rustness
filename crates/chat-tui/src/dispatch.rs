@@ -194,6 +194,9 @@ async fn run_command(
         .await,
         CommandOutcome::New => {
             chat.start_new()?;
+            state.steer_queue.clear();
+            let _ = state.steering.drain();
+            chat.refresh_context_usage(context_alert);
             chat.info(format!(
                 "Started new session {}.",
                 crate::short_session_id(&chat.row().id)
@@ -217,6 +220,21 @@ async fn run_command(
             // report instead of stacking another five rows.
             chat.app()
                 .apply(Update::InfoBlock(app::doctor::report_lines(&checks).join("\n")));
+            Ok(SubmissionResult::Continue)
+        }
+        CommandOutcome::Embed(action) => {
+            // Embedding is a network call per batch, so the UI has to say it is
+            // working before the event loop blocks — the same shape `/doctor` uses.
+            chat.app().apply(Update::Busy(true));
+            chat.repaint()?;
+            let (row, key, store) = chat.row_key_store();
+            let lines = repl::run_embed(client, store, action).await;
+            let _ = row;
+            let _ = key;
+            chat.app().apply(Update::Busy(false));
+            // One replacing block: a second `/embed` should replace the report
+            // instead of stacking another one under it.
+            chat.app().apply(Update::InfoBlock(lines.join("\n")));
             Ok(SubmissionResult::Continue)
         }
         CommandOutcome::Export(request) => {
@@ -364,7 +382,7 @@ fn run_memory_command(chat: &mut ChatSession<'_>, action: commands::MemoryAction
             Err(error) => chat.error(format!("Could not read memory: {:#}", error)),
         },
         commands::MemoryAction::Path => {
-            for scope in ["project", "global"] {
+            for scope in ["system", "project", "global"] {
                 match store::memory_dir(scope, &chat::launch_dir()) {
                     Ok(dir) => chat.info(format!("{} memory: {}", scope, dir.display())),
                     Err(error) => chat.error(format!("{} memory: {:#}", scope, error)),

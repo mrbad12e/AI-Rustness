@@ -352,3 +352,4 @@ mod turn_tests;
 mod retry_tests;
 mod repeat_denial;
 mod project_allow;
+mod dialects;

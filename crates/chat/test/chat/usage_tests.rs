@@ -12,7 +12,7 @@ fn a_chat_completions_body_with_usage_decodes_the_two_counts() {
         "choices": [{"message": {"role": "assistant", "content": "hi"}}],
         "usage": {"prompt_tokens": 120, "completion_tokens": 7, "total_tokens": 127}
     }"#;
-    let parsed: crate::wire::ChatResponse = serde_json::from_str(body).unwrap();
+    let parsed: crate::dialect::openai::ChatResponse = serde_json::from_str(body).unwrap();
     let usage = parsed.usage.map(|usage| usage.to_usage()).expect("usage");
     assert_eq!(usage.input, 120);
     assert_eq!(usage.output, 7);
@@ -26,7 +26,7 @@ fn a_body_with_no_usage_reports_none_rather_than_zero() {
     // "unknown" and "free" are different answers to `/cost`, so an absent object
     // must not decode into a zero.
     let body = r#"{"choices": [{"message": {"role": "assistant", "content": "hi"}}]}"#;
-    let parsed: crate::wire::ChatResponse = serde_json::from_str(body).unwrap();
+    let parsed: crate::dialect::openai::ChatResponse = serde_json::from_str(body).unwrap();
     assert_eq!(parsed.usage.map(|usage| usage.to_usage()), None);
 }
 
@@ -37,7 +37,7 @@ fn a_usage_object_that_omits_one_field_still_decodes() {
         "choices": [{"message": {"role": "assistant", "content": "hi"}}],
         "usage": {"prompt_tokens": 5}
     }"#;
-    let parsed: crate::wire::ChatResponse = serde_json::from_str(body).unwrap();
+    let parsed: crate::dialect::openai::ChatResponse = serde_json::from_str(body).unwrap();
     let usage = parsed.usage.map(|usage| usage.to_usage()).expect("usage");
     assert_eq!(usage, TokenUsage::new(5, 0));
     assert!(usage.is_reported(), "a partial count is still a real count");
@@ -49,7 +49,7 @@ fn a_zero_usage_object_is_not_reported() {
         "choices": [{"message": {"role": "assistant", "content": "hi"}}],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0}
     }"#;
-    let parsed: crate::wire::ChatResponse = serde_json::from_str(body).unwrap();
+    let parsed: crate::dialect::openai::ChatResponse = serde_json::from_str(body).unwrap();
     let usage = parsed.usage.map(|usage| usage.to_usage()).expect("decoded");
     assert!(!usage.is_reported(), "zeroes are not a reported cost");
 }

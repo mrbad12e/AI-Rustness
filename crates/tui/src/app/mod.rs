@@ -38,6 +38,7 @@ pub struct App {
     /// output should keep dragging it down.
     pub(crate) view: TranscriptView,
     busy: bool,
+    pending_new: bool,
     /// Whether the current turn has started writing its answer.
     answer_started: bool,
     thinking: bool,
@@ -120,6 +121,7 @@ impl App {
             cursor: 0,
             view: TranscriptView::new(),
             busy: false,
+            pending_new: false,
             answer_started: false,
             thinking: true,
             stream: true,

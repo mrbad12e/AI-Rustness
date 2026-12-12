@@ -423,7 +423,7 @@ impl ChatSession<'_> {
         updates: &Receiver<Update>,
         alert: &mut context::ContextAlert,
     ) -> Result<bool> {
-        if !self.refresh_context_usage(alert) || self.app().busy() {
+        if self.app().pending_new() || !self.refresh_context_usage(alert) || self.app().busy() {
             return Ok(false);
         }
 

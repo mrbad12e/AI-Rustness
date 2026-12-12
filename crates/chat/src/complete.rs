@@ -5,15 +5,21 @@
 //! text. Compaction itself goes through [`crate::complete_responses`], which
 //! posts to the Responses API; this stays for callers that already have a
 //! message list (the TUI's agent-system-prompt generation).
+//!
+//! It speaks whatever dialect the session is on. That is not a detail: this path
+//! generates an agent's system prompt and (through `/dream` and `/memorize`'s
+//! helper) reads a machine-shaped reply, so a session pointed at an Anthropic
+//! endpoint that could not complete anything here would silently lose those
+//! features.
 
 use anyhow::{anyhow, Result};
-use chat_protocol::{ChatMessage, ChatObserver, SessionOptions, ThinkingKwargs};
+use chat_protocol::{ChatMessage, ChatObserver, Dialect, ResponseFormat, SessionOptions};
 use reqwest::Client;
 use store::Session;
 
 use crate::cancel::CancelToken;
+use crate::dialect;
 use crate::stream::send_request;
-use crate::wire::ChatRequest;
 
 struct Silent;
 
@@ -30,54 +36,80 @@ impl ChatObserver for Silent {}
 ///
 /// `usage` receives the provider's token counts when it reports them, so this
 /// path is not a free ride in `/cost`.
+///
+/// `format` is the schema a machine-readable reply must have; `None` for prose.
+/// A provider that rejects the schema — an OpenAI-compatible gateway that does not
+/// implement `response_format`, an older model — is **retried once without it**
+/// rather than failing: a caller asking for JSON parses a fenced or bare JSON
+/// answer already, so a degraded request is a degraded answer and not a lost one.
+/// Failing instead would make `/dream` depend on the endpoint, which is exactly
+/// the kind of provider-specific coupling the dialect seam exists to hide.
+#[allow(clippy::too_many_arguments)]
 pub async fn complete(
     client: &Client,
     session: &Session,
     api_key: &str,
     messages: &[ChatMessage],
+    format: Option<&ResponseFormat>,
     cancel: &CancelToken,
     usage: &mut Option<chat_protocol::TokenUsage>,
 ) -> Result<String> {
     let options = SessionOptions::from_json(&session.options_json).with_retry_overrides_from_env();
-    let chat_url = format!(
-        "{}/chat/completions",
-        session.base_url.trim_end_matches('/')
-    );
-    let payload = ChatRequest {
-        model: session.model.clone(),
-        messages: messages.to_vec(),
-        stream: false,
-        chat_template_kwargs: ThinkingKwargs { thinking: false },
-        tools: None,
-        tool_choice: None,
+    let dialect = Dialect::parse(&session.dialect);
+    let wire = dialect::wire_for(dialect);
+    // Tool-less and non-streaming by construction: a system prompt is one string and
+    // a streamed one would only be reassembled.
+    let send = |format: Option<&ResponseFormat>| {
+        dialect::dialect_plan(
+            wire,
+            &session.model,
+            session.base_url.trim_end_matches('/'),
+            messages,
+            &SessionOptions {
+                stream: false,
+                thinking: false,
+                ..options.clone()
+            },
+            // No tools: `complete` is the one-shot path, and offering declarations
+            // here would invite a reply the caller cannot answer.
+            &[],
+            format,
+            api_key,
+        )
     };
 
-    // Check the cache before sending. The key covers the model and the full
-    // message list, so identical requests return the cached response without
-    // hitting the API.
+    // Check the cache before sending. The key covers the dialect, the model, the
+    // full message list *and the schema*, so identical requests return the cached
+    // response without hitting the API — two dialects can never collide on one
+    // key, and a request that asked for JSON is never answered with prose.
     let messages_json = serde_json::to_string(messages).unwrap_or_default();
-    let key = crate::cache::CacheKey::of(&session.model, &messages_json, "complete");
+    let format_key = format
+        .map(ResponseFormat::cache_key)
+        .unwrap_or_else(|| "text".to_string());
+    let key = crate::cache::CacheKey::of(
+        &session.model,
+        &messages_json,
+        &format!("complete-{}-{format_key}", dialect.as_str()),
+    );
     if let Some((cached, cached_usage)) = crate::cache::get(&key) {
         *usage = cached_usage;
         return Ok(cached);
     }
 
-    let (message, streamed) = send_request(
-        || {
-            let mut request = client.post(&chat_url).json(&payload);
-            if !api_key.is_empty() {
-                request = request.bearer_auth(api_key);
-            }
-            request
-        },
-        false,
-        false,
-        &mut Silent,
-        &options,
-        cancel,
-    )
-    .await
-    .map_err(|failure| anyhow!(failure.message("chat request")))?;
+    let mut asked = format;
+    let mut plan = send(asked).map_err(|failure| anyhow!(failure.message("chat request")))?;
+    let mut attempt_stream = send_one(client, &*plan, wire, &options, cancel).await;
+    if let (Err(failure), Some(_)) = (&attempt_stream, asked)
+        && dialect::format_rejected(failure)
+    {
+        // The endpoint does not know the field. Ask again as plain prose; the
+        // caller's parser is the fallback, and saying so beats failing.
+        asked = None;
+        plan = send(asked).map_err(|failure| anyhow!(failure.message("chat request")))?;
+        attempt_stream = send_one(client, &*plan, wire, &options, cancel).await;
+    }
+    let (message, streamed) =
+        attempt_stream.map_err(|failure| anyhow!(failure.message("chat request")))?;
     *usage = streamed.usage;
     let response = message
         .content
@@ -86,7 +118,55 @@ pub async fn complete(
         .ok_or_else(|| anyhow!("the model returned an empty response"))?;
 
     // Store the successful response in the cache for future identical requests.
-    crate::cache::insert(key, &response, streamed.usage);
+    // A response that came back without the schema (the retry path) is *not*
+    // cached under the schema's key — the next caller asking for JSON would then
+    // be handed prose.
+    if asked == format {
+        crate::cache::insert(key, &response, streamed.usage);
+    }
 
     Ok(response)
+}
+
+/// Sends one planned request through the shared retry loop.
+async fn send_one(
+    client: &Client,
+    plan: &dyn dialect::Plan,
+    wire: &dyn dialect::Wire,
+    options: &SessionOptions,
+    cancel: &CancelToken,
+) -> Result<
+    (
+        crate::stream::ChatResponseMessage,
+        crate::stream::StreamedOutput,
+    ),
+    crate::retry::Failure,
+> {
+    send_request(
+        || {
+            let mut request = client
+                .post(plan.url())
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .json(plan.body());
+            request = plan.auth().apply(request);
+            request
+        },
+        wire,
+        false,
+        false,
+        &mut Silent,
+        options,
+        cancel,
+    )
+    .await
+}
+
+/// Whether a dialect has the OpenAI Responses API.
+///
+/// Only the OpenAI-compatible path does (`POST {base}/responses`). The other two
+/// have no equivalent, so [`crate::complete_responses`] falls back to the dialect's
+/// own tool-less chat shape rather than guessing a URL — a 404 from a guessed path
+/// reads as "the provider is down" instead of "that endpoint does not exist".
+pub(crate) fn has_responses_api(dialect: Dialect) -> bool {
+    dialect == Dialect::OpenAi
 }

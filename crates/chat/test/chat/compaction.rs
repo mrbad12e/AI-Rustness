@@ -7,6 +7,7 @@ fn resumed_history_replays_the_compaction_summary() {
         title: String::new(),
         provider: "test".to_string(),
         base_url: "http://localhost/v1".to_string(),
+        dialect: "openai".to_string(),
         model: "model-a".to_string(),
         cwd: "/tmp".to_string(),
         system_prompt: "You are a test.".to_string(),
