@@ -12,12 +12,16 @@ settings) and `crates/app/src/admin.rs` (the config reader and `/admin`).
 > The agent can request a privileged *outcome*; it does not get privileged
 > *execution*.
 
-That is why there is no `sudo` passthrough, no generic privileged shell, and no
-field in the request that could carry a command. The model names an operation and
-a target; in the default **manual** mode the user decides whether to act, does it
-in their own terminal, and says what happened. In **os-managed** mode the harness
-runs that one fixed operation through the host's privileged interface, and the
-host's own policy allows or refuses it (see [os-managed mode](#os-managed-mode)).
+That is why there is no `sudo` passthrough and no field in the request that could
+carry a shell line. The model names an operation and a target; in the default
+**manual** mode the user decides whether to act, does it in their own terminal,
+and says what happened. In **os-managed** mode the harness runs that one fixed
+operation through the host's privileged interface, and the host's own policy
+allows or refuses it (see [os-managed mode](#os-managed-mode)). In **privileged**
+mode the model may name a program and its argv words, and a person must approve
+that exact `sudo -n` command line every time (see
+[privileged mode](#privileged-mode)); the `sudoers` policy still has the last
+word, and nothing is stored.
 
 ## The four capability levels
 
@@ -30,7 +34,9 @@ host's own policy allows or refuses it (see [os-managed mode](#os-managed-mode))
 
 Approval at one level says nothing about another. In particular an unrestricted
 session (an empty permission list) still cannot obtain level 3: the check is
-separate from the policy and runs first.
+separate from the policy and runs first. The same holds inside level 3: the three
+`mode` values are one setting, so enabling `manual` or `os-managed` never enables
+`privileged`.
 
 ## What the model sends
 
@@ -43,9 +49,18 @@ separate from the policy and runs first.
 ```
 
 `operation` is one of `install_package` and `restart_service`. There is
-deliberately **no** field for a command, a script, a shell, a password, an
-environment or a run-as user — the schema sets `additionalProperties: false`, so
-an approval can never amount to arbitrary root execution.
+deliberately **no** field for a shell line, a script, a password, an environment
+or a run-as user — the schema sets `additionalProperties: false`. In `privileged`
+mode the two fields below replace `operation`/`target`; they are still not a
+command line (see [privileged mode](#privileged-mode)):
+
+```json
+{
+  "command": "apt-get",
+  "args": ["install", "-y", "libssl-dev"],
+  "reason": "The Rust build requires OpenSSL development headers."
+}
+```
 
 `target` is validated independently of the schema, by an allowlist: ASCII letters,
 digits and `- _ . + @ : /`. Whitespace, `;`, `$`, backticks, quotes, control
@@ -104,10 +119,11 @@ fail closed without a second code path. `--prompt` and schedules use
 ```toml
 [administration]
 enabled = true
-mode = "manual"                # or "os-managed"
-request_timeout_secs = 300      # also bounds an os-managed run
+mode = "manual"                # or "os-managed", or "privileged"
+request_timeout_secs = 300      # also bounds an os-managed or privileged run
 package_manager = "auto"        # apt-get | dnf | pacman | zypper; os-managed only
 allowed_operations = ["install_package", "restart_service"]
+privileged_programs = []        # bare program names; privileged only, empty = none
 ```
 
 | Source | Can enable | Can narrow |
@@ -135,6 +151,10 @@ loop, the tool catalog and `/admin` must agree.
   the user did not choose.
 - A malformed `[administration]` section leaves administration disabled with a
   warning; the rest of the file is read separately and still applies.
+- `privileged_programs` is an allowlist where **empty means none** — the opposite
+  of `allowed_operations`, because here an empty list would otherwise mean every
+  program on the host. An entry that is not a bare name (a path, an option, a
+  command line) is reported at startup and ignored, so a typo narrows.
 
 ## The prompt
 
@@ -161,6 +181,19 @@ After `r`:
 - Esc cancels in either phase, and the request times out into a refusal. A UI that
   never answers cannot leave a turn hanging forever.
 - The REPL asks the same two questions on stdin. EOF at either point is a refusal.
+
+A `privileged` request uses the same band with one answer instead of two:
+
+```
+ ! ADMINISTRATIVE action requested · run privileged command: sudo -n apt-get install jq
+  reason: The generated fixtures need jq.
+  The harness runs this with `sudo -n`; only your sudo policy decides, the agent gets no shell, and this covers this one command.
+[r] run it now   [n] deny
+```
+
+There is no second phase, because the user did not perform anything: they
+approved one command line. If the band never answers, the request times out into
+a refusal and nothing runs.
 
 ## os-managed mode
 
@@ -214,6 +247,55 @@ yourname ALL=(root) NOPASSWD: HARNESS_ADMIN
 If the rule is absent, `sudo` exits non-zero with "a password is required" and
 the model reports that instead of pretending the package is installed.
 
+## privileged mode
+
+Level 3 of the original design: the model names a program and its arguments, and
+the harness runs that one command with the host's administrative authority — but
+only after a person approved the exact command line.
+
+```text
+model: request_admin(command: apt-get, args: [install, -y, jq])
+  └─ is `apt-get` in the user's privileged_programs?  no → refused, nobody asked
+  └─ the band shows:  sudo -n apt-get install -y jq        →  [r] run it now  /  [n] deny
+       └─ approved  →  sudo -n apt-get install -y jq
+            └─ sudo reads /etc/sudoers.d/*:  allowed without a password?  run it  :  refuse
+```
+
+What makes this different from a privileged shell:
+
+- **It is argv, not a command line.** `command` is one bare program name and each
+  `args` entry is one argument, executed directly. There is no shell, so there is
+  no quoting to get wrong and a `;` inside an argument is a character in that
+  argument.
+- **The program is a bare name, never a path.** `sudo -n` resolves it through its
+  own `secure_path`, so a name the model invents cannot resolve to `/tmp/apt-get`.
+  A leading `-` is refused for the same reason a package name is: it would become
+  an option on the command.
+- **The user's list narrows it.** `privileged_programs` must name the program, and
+  an empty list allows nothing. This is the one place where an empty list means
+  "none" rather than "no opinion".
+- **A person approves every request.** No `manual`/`os-managed` request is a path
+to this mode, nothing is stored, and `r` covers exactly one command line. `-n`
+  still means no password is read, the environment is cleared and stdin is closed.
+- **The host still decides.** Approval in the harness does not make `sudo` run
+  anything; the same `sudoers` rule is still required. Two independent controls,
+  and neither implies the other.
+
+A run is only started by an interactive session: `--prompt`, a schedule and a
+sub-agent get `status=unavailable` and nothing runs.
+
+The result distinguishes the two controls from the third:
+
+```
+operation=run_command target="sudo -n apt-get install -y jq" status=privileged_completed verified=true
+
+The user approved this exact command line and the host ran it; it succeeded. ...
+```
+
+`verified=true` is the host's exit status here, which is stronger evidence than a
+manual report — but it is still not a grant: the model holds no authority
+afterwards and must confirm the effect by retrying what was blocked.
+
 ## The audit trail
 
 One row per request, written after the outcome is known:
@@ -225,9 +307,13 @@ admin_requests(id, session_id, tool_call_id, operation, target, reason,
 
 `decision` is `reviewed`, `denied`, `cancelled` or `os_managed`; `outcome` is
 `user_reported_completed`, `user_reported_failed`, `os_managed_completed`,
-`os_managed_failed`, `denied` or `unavailable`. There is no `approved` spelling,
-because nothing is granted to the model — and `os_managed` is deliberately not
-`reviewed`, because no person reviewed that one. Nothing secret goes
+`os_managed_failed`, `privileged_completed`, `privileged_failed`, `denied` or
+`unavailable`. There is no `approved` spelling, because nothing is granted to the
+model — and `os_managed` is deliberately not `reviewed`, because no person
+reviewed that one. A privileged run *is* `reviewed`, because a person read that
+exact command line before it ran; the two are kept apart on purpose, so the trail
+can say who allowed what. A privileged request is recorded with
+`operation=run_command` and the command line as its `target`. Nothing secret goes
 in the row: the harness never sees the user's terminal, their password or the
 administrator's output.
 
@@ -243,8 +329,13 @@ view, not a tamper-proof system log.
 - **No third-party privileged helper.** os-managed mode uses `sudo`, which is
   already on the host and already audited by the OS. A background daemon with a
   socket would be another attack surface for no new capability.
-- **No generic privileged execution.** A single confirmation does not communicate
-  the effects of an arbitrary script, so the level is not offered.
+- **No script and no shell, even in `privileged` mode.** The model supplies a
+  program and argv words, never a string handed to `sh`: a single confirmation
+  does not communicate the effects of an arbitrary script, but it does describe
+  one program with visible arguments. The argv is shown in full before it runs,
+  and a command too long to show is refused rather than truncated.
+- **No stored privileged approval.** Every privileged request asks again; there is
+  no session or project answer, and a resumed session carries nothing over.
 
 ## Tests
 
@@ -252,10 +343,12 @@ The negative cases live where the refusal is: `crates/permissions/test/permissio
 (validation, eligibility, settings, replies), `crates/chat/test/chat/admin.rs`
 (a child cannot ask, a disabled feature refuses, a denial is an error and is
 audited, os-managed runs nothing without an interactive session and never starts
-on a cancelled turn), `crates/tools/test/tools/admin_tools.rs` (the dispatcher
-refuses the name; the schema has no command field), `crates/store/test/store/admin.rs`
-(the audit table) and `crates/tui/test/tui/admin_prompt.rs` (the band, its two
-phases, control-character stripping, and a short terminal). The os-managed argv,
+on a cancelled turn, an unlisted program never reaches a prompt, and an approved
+privileged command really runs that one argv), `crates/tools/test/tools/admin_tools.rs`
+(the dispatcher refuses the name; the schema carries a program and argv words, not
+a command line), `crates/store/test/store/admin.rs` (the audit table) and
+`crates/tui/test/tui/admin_prompt.rs` (the band, its phases including the
+single-answer privileged one, control-character stripping, and a short terminal). The os-managed argv,
 package-manager detection and runner live with the code: `crates/tools/src/admin.rs`
 (`[cfg(test)] mod tests`), which runs `/bin/sh` plans so it needs no `sudo` and no
 package manager.

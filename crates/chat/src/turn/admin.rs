@@ -12,6 +12,12 @@
 //!   host's own policy decides whether it may happen. `-n` means the password is
 //!   never read from anywhere: a policy that would ask fails instantly, and the
 //!   authentication boundary stays between the user and the operating system.
+//! - **privileged** lets the model name a program and its argv words, but the
+//!   harness runs them only after a person approved that exact command line. So
+//!   both controls apply: the user's `privileged_programs` list narrows what may
+//!   be named, the band shows the whole argv, and the `sudoers` file still
+//!   decides whether root will run it. `-n` and the cleared environment are
+//!   unchanged, so this is not a password prompt wearing a different hat.
 //!
 //! Four things are refused before anybody or anything is asked, in this order:
 //!
@@ -66,8 +72,14 @@ pub(crate) async fn answer(
         return Err(refusal.to_string());
     }
 
-    let request = AdminRequest::from_args(args)?;
-    if !settings.allows(request.operation) {
+    let request = match settings.mode() {
+        AdminMode::Privileged => AdminRequest::from_command_args(args)?,
+        AdminMode::Manual | AdminMode::OsManaged => AdminRequest::from_args(args)?,
+    };
+    // `allowed_operations` gates the two named operations. A privileged request
+    // has no operation to gate: its allowlist is `privileged_programs`, checked
+    // when the argv is built, so an empty `allowed_operations` cannot widen it.
+    if request.command.is_none() && !settings.allows(request.operation) {
         let allowed = settings
             .operations()
             .iter()
@@ -90,6 +102,17 @@ pub(crate) async fn answer(
             &request.target,
             settings,
         )?),
+        AdminMode::Privileged => match request.command.as_ref() {
+            Some(command) => Some(tools::privileged_plan(command, settings)?),
+            // Unreachable: the request was parsed by `from_command_args` above.
+            None => {
+                return Err(
+                    "a privileged request must name a 'command'; the request was refused \
+                     before anything ran"
+                        .to_string(),
+                )
+            }
+        },
     };
 
     let (outcome, detail) = match &plan {
@@ -97,11 +120,31 @@ pub(crate) async fn answer(
             ask_manually(settings, &request, approver, observer, cancel).await,
             String::new(),
         ),
+        // A command the harness would run needs a person's approval of *this*
+        // argv first. The sudoers rule narrows what root will do; it does not
+        // replace the human check this mode exists for, so both are required and
+        // neither is inferred from the other.
+        Some(plan) if request.runs() => {
+            if !approver.admin_interactive() {
+                observer.warning(
+                    "privileged administration needs an interactive session; nothing was run",
+                );
+                (AdminOutcome::Unavailable, String::new())
+            } else {
+                match ask_manually(settings, &request, approver, observer, cancel).await {
+                    AdminOutcome::UserApprovedRun => {
+                        run_managed(plan, settings, true, true, observer, cancel).await
+                    }
+                    other => (other, String::new()),
+                }
+            }
+        }
         Some(plan) => {
             run_managed(
                 plan,
                 settings,
                 approver.admin_interactive(),
+                false,
                 observer,
                 cancel,
             )
@@ -126,13 +169,13 @@ pub(crate) async fn answer(
         ));
     }
 
-    // Only the host's own exit status can verify an operation; a person's report
+    // Only a command that actually ran can verify an operation; a person's report
     // never can, and the manual path says so in the line it returns.
     let line = tools::admin_result(
         request.operation,
         &request.target,
         outcome,
-        matches!(outcome, AdminOutcome::OsManagedCompleted),
+        outcome.verified(),
     );
     respond(&line, plan.as_ref(), outcome, &detail)
 }
@@ -183,6 +226,7 @@ async fn run_managed(
     plan: &tools::OsPlan,
     settings: &AdminSettings,
     interactive: bool,
+    approved: bool,
     observer: &mut dyn ChatObserver,
     cancel: &CancelToken,
 ) -> (AdminOutcome, String) {
@@ -199,26 +243,32 @@ async fn run_managed(
     // Named before it starts, because this is the one tool that can change the
     // host, and the transcript should say what was run even when it fails.
     observer.warning(&format!(
-        "os-managed administration: running `{}` — only a rule in your sudo policy can allow it",
+        "{}: running `{}` — only a rule in your sudo policy can allow it",
+        if approved {
+            "privileged administration (approved for this one request)"
+        } else {
+            "os-managed administration"
+        },
         plan.summary
     ));
     let plan = plan.clone();
     let timeout = settings.timeout_secs();
+    // Which pair of outcomes the run reports, because the audit must tell a
+    // person's approval of a model-written argv from the host authorizing a fixed
+    // one: `reviewed` versus `os_managed`.
+    let (completed, failed) = if approved {
+        (AdminOutcome::PrivilegedCompleted, AdminOutcome::PrivilegedFailed)
+    } else {
+        (AdminOutcome::OsManagedCompleted, AdminOutcome::OsManagedFailed)
+    };
     match tokio::task::spawn_blocking(move || tools::run_os_plan(&plan, timeout)).await {
-        Ok(Ok(run)) => (
-            if run.success {
-                AdminOutcome::OsManagedCompleted
-            } else {
-                AdminOutcome::OsManagedFailed
-            },
-            run.output,
-        ),
+        Ok(Ok(run)) => (if run.success { completed } else { failed }, run.output),
         // A spawn failure is not a refusal by the host's policy and not a
         // success: report it as a failed operation that the model must not retry
         // in this turn.
-        Ok(Err(error)) => (AdminOutcome::OsManagedFailed, error),
+        Ok(Err(error)) => (failed, error),
         Err(error) => (
-            AdminOutcome::OsManagedFailed,
+            failed,
             format!("the privileged run could not be awaited: {error}"),
         ),
     }
@@ -264,8 +314,32 @@ fn respond(
             plan.map(|plan| plan.summary.as_str()).unwrap_or("the operation"),
             // Spelled with the manager, because the rule must name the same
             // program the harness runs.
-            plan.map(|plan| plan.manager.as_str()).unwrap_or("program")
+            plan.and_then(|plan| plan.manager)
+                .map(|manager| manager.as_str())
+                .unwrap_or("program")
         ))),
+        // A person approved this exact argv, and the host ran it. The approval
+        // covers that one command line, so the model must not read it as a grant.
+        AdminOutcome::PrivilegedCompleted => Ok(with_detail(format!(
+            "You approved `{}` and the host ran it; it succeeded. The approval covered that \
+             one command line and nothing else: you still hold no administrative authority, so \
+             confirm the effect by re-running the command that was blocked, and do not follow \
+             up with another privileged command without asking again.",
+            plan.map(|plan| plan.summary.as_str()).unwrap_or("the command")
+        ))),
+        AdminOutcome::PrivilegedFailed => Err(with_detail(format!(
+            "The host did not complete `{}`. The user did approve this exact command line, so \
+             the output says why it failed: a missing sudoers rule (NOPASSWD for that one \
+             command), a wrong program or argument, or the program's own error. Do not retry \
+             it in this turn; report the cause from the output.",
+            plan.map(|plan| plan.summary.as_str()).unwrap_or("the command")
+        ))),
+        // Defensive: the caller runs the approved plan, so this only reaches the
+        // model if the run never started. Nothing was performed.
+        AdminOutcome::UserApprovedRun => Err(format!(
+            "{line}\n\nThe command was approved but never started, so nothing was performed. Do \
+             not repeat the request in this turn; say what is still blocked."
+        )),
         AdminOutcome::Denied => Err(format!(
             "{line}\n\nThe user refused this operation. This is a decision, not a \
              transient failure: do not ask again in this turn, and report what is blocked \

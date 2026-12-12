@@ -59,6 +59,26 @@ impl StdinApprover {
         request: &permissions::admin::AdminRequest,
     ) -> permissions::admin::AdminOutcome {
         use permissions::admin::AdminOutcome;
+        if request.runs() {
+            // A `privileged` request: one question, and `r` runs it. There is no
+            // second phase, because the user did not perform anything themselves.
+            println!("\nAdministrative action requested: {}", request.summary());
+            println!("  reason: {}", request.reason);
+            println!(
+                "  The harness runs this with `sudo -n`: only your sudo policy decides, the \
+                 agent gets no shell, and this covers this one command."
+            );
+            print!("  [r] run it now   [n] deny: ");
+            let _ = io::stdout().flush();
+            let mut answer = String::new();
+            if io::stdin().read_line(&mut answer).unwrap_or(0) == 0 {
+                return AdminOutcome::Denied;
+            }
+            return match answer.trim().to_ascii_lowercase().as_str() {
+                "r" | "run" | "y" | "yes" => AdminOutcome::UserApprovedRun,
+                _ => AdminOutcome::Denied,
+            };
+        }
         println!("\nAdministrative action requested: {}", request.summary());
         println!("  reason: {}", request.reason);
         println!(

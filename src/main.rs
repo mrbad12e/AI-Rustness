@@ -352,6 +352,14 @@ fn install_project_config() -> app::project::Loaded {
                 "config: administrative requests enabled (os-managed) — request_admin runs the \
                  exact operation with `sudo -n`; only a rule in your sudo policy can allow it"
             ),
+            // Level 3: the model names a program and its argv, and nothing runs
+            // until a person approves that exact command line. Both sentences are
+            // printed because both controls are real, and neither replaces the
+            // other.
+            permissions::AdminMode::Privileged => eprintln!(
+                "config: administrative requests enabled (privileged) — request_admin runs one \
+                 command line you approve, with `sudo -n`; your sudo policy must allow it too"
+            ),
         }
     }
     // The compaction thresholds are process-wide for the same reason: the gauge,

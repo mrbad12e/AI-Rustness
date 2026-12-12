@@ -69,7 +69,8 @@ pub use memory::{set_memory_roots, set_system_memory_root};
 pub use semantic::{SemanticConfig, configure_semantic, semantic_config};
 pub use admin::{
 	admin_enabled, admin_result, admin_settings, detected_package_manager, os_plan, os_plan_for,
-	resolve_package_manager, run_os_plan, set_admin_settings, OsPlan, OsRun, PackageManager,
+	privileged_plan, resolve_package_manager, run_os_plan, set_admin_settings, OsPlan, OsRun,
+	PackageManager,
 };
 pub use disabled::{disabled_tools, is_tool_disabled, set_disabled_tools};
 pub use spec::{

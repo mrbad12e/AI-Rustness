@@ -232,7 +232,8 @@ impl App {
                 operation,
                 target,
                 reason,
-            } => self.show_admin_request(operation, target, reason),
+                runs,
+            } => self.show_admin_request(operation, target, reason, runs),
             Update::Decisions(decisions) => self.set_decisions(decisions),
             Update::DecisionPrompt(prompt) => self.show_decision_prompt(prompt),
             Update::Steered { text } => {

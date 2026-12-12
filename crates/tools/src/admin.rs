@@ -1,6 +1,6 @@
 use super::*;
 
-use permissions::admin::{AdminOperation, AdminSettings};
+use permissions::admin::{AdminOperation, AdminSettings, AdminCommand};
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -24,6 +24,19 @@ pub fn admin_settings() -> &'static AdminSettings {
 	ADMIN.get_or_init(AdminSettings::default)
 }
 
+/// Renders the result of one request as a `key=value` line the model can parse.
+///
+/// A target with whitespace in it (a `privileged` command line) is quoted: the
+/// line's whole point is that the model can split it without guessing, and
+/// `target=sudo -n apt-get install jq status=...` cannot be split.
+fn quoted_target(target: &str) -> String {
+	if target.chars().any(char::is_whitespace) {
+		format!("{target:?}")
+	} else {
+		target.to_string()
+	}
+}
+
 /// Whether the user enabled administrative requests.
 pub fn admin_enabled() -> bool {
 	admin_settings().enabled
@@ -43,7 +56,7 @@ pub fn admin_result(
 	format!(
 		"operation={} target={} status={} verified={}",
 		operation.as_str(),
-		target,
+		quoted_target(target),
 		outcome.as_str(),
 		verified
 	)
@@ -136,6 +149,9 @@ impl PackageManager {
 		match operation {
 			AdminOperation::InstallPackage => self.as_str(),
 			AdminOperation::RestartService => "systemctl",
+			// `os_plan` refuses this kind before it gets here: the argv of a
+			// `privileged` request is the model's, not this table's.
+			AdminOperation::RunCommand => unreachable!("os_plan refuses run_command"),
 		}
 	}
 
@@ -154,6 +170,7 @@ impl PackageManager {
 			(Self::Pacman, AdminOperation::InstallPackage) => &["-S", "--noconfirm", "--needed"],
 			(Self::Zypper, AdminOperation::InstallPackage) => &["--non-interactive", "install"],
 			(_, AdminOperation::RestartService) => &["--no-ask-password", "restart"],
+			(_, AdminOperation::RunCommand) => unreachable!("os_plan refuses run_command"),
 		};
 		let mut args: Vec<String> = parts.iter().map(|part| (*part).to_string()).collect();
 		args.push(target.to_string());
@@ -172,8 +189,10 @@ pub struct OsPlan {
 	pub program: String,
 	/// Its arguments: `-n`, then the operation's program and its fixed argv.
 	pub args: Vec<String>,
-	/// The package manager this plan used, for the audit line and messages.
-	pub manager: PackageManager,
+	/// The package manager `os-managed` mode used, for the failure advice. `None`
+	/// for a `privileged` plan, which has no manager: its argv came from the model
+	/// and was approved by a person.
+	pub manager: Option<PackageManager>,
 	/// One line for the transcript: what is about to run, for a human to read.
 	pub summary: String,
 }
@@ -206,6 +225,45 @@ pub fn resolve_package_manager(settings: &AdminSettings) -> Result<PackageManage
 	})
 }
 
+/// Builds the plan for one `privileged` request: a program and its argv words.
+///
+/// This is the only function that turns model-supplied words into a privileged
+/// argv, so every check lives here as well as at the tool boundary:
+///
+/// - the program must be a bare name the user listed in `privileged_programs`;
+/// - every argument is one word, re-validated ([`AdminCommand::validated`]);
+/// - the wrapper is `sudo -n` and the environment is cleared by the runner, so
+///   the harness never reads a password and the authentication boundary stays
+///   between the user and the operating system.
+///
+/// Refusing an unlisted program is what makes the config a narrowing control: a
+/// model that can name any program has as much authority as the `sudoers` file
+/// grants, and the user's list is the set they have already thought about.
+pub fn privileged_plan(command: &AdminCommand, settings: &AdminSettings) -> Result<OsPlan, String> {
+	AdminCommand::validated(&command.program, &command.args)?;
+	if !settings.allows_program(&command.program) {
+		let known = settings.programs();
+		return Err(format!(
+			"'{}' is not in the user's privileged_programs list ({}); name one of those, or \
+			 use install_package/restart_service",
+			command.program,
+			if known.is_empty() {
+				"the list is empty, so no privileged command is allowed".to_string()
+			} else {
+				known.join(", ")
+			}
+		));
+	}
+	let mut args = vec!["-n".to_string(), command.program.clone()];
+	args.extend(command.args.iter().cloned());
+	Ok(OsPlan {
+		summary: format!("sudo {}", args.join(" ")),
+		program: "sudo".to_string(),
+		args,
+		manager: None,
+	})
+}
+
 /// The manager this host declares in `/etc/os-release`.
 ///
 /// A missing or unreadable file is `None` rather than an error: the caller turns
@@ -233,6 +291,13 @@ pub fn os_plan(
 	target: &str,
 	manager: PackageManager,
 ) -> Result<OsPlan, String> {
+	// The model-written argv has its own builder; this table exists for the two
+	// operations whose program and flags the harness chooses.
+	if operation == AdminOperation::RunCommand {
+		return Err(
+			"run_command is built by `privileged_plan`, not by an os-managed plan".to_string(),
+		);
+	}
 	// Re-validated here, not only at the tool boundary: this is the function that
 	// turns a string into an argument of a privileged command, so it must not
 	// rely on a caller that forgot.
@@ -247,7 +312,7 @@ pub fn os_plan(
 	Ok(OsPlan {
 		program,
 		args,
-		manager,
+		manager: Some(manager),
 		summary,
 	})
 }
@@ -540,6 +605,84 @@ mod tests {
 				vec!["-n", "systemctl", "--no-ask-password", "restart", "postgresql"]
 			);
 		}
+	}
+
+	#[test]
+	fn a_privileged_plan_runs_one_listed_program_as_argv_words() {
+		let settings = AdminSettings {
+			enabled: true,
+			mode: "privileged".to_string(),
+			privileged_programs: vec!["apt-get".to_string()],
+			..AdminSettings::default()
+		};
+		let command = AdminCommand {
+			program: "apt-get".to_string(),
+			args: vec!["install".to_string(), "-y".to_string(), "jq".to_string()],
+		};
+		let plan = privileged_plan(&command, &settings).unwrap();
+		// `-n` first, then the model's program and its words, unmangled: no shell
+		// joins them, so an argument is one argv entry whatever it contains.
+		assert_eq!(
+			plan.args,
+			vec!["-n", "apt-get", "install", "-y", "jq"]
+		);
+		assert_eq!(plan.summary, "sudo -n apt-get install -y jq");
+		assert!(plan.manager.is_none(), "there is no package manager in this mode");
+
+		// A program the user did not list never becomes an argv.
+		let unlisted = AdminCommand {
+			program: "rm".to_string(),
+			args: vec!["-rf".to_string(), "/srv".to_string()],
+		};
+		let error = privileged_plan(&unlisted, &settings).unwrap_err();
+		assert!(error.contains("rm"), "{error}");
+		assert!(error.contains("apt-get"), "it must name what is allowed: {error}");
+
+		// No list means no program, not every program.
+		let empty = AdminSettings {
+			enabled: true,
+			mode: "privileged".to_string(),
+			..AdminSettings::default()
+		};
+		let error = privileged_plan(&command, &empty).unwrap_err();
+		assert!(error.contains("empty"), "{error}");
+	}
+
+	#[test]
+	fn a_privileged_plan_refuses_a_path_or_a_shell_word() {
+		let settings = AdminSettings {
+			enabled: true,
+			mode: "privileged".to_string(),
+			privileged_programs: vec!["apt-get".to_string()],
+			..AdminSettings::default()
+		};
+		// A path would let the model choose *which* binary root executes, so it is
+		// refused even when its file name is on the list.
+		for program in ["/tmp/apt-get", "./apt-get", "-rf", "apt get"] {
+			let command = AdminCommand {
+				program: program.to_string(),
+				args: Vec::new(),
+			};
+			assert!(
+				privileged_plan(&command, &settings).is_err(),
+				"{program:?} must be refused"
+			);
+		}
+	}
+
+	#[test]
+	fn the_result_line_quotes_a_command_line_so_the_keys_stay_splittable() {
+		let text = admin_result(
+			AdminOperation::RunCommand,
+			"sudo -n apt-get install jq",
+			permissions::admin::AdminOutcome::PrivilegedCompleted,
+			true,
+		);
+		assert_eq!(
+			text,
+			"operation=run_command target=\"sudo -n apt-get install jq\" status=privileged_completed \
+			 verified=true"
+		);
 	}
 
 	#[test]

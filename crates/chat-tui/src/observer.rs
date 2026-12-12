@@ -238,26 +238,13 @@ impl permissions::Approver for TuiApprover {
         &mut self,
         request: &permissions::AdminRequest,
     ) -> Option<permissions::AdminOutcome> {
-        use permissions::{AdminOutcome, AdminReply};
         if let Ok(reply) = self.admin_answers.try_recv() {
-            match reply {
-                AdminReply::Review => return None,
-                AdminReply::Denied => {
-                    self.admin_asked = None;
-                    return Some(AdminOutcome::Denied);
-                }
-                AdminReply::Cancelled => {
-                    self.admin_asked = None;
-                    return Some(AdminOutcome::Cancelled);
-                }
-                AdminReply::Completed => {
-                    self.admin_asked = None;
-                    return Some(AdminOutcome::UserReportedCompleted);
-                }
-                AdminReply::Failed => {
-                    self.admin_asked = None;
-                    return Some(AdminOutcome::UserReportedFailed);
-                }
+            // `r` on a request the harness runs is an approval ("run it now");
+            // on a manual one it only means "I will do it", so the band stays up
+            // and the second phase reports the outcome.
+            if let Some(outcome) = reply.outcome(request.runs()) {
+                self.admin_asked = None;
+                return Some(outcome);
             }
         }
         if self.admin_asked.as_ref() != Some(request) {
@@ -266,6 +253,7 @@ impl permissions::Approver for TuiApprover {
                 operation: request.operation.label().to_string(),
                 target: request.target.clone(),
                 reason: request.reason.clone(),
+                runs: request.runs(),
             });
         }
         None

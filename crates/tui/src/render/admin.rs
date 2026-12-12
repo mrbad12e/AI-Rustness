@@ -28,7 +28,9 @@ use super::wrap::{spans_width, wrap_spans};
 const REVIEW_KEYS: &str = "[r] review and perform it   [n] deny";
 /// The second phase's keys.
 const WAIT_KEYS: &str = "[c] done   [f] attempted, failed   [Esc] cancel";
-/// The same two rows when the terminal is too narrow for the full spelling.
+/// A `privileged` request, which the harness runs on approval.
+const RUN_KEYS: &str = "[r] run it now   [n] deny";
+/// The same rows when the terminal is too narrow for the full spelling.
 const REVIEW_KEYS_NARROW: &str = "[r] review   [n] deny";
 const WAIT_KEYS_NARROW: &str = "[c] done   [f] failed   [Esc] cancel";
 
@@ -64,7 +66,19 @@ impl AdminPrompt {
     }
 
     /// The line that says what an approval does *not* do.
+    ///
+    /// For a request the harness runs, the sentence is different on purpose: the
+    /// user is not being asked to do the work, they are being asked to let this
+    /// one command line run, and the sudo policy still has the last word.
     fn caution(&self) -> Line {
+        if self.runs() {
+            return (
+                "  The harness runs this with `sudo -n`; only your sudo policy decides, the \
+                 agent gets no shell, and this covers this one command."
+                    .to_string(),
+                Style::fg(Color::Yellow),
+            );
+        }
         (
             format!(
                 "  You perform this yourself; the agent gets no privileged shell and no \
@@ -81,7 +95,9 @@ impl AdminPrompt {
             bold: true,
             ..Style::fg(Color::AnsiValue(231))
         };
-        let (full, narrow) = if self.reviewing() {
+        let (full, narrow) = if self.runs() {
+            (RUN_KEYS, REVIEW_KEYS_NARROW)
+        } else if self.reviewing() {
             (REVIEW_KEYS, REVIEW_KEYS_NARROW)
         } else {
             (WAIT_KEYS, WAIT_KEYS_NARROW)

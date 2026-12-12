@@ -312,6 +312,211 @@ async fn a_cancelled_os_managed_request_starts_no_command() {
     assert!(error.contains("status=cancelled"), "{error}");
 }
 
+/// A `privileged` request: one program and its argv words.
+fn command_args(command: &str) -> serde_json::Value {
+    serde_json::json!({
+        "command": command,
+        "args": ["install", "-y", "jq"],
+        "reason": "The generated fixtures need jq."
+    })
+}
+
+/// Settings where `privileged` mode may name `programs` only.
+fn privileged(programs: &[&str]) -> AdminSettings {
+    AdminSettings {
+        enabled: true,
+        mode: "privileged".to_string(),
+        privileged_programs: programs.iter().map(|program| program.to_string()).collect(),
+        ..AdminSettings::default()
+    }
+}
+
+/// A person is attached and answers the band with one reply.
+struct BandAdmin(permissions::AdminReply);
+
+impl Approver for BandAdmin {
+    fn poll(&mut self, _request: &ApprovalRequest<'_>) -> Option<Approval> {
+        Some(Approval::Deny)
+    }
+
+    fn poll_admin(&mut self, request: &AdminRequest) -> Option<AdminOutcome> {
+        self.0.outcome(request.runs())
+    }
+
+    fn admin_interactive(&self) -> bool {
+        true
+    }
+}
+
+/// A real session row, because the audit table references it.
+fn real_session(store: &mut store::Store) -> store::Session {
+    store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: "http://localhost/v1",
+            model: "model-a",
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: "{}",
+            context_window: 0,
+            permissions: &[],
+            ..store::NewSession::default()
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_privileged_command_runs_nothing_without_an_interactive_session() {
+    // The approval is not read: without a person attached there is nobody to
+    // approve a command line, and the sudo policy is not a substitute.
+    let mut store = store();
+    let session = real_session(&mut store);
+    let settings = privileged(&["apt-get"]);
+    let mut approver = FixedAdmin(Some(AdminOutcome::UserApprovedRun));
+    let mut observer = Quiet;
+    let cancel = crate::cancel::CancelToken::default();
+
+    let error = answer(
+        &session,
+        &settings,
+        "call-1",
+        &command_args("apt-get"),
+        &mut approver,
+        &mut observer,
+        &mut store,
+        &cancel,
+    )
+    .await
+    .expect_err("nothing may run without a person");
+    assert!(error.contains("status=unavailable"), "{error}");
+    let history = store.admin_history(10).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].outcome, "unavailable");
+}
+
+#[tokio::test]
+async fn a_privileged_command_the_user_did_not_list_never_reaches_a_prompt() {
+    let mut store = store();
+    let session = real_session(&mut store);
+    let settings = privileged(&["systemctl"]);
+    let mut approver = BandAdmin(permissions::AdminReply::Review);
+    let mut observer = Quiet;
+    let cancel = crate::cancel::CancelToken::default();
+
+    let error = answer(
+        &session,
+        &settings,
+        "call-1",
+        &command_args("apt-get"),
+        &mut approver,
+        &mut observer,
+        &mut store,
+        &cancel,
+    )
+    .await
+    .expect_err("an unlisted program is a refusal, not a request");
+    assert!(error.contains("privileged_programs"), "{error}");
+    assert!(error.contains("systemctl"), "it must name what is allowed: {error}");
+    // Not even audited: nothing was asked of anyone.
+    assert!(store.admin_history(10).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_denied_privileged_command_is_audited_and_runs_nothing() {
+    let mut store = store();
+    let session = real_session(&mut store);
+    let settings = privileged(&["apt-get"]);
+    let mut approver = BandAdmin(permissions::AdminReply::Denied);
+    let mut observer = Quiet;
+    let cancel = crate::cancel::CancelToken::default();
+
+    let error = answer(
+        &session,
+        &settings,
+        "call-1",
+        &command_args("apt-get"),
+        &mut approver,
+        &mut observer,
+        &mut store,
+        &cancel,
+    )
+    .await
+    .expect_err("a denial is a tool error");
+    assert!(error.contains("status=denied"), "{error}");
+    let history = store.admin_history(10).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].operation, "run_command");
+    assert_eq!(history[0].target, "sudo -n apt-get install -y jq");
+    assert_eq!(history[0].decision, "denied");
+}
+
+#[tokio::test]
+async fn an_approved_privileged_command_runs_that_one_argv_and_reports_it() {
+    // The program is one that cannot exist, so the run always fails: what this
+    // pins is that approval leads to the host and that a failed run is not
+    // reported as success. It never needs a sudoers rule, a password or a
+    // package manager.
+    let mut store = store();
+    let session = real_session(&mut store);
+    let settings = privileged(&["harness-no-such-program-7f3a"]);
+    let mut approver = BandAdmin(permissions::AdminReply::Review);
+    let mut observer = Quiet;
+    let cancel = crate::cancel::CancelToken::default();
+
+    let error = answer(
+        &session,
+        &settings,
+        "call-1",
+        &command_args("harness-no-such-program-7f3a"),
+        &mut approver,
+        &mut observer,
+        &mut store,
+        &cancel,
+    )
+    .await
+    .expect_err("a command that did not run is not a success");
+    assert!(error.contains("status=privileged_failed"), "{error}");
+    assert!(
+        error.contains("verified=false"),
+        "only an exit 0 verifies anything: {error}"
+    );
+    let history = store.admin_history(10).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].outcome, "privileged_failed");
+    // `reviewed`, not `os_managed`: a person read that exact command line.
+    assert_eq!(history[0].decision, "reviewed");
+}
+
+#[tokio::test]
+async fn manual_mode_refuses_a_call_that_carries_a_command() {
+    // The quieter modes must not accept the loud shape: a stale transcript, or a
+    // model that saw `command` in the schema, gets an error naming the operation.
+    let mut store = store();
+    let session = session_at("/tmp", "sys");
+    let settings = AdminSettings {
+        enabled: true,
+        ..AdminSettings::default()
+    };
+    let mut approver = BandAdmin(permissions::AdminReply::Review);
+    let mut observer = Quiet;
+    let cancel = crate::cancel::CancelToken::default();
+
+    let error = answer(
+        &session,
+        &settings,
+        "call-1",
+        &command_args("apt-get"),
+        &mut approver,
+        &mut observer,
+        &mut store,
+        &cancel,
+    )
+    .await
+    .expect_err("manual mode has no command shape");
+    assert!(error.contains("operation"), "{error}");
+    assert!(store.admin_history(10).unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn a_disabled_feature_refuses_before_anyone_is_asked() {
     // The default settings. Nothing is enabled, so the approver is never

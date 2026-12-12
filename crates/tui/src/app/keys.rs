@@ -225,18 +225,22 @@ impl App {
                 }
             }
         }
-        if let Some(prompt) = self.admin.as_ref() {
-            // Esc cancels in both phases, and it is the only key that does
-            // without a decision: a band that cannot be dismissed would hold the
-            // turn's only input route hostage.
-            let reply = match key.code {
-                KeyCode::Esc => Some(if prompt.reviewing() {
-                    permissions::AdminReply::Denied
-                } else {
-                    permissions::AdminReply::Cancelled
-                }),
-                KeyCode::Char(c) => permissions::AdminReply::from_key(c, prompt.reviewing()),
-                _ => None,
+        if self.admin.is_some() {
+            let (reply, runs) = {
+                let prompt = self.admin.as_ref().expect("checked above");
+                // Esc cancels in both phases, and it is the only key that does
+                // without a decision: a band that cannot be dismissed would hold
+                // the turn's only input route hostage.
+                let reply = match key.code {
+                    KeyCode::Esc => Some(if prompt.reviewing() {
+                        permissions::AdminReply::Denied
+                    } else {
+                        permissions::AdminReply::Cancelled
+                    }),
+                    KeyCode::Char(c) => permissions::AdminReply::from_key(c, prompt.reviewing()),
+                    _ => None,
+                };
+                (reply, prompt.runs())
             };
             let Some(reply) = reply else {
                 // A key that means nothing in this phase is swallowed, not passed
@@ -245,7 +249,9 @@ impl App {
                 return None;
             };
             match reply {
-                permissions::AdminReply::Review => self.admin_begin_waiting(),
+                // A privileged request has no second phase: `r` approves this one
+                // command line and the turn runs it, so the band closes here.
+                permissions::AdminReply::Review if !runs => self.admin_begin_waiting(),
                 _ => self.clear_admin_prompt(),
             }
             return Some(Action::Admin(reply));

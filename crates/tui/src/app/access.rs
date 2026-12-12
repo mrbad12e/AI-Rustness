@@ -444,6 +444,7 @@ impl App {
         operation: impl Into<String>,
         target: impl Into<String>,
         reason: impl Into<String>,
+        runs: bool,
     ) {
         self.permission = None;
         self.decision_prompt = None;
@@ -457,6 +458,7 @@ impl App {
             target: AdminPrompt::sanitize(&target.into()),
             reason: AdminPrompt::sanitize(&reason.into()),
             stage: AdminStage::Reviewing,
+            runs,
         });
     }
 

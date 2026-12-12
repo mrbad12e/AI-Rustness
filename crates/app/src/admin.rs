@@ -127,6 +127,24 @@ pub fn load(home: Option<&Path>) -> LoadedAdmin {
 			unknown.join(", ")
 		));
 	}
+	// `privileged` mode with no programs is enabled but inert: every request is
+	// refused. Said at startup so it is not discovered by a model reporting that
+	// administration "does not work".
+	if settings.mode() == permissions::AdminMode::Privileged && settings.programs().is_empty() {
+		warnings.push(
+			"administration: mode is 'privileged' but privileged_programs is empty, so no \
+			 privileged command may be requested; list the programs the model may ask for"
+				.to_string(),
+		);
+	}
+	let unknown_programs = settings.unknown_programs();
+	if !unknown_programs.is_empty() {
+		warnings.push(format!(
+			"administration: these privileged_programs are not bare program names and are \
+			 ignored (a path or an option can never be run): {}",
+			unknown_programs.join(", ")
+		));
+	}
 	LoadedAdmin {
 		settings,
 		warnings,
@@ -176,6 +194,20 @@ pub fn report(
 		lines.push(
 			"Privileged runs     sudo -n; the host's sudoers policy decides".to_string(),
 		);
+	}
+	if settings.mode() == permissions::AdminMode::Privileged {
+		lines.push(
+			"Privileged runs     sudo -n, one approved command line per request".to_string(),
+		);
+		let programs = settings.programs();
+		lines.push(format!(
+			"Programs            {}",
+			if programs.is_empty() {
+				"none, so every privileged request is refused".to_string()
+			} else {
+				programs.join(", ")
+			}
+		));
 	}
 	lines.push(format!(
 		"Request timeout     {}s",

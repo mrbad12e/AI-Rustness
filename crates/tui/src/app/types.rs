@@ -987,6 +987,9 @@ pub enum Update {
         operation: String,
         target: String,
         reason: String,
+        /// Whether `r` runs it now (a `privileged` command) instead of saying
+        /// "I will do it myself".
+        runs: bool,
     },
     /// The decision the turn is blocked on, answered with [`Action::Decide`] or
     /// [`Action::DecideFree`].
@@ -1018,6 +1021,8 @@ pub struct AdminPrompt {
     /// The model's reason, with control characters removed.
     pub reason: String,
     pub stage: AdminStage,
+    /// Whether the harness runs this request itself, so `r` means "run it now".
+    pub runs: bool,
 }
 
 /// Which phase a [`AdminPrompt`] is in.
@@ -1035,8 +1040,21 @@ impl AdminPrompt {
         self.stage == AdminStage::Reviewing
     }
 
-    /// Moves to the second phase, after `r`. A no-op when already waiting.
+    /// Whether the harness executes this request after `r`.
+    ///
+    /// A privileged request has no second phase: the user approves that exact
+    /// command line and it runs. Asking them afterwards whether they performed it
+    /// would invite a report about something they never did.
+    pub fn runs(&self) -> bool {
+        self.runs
+    }
+
+    /// Moves to the second phase, after `r`. A no-op when already waiting, and
+    /// for a request the harness runs (there is no second phase to move to).
     pub fn begin_waiting(&mut self) {
+        if self.runs {
+            return;
+        }
         self.stage = AdminStage::Waiting;
     }
 

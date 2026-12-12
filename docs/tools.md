@@ -340,7 +340,7 @@ exit.
 | Tool | Arguments | Notes |
 | --- | --- | --- |
 | `request_access` | `path`, `access` (`"read"` default, or `"write"`) | asks the user, installs a directory grant |
-| `request_admin` | `operation` (`install_package`/`restart_service`), `target`, `reason` | manual mode asks the user to perform it themselves; os-managed mode runs the one fixed command under `sudo -n`, and the host's policy decides. Either way the model gets no command, no grant and no stored approval ([`administration.md`](administration.md)) |
+| `request_admin` | `operation` (`install_package`/`restart_service`), `target`, `reason`; or `command` + `args` in privileged mode | manual mode asks the user to perform it themselves; os-managed mode runs the one fixed command under `sudo -n`, and the host's policy decides; privileged mode runs one program with the argv words you see in the prompt, after the user approves that exact command line. Every mode refuses a shell line, stores no approval and grants the model nothing ([`administration.md`](administration.md)) |
 | `request_access` | `network: true` | asks the user, lets sandboxed commands reach the network |
 
 This is the only tool that **forces a user approval even on an unrestricted

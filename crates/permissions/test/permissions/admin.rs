@@ -6,7 +6,10 @@
 //! terminal, a model or a real package manager.
 
 use super::*;
-use crate::admin::{ADMIN_TARGET_MAX_CHARS, ADMIN_TIMEOUT_DEFAULT_SECS};
+use crate::admin::{
+	AdminCommand, ADMIN_TARGET_MAX_CHARS, ADMIN_TIMEOUT_DEFAULT_SECS, COMMAND_ARG_MAX_CHARS,
+	COMMAND_MAX_ARGS,
+};
 use serde_json::json;
 
 fn args(operation: &str, target: &str, reason: &str) -> serde_json::Value {
@@ -160,6 +163,190 @@ fn an_unknown_mode_is_reported_rather_than_guessed() {
 	// A mode nobody implemented is not guessed into one that runs commands.
 	assert_eq!(AdminMode::parse("automatic"), None);
 	assert_eq!(AdminMode::as_str(AdminMode::OsManaged), "os-managed");
+	// `sudo` keeps its old meaning: the fixed argv, not arbitrary commands.
+	assert_eq!(AdminMode::parse("sudo"), Some(AdminMode::OsManaged));
+	assert_eq!(AdminMode::parse("privileged"), Some(AdminMode::Privileged));
+	assert_eq!(AdminMode::as_str(AdminMode::Privileged), "privileged");
+}
+
+#[test]
+fn a_privileged_request_is_one_program_with_its_own_words() {
+	let request = AdminRequest::from_command_args(&json!({
+		"command": "apt-get",
+		"args": ["install", "-y", "libssl-dev"],
+		"reason": "The build needs OpenSSL development headers."
+	}))
+	.unwrap();
+	assert_eq!(request.operation, AdminOperation::RunCommand);
+	assert!(
+		request.runs(),
+		"this is the shape `r` runs, not one the user performs"
+	);
+	assert_eq!(request.target, "sudo -n apt-get install -y libssl-dev");
+	assert_eq!(
+		request.summary(),
+		"run privileged command sudo -n apt-get install -y libssl-dev"
+	);
+	let command = request.command.as_ref().expect("argv");
+	assert_eq!(command.line(), "apt-get install -y libssl-dev");
+	// `args` is optional: `systemctl status` style calls need none.
+	let bare = AdminRequest::from_command_args(&json!({
+		"command": "uptime",
+		"reason": "Check the load before restarting a service."
+	}))
+	.unwrap();
+	assert!(bare.command.unwrap().args.is_empty());
+}
+
+#[test]
+fn the_command_kind_cannot_be_asked_for_by_name() {
+	// The quieter modes must not be a step towards the loud one: a model in
+	// `manual` mode cannot ask for `run_command`, and an empty
+	// `allowed_operations` does not include it.
+	assert_eq!(AdminOperation::parse("run_command"), None);
+	assert!(!AdminOperation::ALL.contains(&AdminOperation::RunCommand));
+	assert!(!AdminOperation::ALL
+		.into_iter()
+		.any(|operation| operation.as_str() == "run_command"));
+	// A manual-mode call that carries a command still fails on the operation.
+	let smuggled = AdminRequest::from_args(&json!({
+		"command": "apt-get",
+		"args": ["install", "jq"],
+		"reason": "why not"
+	}));
+	assert!(smuggled.unwrap_err().contains("operation"));
+}
+
+#[test]
+fn a_privileged_command_cannot_carry_a_path_or_a_shell_word() {
+	// A path would let the model pick which binary root runs, so the program is a
+	// bare name and the host resolves it.
+	for bad in [
+		"/tmp/apt-get",
+		"./apt-get",
+		"../bin/sh",
+		"-rf",
+		"apt get",
+		"apt-get; rm -rf /",
+		"$(id)",
+	] {
+		assert!(
+			AdminCommand::validate_program(bad).is_err(),
+			"{bad:?} must be refused as a program"
+		);
+	}
+	let too_long = "x".repeat(crate::admin::COMMAND_PROGRAM_MAX_CHARS + 1);
+	assert!(AdminCommand::validate_program(&too_long).is_err());
+	for good in ["apt-get", "systemctl", "docker-compose", "npm", "update-ca-certificates"] {
+		assert!(
+			AdminCommand::validate_program(good).is_ok(),
+			"{good:?} must be accepted"
+		);
+	}
+}
+
+#[test]
+fn argv_word_validation_is_about_control_characters_not_shell_syntax() {
+	// There is no shell, so `;` and `|` are ordinary characters in an argument;
+	// a newline or an escape sequence would reach the band and the audit trail.
+	assert!(AdminCommand::validate_arg("a;b").is_ok());
+	assert!(AdminCommand::validate_arg("--field=%s").is_ok());
+	assert!(AdminCommand::validate_arg("").is_err());
+	assert!(AdminCommand::validate_arg("a\nb").is_err());
+	assert!(AdminCommand::validate_arg("a\u{1b}[2J").is_err());
+	assert!(AdminCommand::validate_arg(&"x".repeat(COMMAND_ARG_MAX_CHARS + 1)).is_err());
+	// Too many words to read on one band line.
+	let words: Vec<String> = (0..COMMAND_MAX_ARGS + 1).map(|i| format!("a{i}")).collect();
+	assert!(AdminCommand::validated("apt-get", &words).is_err());
+}
+
+#[test]
+fn a_privileged_request_needs_a_program_and_a_reason() {
+	let missing = AdminRequest::from_command_args(&json!({ "reason": "why" }));
+	assert!(missing.unwrap_err().contains("command"));
+	let missing = AdminRequest::from_command_args(&json!({ "command": "apt-get" }));
+	assert!(missing.unwrap_err().contains("reason"));
+	let wrong_type = AdminRequest::from_command_args(&json!({
+		"command": "apt-get",
+		"args": "install jq",
+		"reason": "why"
+	}));
+	assert!(
+		wrong_type.unwrap_err().contains("array"),
+		"a command string must not be accepted as argv"
+	);
+}
+
+#[test]
+fn privileged_programs_are_an_allowlist_where_empty_means_none() {
+	let settings = AdminSettings {
+		enabled: true,
+		mode: "privileged".to_string(),
+		privileged_programs: vec!["apt-get".to_string(), " systemctl ".to_string()],
+		..AdminSettings::default()
+	};
+	assert!(settings.allows_program("apt-get"));
+	assert!(settings.allows_program("systemctl"));
+	assert!(!settings.allows_program("rm"));
+	// Empty is "nothing", the opposite of `allowed_operations`, because here an
+	// empty list would otherwise mean every program on the host.
+	let empty = AdminSettings {
+		enabled: true,
+		mode: "privileged".to_string(),
+		..AdminSettings::default()
+	};
+	assert!(empty.programs().is_empty());
+	assert!(!empty.allows_program("apt-get"));
+	// An entry that is not a bare name narrows: it is reported and ignored.
+	let typo = AdminSettings {
+		enabled: true,
+		mode: "privileged".to_string(),
+		privileged_programs: vec!["/usr/bin/apt-get".to_string(), "apt-get".to_string()],
+		..AdminSettings::default()
+	};
+	assert_eq!(typo.unknown_programs(), vec!["/usr/bin/apt-get"]);
+	assert_eq!(typo.programs(), vec!["apt-get"]);
+}
+
+#[test]
+fn only_a_request_the_harness_runs_turns_r_into_an_approval() {
+	// Manual: `r` means "I will do it", so the answer is not an outcome yet.
+	assert_eq!(AdminReply::Review.outcome(false), None);
+	// Privileged: `r` approves this one command line and the run follows.
+	assert_eq!(
+		AdminReply::Review.outcome(true),
+		Some(AdminOutcome::UserApprovedRun)
+	);
+	assert_eq!(
+		AdminReply::Denied.outcome(true),
+		Some(AdminOutcome::Denied)
+	);
+	assert_eq!(
+		AdminReply::Cancelled.outcome(true),
+		Some(AdminOutcome::Cancelled)
+	);
+	assert_eq!(
+		AdminReply::Completed.outcome(false),
+		Some(AdminOutcome::UserReportedCompleted)
+	);
+}
+
+#[test]
+fn a_privileged_run_is_audited_as_reviewed_and_verified_only_on_success() {
+	// A person approved the argv, so the decision is `reviewed` — unlike
+	// `os_managed`, where nobody did.
+	assert_eq!(AdminOutcome::PrivilegedCompleted.decision(), "reviewed");
+	assert_eq!(AdminOutcome::PrivilegedFailed.decision(), "reviewed");
+	assert_eq!(AdminOutcome::as_str(AdminOutcome::PrivilegedCompleted), "privileged_completed");
+	assert!(AdminOutcome::PrivilegedCompleted.completed());
+	assert!(!AdminOutcome::PrivilegedFailed.completed());
+	assert!(AdminOutcome::PrivilegedCompleted.verified());
+	assert!(!AdminOutcome::PrivilegedFailed.verified());
+	// `os_managed` stays narrow: it means the argv came from the harness's table.
+	assert!(!AdminOutcome::PrivilegedCompleted.os_managed());
+	// An approval alone verifies nothing and is recorded as reviewed.
+	assert!(!AdminOutcome::UserApprovedRun.verified());
+	assert_eq!(AdminOutcome::UserApprovedRun.decision(), "reviewed");
 }
 
 #[test]
