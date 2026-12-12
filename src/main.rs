@@ -347,6 +347,18 @@ fn install_project_config() -> app::project::Loaded {
         eprintln!("config: response caching enabled (TTL {}s)", ttl.as_secs());
     }
     install_image_provider(&loaded.config);
+    // The embedding endpoint for the optional semantic search, installed before any
+    // turn can call `semantic_search`. A failure here is a warning, not a refusal: the
+    // keyword tools are the default path and a bad `[embedding]` section must not stop
+    // a session.
+    match app::semantic::install(
+        std::path::Path::new(&chat::launch_dir()),
+        std::env::var_os("HOME").map(std::path::PathBuf::from).as_deref(),
+    ) {
+        Ok(Some(config)) => eprintln!("config: semantic search via {}", config.describe()),
+        Ok(None) => {}
+        Err(error) => eprintln!("! embedding: {error:#}; semantic_search is unavailable"),
+    }
     loaded
 }
 

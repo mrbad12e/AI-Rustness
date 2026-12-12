@@ -22,6 +22,7 @@ mod images;
 mod knowledge;
 mod memory;
 mod search;
+mod semantic;
 mod spec;
 mod todos;
 mod web;
@@ -32,6 +33,7 @@ pub(crate) use file::*;
 pub(crate) use knowledge::*;
 pub(crate) use memory::*;
 pub(crate) use search::*;
+pub(crate) use semantic::*;
 pub(crate) use spec::*;
 pub(crate) use todos::*;
 pub(crate) use web::*;
@@ -49,6 +51,7 @@ pub use images::{
 };
 pub use knowledge::{set_knowledge_db, with_note_scope};
 pub use memory::set_memory_roots;
+pub use semantic::{SemanticConfig, configure_semantic, semantic_config};
 pub use disabled::{disabled_tools, is_tool_disabled, set_disabled_tools};
 pub use spec::{
 	subagent_tools, subagent_tools_scoped, subagent_tools_with, tools, SubagentScope, ToolSpec,

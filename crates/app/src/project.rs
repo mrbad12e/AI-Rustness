@@ -123,6 +123,29 @@ pub struct ProjectConfig {
     /// `credential/config.json` under `provider`, never here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<ImageSetting>,
+    /// Where embeddings come from, for the optional semantic search.
+    ///
+    /// Omitted means there is no semantic layer at all: nothing is embedded, nothing
+    /// is stored, and FTS5 / the memory substring scan keep answering as they always
+    /// did. That default is the design — an embedding index costs money per token and
+    /// needs a network endpoint, so it is opt-in rather than a knob most users turn
+    /// off. The key lives in `credential/config.json` under `provider`, never here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<EmbeddingSetting>,
+}
+
+/// The `[embedding]` section: which endpoint produces vectors, and with which model.
+///
+/// `model` is required because embedding models are named per provider and a guessed
+/// default returns a 404 that reads as "the provider is down". `provider` names an
+/// entry in `~/.agents/credential/config.json`, whose `base_url` and key are reused —
+/// one credential for chat and embeddings, which is usually already true.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmbeddingSetting {
+    /// Provider name as `~/.agents/credential/config.json` spells it.
+    pub provider: String,
+    /// The embedding model, e.g. `text-embedding-3-small`.
+    pub model: String,
 }
 
 /// The `[image]` section: a provider already configured for chat, plus the model
@@ -262,6 +285,9 @@ impl ProjectConfig {
         }
         if other.image.is_some() {
             self.image = other.image;
+        }
+        if other.embedding.is_some() {
+            self.embedding = other.embedding;
         }
         if other.compaction.is_some() {
             self.compaction = other.compaction;

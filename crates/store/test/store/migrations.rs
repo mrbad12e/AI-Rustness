@@ -36,10 +36,18 @@ fn an_older_database_gains_the_dialect_column_as_openai() {
 		// A database at version 12: open it, roll the version back and drop the
 		// column, which is what the schema looked like before this migration.
 		let store = Store::open(&path).unwrap();
+		// The 014 triggers reference the `embeddings` table, so they have to go before
+		// it does — otherwise the rollback fails and the test measures SQLite's
+		// constraint checking instead of the migration it is about.
 		store
 			.conn
 			.execute_batch(
-				"ALTER TABLE sessions DROP COLUMN dialect;
+				"DROP TRIGGER IF EXISTS notes_embeddings_stale;
+				 DROP TRIGGER IF EXISTS notes_embeddings_delete;
+				 DROP TRIGGER IF EXISTS messages_embeddings_stale;
+				 DROP TRIGGER IF EXISTS messages_embeddings_delete;
+				 DROP TABLE embeddings;
+				 ALTER TABLE sessions DROP COLUMN dialect;
 				 PRAGMA user_version = 12;",
 			)
 			.unwrap();

@@ -15,6 +15,8 @@
 //!   `<project>/.agents/memory/` and `$HOME/.agents/memory/` (not in SQLite).
 //! - `notes`: uncurated, append-only notes (the inbox memory is promoted from).
 //! - `recall`: full-text search over the stored transcript.
+//! - `embeddings`: the optional vector index beside the three text layers.
+//! - `vector`: encode/decode and cosine similarity, with no dependency.
 //! - `schedule`: scheduled jobs and their run log.
 //! - `usage`: provider-reported token counts, one row per request.
 //! - `migrate`: append-only schema versions.
@@ -22,6 +24,7 @@
 mod assets;
 mod connection;
 mod dream;
+mod embeddings;
 mod messages;
 mod memory;
 mod migrate;
@@ -30,9 +33,14 @@ mod recall;
 mod schedule;
 mod sessions;
 mod usage;
+pub mod vector;
 
 pub use assets::{AssetRef, StoredAsset, asset_path, content_id};
 pub use connection::Store;
+pub use embeddings::{
+	EmbeddingKind, EmbeddingRow, EmbeddingSource, EmbeddingTarget, IndexCandidate, StoredEmbedding,
+	VectorHit,
+};
 pub use messages::{NewMessage, RewindPoint, StoredMessage};
 pub use dream::{
 	DREAM_SYSTEM_PROMPT, MAX_CANDIDATES, SETTLE_HOURS, Applied, Candidate, Verdict, apply,
@@ -68,3 +76,11 @@ mod dream_tests;
 #[cfg(test)]
 #[path = "../test/schedule.rs"]
 mod schedule_tests;
+
+#[cfg(test)]
+#[path = "../test/embeddings/mod.rs"]
+mod embeddings_tests;
+
+#[cfg(test)]
+#[path = "../test/vector.rs"]
+mod vector_tests;

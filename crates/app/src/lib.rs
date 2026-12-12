@@ -21,6 +21,7 @@ pub mod models;
 pub mod project;
 pub mod prompt;
 pub mod schedule;
+pub mod semantic;
 pub mod transcript;
 
 use store::Store;

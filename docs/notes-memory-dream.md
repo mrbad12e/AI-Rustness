@@ -323,6 +323,12 @@ model calls `note_search` / `recall`.
 | Memory | yes, every history build | `.agents/memory/*.md` | per launch dir + `$HOME` |
 | Notes | no (needs `note_search`) | `notes` table | per database |
 | Transcript recall | no (needs `recall`) | `messages` + FTS | per database |
+| Semantic search | no (needs `semantic_search`, and `/embed`) | `embeddings` table | per database |
+
+The last row is the optional one: it ranks by cosine similarity instead of by
+term, so it reaches a paraphrase the three keyword paths miss. It is off unless
+`.agents/config.toml` has an `[embedding]` section, and the three paths above are
+unchanged whether it is on or not. See [`semantic.md`](semantic.md).
 
 Caveats that break sharing:
 

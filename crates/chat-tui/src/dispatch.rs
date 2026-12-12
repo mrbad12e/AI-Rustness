@@ -219,6 +219,21 @@ async fn run_command(
                 .apply(Update::InfoBlock(app::doctor::report_lines(&checks).join("\n")));
             Ok(SubmissionResult::Continue)
         }
+        CommandOutcome::Embed(action) => {
+            // Embedding is a network call per batch, so the UI has to say it is
+            // working before the event loop blocks — the same shape `/doctor` uses.
+            chat.app().apply(Update::Busy(true));
+            chat.repaint()?;
+            let (row, key, store) = chat.row_key_store();
+            let lines = repl::run_embed(client, store, action).await;
+            let _ = row;
+            let _ = key;
+            chat.app().apply(Update::Busy(false));
+            // One replacing block: a second `/embed` should replace the report
+            // instead of stacking another one under it.
+            chat.app().apply(Update::InfoBlock(lines.join("\n")));
+            Ok(SubmissionResult::Continue)
+        }
         CommandOutcome::Export(request) => {
             let dir = PathBuf::from(chat::launch_dir());
             match app::transcript::export(chat.row(), chat.history(), request.format, request.path.as_deref(), &dir) {

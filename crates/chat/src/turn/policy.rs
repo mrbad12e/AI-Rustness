@@ -70,7 +70,16 @@ pub(crate) fn action_for_tool(tool_name: &str, args: &Value, resolve: bool) -> O
             Some(Action::write_file(TODO_TARGET))
         }
         // The knowledge tools have no target axis; the tool axis governs them.
-        "recall" | "note_add" | "note_search" | "memory_add" | "memory_search" => None,
+        // `semantic_search` reads the same three stores, and the one network call it
+        // may make goes to the configured embedding endpoint — a destination this
+        // layer cannot name without duplicating `app`'s config reading, so the tool
+        // axis is the whole decision.
+        "recall"
+        | "note_add"
+        | "note_search"
+        | "memory_add"
+        | "memory_search"
+        | "semantic_search" => None,
         // A decision is answered in-process, not against a file or command: the
         // tool axis governs it.
         "decision_ask" | "multiple_ask" | "decision_list" => None,
