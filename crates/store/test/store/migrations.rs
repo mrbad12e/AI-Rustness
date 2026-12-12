@@ -42,7 +42,9 @@ fn an_older_database_gains_the_dialect_column_as_openai() {
 		store
 			.conn
 			.execute_batch(
-				"DROP TRIGGER IF EXISTS notes_embeddings_stale;
+				"DROP VIEW searchable_embeddings;
+				 DROP VIEW semantic_messages;
+				 DROP TRIGGER IF EXISTS notes_embeddings_stale;
 				 DROP TRIGGER IF EXISTS notes_embeddings_delete;
 				 DROP TRIGGER IF EXISTS messages_embeddings_stale;
 				 DROP TRIGGER IF EXISTS messages_embeddings_delete;

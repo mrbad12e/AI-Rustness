@@ -72,7 +72,7 @@ Three layers, one table:
 
 | Kind | Where the text comes from | Embedded as |
 | --- | --- | --- |
-| `transcript` | `messages.content`, excluding system rows | the content |
+| `transcript` | nonblank user requests and assistant answers without tool calls | the content |
 | `notes` | `notes.body` | `subject`, blank line, body |
 | `memory` | `<project>/.agents/memory/*.md` | `subject`, `[kind]`, body |
 
@@ -84,7 +84,20 @@ are words people search by that bodies rarely contain.
 `embeddable_text` bounds each input at 8k characters. That is honest here in a
 way truncating a transcript would not be: a vector describes the *subject* of a
 row, and the opening few thousand characters name it. The alternative — refusing
-long rows — would silently leave the biggest tool results out of the index.
+long rows — would silently leave long answers out of the index.
+
+Migration 015 applies the same message eligibility to new candidates and old
+vectors, before counting, checking readiness or ranking. No immediate rebuild
+is needed. A transcript rebuild removes the excluded vectors physically.
+Raw tool results and intermediate calls remain in the transcript; use `recall`
+for literal evidence such as a diagnostic that never reached the final answer.
+
+`cargo test -p store transcript_top_three` compares the old and new top three
+on an offline word-count fixture. For both “home mask” and “retry delay” the
+answer moves from fourth to second; for “tracecode” the only relevant result
+(a tool log) disappears, but literal recall still finds it. This checks the
+tradeoff, not a provider's relevance or a universal score cutoff. The default
+corpus and cosine ranking are unchanged.
 
 ## Freshness, and why it needs two columns
 

@@ -158,7 +158,7 @@ impl Store {
 	/// Cheap readiness check for search suggestions; never fetch vector blobs.
 	pub fn has_current_vector(&self, kind: EmbeddingKind, source: &EmbeddingSource) -> Result<bool> {
 		Ok(self.conn.query_row(
-			"SELECT EXISTS(SELECT 1 FROM embeddings WHERE row_kind = ?1
+			"SELECT EXISTS(SELECT 1 FROM searchable_embeddings WHERE row_kind = ?1
 			 AND source = ?2 AND text_sha256 IS NOT NULL)",
 			params![kind.as_str(), source.as_str()], |row| row.get(0),
 		)?)
@@ -170,17 +170,12 @@ impl Store {
 	/// different fixes (configure a provider, or run `/embed`), and a single count
 	/// leaves the user guessing which one they have.
 	pub fn embedding_stats(&self, kind: EmbeddingKind) -> Result<(i64, i64)> {
-		let total: i64 = self.conn.query_row(
-			"SELECT count(*) FROM embeddings WHERE row_kind = ?1",
+		Ok(self.conn.query_row(
+			"SELECT count(*), count(*) - count(text_sha256)
+			 FROM searchable_embeddings WHERE row_kind = ?1",
 			params![kind.as_str()],
-			|row| row.get(0),
-		)?;
-		let stale: i64 = self.conn.query_row(
-			"SELECT count(*) FROM embeddings WHERE row_kind = ?1 AND text_sha256 IS NULL",
-			params![kind.as_str()],
-			|row| row.get(0),
-		)?;
-		Ok((total, stale))
+			|row| Ok((row.get(0)?, row.get(1)?)),
+		)?)
 	}
 
 	/// Every vector recorded for `kind`, newest first.
@@ -192,7 +187,7 @@ impl Store {
 	pub fn stored_embeddings(&self, kind: EmbeddingKind) -> Result<Vec<StoredEmbedding>> {
 		let mut stmt = self.conn.prepare(
 			"SELECT row_id, text_sha256, source, dims, created_at
-			 FROM embeddings WHERE row_kind = ?1 ORDER BY created_at DESC",
+			 FROM searchable_embeddings WHERE row_kind = ?1 ORDER BY created_at DESC",
 		)?;
 		let rows = stmt.query_map(params![kind.as_str()], |row| {
 			Ok(StoredEmbedding {
@@ -282,11 +277,8 @@ impl Store {
 	/// The rows that still need a vector: never indexed, or marked stale by a
 	/// trigger because their text changed.
 	///
-	/// `messages` is filtered exactly like `messages_fts` is — no system rows, and
-	/// nothing without text. Embedding the `seq = 0` prompt would put an identical
-	/// vector in front of every session, which is the same noise the FTS index
-	/// excludes, only worse: it is a *perfect* match to a query about the harness
-	/// itself.
+	/// `semantic_messages` limits transcript candidates to requests and answers.
+	/// The broader FTS index remains available for raw tool evidence.
 	pub fn embedding_candidates(
 		&self,
 		kind: EmbeddingKind,
@@ -299,12 +291,10 @@ impl Store {
 			EmbeddingKind::Message => {
 				let mut stmt = self.conn.prepare(
 					"SELECT CAST(m.id AS TEXT), m.content
-					 FROM messages m
+					 FROM semantic_messages m
 					 LEFT JOIN embeddings e
 					        ON e.row_kind = 'message' AND e.row_id = CAST(m.id AS TEXT)
-					 WHERE m.role <> 'system'
-					   AND m.content IS NOT NULL AND m.content <> ''
-					   AND (e.row_id IS NULL OR e.text_sha256 IS NULL OR e.source <> ?1)
+					 WHERE e.row_id IS NULL OR e.text_sha256 IS NULL OR e.source <> ?1
 					 ORDER BY m.id
 					 LIMIT ?2",
 				)?;
@@ -414,7 +404,7 @@ impl Store {
 		limit: usize,
 	) -> Result<Vec<VectorHit>> {
 		let mut stmt = self.conn.prepare(
-			"SELECT row_id, dims, vector FROM embeddings
+			"SELECT row_id, dims, vector FROM searchable_embeddings
 			 WHERE row_kind = ?1 AND source = ?2 AND text_sha256 IS NOT NULL",
 		)?;
 		let rows = stmt.query_map(params![kind.as_str(), source.as_str()], |row| {
@@ -478,7 +468,7 @@ impl Store {
 				.conn
 				.query_row(
 					"SELECT m.content, m.session_id, s.title, m.role, m.seq, m.created_at
-					 FROM messages m JOIN sessions s ON s.id = m.session_id
+					 FROM semantic_messages m JOIN sessions s ON s.id = m.session_id
 					 WHERE m.id = CAST(?1 AS INTEGER)",
 					params![row_id],
 					|row| {

@@ -662,6 +662,7 @@ pub(super) async fn run_turn_inner<'a>(
                 }
             }
             if let Some((_, _, reason)) = denial_key {
+                guidance.reset_streak();
                 let result_str = if repeat {
                     refused_result(&call.function.name, "already refused this turn")
                 } else {

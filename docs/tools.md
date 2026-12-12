@@ -20,6 +20,14 @@ a shell timeout can suggest background work, never an automatic retry. Hints
 are part of the ordinary tool result, visible on replay. No extra model or
 embedding call is made to choose them.
 
+Two additional hints watch for repetition within one leader or child turn:
+three consecutive identical literal misses suggest changing the query within
+its scope; two identical successful `read_file` or `read_lines` results of at
+least 16 KiB suggest a narrower range if `read_lines` is offered. Changed
+arguments (including page boundaries), changed read contents, errors and
+intervening results break the streak. Each hint fires at most once per turn.
+The tracker keeps a fingerprint and a saturating counter, not the file text.
+
 `/doctor` samples the latest 500 stored tool results across the database, not
 500 user turns. Per tool it shows leader/child counts (including errors), total
 errors and recognized empty searches (`grep`, `recall`, `note_search`,

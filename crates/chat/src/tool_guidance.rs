@@ -8,6 +8,28 @@ pub(crate) struct Guidance<'a> {
     names: HashSet<&'a str>,
     ready: Vec<&'static str>,
     suggested: HashSet<&'static str>,
+    repeats: Repeats,
+}
+
+// Keep neither model arguments nor file contents. Exact matches deliberately
+// prefer missing a paraphrase to grouping unrelated queries or adjacent pages.
+#[derive(Default)]
+struct Repeats {
+    last: Option<u64>,
+    count: u8,
+}
+
+impl Repeats {
+    fn observe(&mut self, name: &str, args: &Value, body: Option<&str>) -> u8 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        (name, args, body).hash(&mut hash);
+        let key = hash.finish();
+        self.count = if self.last.replace(key) == Some(key) {
+            self.count.saturating_add(1)
+        } else { 1 };
+        self.count
+    }
 }
 
 impl<'a> Guidance<'a> {
@@ -22,7 +44,7 @@ impl<'a> Guidance<'a> {
                 }
             }
         }
-        Self { names, ready, suggested: HashSet::new() }
+        Self { names, ready, suggested: HashSet::new(), repeats: Repeats::default() }
     }
 
     pub fn prompt(&self, child: bool) -> String {
@@ -54,7 +76,31 @@ impl<'a> Guidance<'a> {
         format!("\n\nTool selection (subject to permissions):\n{}", lines.join("\n"))
     }
 
+    pub fn reset_streak(&mut self) {
+        self.repeats = Repeats::default();
+    }
+
     pub fn hint(&mut self, name: &str, args: &Value, result: Result<&str, &String>) -> Option<String> {
+        let body = result.ok();
+        let miss = body.is_some_and(|text| tools::empty_search(name, text));
+        if miss && matches!(name, "grep" | "recall" | "memory_search" | "note_search") {
+            if self.repeats.observe(name, args, None) == 3 && self.suggested.insert("repeat-search") {
+                return Some(if name == "grep" {
+                    "Three identical misses. Check the search root and glob, or simplify the pattern.".into()
+                } else {
+                    "Three identical misses. Try one distinctive term instead of the full phrase, keeping the same scope.".into()
+                });
+            }
+        } else if matches!(name, "read_file" | "read_lines")
+            && args["path"].is_string() && body.is_some_and(|text| text.len() >= 16 * 1024)
+            && self.names.contains("read_lines")
+        {
+            if self.repeats.observe(name, args, body) == 2 && self.suggested.insert("repeat-read") {
+                return Some("This large read repeated unchanged. Reuse the previous result or narrow read_lines with start and end.".into());
+            }
+        } else {
+            self.repeats = Repeats::default();
+        }
         if name == "semantic_search" {
             if let Some(&kind) = self.ready.iter().find(|k| **k == args["kind"].as_str().unwrap_or("message")) {
                 self.suggested.insert(kind);
@@ -67,7 +113,7 @@ impl<'a> Guidance<'a> {
         {
             return Some("Check for partial effects before retrying. For a safe long retry with other work pending, consider background_exec and background_poll.".into());
         }
-        if !tools::empty_search(name, result.ok()?) { return None; }
+        if !miss { return None; }
         let kind = match name {
             "recall" => "message",
             "memory_search" => "memory",

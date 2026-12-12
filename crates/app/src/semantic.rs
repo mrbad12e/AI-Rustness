@@ -389,32 +389,20 @@ pub async fn index_kind(
     let take = candidates.len().min(MAX_TEXTS_PER_RUN);
     report.deferred = candidates.len() - take;
     let batch = &candidates[..take];
-    let texts: Vec<String> = batch
-        .iter()
-        .filter_map(|candidate| embeddable_text(&candidate.text))
-        .collect();
+    // Filter ids and texts together: a blank row must not shift later vectors.
+    let (ids, texts): (Vec<_>, Vec<_>) = batch.iter().filter_map(|candidate| {
+        embeddable_text(&candidate.text).map(|text| (candidate.row_id.clone(), text))
+    }).unzip();
+    report.skipped = batch.len() - texts.len();
     if texts.is_empty() {
-        // Every candidate was blank, which `embedding_candidates` filters already;
-        // counting them as skipped keeps the arithmetic in `describe` honest.
-        report.skipped = batch.len();
         return Ok(report);
     }
     let vectors = embed_texts(client, config, &texts, false).await?;
-    for (candidate, values) in batch.iter().zip(vectors.iter()) {
-        let target = EmbeddingTarget {
-            kind,
-            row_id: candidate.row_id.clone(),
-            // The text that was actually sent, not the raw row text: the hash has to
-            // describe what the vector is *of*, or the freshness check re-embeds the
-            // same row forever.
-            text: embeddable_text(&candidate.text).unwrap_or_default(),
-        };
+    for ((row_id, text), values) in ids.into_iter().zip(texts).zip(&vectors) {
+        let target = EmbeddingTarget { kind, row_id, text };
         store.put_embedding(&target, &source, values)?;
         report.embedded += 1;
     }
-    // A candidate whose text was blank was counted in `batch` but never sent; the two
-    // lists are the same length only because `filter_map` above dropped nothing (the
-    // candidates already exclude empty text), so no adjustment is needed here.
     Ok(report)
 }
 

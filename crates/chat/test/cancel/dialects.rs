@@ -213,6 +213,31 @@ async fn turn(
     (report, loaded.messages)
 }
 
+#[tokio::test]
+async fn repeated_miss_hint_reaches_the_next_request_and_transcript_once() {
+    use serde_json::json;
+    let args = json!({"pattern":"absent_identifier_39802", "path":"Cargo.toml"});
+    let calls: Vec<_> = (0..4).map(|id| json!({
+        "id":format!("c{id}"), "type":"function",
+        "function":{"name":"grep","arguments":args.to_string()}
+    })).collect();
+    let reply = |message| json!({"choices":[{"message":message}]}).to_string();
+    let (url, captured) = serve(vec![
+        reply(json!({"role":"assistant","tool_calls":calls})),
+        reply(json!({"role":"assistant","content":"done"})),
+    ], "application/json");
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let (mut store, mut session, _guard) = session_on(chat_protocol::Dialect::OpenAi, &url, &options);
+    let (_, messages) = turn(&mut session, &options, &mut store, &url).await;
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let marker = "Three identical misses";
+    assert_eq!(requests[1].body.to_string().matches(marker).count(), 1);
+    let hinted: Vec<_> = messages.iter().filter(|m| m.content.as_deref().is_some_and(|s| s.contains(marker)))
+        .map(|m| m.tool_call_id.as_deref()).collect();
+    assert_eq!(hinted, [Some("c2")]);
+}
+
 // ---------------------------------------------------------------- Anthropic
 
 /// The three things a Messages API request must get right, all of which a

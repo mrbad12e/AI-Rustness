@@ -97,6 +97,59 @@ fn an_empty_index_changes_nothing_about_the_text_search_paths() {
 }
 
 #[test]
+fn transcript_top_three_before_and_after_filtering() {
+	// Deterministic bag-of-words proxy, not provider relevance calibration.
+	let encode = |text: &str| -> Vec<f32> {
+		["home", "mask", "bwrap", "retry", "delay", "header", "tracecode", "why", "uses"]
+			.iter().map(|word| text.split_whitespace().filter(|w| w == word).count() as f32).collect()
+	};
+	let (mut store, session) = store_with_session();
+	let kind = EmbeddingKind::Message;
+	let rows = [
+		NewMessage::tool("a", "grep", "[tool result: grep] home mask", false),
+		NewMessage::tool("b", "grep", "[tool result: grep] retry delay", false),
+		NewMessage::tool("c", "bash", "[tool result: bash] tracecode", false),
+		NewMessage::assistant(Some("home mask retry delay"), Some("[{}]"), None),
+		NewMessage::user("why mask home"),
+		NewMessage::assistant(Some("bwrap uses home mask"), None, None),
+		NewMessage::user("why retry delay"),
+		NewMessage::assistant(Some("retry delay uses header"), Some("[]"), None),
+	];
+	for (i, row) in rows.iter().enumerate() {
+		store.append_message(&session, i as i64 + 1, row).unwrap();
+		let text = row.content.unwrap();
+		let id = (i + 2).to_string(); // system prompt is id 1
+		store.put_embedding(&target(kind, &id, text), &source(), &encode(text)).unwrap();
+		if i == 3 {
+			assert!(!store.has_current_vector(kind, &source()).unwrap());
+			assert_eq!(store.embedding_stats(kind).unwrap(), (0, 0));
+			assert!(store.stored_embeddings(kind).unwrap().is_empty());
+			assert!(store.embedding_row_text(kind, &id).is_none());
+		}
+	}
+	assert!(store.has_current_vector(kind, &source()).unwrap());
+	assert_eq!(store.embedding_stats(kind).unwrap(), (4, 0));
+	for (query, before, after) in [
+		("home mask", [2, 6, 5], [6, 7, 8]),
+		("retry delay", [3, 8, 5], [8, 9, 6]),
+		("tracecode", [4, 2, 3], [6, 7, 8]),
+	] {
+		let q = encode(query);
+		let mut legacy: Vec<_> = rows.iter().enumerate().map(|(i, row)| {
+			(i + 2, crate::vector::cosine(&q, &encode(row.content.unwrap())).unwrap())
+		}).collect();
+		legacy.sort_by(|a, b| b.1.total_cmp(&a.1));
+		assert_eq!(legacy.iter().take(3).map(|r| r.0).collect::<Vec<_>>(), before);
+		let hits = store.search_embeddings(kind, &source(), &q, 3).unwrap();
+		assert_eq!(hits.iter().map(|h| h.row_id.parse::<usize>().unwrap()).collect::<Vec<_>>(), after);
+	}
+	assert_eq!(store.recall("tracecode", 5).unwrap().len(), 1);
+	store.clear_embeddings(Some(kind)).unwrap();
+	let candidates = store.embedding_candidates(kind, &source(), 10).unwrap();
+	assert_eq!(candidates.iter().map(|c| c.row_id.as_str()).collect::<Vec<_>>(), ["6", "7", "8", "9"]);
+}
+
+#[test]
 fn a_stored_vector_is_ranked_by_cosine_similarity() {
 	let (mut store, session) = store_with_session();
 	store
