@@ -30,6 +30,19 @@ fn row_of(screen: &str, needle: &str) -> usize {
 }
 
 #[test]
+fn edit_permission_has_a_highlighted_header_and_bold_actions() {
+    let mut app = App::new("t");
+    app.show_permission("str_replace", "src/main.rs");
+    let screen = draw_screen(&mut app, 80, 24);
+    let (header, actions) = screen.split_once("Permission required").unwrap();
+    assert!(header.contains("\x1b[48;5;221m"));
+    assert!(actions.contains("str_replace: src/main.rs     "));
+    assert!(actions.contains("\x1b[48;5;235m"));
+    assert!(actions.contains("\x1b[1m[y] once"));
+    assert!(actions.contains("[n] deny"));
+}
+
+#[test]
 fn permission_band_docks_above_the_composer_instead_of_floating() {
     let mut app = App::new("t");
     for index in 0..30 {

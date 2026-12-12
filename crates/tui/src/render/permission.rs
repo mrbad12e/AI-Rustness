@@ -29,9 +29,10 @@ impl PermissionPrompt {
     /// The call being asked about: one logical line, wrapped at draw time.
     fn header(&self) -> Line {
         (
-            format!("Permission required \u{00b7} {}: {}", self.tool, self.summary),
+            format!(" ! Permission required · {}: {}", self.tool, self.summary),
             Style {
-                fg: Some(Color::Cyan),
+                fg: Some(Color::AnsiValue(16)),
+                bg: Some(Color::AnsiValue(221)),
                 bold: true,
                 ..Style::default()
             },
@@ -45,7 +46,7 @@ impl PermissionPrompt {
         }
         Some((
             format!("  allow for this session: {}", self.grant),
-            Style::fg(Color::DarkGrey),
+            Style::fg(Color::AnsiValue(252)),
         ))
     }
 
@@ -62,7 +63,10 @@ impl PermissionPrompt {
 
     /// The keys row, in the widest spelling that fits `width`.
     fn keys(&self, width: usize) -> Line {
-        let style = Style::fg(Color::DarkGrey);
+        let style = Style {
+            bold: true,
+            ..Style::fg(Color::AnsiValue(231))
+        };
         if spans_width(&[Span::new(KEYS, style)]) <= width {
             (KEYS.to_string(), style)
         } else {
@@ -152,13 +156,12 @@ impl PermissionPrompt {
         if rows == 0 {
             return Ok(());
         }
-        for (row, (text, style)) in self.lines(width, rows).iter().enumerate() {
-            draw_spans(
-                out,
-                top + row,
-                width.max(1),
-                &[Span::new(text.clone(), *style)],
-            )?;
+        for (row, (mut text, mut style)) in self.lines(width, rows).into_iter().enumerate() {
+            // Fill the entire band in terminal cells, including wide file names.
+            style.bg.get_or_insert(Color::AnsiValue(235));
+            let padding = width.saturating_sub(super::text_width(&text));
+            text.push_str(&" ".repeat(padding));
+            draw_spans(out, top + row, width.max(1), &[Span::new(text, style)])?;
         }
         Ok(())
     }
