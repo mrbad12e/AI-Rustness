@@ -6,6 +6,8 @@
 //! paths against and the memory that is currently applicable. Storing them would
 //! freeze one run's state into every later resume.
 
+use std::collections::HashSet;
+
 use anyhow::Result;
 use chat_protocol::{ChatMessage, ContentPart, Role, ToolCall};
 use store::{Session, StoredMessage};
@@ -152,15 +154,42 @@ pub fn history_from_session(
 
 /// Converts persisted rows back into the wire-shaped history and returns the
 /// next free `seq`. `reasoning_content` is intentionally dropped: it is
-/// display-only and some providers reject it when sent back.
+/// display-only and some providers reject it when sent back. A stored tool call
+/// with no name — and the `tool` row that answered it — is dropped too, because a
+/// provider rejects the whole history over the empty `function.name`.
 pub fn history_from_stored(messages: &[StoredMessage]) -> Result<(Vec<ChatMessage>, i64)> {
     let mut history = Vec::with_capacity(messages.len());
+    // Calls an earlier build stored for a slot the provider never filled, so their
+    // `function.name` is empty. They are dropped here rather than sent back: an
+    // OpenAI-compatible endpoint answers such a history with a 400 naming
+    // `tool_calls.N.function.name`, which made an affected session permanently
+    // unresumable. Each dropped id is remembered so the `tool` row that answered it
+    // goes too — a result whose call is absent is rejected from the other side.
+    let mut dropped_calls: HashSet<String> = HashSet::new();
     for message in messages {
+        let role = Role::from(message.role.as_str());
+        // A result for a call that is no longer in the request is not history.
+        if role == Role::TOOL
+            && message
+                .tool_call_id
+                .as_deref()
+                .is_some_and(|id| dropped_calls.contains(id))
+        {
+            continue;
+        }
         let tool_calls = match &message.tool_calls_json {
-            Some(json) => Some(serde_json::from_str::<Vec<ToolCall>>(json)?),
+            Some(json) => {
+                let stored = serde_json::from_str::<Vec<ToolCall>>(json)?;
+                let (live, dropped): (Vec<_>, Vec<_>) = stored
+                    .into_iter()
+                    .partition(|call| !call.function.name.trim().is_empty());
+                dropped_calls.extend(dropped.into_iter().map(|call| call.id));
+                // A turn that held only the phantom keeps its text and gets no call
+                // list: an empty `tool_calls` array is not valid on the wire either.
+                (!live.is_empty()).then_some(live)
+            }
             None => None,
         };
-        let role = Role::from(message.role.as_str());
         // An attachment whose file is gone costs the picture, not the session: the
         // model is told the image existed rather than silently receiving a text
         // message that no longer matches what the user saw.

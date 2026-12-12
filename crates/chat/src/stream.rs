@@ -590,10 +590,19 @@ impl Assembled {
         if self.assistant {
             observer.assistant_end();
         }
-        // A provider that omits either field still produced a call, so it gets a
-        // positional id and the type this harness speaks rather than being dropped.
+        // A call with **no name** is not a call. A provider can reserve a slot and
+        // never fill it — a truncated fragment, or an empty `tool_calls` entry — and
+        // giving that phantom a positional id is what made it look executable: the
+        // turn stored `unknown tool: `, and every later request replayed an empty
+        // `function.name`, which providers reject with a 400 (`messages.N.
+        // tool_calls.0.function.name ... expected a non-empty string`) that no retry
+        // can fix. Dropping it loses no work, because nothing can run a nameless call.
+        //
+        // A call that omits only its id or type still did the work, so those are
+        // filled in below rather than dropped.
         let tool_calls = std::mem::take(&mut self.tool_calls)
             .into_iter()
+            .filter(|call| !call.function.name.trim().is_empty())
             .enumerate()
             .map(|(index, mut call)| {
                 if call.id.is_empty() {

@@ -167,6 +167,56 @@ fn finishing_fills_in_what_the_provider_omitted_and_closes_the_blocks() {
     assert_eq!(observer.ended, vec!["assistant"]);
 }
 
+#[test]
+fn openai_stream_drops_a_tool_call_the_provider_never_named() {
+    let mut observer = Recorded::default();
+    let streamer: Box<dyn Streamer> = Box::new(openai::OpenAiStream {
+        assembled: Assembled::default(),
+        thinking: false,
+        observer: &mut observer,
+    });
+    let (message, _) = feed(
+        streamer,
+        &[
+            // A slot the provider reserved and never filled. Persisted, this became
+            // `call_0` with an empty name; every later request carrying it was
+            // rejected with `400 ... tool_calls.0.function.name`.
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","type":"function","function":{"name":"","arguments":""}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","type":"function","function":{"name":"todo_add","arguments":"{\"title\":\"x\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"done"}}]}"#,
+        ],
+    );
+
+    // The real call survives with the provider's own id; the phantom is gone even
+    // though it was at index 0, so the positional fallback is not spent on it.
+    assert_eq!(message.tool_calls.len(), 1);
+    assert_eq!(message.tool_calls[0].id, "c2");
+    assert_eq!(message.tool_calls[0].function.name, "todo_add");
+    assert_eq!(message.content.as_deref(), Some("done"));
+}
+
+#[test]
+fn a_stream_that_only_reserved_a_tool_slot_is_an_ordinary_reply() {
+    let mut observer = Recorded::default();
+    let streamer: Box<dyn Streamer> = Box::new(openai::OpenAiStream {
+        assembled: Assembled::default(),
+        thinking: false,
+        observer: &mut observer,
+    });
+    let (message, _) = feed(
+        streamer,
+        &[
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_x","type":"function","function":{"name":"  ","arguments":""}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"I will look into it."}}]}"#,
+        ],
+    );
+
+    // A nameless call is not a call, and an empty `tool_calls` array is not valid on
+    // the wire either, so the reply has to stand as text.
+    assert!(message.tool_calls.is_empty());
+    assert_eq!(message.content.as_deref(), Some("I will look into it."));
+}
+
 // ---------------------------------------------------------------- Anthropic
 
 #[test]

@@ -68,4 +68,75 @@ fn stored_history_replays_tool_calls_and_drops_reasoning() {
     assert_eq!(history[2].content.as_deref(), Some("checking"));
 }
 
+fn tool_result(seq: i64, id: &str, content: &str) -> StoredMessage {
+    StoredMessage {
+        seq,
+        role: "tool".to_string(),
+        content: Some(content.to_string()),
+        reasoning_content: None,
+        tool_calls_json: None,
+        tool_call_id: Some(id.to_string()),
+        tool_name: None,
+        is_error: true,
+        assets: Vec::new(),
+    }
+}
+
+#[test]
+fn a_nameless_tool_call_and_its_result_are_not_replayed() {
+    // This is the shape a provider rejected with `400 ... tool_calls.0.function.name
+    // expected a non-empty string`, which made the session impossible to resume.
+    // The phantom was stored by an earlier build; replay must simply omit it.
+    let calls = r#"[
+        {"id":"call_0","type":"function","function":{"name":"","arguments":""}},
+        {"id":"c2","type":"function","function":{"name":"todo_add","arguments":"{\"title\":\"x\"}"}}
+    ]"#;
+    let mut assistant = stored(2, "assistant", Some("working"));
+    assistant.tool_calls_json = Some(calls.to_string());
+
+    let messages = vec![
+        stored(0, "system", Some("sys")),
+        stored(1, "user", Some("go")),
+        assistant,
+        tool_result(3, "call_0", "[tool error: ]\nunknown tool: "),
+        tool_result(4, "c2", "[tool result: todo_add]\nAdded"),
+        stored(5, "user", Some("continue")),
+    ];
+
+    let (history, next_seq) = history_from_stored(&messages).unwrap();
+    assert_eq!(next_seq, 6);
+    // The phantom and its answer are gone; the real call, its result, and both
+    // user turns survive in order.
+    let calls = history[2].tool_calls.as_ref().expect("the real call");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "c2");
+    assert_eq!(calls[0].function.name, "todo_add");
+    assert_eq!(history.len(), 5);
+    assert_eq!(history[3].tool_call_id.as_deref(), Some("c2"));
+    assert_eq!(history[4].content.as_deref(), Some("continue"));
+}
+
+#[test]
+fn a_turn_holding_only_a_nameless_call_keeps_its_text_and_no_call_list() {
+    // An empty `tool_calls: []` array is invalid on the wire too, so the assistant
+    // turn degrades to an ordinary message instead of an empty one.
+    let mut assistant = stored(2, "assistant", Some("I will look into it."));
+    assistant.tool_calls_json = Some(
+        r#"[{"id":"call_0","type":"function","function":{"name":"  ","arguments":""}}]"#
+            .to_string(),
+    );
+
+    let messages = vec![
+        stored(0, "system", Some("sys")),
+        stored(1, "user", Some("go")),
+        assistant,
+        tool_result(3, "call_0", "[tool error: ]\nunknown tool: "),
+    ];
+
+    let (history, _) = history_from_stored(&messages).unwrap();
+    assert_eq!(history.len(), 3);
+    assert!(history[2].tool_calls.is_none());
+    assert_eq!(history[2].content.as_deref(), Some("I will look into it."));
+}
+
 
