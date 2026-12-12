@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn busy_new_interrupts_then_dispatches_once_without_retyping() {
+    let mut app = commands_app();
+    app.set_busy(true);
+    app.set_input("/new");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), Some(Action::Interrupt));
+    assert!(app.input().is_empty());
+    assert!(!app.take_pending_new());
+    app.set_busy(false);
+    assert!(app.take_pending_new());
+    assert!(!app.take_pending_new());
+}
+
+#[test]
 fn command_menu_filters_navigates_and_completes() {
     let mut app = commands_app();
     app.set_input("/h");

@@ -184,8 +184,9 @@ impl ChatSession<'_> {
     pub(super) fn start_new(&mut self) -> Result<()> {
         self.create_session()?;
         self.reload_options();
-        self.adopt_screen();
+        // adopt_screen seeds the transcript from history, not from the session row.
         self.rebuild_history();
+        self.adopt_screen();
         Ok(())
     }
 

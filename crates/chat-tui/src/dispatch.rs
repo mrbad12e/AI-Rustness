@@ -194,6 +194,9 @@ async fn run_command(
         .await,
         CommandOutcome::New => {
             chat.start_new()?;
+            state.steer_queue.clear();
+            let _ = state.steering.drain();
+            chat.refresh_context_usage(context_alert);
             chat.info(format!(
                 "Started new session {}.",
                 crate::short_session_id(&chat.row().id)

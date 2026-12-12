@@ -298,6 +298,16 @@ impl App {
             }
         }
 
+        // Handle the exact command even with the palette dismissed: it must
+        // never become a steering message for the old conversation.
+        if self.busy && key.code == KeyCode::Enter && self.input.trim() == "/new"
+            && !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+        {
+            self.clear_input();
+            self.pending_new = true;
+            return Some(Action::Interrupt);
+        }
+
         // Copied before mutating the app, since the menu borrows the command list.
         let subcommand = self.subcommand_query().map(|(index, _)| index);
         let menu = self.command_menu().map(|menu| {
