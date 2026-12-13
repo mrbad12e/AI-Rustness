@@ -39,6 +39,7 @@ use crate::stream::{ChatResponseMessage, Streamer};
 pub(crate) mod anthropic;
 pub(crate) mod gemini;
 pub(crate) mod openai;
+pub(crate) mod responses;
 
 /// Everything one model request needs, in dialect-neutral terms.
 ///
@@ -154,6 +155,7 @@ pub(crate) trait Wire: Send + Sync {
 pub(crate) fn wire_for(dialect: Dialect) -> &'static dyn Wire {
     match dialect {
         Dialect::OpenAi => openai::wire(),
+        Dialect::Responses => responses::wire(),
         Dialect::Anthropic => anthropic::wire(),
         Dialect::Gemini => gemini::wire(),
     }
@@ -194,6 +196,42 @@ pub(crate) fn format_rejected(failure: &Failure) -> bool {
         "text.format",
     ];
     FIELDS.iter().any(|field| body.contains(field))
+}
+
+/// Whether a provider refused the request *because* `/chat/completions` is gone on
+/// that gateway, so the turn should switch to the Responses API and retry.
+///
+/// This is the shape several OpenAI-compatible gateways use when they retire the
+/// chat endpoint:
+///
+/// ```text
+/// 400 {"error":{"code":"chat_completions_disabled","message":"… use /v1/responses …"}}
+/// ```
+///
+/// It is matched on the body rather than the status alone because `400` is also a
+/// malformed request, and switching dialects on that would hide the real error
+/// behind a second, different failure. A `404` that names the endpoint counts too:
+/// a gateway that moved the path answers exactly that.
+pub(crate) fn chat_completions_disabled(failure: &Failure) -> bool {
+    // `404` is classified as `NotFound` by `Failure::from_status`, and a gateway
+    // that removed the route answers exactly that, so both variants are read.
+    let (status, body) = match failure {
+        Failure::Other { status, body } | Failure::NotFound { status, body } => (*status, body),
+        _ => return false,
+    };
+    if !matches!(status, 400 | 404 | 405) {
+        return false;
+    }
+    let body = body.to_ascii_lowercase();
+    if body.contains("chat_completions_disabled")
+        || body.contains("chat_completions_not_supported")
+        || body.contains("chat completions is not supported")
+    {
+        return true;
+    }
+    status == 404
+        && (body.contains("chat/completions") || body.contains("chat completions"))
+        && (body.contains("not found") || body.contains("no such") || body.contains("disabled"))
 }
 
 /// Builds one round's request from a turn's live state.

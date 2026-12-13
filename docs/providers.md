@@ -1,20 +1,29 @@
 # Providers and wire dialects
 
-The harness speaks three provider protocols natively. Which one a session uses is a
+The harness speaks four provider protocols natively. Which one a session uses is a
 **stored value**, not a guess made per request.
 
 ```
 chat_protocol::Dialect
   openai     POST {base}/chat/completions      Authorization: Bearer …    choices[]
+  responses  POST {base}/responses             Authorization: Bearer …    output[]
   anthropic  POST {base}/messages              x-api-key + version        content[] blocks
   gemini     POST {base}/models/{m}:generate    x-goog-api-key            candidates[]
 ```
 
-The point of having all three is not "support". It is that a **translating gateway
+The point of having all of them is not "support". It is that a **translating gateway
 is not the same thing**: translation layers consistently drop `tool_use` blocks,
 reasoning content and `usage`, which are exactly the three things this harness
 persists, prices and replays. A gateway that forwards tools perfectly still cannot
 round-trip a `thinking` block's signature.
+
+`openai` and `responses` are two shapes of *one* vendor, not two vendors: OpenAI
+serves both, and many OpenAI-compatible gateways speak one or the other. A gateway
+that retires `/chat/completions` answers it with
+`400 {"error":{"code":"chat_completions_disabled", …"use /v1/responses"…}}`; the
+turn loop recognises that (see [`docs/providers.md` § Retired chat
+endpoints](#retired-chat-endpoints)) and re-asks through the Responses shape rather
+than failing the turn.
 
 ---
 
@@ -32,28 +41,32 @@ silence bounds, the cancel-interruptible backoff, the SSE **framing** (`data:` l
 `:` comments, `[DONE]`), and the accumulation buffer every decoder fills. A dialect
 supplies a body, an `Authorization`, and two decoders.
 
-That split is the whole design. Three copies of the retry policy is exactly the
+That split is the whole design. Four copies of the retry policy is exactly the
 drift `crates/chat/src/retry.rs` exists to prevent — it already happened once, when
 the chat turn backed off 1s/2s/4s and `/models` backed off 250/500/1000ms and
 ignored `Retry-After`.
 
-### Adding a fourth dialect
+### Adding another dialect
 
-1. `crates/chat-protocol/src/dialect.rs`: a variant, its `as_str`, its `label`, and
-   the spellings `parse` accepts.
+1. `crates/chat-protocol/src/dialect.rs`: a variant, its `as_str`, its `label`, the
+   spellings `parse` accepts, and (if it has one) its own
+   `after_chat_completions_disabled` fallback.
 2. `crates/chat/src/dialect/<name>.rs`: a plan, a JSON decoder, a `Streamer`.
    A `StreamReader`-shaped accumulation is already provided
    (`stream::Assembled`) — reuse it, or you will re-derive `started()` wrongly and a
    half-streamed reply will be retried.
 3. `wire_for` in `dialect/mod.rs`: one arm. The compiler points at it.
 4. The `Authorization` variant, if the credential is not a bearer token.
-5. If the provider spells structured output some fourth way, `Request::format` is
+5. If the provider spells structured output some other way, `Request::format` is
    already handed to your `plan` — translate `chat_protocol::ResponseFormat` there
    and nothing outside the module changes.
 
 Everything else — `run_turn`, `complete`, the one-shot summarizer, delegation — goes
 through `wire_for` and needs no change. **If a call site needs a `match` on
-`Dialect`, something is in the wrong place.**
+`Dialect`, something is in the wrong place.** The one deliberate exception is
+`Dialect::after_chat_completions_disabled`, which answers "is there a second shape
+this provider speaks" for the turn loop's recovery and lives on the enum because it
+is a property of the protocol, not of a request.
 
 ---
 
@@ -74,7 +87,9 @@ Two deliberate exceptions:
   falls through to the URL.
 - `"openai"` **does** count, because it is the escape hatch: an OpenAI-compatible
   proxy in front of a Claude model has a URL that says nothing useful, and its whole
-  point is that it speaks OpenAI.
+  point is that it speaks OpenAI. `"responses"` (also `responses-api`,
+  `openai-responses`, `codex`) is written when a provider must be spoken to through
+  the Responses API; a URL cannot say that, so it is explicit only.
 
 An unrecognised type is `openai`, never an error. A hand-edited JSON file with a typo
 must not make a session unusable.
@@ -91,6 +106,10 @@ for three cases:
   where the protocol genuinely changes mid-session: `FallbackTarget` carries a
   `dialect`, and the turn loop writes it to the row with the new URL. A fallback to
   Gemini from an OpenAI-compatible primary is otherwise impossible.
+- A **retired `/chat/completions`** (see [Retired chat
+  endpoints](#retired-chat-endpoints)): the turn loop writes `responses` to the row
+  as soon as the gateway says the chat endpoint is gone, so the next request — and
+  every resume — uses the endpoint that works.
 
 A sub-agent follows the same rule (`SubagentTarget.dialect`): a child on a different
 provider speaks *that* provider's protocol; a child on the same provider inherits the
@@ -162,13 +181,62 @@ Unchanged from before the feature, deliberately — including the exact byte sha
 text-only message. `ChatMessage`'s own `Serialize` produces it and the request cache
 keys on those bytes; only an image-bearing message is rebuilt as a parts array.
 
+### OpenAI Responses API
+
+`crates/chat/src/dialect/responses.rs`. A working conversation needs it because a
+growing number of OpenAI-compatible gateways (and OpenAI itself) prefer it and some
+retire `/chat/completions` outright.
+
+| Harness shape | Responses API |
+| --- | --- |
+| `role: "system"` message | top-level `instructions` |
+| user/assistant message | an `input` **item** `{"type":"message","role":…,"content":…}` |
+| `tool_calls[]` | a `function_call` item (`call_id`, `name`, `arguments`) |
+| `role: "tool"` + `tool_call_id` | a `function_call_output` item with the same `call_id` |
+| `tools[]` | flat `{"type":"function","name","parameters"}`, no inner `function` object |
+| `response_format` | `text.format` (see below) |
+| `choices[0].message` | `output[]` items; text lives in `message` items' `output_text` parts |
+
+Traps, all found by driving a real request through a loopback server:
+
+- **A call and its result are two sibling items**, correlated by `call_id`. The order
+  matters as well as the id: this API pairs them positionally too, so the module
+  emits them in conversation order rather than grouping all calls behind the text.
+- **A tool call is announced three times.** `response.output_item.added` carries its
+  `item_id`/`call_id`/`name`, `response.function_call_arguments.delta` streams
+  argument fragments keyed by `item_id`, and `response.output_item.done` carries the
+  complete `arguments`. The done item is authoritative: a gateway that sends no deltas
+  still produces a usable call.
+- **Streaming is named events** (`response.output_text.delta`,
+  `response.completed`, …) rather than a `choices[]` delta, and `response.completed`
+  is where `usage` arrives. The shared framing ignores the `event:` name and switches
+  on the payload's own `type`, so a gateway that omits `event:` lines still decodes.
+- **A bare `400 chat_completions_disabled` is not the only refusal.** Some gateways
+  answer `404` for the removed route; `dialect::chat_completions_disabled` reads the
+  body of a `400`/`404`/`405` for both, and nothing else — an ordinary `400` (a wrong
+  model name) must stay an ordinary `400`, or it would start a dialect switch that
+  reports a second, unrelated failure.
+
+#### Retired chat endpoints
+
+When a session on `openai` gets that refusal, `run_turn` changes the session's stored
+`dialect` to `responses` (`store.update_provider`, so a resume keeps it) and retries
+the same turn. The one-shot paths (`complete`, `complete_responses`) do the same
+switch in memory so `/compact`, `/dream` and an agent's generated prompt work even if
+they run first; the turn persists it on its next request. The message the user sees
+says what happened and why, because a silent protocol change is otherwise a mystery
+when `/provider` is checked later.
+
+A session created *before* the switch keeps working: it is only its first request
+after the gateway changed that pays one extra round trip.
+
 ---
 
 ## Structured output
 
 A caller can ask for a reply that follows a JSON Schema. `chat_protocol::ResponseFormat`
-is the only thing a call site knows; each dialect spells it, because the three
-providers disagree about everything except the idea:
+is the only thing a call site knows; each dialect spells it, because the providers
+disagree about everything except the idea:
 
 | Dialect | Request field | Notes |
 | --- | --- | --- |
@@ -181,7 +249,7 @@ Three rules hold it together:
 
 - **A schema is required, always.** OpenAI and Gemini both have a JSON mode without
   one; Anthropic does not, so a schema-less request would have to be silently dropped
-  for one provider of three. Rather than a feature that quietly does nothing
+  for one provider of four. Rather than a feature that quietly does nothing
   somewhere, `ResponseFormat` always carries a schema.
 - **Strict is opt-in.** `ResponseFormat::new` sets `strict: true`, which on OpenAI
   *requires* every property to be `required` — a schema with a genuinely optional
@@ -247,7 +315,9 @@ Two functions serve every non-conversational request:
 provider has an equivalent endpoint**, so `complete_responses` checks the session's
 dialect and falls back to `complete` — the dialect's own tool-less chat shape — for
 Anthropic and Gemini. Guessing a `/responses` URL there would produce a 404 that
-reads as "the provider is down" rather than "that endpoint does not exist".
+reads as "the provider is down" rather than "that endpoint does not exist". Both
+OpenAI dialects (`openai` and `responses`) have the endpoint, so the question is
+`Dialect::has_responses_endpoint`, not "is it `OpenAi`".
 
 `complete_responses_as` is the same call with a `ResponseFormat`; `complete_responses`
 is that with `None`, so no existing caller changed shape. A caller that wants a
@@ -268,8 +338,8 @@ asked what it has, and a provider reached through a gateway exposes it there.
 | Where | What it pins |
 | --- | --- |
 | `crates/chat/test/chat/stream_tests.rs` | per-dialect SSE assembly: fragment keys, block indices, whole `parts`, usage from two events, error frames, positional ids |
-| `crates/chat/test/cancel/dialects.rs` | a real `run_turn` against a loopback server per protocol — path, auth header, where the system prompt went, what a tool result is keyed by, translated tool declarations, `alt=sse`, a blocked prompt; plus the three schema spellings, and the re-ask without a schema when one is refused |
-| `crates/chat-protocol/src/dialect.rs` | the spellings, the URL guess, explicit-vs-legacy resolution |
+| `crates/chat/test/cancel/dialects.rs` | a real `run_turn` against a loopback server per protocol — path, auth header, where the system prompt went, what a tool result is keyed by, translated tool declarations, `alt=sse`, a blocked prompt; the Responses item shapes and named events; the switch when `/chat/completions` is disabled (and that an unrelated `400` is not); plus the four schema spellings, and the re-ask without a schema when one is refused |
+| `crates/chat-protocol/src/dialect.rs` | the spellings, the URL guess, explicit-vs-legacy resolution, and which dialects have a Responses fallback |
 | `crates/chat-protocol/src/format.rs` | the response-format name alphabet, and that the cache key covers the schema |
 | `crates/app/test/config_dialect.rs` | the credential-file rules: legacy constant, explicit type, missing field, typo |
 | `crates/app/test/knowledge/schema.rs` | the dream schema's fields versus the parser that reads the reply |
@@ -286,7 +356,10 @@ request the provider would reject.
 
 Interactive: `/provider` → `N`. The prompt asks for a name, a base URL and a key, and
 writes `"type"` from the URL's guess (`save_provider_config`): `api.anthropic.com` is
-answer enough to know which protocol to speak.
+answer enough to know which protocol to speak. A gateway that only serves
+`/responses` will still be guessed as `openai` (its URL says nothing), but the first
+turn's `400 chat_completions_disabled` switches the session automatically and
+persists `"responses"`, so a manual edit is only needed to skip one round trip.
 
 By hand, in `~/.agents/credential/config.json`:
 
@@ -306,13 +379,20 @@ By hand, in `~/.agents/credential/config.json`:
     "type": "openai",
     "key": "",
     "base_url": "http://localhost:11434/v1"
+  },
+  "relay": {
+    "type": "responses",
+    "key": "sk-…",
+    "base_url": "https://relay.example/v1"
   }
 }
 ```
 
-`"type": "openai"` on that last one also works without the field — it is spelled out
-because an explicit `openai` is how a proxy in front of a vendor-hosted model keeps
-its own protocol.
+`"type": "openai"` on the `local` entry also works without the field — it is spelled
+out because an explicit `openai` is how a proxy in front of a vendor-hosted model
+keeps its own protocol. `"type": "responses"` is the spelling for a gateway whose
+`/chat/completions` is gone or unhelpful; it cannot be inferred from a URL, so it has
+to be explicit or discovered by the automatic switch.
 
 `/doctor` reports the sandbox, the provider config, the database, MCP manifests and
 model reachability; a provider whose base URL is not `http(s)` is a failed check, and

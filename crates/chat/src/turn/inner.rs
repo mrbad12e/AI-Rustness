@@ -207,6 +207,38 @@ pub(super) async fn run_turn_inner<'a>(
         {
                 Ok(result) => result,
                 Err(error) => {
+                    // A gateway that retired `/chat/completions` says so with a
+                    // `400 chat_completions_disabled` (or a `404` naming the
+                    // endpoint) and expects `/responses`. That is not a transient
+                    // failure, so the retry policy stops on it — but the turn does
+                    // not have to: the same conversation re-spoken in the Responses
+                    // dialect works. The switch is persisted with the *stored*
+                    // dialect, because a resumed session that kept `openai` would
+                    // hit the same 400 on its first request.
+                    if let Some(next) =
+                        Dialect::parse(&session.dialect).after_chat_completions_disabled()
+                        && dialect::chat_completions_disabled(&error)
+                    {
+                        session.dialect = next.as_str().to_string();
+                        if let Err(err) = store.update_provider(
+                            &session.id,
+                            &session.provider,
+                            &session.base_url,
+                            &session.model,
+                            &session.dialect,
+                        ) {
+                            observer.warning(&format!(
+                                "could not persist the switch to {}: {err:#}",
+                                next.label()
+                            ));
+                        }
+                        observer.info(&format!(
+                            "the provider has disabled /chat/completions; switching this session \
+                             to the {} and retrying",
+                            next.label()
+                        ));
+                        continue 'tool_round;
+                    }
                     // A transient failure may be recoverable by switching to a
                     // fallback provider. Only retryable failures (429, 5xx,
                     // connection, timeout) are worth trying — a bad key or a

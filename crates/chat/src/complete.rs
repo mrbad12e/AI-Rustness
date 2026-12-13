@@ -58,8 +58,9 @@ pub async fn complete(
     let dialect = Dialect::parse(&session.dialect);
     let wire = dialect::wire_for(dialect);
     // Tool-less and non-streaming by construction: a system prompt is one string and
-    // a streamed one would only be reassembled.
-    let send = |format: Option<&ResponseFormat>| {
+    // a streamed one would only be reassembled. The plan is rebuilt per wire and per
+    // schema, so a retry cannot re-send a body built for another protocol.
+    let send = |wire: &dyn dialect::Wire, format: Option<&ResponseFormat>| {
         dialect::dialect_plan(
             wire,
             &session.model,
@@ -97,16 +98,32 @@ pub async fn complete(
     }
 
     let mut asked = format;
-    let mut plan = send(asked).map_err(|failure| anyhow!(failure.message("chat request")))?;
-    let mut attempt_stream = send_one(client, &*plan, wire, &options, cancel).await;
+    let mut active_wire = wire;
+    let mut plan = send(active_wire, asked)
+        .map_err(|failure| anyhow!(failure.message("chat request")))?;
+    let mut attempt_stream = send_one(client, &*plan, active_wire, &options, cancel).await;
     if let (Err(failure), Some(_)) = (&attempt_stream, asked)
         && dialect::format_rejected(failure)
     {
         // The endpoint does not know the field. Ask again as plain prose; the
         // caller's parser is the fallback, and saying so beats failing.
         asked = None;
-        plan = send(asked).map_err(|failure| anyhow!(failure.message("chat request")))?;
-        attempt_stream = send_one(client, &*plan, wire, &options, cancel).await;
+        plan =
+            send(active_wire, asked).map_err(|failure| anyhow!(failure.message("chat request")))?;
+        attempt_stream = send_one(client, &*plan, active_wire, &options, cancel).await;
+    }
+    // A gateway that retired `/chat/completions` expects `/responses`. The session
+    // row cannot be written from here (this takes `&Session`), so the switch is
+    // in-memory for this request and the *turn* path persists it; a one-shot that
+    // runs first still succeeds instead of reporting a disabled endpoint.
+    if let Some(next) = dialect.after_chat_completions_disabled()
+        && let Err(failure) = &attempt_stream
+        && dialect::chat_completions_disabled(failure)
+    {
+        active_wire = dialect::wire_for(next);
+        plan =
+            send(active_wire, asked).map_err(|failure| anyhow!(failure.message("chat request")))?;
+        attempt_stream = send_one(client, &*plan, active_wire, &options, cancel).await;
     }
     let (message, streamed) =
         attempt_stream.map_err(|failure| anyhow!(failure.message("chat request")))?;
@@ -163,10 +180,12 @@ async fn send_one(
 
 /// Whether a dialect has the OpenAI Responses API.
 ///
-/// Only the OpenAI-compatible path does (`POST {base}/responses`). The other two
-/// have no equivalent, so [`crate::complete_responses`] falls back to the dialect's
-/// own tool-less chat shape rather than guessing a URL — a 404 from a guessed path
-/// reads as "the provider is down" instead of "that endpoint does not exist".
+/// Both OpenAI shapes do (`POST {base}/responses`): the chat-completions dialect
+/// has always used it for tool-less one-shots, and the Responses dialect *is* it.
+/// Anthropic and Gemini have no equivalent, so [`crate::complete_responses`] falls
+/// back to the dialect's own tool-less chat shape rather than guessing a URL — a
+/// 404 from a guessed path reads as "the provider is down" instead of "that
+/// endpoint does not exist".
 pub(crate) fn has_responses_api(dialect: Dialect) -> bool {
-    dialect == Dialect::OpenAi
+    dialect.has_responses_endpoint()
 }

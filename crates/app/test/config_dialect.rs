@@ -61,6 +61,15 @@ fn an_explicit_type_wins_over_the_url() {
         provider("openai", "https://api.anthropic.com/v1").dialect(),
         chat_protocol::Dialect::OpenAi
     );
+    // A gateway on `/responses` cannot be guessed from a URL, so it has to be
+    // explicit — and the spellings a user might write all resolve to it.
+    for spelling in ["responses", "responses-api", "openai-responses", "codex"] {
+        assert_eq!(
+            provider(spelling, "https://relay.example/v1").dialect(),
+            chat_protocol::Dialect::Responses,
+            "{spelling}"
+        );
+    }
 }
 
 /// A `type` a future version might write is not an error: the file loads and the

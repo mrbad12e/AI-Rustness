@@ -19,14 +19,23 @@
 
 /// One provider's wire format.
 ///
-/// The three variants are the three shapes this harness can actually speak. A
-/// provider reached through an OpenAI-compatible gateway is [`Dialect::OpenAi`]
-/// regardless of whose model answers it.
+/// The variants are the shapes this harness can actually speak. Three are vendors;
+/// [`Dialect::Responses`] is OpenAI's *second* shape, which exists because a growing
+/// number of OpenAI-compatible gateways (and OpenAI itself) prefer or require
+/// `POST {base}/responses` and answer `/chat/completions` with
+/// `400 chat_completions_disabled`. It is a dialect rather than a flag on
+/// [`Dialect::OpenAi`] because the URL, the body and every decoded event differ.
+///
+/// A provider reached through an OpenAI-compatible gateway is [`Dialect::OpenAi`]
+/// or [`Dialect::Responses`] regardless of whose model answers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum Dialect {
     /// `POST {base}/chat/completions`, `Authorization: Bearer …`, `choices[]`.
     #[default]
     OpenAi,
+    /// `POST {base}/responses`, `Authorization: Bearer …`, a flat `input` item
+    /// list and named SSE events (`response.output_text.delta`, …).
+    Responses,
     /// `POST {base}/messages`, `x-api-key` + `anthropic-version`, `content[]` blocks.
     Anthropic,
     /// `POST {base}/models/{model}:generateContent`, `x-goog-api-key`,
@@ -36,7 +45,12 @@ pub enum Dialect {
 
 impl Dialect {
     /// Every dialect, for a user-facing menu or a `/doctor` line.
-    pub const ALL: [Dialect; 3] = [Dialect::OpenAi, Dialect::Anthropic, Dialect::Gemini];
+    pub const ALL: [Dialect; 4] = [
+        Dialect::OpenAi,
+        Dialect::Responses,
+        Dialect::Anthropic,
+        Dialect::Gemini,
+    ];
 
     /// Reads the stored (or configured) spelling.
     ///
@@ -50,6 +64,7 @@ impl Dialect {
         match value.trim().to_ascii_lowercase().as_str() {
             "anthropic" | "claude" | "claude-api" | "messages" => Dialect::Anthropic,
             "gemini" | "google" | "vertex" | "google-ai" | "googleapis" => Dialect::Gemini,
+            "responses" | "responses-api" | "openai-responses" | "codex" => Dialect::Responses,
             _ => Dialect::OpenAi,
         }
     }
@@ -58,6 +73,7 @@ impl Dialect {
     pub fn as_str(self) -> &'static str {
         match self {
             Dialect::OpenAi => "openai",
+            Dialect::Responses => "responses",
             Dialect::Anthropic => "anthropic",
             Dialect::Gemini => "gemini",
         }
@@ -67,8 +83,33 @@ impl Dialect {
     pub fn label(self) -> &'static str {
         match self {
             Dialect::OpenAi => "OpenAI-compatible",
+            Dialect::Responses => "OpenAI Responses API",
             Dialect::Anthropic => "Anthropic Messages",
             Dialect::Gemini => "Google Gemini",
+        }
+    }
+
+    /// Whether this dialect posts tool-less one-shots to `/responses`.
+    ///
+    /// Only the two OpenAI shapes do; the other two have no `/responses`
+    /// equivalent, so a one-shot falls back to their own chat shape rather than
+    /// guessing a URL that would 404.
+    pub fn has_responses_endpoint(self) -> bool {
+        matches!(self, Dialect::OpenAi | Dialect::Responses)
+    }
+
+    /// The dialect to switch to when the provider says `/chat/completions` is
+    /// disabled, or `None` when this dialect cannot be the one that said it.
+    ///
+    /// This exists because a gateway that used to serve `/chat/completions` may
+    /// stop, answering `400 chat_completions_disabled` (or a `404` naming the
+    /// endpoint) while `/responses` works. The alternative — a hard error the user
+    /// can only escape by hand-editing `~/.agents/credential/config.json` — turns a
+    /// deploy on the provider's side into a broken harness.
+    pub fn after_chat_completions_disabled(self) -> Option<Self> {
+        match self {
+            Dialect::OpenAi => Some(Dialect::Responses),
+            _ => None,
         }
     }
 
@@ -130,12 +171,40 @@ mod tests {
         assert_eq!(Dialect::parse("gemini"), Dialect::Gemini);
         assert_eq!(Dialect::parse("google"), Dialect::Gemini);
         assert_eq!(Dialect::parse("openai"), Dialect::OpenAi);
+        // The Responses API is its own dialect, and the spelling a gateway's own
+        // error message uses ("use /v1/responses") is accepted so a user can paste
+        // it into a `type` field.
+        assert_eq!(Dialect::parse("responses"), Dialect::Responses);
+        assert_eq!(Dialect::parse("Responses-API"), Dialect::Responses);
+        assert_eq!(Dialect::parse("openai-responses"), Dialect::Responses);
         // The historical column default, an empty value and a typo all mean the
         // shape this harness spoke before the column existed.
         assert_eq!(Dialect::parse("openai-compatible"), Dialect::OpenAi);
         assert_eq!(Dialect::parse(""), Dialect::OpenAi);
         assert_eq!(Dialect::parse("nonsense"), Dialect::OpenAi);
         assert_eq!(Dialect::default(), Dialect::OpenAi);
+    }
+
+    /// A gateway that retires `/chat/completions` must send the session to the
+    /// Responses API rather than ending the turn; nothing else has a second shape
+    /// to fall back to.
+    #[test]
+    fn only_the_chat_dialect_has_a_responses_fallback() {
+        assert_eq!(
+            Dialect::OpenAi.after_chat_completions_disabled(),
+            Some(Dialect::Responses)
+        );
+        assert_eq!(
+            Dialect::Responses.after_chat_completions_disabled(),
+            None
+        );
+        assert_eq!(Dialect::Anthropic.after_chat_completions_disabled(), None);
+        assert_eq!(Dialect::Gemini.after_chat_completions_disabled(), None);
+        // And the endpoint knowledge used by the one-shot paths agrees.
+        assert!(Dialect::OpenAi.has_responses_endpoint());
+        assert!(Dialect::Responses.has_responses_endpoint());
+        assert!(!Dialect::Anthropic.has_responses_endpoint());
+        assert!(!Dialect::Gemini.has_responses_endpoint());
     }
 
     #[test]
