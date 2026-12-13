@@ -171,6 +171,12 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		Rule::allow_command("true"),
 		Rule::allow_command("false"),
 		Rule::allow_command("["),
+		// ---- built-in command packs: basic-cmd + system-cmd ----
+		// These system inspection commands are read-only and available from the
+		// sandbox's system roots. They are convenience defaults, not a security
+		// boundary; avoid mixed-purpose programs such as `ip` here.
+		Rule::allow_command("uname"),
+		Rule::allow_command("df"),
 		// Everything else asks, and the user can approve it for the session — this
 		// includes `cargo`, `rustc`, `python3` and `python`: a language runtime can
 		// execute arbitrary code, so it is not part of the basic profile.

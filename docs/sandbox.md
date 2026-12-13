@@ -312,7 +312,10 @@ The sandbox says what a process may touch; the policy says which *programs* may
 run in the first place. In the default profile:
 
 - **allowed without a prompt:** `git`, `cd`, `pwd`, `echo`, `printf`, `test`,
-  `true`, `false`, `[`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`.
+  `true`, `false`, `[`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`,
+  `uname`, `df` (the reviewed `system-cmd` pack). These are convenience
+  defaults, not a shell-level security boundary; other programs still ask.
+  See [`tool-packs.md`](tool-packs.md).
 - **denied, with a pointer to the built-in:** `sed`, `awk`, `cat`, `grep`,
   `find`, `ls`, `touch`, `more`, `less`, `nl`.
 - **ask first:** everything else (`cargo`, `rustc`, `python3`, `bun`, `rm`, …).

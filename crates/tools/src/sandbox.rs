@@ -1482,12 +1482,13 @@ const SYSTEM_LINKS: &[&str] = &["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/l
 ///
 /// Their resolved directories are mounted read-only when they live outside the
 /// system tree. `git` is the reason this exists: a source install can sit in a
-/// custom prefix, and losing the one allow-listed VCS program would make the
-/// default profile unusable.
+/// commands in the default profile, including the `system-cmd` inspection
+/// utilities. `uname` and `df` live under the mounted `/usr` system root on
+/// supported Linux installations, so they require no custom-prefix mount.
 #[cfg(target_os = "linux")]
 const ALLOWED_PROGRAMS: &[&str] = &[
     "git", "pwd", "echo", "printf", "test", "true", "false", "head", "tail", "wc", "sort",
-    "uniq", "cut", "tr",
+    "uniq", "cut", "tr", "uname", "df",
 ];
 
 /// Builds the read-only skeleton of the sandbox root.

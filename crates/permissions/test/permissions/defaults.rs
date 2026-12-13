@@ -102,6 +102,35 @@ fn default_session_rules_allow_project_reads() {
 		policy.allows(&Action::network("https://example.com")).unwrap(),
 		Verdict::Allowed
 	);
+	assert_eq!(
+		policy.allows_bash("uname -a").unwrap().verdict,
+		Verdict::Allowed
+	);
+	assert_eq!(
+		policy.allows_bash("df -h").unwrap().verdict,
+		Verdict::Allowed
+	);
+	assert_eq!(
+		policy.allows_bash("cargo test").unwrap().verdict,
+		Verdict::Ask
+	);
+	assert_eq!(
+		policy.allows_bash("ip addr show").unwrap().verdict,
+		Verdict::Ask
+	);
+	assert_eq!(
+		policy.allows_bash("uname -a && cargo test").unwrap().verdict,
+		Verdict::Ask
+	);
+	assert_eq!(
+		Policy::new()
+			.with_rule(Rule::deny_command("uname"))
+			.with_rules(default_session_rules("/repo"))
+			.allows_bash("uname -a")
+			.unwrap()
+			.verdict,
+		Verdict::Denied
+	);
 }
 
 

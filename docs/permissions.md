@@ -382,19 +382,16 @@ Denied, because a built-in does it better and safer:
 
 `sed`, `awk`, `cat`, `grep`, `find`, `ls`, `touch`, `more`, `less`, `nl`
 
-Allowed as basic shell tooling:
+Allowed as basic shell tooling, including the `basic-cmd` pack conveniences:
 
-`git`, `cd`, `pwd`, `echo`, `printf`, `test`, `true`, `false`, `[`
+`git`, `cd`, `pwd`, `echo`, `printf`, `test`, `true`, `false`, `[`, `head`,
+`tail`, `wc`, `sort`, `uniq`, `cut`, `tr`.
 
-Also allowed are the bounded output filters `head`, `tail`, `wc`, `sort`,
-`uniq`, `cut`, `tr`. They used to be denied too, but they are how output is
-trimmed; asking for `| tail -5` was a prompt per command, and `read_lines`
-still serves a file better.
-
-Deliberately **not** allowlisted: `cargo`, `rustc`, `python3`, and `python`.
-A language runtime or build can execute arbitrary code, so they fall through to
-`ask_command("*")` with every other unlisted program; the user can approve one
-for the session or for the project.
+The reviewed `system-cmd` pack adds `uname` and `df` for read-only system
+inspection. These program-level allows are convenience defaults, not a shell-level
+security boundary. Other commands—including mixed-purpose programs such as `ip`—
+continue to ask. See [`tool-packs.md`](tool-packs.md) for the rationale and
+catalog policy.
 
 Finally `ask_command("*")`: anything else asks, and the user can approve it for
 the session or for the project.
