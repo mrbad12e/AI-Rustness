@@ -110,7 +110,7 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
         // at or above `max_tokens` is rejected, so the clamp is not optional.
         body.insert(
             "thinking".into(),
-            json!({"type": "enabled", "budget_tokens": THINKING_BUDGET.min(MAX_TOKENS / 2)}),
+            json!({"type": "enabled", "budget_tokens": request.effort.map_or(THINKING_BUDGET, |e| e.budget()).min(MAX_TOKENS / 2)}),
         );
     }
     if let Some(format) = request.format {

@@ -115,7 +115,7 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
     if request.thinking {
         generation.insert(
             "thinkingConfig".into(),
-            json!({"includeThoughts": true, "thinkingBudget": 8192}),
+            json!({"includeThoughts": true, "thinkingBudget": request.effort.map_or(8192, |e| e.budget())}),
         );
     }
     if let Some(format) = request.format {

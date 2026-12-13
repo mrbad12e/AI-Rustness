@@ -736,6 +736,7 @@ pub(super) async fn run_turn_inner<'a>(
                 (
                     Box::pin(delegate(
                         client,
+                        options,
                         session,
                         api_key,
                         store,
@@ -964,6 +965,7 @@ pub(super) async fn run_turn_inner<'a>(
 /// work already done in it.
 pub(super) async fn delegate(
     client: &Client,
+    options: &SessionOptions,
     session: &mut Session,
     api_key: &str,
     store: &mut Store,
@@ -990,6 +992,7 @@ pub(super) async fn delegate(
     ));
     let report = crate::subagent::run_subagent(
         client,
+        options,
         store,
         session,
         api_key,

@@ -105,6 +105,29 @@ directory the sandbox masks with a `--tmpfs`: a `bash` or `python3` command can 
 anything the harness can. Splitting credentials from settings is what makes this file
 safe to share.
 
+### Thinking effort
+
+Use `cargo run -- --effort low` for faster replies, or set `effort = "low"`
+in `.agents/config.toml` for new sessions. Levels are `low`, `medium` and
+`high`. `thinking = false` disables the configured level. An explicit CLI level
+enables thinking and overrides config or saved session settings, including on
+`--resume`. `--effort default` restores the original thinking-on request;
+`--effort off` clears the level and disables extended thinking. Settings persist.
+
+In the REPL or TUI use `/thinking low`, `/thinking medium`, `/thinking high`
+or `/thinking default`. `/thinking off` pauses thinking; `/thinking on` restores
+the selected level.
+
+Sub-agents inherit the current thinking switch and level, even when changing
+models. The `subagent` tool can override both for one delegation, for example
+`{"task":"Summarize the tests", "effort":"low"}`.
+
+OpenAI-compatible chat requests send `reasoning_effort` only for an explicit
+level. Anthropic and Gemini use thinking budgets of 1,024, 8,192 and 16,384
+tokens respectively for low, medium and high. These are not time limits.
+Models may ignore or reject a level or require reasoning even when off. Use
+`default` if the endpoint does not accept the extra setting.
+
 ### Everything is optional, and absence means "no opinion"
 
 A project that sets only `model` does not reset your thinking or streaming

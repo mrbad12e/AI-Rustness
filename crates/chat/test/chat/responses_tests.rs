@@ -164,6 +164,27 @@ fn each_dialect_spells_one_schema_its_own_way() {
 }
 
 
+#[test]
+fn effort_is_opt_in_and_translated_per_dialect() {
+    use crate::dialect::{Wire, anthropic, dialect_plan, gemini, openai};
+    let plan = |wire: &dyn Wire, options: &SessionOptions| {
+        dialect_plan(wire, "m", "http://localhost/v1", &[], options, &[], None, "")
+            .unwrap().body().clone()
+    };
+    let mut options = SessionOptions::default();
+    assert!(plan(openai::wire(), &options).get("reasoning_effort").is_none());
+    for (level, budget) in [("low", 1024), ("medium", 8192), ("high", 16384)] {
+        options.set_effort(level).unwrap();
+        let saved = SessionOptions::from_json(&options.to_json());
+        assert_eq!(plan(openai::wire(), &saved)["reasoning_effort"], level);
+        assert_eq!(plan(anthropic::wire(), &saved)["thinking"]["budget_tokens"], budget);
+        assert_eq!(plan(gemini::wire(), &saved)["generationConfig"]["thinkingConfig"]["thinkingBudget"], budget);
+    }
+    options.thinking = false;
+    assert!(plan(openai::wire(), &options).get("reasoning_effort").is_none());
+    assert!(plan(anthropic::wire(), &options).get("thinking").is_none());
+}
+
 /// Gemini's thinking budget and its response schema share one `generationConfig`
 /// object. Inserting them separately clobbered one of the two, which silently lost
 /// either the thinking budget or the schema.

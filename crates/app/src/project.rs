@@ -54,6 +54,9 @@ pub struct ProjectConfig {
     /// Extended thinking for a new session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
+    /// Optional reasoning level for new sessions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<chat_protocol::ThinkingEffort>,
     /// Stream responses.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
@@ -317,6 +320,9 @@ impl ProjectConfig {
         }
         if other.thinking.is_some() {
             self.thinking = other.thinking;
+        }
+        if other.effort.is_some() {
+            self.effort = other.effort;
         }
         if other.stream.is_some() {
             self.stream = other.stream;

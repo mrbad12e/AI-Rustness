@@ -239,6 +239,10 @@ fn parses_known_commands_and_toggle_values() {
         Some(Command::Stream(ToggleArg::Invalid("maybe".to_string())))
     );
     assert_eq!(
+        Command::parse("/thinking low"),
+        Some(Command::Effort("low".into()))
+    );
+    assert_eq!(
         Command::parse("/thinking"),
         Some(Command::Thinking(ToggleArg::Toggle))
     );

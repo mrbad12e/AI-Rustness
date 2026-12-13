@@ -66,8 +66,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/thinking",
-        arguments: "[on|off]",
-        description: "toggle extended thinking",
+        arguments: "[on|off|low|medium|high|default]",
+        description: "toggle thinking or set reasoning effort",
     },
     CommandSpec {
         name: "/mouse",
@@ -906,6 +906,7 @@ pub enum Command {
     Loop(LoopRequest),
     Stream(ToggleArg),
     Thinking(ToggleArg),
+    Effort(String),
     /// Release or re-acquire terminal mouse capture. The terminal itself owns
     /// the state, so `commands` only parses the request.
     Mouse(ToggleArg),
@@ -1083,7 +1084,10 @@ impl Command {
             "/review" => Command::Review(parts.next().map(|p| p.to_string())),
             "/loop" => Command::Loop(LoopRequest::parse(input[name.len()..].trim_start())),
             "/stream" => Command::Stream(ToggleArg::parse(parts.next())),
-            "/thinking" => Command::Thinking(ToggleArg::parse(parts.next())),
+            "/thinking" => match parts.next() {
+                Some(level @ ("low" | "medium" | "high" | "default")) => Command::Effort(level.into()),
+                arg => Command::Thinking(ToggleArg::parse(arg)),
+            },
             "/mouse" => Command::Mouse(ToggleArg::parse(parts.next())),
             "/history" => Command::History,
             "/sessions" => Command::Sessions,
@@ -1974,7 +1978,7 @@ impl<'a> CommandContext<'a> {
                 self.set_option(&|options| options.thinking = false, "Thinking", false)
             }
             ToggleArg::Invalid(value) => {
-                println!("Unknown value '{}'. Usage: /thinking [on|off]", value);
+                println!("Unknown value '{}'. Usage: /thinking [on|off|low|medium|high|default]", value);
                 Ok(())
             }
         }
@@ -2021,6 +2025,14 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
         }
         Some(Command::Stream(arg)) => {
             cx.toggle_stream(arg)?;
+            Ok(Handled::Done)
+        }
+        Some(Command::Effort(level)) => {
+            let mut options = cx.options.clone();
+            options.set_effort(&level).map_err(anyhow::Error::msg)?;
+            cx.store.update_options(&cx.session.id, &options.to_json())?;
+            *cx.options = options;
+            println!("Thinking effort: {level}.");
             Ok(Handled::Done)
         }
         Some(Command::Thinking(arg)) => {

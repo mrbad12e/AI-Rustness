@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn effort_inherits_unless_overridden() {
+    let mut parent = chat_protocol::SessionOptions::default();
+    parent.set_effort("high").unwrap();
+    let child = |args| SubagentRequest::parse(&args).unwrap().child_options(&parent).unwrap();
+    assert_eq!(child(json!({"task":"t"})).effort, parent.effort);
+    assert_eq!(child(json!({"task":"t","effort":"default"})).effort, None);
+    assert!(!child(json!({"task":"t","effort":"off"})).thinking);
+    assert_eq!(child(json!({"task":"t","effort":"low"})).effort, Some(chat_protocol::ThinkingEffort::Low));
+    for value in [json!(42), json!("unknown")] {
+        assert!(SubagentRequest::parse(&json!({"task":"t","effort":value})).is_err());
+    }
+}
+
+#[test]
 fn a_task_is_required_and_blank_fields_are_ignored() {
     let parsed = SubagentRequest::parse(&json!({"task": "  survey the crate  "})).unwrap();
     assert_eq!(parsed.task, "survey the crate");

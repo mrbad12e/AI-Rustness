@@ -188,7 +188,7 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
         .iter()
         .map(openai_message)
         .collect::<Result<_, _>>()?;
-    let body = serde_json::to_value(ChatRequest {
+    let mut body = serde_json::to_value(ChatRequest {
         model: request.model.to_string(),
         messages,
         stream: request.stream,
@@ -213,6 +213,9 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
     })
     .map_err(|error| Failure::malformed(format!("could not build the request body: {error}")))?;
 
+    if let Some(effort) = request.effort {
+        body["reasoning_effort"] = json!(effort);
+    }
     Ok(Box::new(OpenAiPlan {
         url: endpoint(request.base_url, request.model, request.stream),
         body,

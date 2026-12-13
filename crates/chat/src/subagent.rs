@@ -162,9 +162,22 @@ pub struct SubagentRequest {
     pub scope: tools::SubagentScope,
     pub model: Option<String>,
     pub provider: Option<String>,
+    pub effort: Option<String>,
 }
 
 impl SubagentRequest {
+    pub(crate) fn child_options(&self, parent: &SessionOptions) -> Result<SessionOptions> {
+        let mut options = SessionOptions {
+            thinking: parent.thinking,
+            effort: parent.effort,
+            ..Default::default()
+        };
+        if let Some(level) = &self.effort {
+            options.set_effort(level).map_err(anyhow::Error::msg)?;
+        }
+        Ok(options)
+    }
+
     /// Parses the tool arguments.
     ///
     /// `task` is required: a delegation with no prompt would start a session that
@@ -203,6 +216,11 @@ impl SubagentRequest {
             scope,
             model: field("model"),
             provider: field("provider"),
+            effort: args.get("effort").map(|value| {
+                let level = value.as_str().ok_or_else(|| anyhow::anyhow!("subagent: effort must be a string"))?;
+                SessionOptions::default().set_effort(level).map_err(anyhow::Error::msg)?;
+                Ok::<_, anyhow::Error>(level.to_owned())
+            }).transpose()?,
         })
     }
 }
@@ -306,6 +324,7 @@ impl SubagentReport {
 #[allow(clippy::too_many_arguments)]
 pub async fn run_subagent(
     client: &reqwest::Client,
+    parent_options: &SessionOptions,
     store: &mut Store,
     parent: &Session,
     parent_api_key: &str,
@@ -370,7 +389,7 @@ pub async fn run_subagent(
         &established,
         established_total,
     );
-    let options = SessionOptions::default();
+    let options = request.child_options(parent_options)?;
     let cwd = if parent.cwd.trim().is_empty() {
         crate::launch_dir()
     } else {

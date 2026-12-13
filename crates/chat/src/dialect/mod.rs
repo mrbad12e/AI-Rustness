@@ -53,6 +53,7 @@ pub(crate) struct Request<'a> {
     pub messages: &'a [ChatMessage],
     pub stream: bool,
     pub thinking: bool,
+    pub effort: Option<chat_protocol::ThinkingEffort>,
     /// The tool specs, already filtered to the ones this turn may use.
     pub tools: &'a [ToolSpec],
     /// `auto` or `required` — the harness's own vocabulary, translated per dialect.
@@ -223,6 +224,7 @@ pub(crate) fn dialect_plan(
         messages: history,
         stream: options.stream,
         thinking: options.thinking,
+        effort: options.effort.filter(|_| options.thinking),
         tools,
         tool_choice: &options.tool_choice,
         format,

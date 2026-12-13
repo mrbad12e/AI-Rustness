@@ -140,6 +140,15 @@ impl ChatSession<'_> {
             }
             Command::Stream(request) => return self.toggle_stream(request),
             Command::Thinking(request) => return self.toggle_thinking(request),
+            Command::Effort(level) => {
+                let mut options = self.options.clone();
+                options.set_effort(&level).map_err(anyhow::Error::msg)?;
+                let id = self.session.id.clone();
+                self.store().update_options(&id, &options.to_json())?;
+                self.options = options;
+                self.app().set_thinking(true);
+                self.info(format!("Thinking effort: {level}."));
+            }
             Command::Mouse(request) => self.set_mouse_capture(request),
             Command::Provider => return Ok(CommandOutcome::Provider),
             Command::Models => return Ok(CommandOutcome::Models),
@@ -247,7 +256,7 @@ impl ChatSession<'_> {
     }
 
     fn toggle_thinking(&mut self, request: ToggleArg) -> Result<CommandOutcome> {
-        if let Some(desired) = self.resolve_toggle(request, true, "/thinking [on|off]")? {
+        if let Some(desired) = self.resolve_toggle(request, true, "/thinking [on|off|low|medium|high|default]")? {
             self.set_flag(desired, true)?;
         }
         Ok(CommandOutcome::None)

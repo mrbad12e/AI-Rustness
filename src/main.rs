@@ -28,6 +28,7 @@ struct Cli {
     rename: Option<(String, String)>,
     delete: Option<String>,
     thinking: Option<bool>,
+    effort: Option<String>,
     stream: Option<bool>,
     provider: Option<String>,
     prompt: Option<String>,
@@ -58,6 +59,7 @@ Options:
   -c, --continue              Continue the newest session started in this directory
       --rename <ID> <TITLE>   Rename a session and exit
       --delete <ID>           Delete a session (and its messages) and exit
+      --effort LEVEL          Reasoning: low, medium, high, default or off
       --thinking              Enable extended thinking (the default)
       --no-thinking           Disable extended thinking for this session
       --stream                Stream responses (default for new sessions)
@@ -152,6 +154,12 @@ fn parse_args() -> Result<Cli, String> {
                 cli.schedule_task = Some(args.next().ok_or_else(|| {
                     "--schedule-task requires text".to_string()
                 })?);
+            }
+            "--effort" => {
+                let value = args.next().ok_or("--effort requires a level")?;
+                SessionOptions::default().set_effort(&value)?;
+                cli.effort = Some(value);
+                cli.thinking = None;
             }
             "--thinking" => cli.thinking = Some(true),
             "--no-thinking" => cli.thinking = Some(false),
@@ -976,6 +984,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let mut options =
             SessionOptions::from_json(&loaded.session.options_json).with_retry_overrides_from_env();
         let mut options_changed = false;
+        if let Some(level) = &cli.effort {
+            options.set_effort(level)?;
+            options_changed = true;
+        }
         if let Some(thinking) = cli.thinking
             && options.thinking != thinking
         {
@@ -1083,7 +1095,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // only `model` does not silently reset thinking or streaming.
     let project = &project_config.config;
     let mut options = SessionOptions {
-        thinking: cli.thinking.or(project.thinking).unwrap_or(true),
+        thinking: project.thinking.unwrap_or(true),
+        effort: project.effort,
         stream: cli.stream.or(project.stream).unwrap_or(true),
         tool_choice: project
             .tool_choice
@@ -1091,6 +1104,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .unwrap_or_else(|| SessionOptions::default().tool_choice),
         ..Default::default()
     };
+    if let Some(level) = &cli.effort {
+        options.set_effort(level)?;
+    }
+    if let Some(thinking) = cli.thinking {
+        options.thinking = thinking;
+    }
     // Assigned rather than folded into the struct literal above because the fields
     // are `#[serde(skip)]` and carry their own defaults; taking the config's value
     // only when it is present keeps that default visible.

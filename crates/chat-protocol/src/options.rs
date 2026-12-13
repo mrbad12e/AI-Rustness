@@ -55,6 +55,8 @@ pub struct SessionOptions {
     /// Extended thinking is the default mode; `--no-thinking` turns it off.
     #[serde(default = "default_thinking")]
     pub thinking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ThinkingEffort>,
     #[serde(default)]
     pub stream: bool,
     #[serde(default = "default_tool_choice")]
@@ -94,6 +96,7 @@ impl Default for SessionOptions {
     fn default() -> Self {
         Self {
             thinking: default_thinking(),
+            effort: None,
             stream: true,
             tool_choice: default_tool_choice(),
             retry_attempts: default_retry_attempts(),
@@ -103,7 +106,37 @@ impl Default for SessionOptions {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingEffort {
+    Low,
+    Medium,
+    High,
+}
+
+impl ThinkingEffort {
+    pub fn budget(self) -> u64 {
+        match self {
+            Self::Low => 1024,
+            Self::Medium => 8192,
+            Self::High => 16384,
+        }
+    }
+}
+
 impl SessionOptions {
+    pub fn set_effort(&mut self, value: &str) -> Result<(), String> {
+        self.effort = match value {
+            "low" => Some(ThinkingEffort::Low),
+            "medium" => Some(ThinkingEffort::Medium),
+            "high" => Some(ThinkingEffort::High),
+            "default" | "off" => None,
+            _ => return Err("effort must be low, medium, high, default or off".into()),
+        };
+        self.thinking = value != "off";
+        Ok(())
+    }
+
     /// Parses stored options, falling back to defaults for old or malformed rows.
     pub fn from_json(json: &str) -> Self {
         serde_json::from_str(json).unwrap_or_default()
