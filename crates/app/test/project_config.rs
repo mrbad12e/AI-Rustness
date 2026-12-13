@@ -289,6 +289,27 @@ keep_recent = 12
 }
 
 #[test]
+fn a_user_agent_is_a_project_setting_and_the_project_wins() {
+    // The header a gateway gates on is per endpoint, and the endpoint is picked per
+    // project, so the identity has to be settable beside `model` — an environment
+    // variable would apply to every provider the user ever runs.
+    let project = write_project(
+        "agent",
+        "user_agent = \"opencode/2.0.0\"\n",
+    );
+    let global = scratch("agent-home");
+    write_global(&global, "user_agent = \"pi/0.1.0\"\n");
+    assert_eq!(
+        load(&project, Some(&global)).config.user_agent.as_deref(),
+        Some("opencode/2.0.0")
+    );
+    // A file that says nothing keeps the harness's own identity rather than the
+    // other file's value: the merge is per field, like every other setting.
+    let quiet = write_project("agent-quiet", "model = \"m\"\n");
+    assert_eq!(load(&quiet, None).config.user_agent, None);
+}
+
+#[test]
 fn an_unknown_key_is_ignored_so_a_newer_file_still_loads() {
     // `deny_unknown_fields` is off on purpose: a setting written for a newer binary
     // must not turn every session in that project into an error.

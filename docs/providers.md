@@ -333,6 +333,49 @@ asked what it has, and a provider reached through a gateway exposes it there.
 
 ---
 
+## Client identity (the `User-Agent`)
+
+`reqwest` sends **no** `User-Agent` unless one is configured, and some gateways in
+front of an OpenAI endpoint refuse a request without a recognised one:
+
+```text
+403 {"error":{"code":"client_not_allowed",
+             "message":"Error error erro"}}
+```
+
+That gate reads the header and nothing else — the same key and body answer `200` with
+any admitted string and `403` with none — so it is not a credential problem and no
+request field can satisfy it. It is why every provider-facing client comes from
+`chat::http::client`, which sends one identity for the whole process (a turn, its
+`/models` lookup, its compaction and `/doctor`'s probe cannot present different ones).
+
+```toml
+# .agents/config.toml — either the project's or ~/.agents/config.toml
+user_agent = "opencode/2.0.0"
+```
+
+Precedence is `HARNESS_USER_AGENT` (one run) > configured `user_agent` > the
+harness's own `my-rust-harness/<version>`. The default deliberately names this
+harness rather than copying an admitted client: a gateway that gates on identity
+should see what it is talking to, and a relay that only admits named clients has to
+be told which one it thinks this is. A blank value is ignored.
+
+The `403` is classified as `Failure::Auth`, like a bad key, so `retry.rs` inspects the
+body and reports the two causes differently: `client_not_allowed` gets advice about
+the header, not the key.
+
+### Gateways that only answer streamed requests
+
+A second, unrelated rule of the same kind: some relays refuse non-streamed
+responses (`403 batch_processing_not_allowed`, "Error error error").
+The tool loop streams by default (`SessionOptions::stream` is `true`), so a session
+works; a **one-shot** — `/compact`, `/dream`, `/memorize`, a scheduled `propose` run,
+an agent's generated system prompt — is non-streaming by construction (`complete` and
+`complete_responses` force `stream: false`) and will be refused by such a gateway.
+The advice for that `403` says so instead of suggesting a flag that cannot help.
+
+---
+
 ## Tests
 
 | Where | What it pins |

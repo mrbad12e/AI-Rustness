@@ -190,6 +190,28 @@ impl Failure {
                 "the conversation no longer fits the model's context window, so retrying cannot \
                  help. Run /compact to summarise it, or start a new session with /new.",
             ),
+            // A gateway that gates on the *client* rather than the key answers the
+            // same `403` a bad credential does, and its body is the only thing that
+            // tells them apart. Named separately because the advice is opposite:
+            // changing the key cannot help, and the header can.
+            Failure::Auth { body, .. } if body.contains("client_not_allowed") => Some(
+                "the gateway admits only named clients and reads the `User-Agent` header to \
+                 decide — the key was not the problem. Set `user_agent` in \
+                 `.agents/config.toml` (or HARNESS_USER_AGENT for one run) to a client it \
+                 admits, then retry.",
+            ),
+            // The same class of gateway rule, one setting further in: it answers only
+            // streamed requests, so a non-streamed one-shot is refused before the
+            // model is ever reached. The advice does not pretend a flag fixes it —
+            // `/stream` is a session option and a one-shot is non-streaming by
+            // construction.
+            Failure::Auth { body, .. }
+                if body.contains("batch_processing") || body.contains("stream=true") => Some(
+                "the gateway answers only streamed requests, and this one was sent whole. A \
+                 session turn already streams (`/stream on`); a one-shot (/compact, /dream, \
+                 /memorize) is non-streaming by construction, so it cannot run against a \
+                 gateway with this rule.",
+            ),
             Failure::Auth { .. } => Some(
                 "the provider rejected the credentials, so retrying cannot help. Set the key for \
                  this provider (see /provider) and check what the key is allowed to reach.",
@@ -539,6 +561,43 @@ mod tests {
         assert!(matches!(bad_request, Failure::Other { status: 400, .. }));
         assert!(!bad_request.is_retryable());
         assert_eq!(bad_request.advice(), None);
+    }
+
+    /// A gateway that gates on *who is calling* answers the same `403` a bad key
+    /// does, so the body is the only thing that tells them apart — and the advice
+    /// has to disagree with the credential advice, because a new key cannot fix a
+    /// header. Both gateways in the wild are pinned here.
+    #[test]
+    fn a_client_side_403_gets_advice_about_the_header_not_the_key() {
+        use reqwest::StatusCode;
+
+        let client_gate = Failure::from_status(
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"code":"client_not_allowed","message":"Error error error"}}"#
+                .into(),
+            None,
+        );
+        assert!(matches!(client_gate, Failure::Auth { status: 403, .. }));
+        let advice = client_gate.advice().expect("a gated 403 is worth explaining");
+        assert!(advice.contains("user_agent"), "{advice}");
+        assert!(advice.contains("HARNESS_USER_AGENT"), "{advice}");
+        assert!(!advice.contains("Set the key"), "{advice}");
+
+        let stream_gate = Failure::from_status(
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"code":"batch_processing_not_allowed","message":"Error error error"}}"#
+                .into(),
+            None,
+        );
+        assert!(matches!(stream_gate, Failure::Auth { .. }));
+        let advice = stream_gate.advice().expect("a stream-only 403 is worth explaining");
+        assert!(advice.contains("/stream on"), "{advice}");
+
+        // An ordinary 401 keeps the credential advice: a missing key must never be
+        // reported as a header problem.
+        let bad_key = Failure::from_status(StatusCode::UNAUTHORIZED, "invalid api key".into(), None);
+        let advice = bad_key.advice().expect("a bad key is worth explaining");
+        assert!(advice.contains("Set the key"), "{advice}");
     }
 
     /// The message shape is what `TurnReport::failure`, a sub-agent's

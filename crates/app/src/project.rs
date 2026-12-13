@@ -100,6 +100,15 @@ pub struct ProjectConfig {
     /// escape hatch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context_window: Vec<ContextWindowSetting>,
+    /// The `User-Agent` this project's requests present to the provider.
+    ///
+    /// `reqwest` sends none by default, and some gateways refuse a request that
+    /// does not carry a *recognised* one (`403 client_not_allowed`, naming the
+    /// clients they admit) — the identity, not the key, is what is being gated.
+    /// Omitted means the harness's own name; `HARNESS_USER_AGENT` overrides this
+    /// for a single run. See `chat::http`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
     /// Cache TTL for identical non-streaming requests, in seconds.
     ///
     /// When set to a positive value, repeated requests with the same model,
@@ -392,6 +401,12 @@ impl ProjectConfig {
         }
         if other.cache_ttl_secs.is_some() {
             self.cache_ttl_secs = other.cache_ttl_secs;
+        }
+        // Overlaid like the rest, so a user-level identity applies to every project
+        // and one project can present a different one without editing the file the
+        // others read.
+        if other.user_agent.is_some() {
+            self.user_agent = other.user_agent;
         }
         if !other.fallback.is_empty() {
             self.fallback = other.fallback;

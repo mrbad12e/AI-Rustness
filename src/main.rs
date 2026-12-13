@@ -389,6 +389,16 @@ fn install_project_config() -> app::project::Loaded {
     if let Some(ttl) = chat::cache::ttl() {
         eprintln!("config: response caching enabled (TTL {}s)", ttl.as_secs());
     }
+    // The client identity is process-wide for the same reason: it is installed
+    // before the one `reqwest::Client` this run uses is built, so a turn, its
+    // `/models` lookup and its compaction cannot present different identities to
+    // the same gateway. A gateway that gates on the header answers `403`, so the
+    // value is reported rather than kept silent.
+    if let Some(agent) = loaded.config.user_agent.as_deref()
+        && chat::http::set_user_agent(agent)
+    {
+        eprintln!("config: User-Agent {}", chat::http::user_agent());
+    }
     install_image_provider(&loaded.config);
     // The embedding endpoint for the optional semantic search, installed before any
     // turn can call `semantic_search`. A failure here is a warning, not a refusal: the
@@ -791,7 +801,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     };
 
-    let client = reqwest::Client::new();
     let db_path = database_path(&cli)?;
     let mut store = Store::open(&db_path)?;
     // `--continue` names no id: it means "the newest conversation started here".
@@ -845,6 +854,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // has to be in place before the first turn builds its tool list, and the rest of
     // it (prices, model preference, retry budgets) is read where it is needed.
     let project_config = install_project_config();
+    // Built *after* the config, because the identity it carries is part of it:
+    // `chat::http` installs the `User-Agent` above, and a client built before that
+    // would go out with the default for the whole run.
+    let client = chat::http::client();
 
     if cli.list {
         print_sessions(&store)?;

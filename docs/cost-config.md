@@ -150,6 +150,12 @@ request_timeout_secs  = 600
 # Zero (the default) disables caching. HARNESS_CACHE_TTL_SECS overrides this.
 cache_ttl_secs = 3600
 
+# What the provider sees as the client. `reqwest` sends no User-Agent by default
+# and some gateways refuse a request without a recognised one (403
+# client_not_allowed), so a relay that only admits named clients is told which
+# name to expect here. HARNESS_USER_AGENT overrides it for one run.
+# user_agent = "opencode/2.0.0"
+
 # Tools this project never offers the model.
 disabled_tools = ["web_search", "web_fetch"]
 
@@ -245,6 +251,11 @@ Per-item problems cost one item, not the file:
   (thresholds that cross are worse than none).
 
 Unknown *keys* are ignored, so a setting written for a newer binary still loads.
+
+TOML sections own everything after their header, so a top-level setting written
+below `[embedding]` or `[image]` is read as part of that section and silently has no
+effect at the top level — keep `model`, `provider`, `user_agent` and the rest above
+the first `[section]`.
 
 ### What a config file cannot do
 

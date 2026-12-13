@@ -11,6 +11,9 @@
 //!   `gemini`) behind one `Wire` seam, so the retry loop and the tool loop are
 //!   shared and only the shapes differ.
 //! - `history`: persisted rows <-> API-shaped messages.
+//! - `http`: the one `reqwest::Client` constructor, so every provider request
+//!   carries the same `User-Agent` (see `http` for why that header decides a
+//!   gateway's answer).
 //! - `observer`: plain-stdout output.
 //! - `responses`: one-shot Responses API request (used by compaction).
 //! - `retry`: the one retry policy every provider request shares, including the
@@ -28,6 +31,7 @@ mod cancel;
 mod complete;
 mod dialect;
 mod history;
+pub mod http;
 mod observer;
 mod responses;
 pub mod retry;
@@ -133,3 +137,7 @@ mod cancel_tests;
 #[cfg(test)]
 #[path = "../test/chat/mod.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../test/http.rs"]
+mod http_tests;
