@@ -1,0 +1,39 @@
+//! The coordinator's plan contract: what an orchestrator may propose, and what the
+//! code accepts.
+//!
+//! This crate is the *validation* half of `coordinator::start`
+//! (`docs/swarm-architecture.md` §14, Slice B). It deliberately depends on nothing
+//! that can reach the network, a database or a terminal: a plan is judged here, so
+//! every rejection is a test that needs no API key and no server. The runtime half —
+//! the orchestrator turn, worker attempts, the mailbox — lives above it.
+//!
+//! The three moving parts:
+//!
+//! - [`plan`]: the JSON shape an orchestrator proposes (§4's schema), parsed with
+//!   `deny_unknown_fields`, because a control message whose field this build does not
+//!   understand must be refused rather than half-applied.
+//! - [`limits`]: the run-level ceilings a proposal is measured against.
+//! - [`validate`]: the rules, each with a stable code and an audit sentence, so a
+//!   refused plan can be answered in one turn with the whole list of faults.
+//!
+//! What this crate does **not** decide: permission rules (an accepted plan grants
+//! nothing — the worker's policy is derived separately), workspace creation, and
+//! whether a run may start at all (that is `RunRequest` and the human's consent).
+
+pub mod budget;
+pub mod candidates;
+pub mod limits;
+pub mod plan;
+pub mod validate;
+
+pub use budget::Budget;
+pub use candidates::Candidates;
+pub use limits::Limits;
+pub use plan::{Capability, ProposedPlan, ProposedTask, WorkspaceMode};
+pub use validate::{
+    AcceptedPlan, AcceptedTask, Context, Refused, Rejection, parse_plan, validate_plan,
+};
+
+#[cfg(test)]
+#[path = "../test/plan.rs"]
+mod tests;

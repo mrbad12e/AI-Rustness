@@ -277,7 +277,12 @@ Tentative boundary, to validate with dependency graph before code:
 
 - `crates/mailbox`: ACP envelope/payload types, validation, actor/recipient/cursor domain types, `Mailbox` trait. No SQLite, HTTP, model/provider, or terminal UI dependency.
 - `crates/store`: migration and SQLite persistence for swarm rows/events/messages/mailbox. Expose domain-oriented methods or an implementation adapter without depending on `tools`/`chat`.
-- `crates/swarm` (candidate): state machine, command validation, scheduler/coordinator interfaces, budgets, plan validation. Could depend on `mailbox`, `store` adapter traits, and lightweight protocol types; must not depend on terminal UI.
+- `crates/swarm`: **exists** — plan shape, `Limits`, `Candidates`, and validation. It
+  depends only on `agents` (name validation), `serde` and `serde_json`, which keeps the
+  judgement offline and testable. The runtime half (orchestrator turn, worker attempts,
+  scheduler) lands here too, and *that* half will need `chat`; keeping the validator in
+  its own module is what stops a plan test from needing a provider. `mailbox` and
+  `store` stay below it.
 - `crates/chat`: existing provider turn loop. Add explicit runtime context/worker-turn seams only as needed; avoid putting durable run state machine here.
 - `crates/tools`: worker tools and `ToolRuntimeContext` adapters; maintain permission and sandbox enforcement. Do not add a second shell execution path.
 - binary/app/repl/TUI: host provider/persona configuration, user-facing entry point (TBD), interaction/approval responder, dashboard/event forwarding.
@@ -298,6 +303,30 @@ Create internal ACP types and SQLite tables; tests cover event append, mailbox s
 Build a coordinator that creates a run, calls a dedicated orchestrator model turn with `swarm-god` instructions, accepts only a bounded typed plan, validates it, and stores it for inspection. No workers or commands run yet. Pick an entry point separately; it must invoke this API.
 
 **Done when:** malformed, over-budget, cyclic, unauthorized, unknown-agent, or workspace-escaping plans are rejected in code, with an audit reason.
+
+**Status: half landed.** The plan contract exists as `crates/swarm` — the proposal
+shape, `Limits`, `Candidates`, and a validator that returns every fault in one pass
+with a stable code and audit sentence (`cargo test -p swarm`: 28 tests, no network).
+Decisions taken while building it, because they are easier to defend in code:
+
+- **A role is a label and grants nothing**, so only its shape is checked; a
+  user-defined role is legitimate. `capability_profile` is the axis that decides the
+  tool set, and it is the axis the validator refuses on.
+- **Writes are refused wholesale in v1.** `repo_write` and `isolated_worktree` are
+  rejected through one `Context::allow_writes` flag rather than a hardcoded rule, so
+  Slice F flips one value — and the rejection says which slice is missing, because a
+  generic "not allowed" would leave an orchestrator guessing.
+- **The default `Candidates` is empty**, so a caller that forgets to fill it in
+  refuses every named provider or agent instead of launching an unknown model.
+- **`..` in a workspace path is refused, not normalised**: the worktree may not exist
+  yet, so no canonical path is available, and refusing the component is the
+  fail-closed reading.
+- **A task with no acceptance criterion is refused**: otherwise "completed" is the
+  worker's own opinion, the one judgement a swarm must not take on trust.
+
+Still to come in Slice B: the orchestrator turn itself (prompt with `include_str!`,
+the plan/action tool set registered only for that turn), `coordinator::start`, and
+persisting an accepted plan through the ledger. The first-run mode is sequential.
 
 ### Slice C — one sequential worker + mailbox tools
 
@@ -335,4 +364,7 @@ Implement managed worktrees, path-bound tools/sandbox, recovery/cleanup, diff an
 8. Which workspace is initial default, and what is the consent UX before a worker can edit?
 9. Should sleeping tasks wake on mailbox delivery in v1, or only on explicit resume?
 10. How do run budgets roll into existing `usage_events` and `/cost` without double-counting orchestrator/worker calls?
-11. §4 draws no failure edge out of `created` or `planning`, so a run that cannot be planned has no path to `failed` or `cancelling`. `SwarmStatus` implements the diagram literally and therefore rejects those transitions; add the edges (and nothing fancier) before Slice B needs to fail a run early.
+11. ~~§4 draws no failure edge out of `created` or `planning`.~~ **Resolved:** §4 now
+    draws `created -> failed` and `planning -> failed | cancelling`, and
+    `SwarmStatus` implements them. There is deliberately still no `created ->
+    completed` shortcut, so a run cannot claim work it never planned.
