@@ -5,5 +5,11 @@ edition.workspace = true
 
 [dependencies]
 agents = { path = "../agents" }
+anyhow.workspace = true
+chat = { path = "../chat" }
+chat-protocol = { path = "../chat-protocol" }
+reqwest.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
+store = { path = "../store" }
+uuid.workspace = true

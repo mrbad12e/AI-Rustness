@@ -22,12 +22,16 @@
 
 pub mod budget;
 pub mod candidates;
+pub mod coordinator;
+pub mod format;
 pub mod limits;
 pub mod plan;
 pub mod validate;
 
 pub use budget::Budget;
+pub use coordinator::{RunRequest, StartedRun, start, system_prompt};
 pub use candidates::Candidates;
+pub use format::{extract_json, plan_format};
 pub use limits::Limits;
 pub use plan::{Capability, ProposedPlan, ProposedTask, WorkspaceMode};
 pub use validate::{
@@ -36,4 +40,8 @@ pub use validate::{
 
 #[cfg(test)]
 #[path = "../test/plan.rs"]
-mod tests;
+mod plan_tests;
+
+#[cfg(test)]
+#[path = "../test/coordinator.rs"]
+mod coordinator_tests;

@@ -59,6 +59,26 @@ fn recorded_usage_is_summed_per_session_and_by_kind() {
 }
 
 #[test]
+fn a_swarm_request_is_its_own_kind_and_round_trips_through_the_stored_spelling() {
+	// The swarm's own review question (§15 q10) is whether orchestrator and worker
+	// requests are counted once. They are: one row per request, and `swarm` is a
+	// distinct kind rather than "other", so the breakdown in `/cost` shows it.
+	assert_eq!(RequestKind::Swarm.as_str(), "swarm");
+	assert_eq!(RequestKind::from_str("swarm"), RequestKind::Swarm);
+	// The schema keeps the vocabulary in code precisely so a new kind needs no
+	// migration; an older or newer binary reading the row must not fail.
+	assert_eq!(RequestKind::from_str("orchestrator"), RequestKind::Other);
+
+	let mut store = Store::open_in_memory().unwrap();
+	let session = new_session(&mut store);
+	store
+		.record_usage(&session.id, RequestKind::Swarm, "planner", 800, 400)
+		.unwrap();
+	let report = store.usage_report(Some(&session.id)).unwrap();
+	assert_eq!(report.by_kind, vec![(RequestKind::Swarm, 1, 800, 400)]);
+}
+
+#[test]
 fn a_session_with_no_usage_reports_nothing_rather_than_zero_requests() {
 	let mut store = Store::open_in_memory().unwrap();
 	let session = new_session(&mut store);
