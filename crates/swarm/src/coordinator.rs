@@ -55,7 +55,7 @@ const ECHO_CHARS: usize = 2_000;
 
 /// What every entry point must supply.
 ///
-/// One struct, constructed by `/swarm` and — later — by any other surface, so an entry
+/// One struct, constructed by the `@swarm-god` mention and — later — by any other surface, so an entry
 /// point cannot carry its own execution or permission logic.
 pub struct RunRequest {
     /// What the human asked for, verbatim.
@@ -104,7 +104,7 @@ pub async fn start(
     );
     ensure!(
         !request.goal.trim().is_empty(),
-        "a run needs a goal: `/swarm <goal>` describes what to accomplish"
+        "a run needs a goal: `@swarm-god <goal>` describes what to accomplish"
     );
 
     let run_id = uuid::Uuid::now_v7().to_string();
@@ -113,6 +113,7 @@ pub async fn start(
         .create_run(
             &run_id,
             &request.owner_session_id,
+            &request.orchestrator.id,
             &root,
             SwarmStatus::Created,
             PROTOCOL_VERSION,

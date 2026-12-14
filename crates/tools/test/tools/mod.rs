@@ -260,6 +260,8 @@ mod web_tools;
 mod todo_tools;
 mod descriptions;
 mod knowledge_tools;
+#[path = "swarm_tools.rs"]
+mod swarm_tools;
 mod semantic_tools;
 mod decision_tools;
 mod subagent_tools;

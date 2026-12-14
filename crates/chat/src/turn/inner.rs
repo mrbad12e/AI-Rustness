@@ -43,6 +43,16 @@ pub(super) async fn run_turn_inner<'a>(
         session.parent_id.clone()
     };
 
+    // The swarm run channel resolves its run from this session, so the session is
+    // what travels — never a run id. `spawn` and `mailbox_send` look the run up
+    // through it (`store::Store::run_for_orchestrator`), which is why a model cannot
+    // address a foreign run and an ordinary session resolves to none.
+    let swarm_session = tools::SwarmSession {
+        session_id: session.id.clone(),
+        parent_id: session.parent_id.clone(),
+        agent: session.agent.clone(),
+    };
+
     // TODO items belong to the session whose turn created them, not to the whole
     // delegation tree. The leader's plan and an explorer's checklist are separate
     // work: sharing one list made the pane unreadable and let either side toggle
@@ -828,11 +838,16 @@ pub(super) async fn run_turn_inner<'a>(
                 let run = note_run.clone();
                 let owner = todo_owner.clone();
                 let label = todo_label.clone();
+                let swarm = swarm_session.clone();
                 match tokio::task::spawn_blocking(move || {
                     let result = tools::with_background_owner(Some(&owner), || {
                         tools::with_decision_owner(Some(&owner), Some(&label), || {
                             tools::with_todo_owner(Some(&owner), Some(&label), || {
-                                tools::with_note_scope(Some(&run), || execute_tool(&name, &args))
+                                tools::with_swarm_scope(Some(&swarm), || {
+                                    tools::with_note_scope(Some(&run), || {
+                                        execute_tool(&name, &args)
+                                    })
+                                })
                             })
                         })
                     });

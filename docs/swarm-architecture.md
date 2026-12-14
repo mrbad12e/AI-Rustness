@@ -305,10 +305,14 @@ Build a coordinator that creates a run, calls a dedicated orchestrator model tur
 
 **Done when:** malformed, over-budget, cyclic, unauthorized, unknown-agent, or workspace-escaping plans are rejected in code, with an audit reason.
 
-**Status: half landed.** The plan contract exists as `crates/swarm` — the proposal
-shape, `Limits`, `Candidates`, and a validator that returns every fault in one pass
-with a stable code and audit sentence (`cargo test -p swarm`: 28 tests, no network).
-Decisions taken while building it, because they are easier to defend in code:
+**Status: landed, except the entry point.** `crates/swarm` holds the plan contract (the
+proposal shape, `Limits`, `Candidates`, and a validator that returns every fault in one
+pass with a stable code and audit sentence) and `coordinator::start`, which creates a run,
+asks for one plan through a tool-less request held to a response schema, judges it, and
+records every outcome in the ledger. Proven end to end against the scripted provider
+(`python3 fake-model/run_swarm_plan.py`: accepted first try, refused-then-corrected,
+never-planned → `failed`). Decisions taken while building it, because they are easier to
+defend in code:
 
 - **A role is a label and grants nothing**, so only its shape is checked; a
   user-defined role is legitimate. `capability_profile` is the axis that decides the
@@ -325,7 +329,26 @@ Decisions taken while building it, because they are easier to defend in code:
 - **A task with no acceptance criterion is refused**: otherwise "completed" is the
   worker's own opinion, the one judgement a swarm must not take on trust.
 
-Still to come: Slice C's `spawn` and the first worker. **There is no `/swarm` command** —
+**The plan is read as structured output, not a `swarm_propose_plan` tool.** A
+coordinator-owned tool would have to be executed by the harness tool loop, and
+`execute_tool` is its only executor — synchronous, with no seam for a call that belongs to
+a run rather than a session. The tool form earns its keep when the orchestrator has a
+*multi-action* loop (Slice C); for one bounded proposal a tool-less `chat::complete` cannot
+do anything else with the model. A test pins the schema's required fields and every enum
+spelling to what serde accepts, which is the "prompt and contract ship together" guarantee
+the code-owned prompt buys.
+
+**The run channel landed with it.** `mailbox_send` (any session in a run) and
+`mailbox_recv` (the orchestrator only) resolve their run **from the calling session**:
+`chat::run_turn` installs a `SwarmSession` scope around each tool call and
+`Store::run_for_orchestrator` turns it into a run, so no run id appears in a prompt or an
+argument and a model cannot address a foreign run. A worker's identity comes from
+`sessions.agent` (`swarm-worker:explorer` → `worker:explorer`), which is what makes a
+report attributable. `worker_tools()` is the worker's list — `mailbox_send` in,
+`mailbox_recv` and `spawn` out, refused twice (out of the list, and again in dispatch,
+because a replayed transcript can name a tool a config change removed).
+
+Still to come: `spawn` itself and the first worker turn. **There is no `/swarm` command** —
 the entry point is the `@swarm-god <goal>` mention, which the repl resolves to
 `coordinator::start`; see the entry-point decision in [`swarm.md`](swarm.md) for why a
 mention is root-only by construction while a slash command needed a refusal check. A bare

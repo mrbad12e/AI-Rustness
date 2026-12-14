@@ -25,6 +25,7 @@ mod memory;
 mod search;
 mod semantic;
 mod spec;
+mod swarm;
 mod todos;
 mod web;
 mod background;
@@ -36,6 +37,7 @@ pub(crate) use memory::*;
 pub(crate) use search::*;
 pub(crate) use semantic::*;
 pub(crate) use spec::*;
+pub(crate) use swarm::{mailbox_recv, mailbox_send};
 pub(crate) use todos::*;
 pub(crate) use web::*;
 
@@ -52,6 +54,8 @@ pub use images::{
 	ImageConfig, LoadedImage, MAX_IMAGE_BYTES, configure_images, image_config, load_image,
 };
 pub use knowledge::{set_knowledge_db, with_note_scope};
+pub use spec::{WORKER_EXCLUDED_TOOLS, worker_tools};
+pub use swarm::{SwarmSession, current_swarm_scope, with_swarm_scope};
 
 /// Classify successful result bodies (without the transcript header) for both
 /// turn hints and historical /doctor counts. Errors are not empty searches.
