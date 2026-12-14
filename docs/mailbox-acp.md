@@ -174,6 +174,8 @@ Events describe facts (`run_created`, `plan_proposed`, `task_assigned`, `worker_
 
 `swarm_messages` stores envelope columns plus `payload_json`, `recipient_seq`, `delivery_state`, and optional `correlation_id`. Unique `(run_id, message_id)` enforces producer idempotency; unique `(run_id, recipient_kind, recipient_id, recipient_seq)` enforces mailbox order. Index `(run_id, recipient_kind, recipient_id, delivery_state, recipient_seq)` for pending reads. `swarm_mailbox_cursors` stores each recipient's acknowledged cursor and update time. Messages also produce event rows in the same transaction so the monitor's event timeline includes communication.
 
+**`delivery_state` is reserved, not live.** Implemented delivery is cursor-based: a reader asks for `recipient_seq > cursor` and `acknowledge` advances `swarm_mailbox_cursors`, so `send` does not write the column and nothing transitions it — it holds the schema default `pending` for every row. It is kept because the column, its index, and the `DeliveryState` type already exist and a transition pass (`delivered`/`consumed`/`failed` per attempt) would otherwise need a migration. Until that pass lands, do not read it as truth: a `pending` message may have been received and acknowledged many times.
+
 Do not duplicate provider transcripts in ACP. The message points to `session_id` and optional `message_seq` when evidence is a transcript message; task results carry a compact summary plus artifact references.
 
 ### `swarm_workspaces` (metadata only)

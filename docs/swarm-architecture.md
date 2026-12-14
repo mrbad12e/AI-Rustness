@@ -86,7 +86,7 @@ failed -> queued                    # explicit retry creates a new attempt
 blocked -> queued | cancelled      # after a resolved question/condition
 ```
 
-A task transition function validates the prior state and required data. Examples: `completed` requires a result record; `sleeping` requires a checkpoint; `assigned` requires a valid worker and workspace; `cancelled` records who requested it. The database stores events and current-state projections; state transitions occur through one domain API, not arbitrary `UPDATE` calls from UI code.
+A task transition function validates the prior state and required data. Examples: `completed` requires a result record; `sleeping` requires a checkpoint; `assigned` requires a valid worker and workspace; `cancelled` records who requested it. The database stores events and current-state projections; state transitions occur through one domain API, not arbitrary `UPDATE` calls from UI code. For runs that API exists: `store::SwarmStatus` is the typed form of this diagram, and `Store::set_run_status` refuses an edge the diagram does not draw and stamps `updated_at` in the same statement.
 
 ### Task plan schema (conceptual)
 
@@ -329,3 +329,4 @@ Implement managed worktrees, path-bound tools/sandbox, recovery/cleanup, diff an
 8. Which workspace is initial default, and what is the consent UX before a worker can edit?
 9. Should sleeping tasks wake on mailbox delivery in v1, or only on explicit resume?
 10. How do run budgets roll into existing `usage_events` and `/cost` without double-counting orchestrator/worker calls?
+11. §4 draws no failure edge out of `created` or `planning`, so a run that cannot be planned has no path to `failed` or `cancelling`. `SwarmStatus` implements the diagram literally and therefore rejects those transitions; add the edges (and nothing fancier) before Slice B needs to fail a run early.

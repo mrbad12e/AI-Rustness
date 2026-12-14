@@ -1,6 +1,20 @@
 //! Swarm runtime persistence over SQLite: runs, events, mailbox messages,
 //! and mailbox cursors.
 //!
+//! `swarm_runs.status` is a [`SwarmStatus`], not a string: §4 of
+//! `docs/swarm-architecture.md` is a state machine, and a state the code cannot
+//! name is one the coordinator would have to guess about. The column stays
+//! `TEXT` with no `CHECK` — the only writers are `create_run` and
+//! `set_run_status`, both of which take the enum, and enforcing it in SQLite
+//! would mean rebuilding `swarm_runs` and every cascading child for a constraint
+//! the API already holds.
+//!
+//! `swarm_messages.delivery_state` is **reserved, not live**: delivery is
+//! cursor-based (a reader asks for `recipient_seq > cursor` and `acknowledge`
+//! advances `swarm_mailbox_cursors`), so `send` leaves the column at its schema
+//! default and nothing transitions it. A later transition pass can use it
+//! without a migration.
+//!
 //! `SqliteMailbox` implements `mailbox::Mailbox` on top of `Store`, guarded by
 //! `Arc<Mutex<Store>>` because `Store` is `Send + !Sync`. A mailbox is bound
 //! to a single run at construction, which is how cross-run isolation is
@@ -110,12 +124,15 @@ impl mailbox::Mailbox for SqliteMailbox {
             )
             .context("allocating recipient sequence")?;
 
+        // `delivery_state` is deliberately absent from this column list: it is
+        // reserved for a later transition pass, and cursor-based delivery is
+        // what actually decides whether a message was seen.
         tx.execute(
             "INSERT INTO swarm_messages
              (message_id, run_id, task_id, worker_id, attempt_id,
               sender_kind, sender_id, recipient_kind, recipient_id,
-              correlation_id, kind, payload_json, recipient_seq, delivery_state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'pending')",
+              correlation_id, kind, payload_json, recipient_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 message.message_id.as_str(),
                 self.run_id.as_str(),
@@ -300,6 +317,28 @@ fn into_rusqlite(error: anyhow::Error) -> rusqlite::Error {
     )
 }
 
+/// Maps a `swarm_events` row (in the column order every query in this module
+/// selects) to a [`SwarmEvent`]. Shared so `append_event`'s read-back and
+/// `list_events` cannot disagree about what a row means.
+#[allow(dead_code)]
+fn event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SwarmEvent> {
+    Ok(SwarmEvent {
+        id: row.get(0)?,
+        run_id: row.get(1)?,
+        seq: row.get(2)?,
+        task_id: row.get(3)?,
+        worker_id: row.get(4)?,
+        attempt_id: row.get(5)?,
+        actor_kind: row.get(6)?,
+        actor_id: row.get(7)?,
+        event_type: row.get(8)?,
+        payload_json: serde_json::from_str(&row.get::<_, String>(9)?)
+            .context("decoding event payload")
+            .map_err(into_rusqlite)?,
+        created_at: row.get(10)?,
+    })
+}
+
 /// Renders an optional `&str` as a SQL text value (`""` when absent).
 #[allow(dead_code)]
 fn opt_str(id: Option<&str>) -> String {
@@ -328,13 +367,117 @@ fn parse_delivery_state(value: String) -> Result<DeliveryState> {
 
 // --- Store-level swarm API --------------------------------------------------
 
+/// The run state machine from `docs/swarm-architecture.md` §4.
+///
+/// The database stores the text form; every read parses it through this type, so
+/// a row whose status this build does not know is an error rather than a run the
+/// coordinator silently mis-drives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwarmStatus {
+    Created,
+    Planning,
+    Active,
+    Sleeping,
+    Blocked,
+    Completed,
+    Failed,
+    Cancelling,
+    Cancelled,
+}
+
+impl SwarmStatus {
+    /// Every state, in the order §4 introduces them.
+    pub const ALL: [Self; 9] = [
+        Self::Created,
+        Self::Planning,
+        Self::Active,
+        Self::Sleeping,
+        Self::Blocked,
+        Self::Completed,
+        Self::Failed,
+        Self::Cancelling,
+        Self::Cancelled,
+    ];
+
+    /// The stored text form.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Planning => "planning",
+            Self::Active => "active",
+            Self::Sleeping => "sleeping",
+            Self::Blocked => "blocked",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelling => "cancelling",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// `completed`, `failed` and `cancelled` end a run: a later user request
+    /// opens a new run linked to this one instead of reopening its history.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    /// The transitions §4 permits.
+    ///
+    /// Two edges §4 does not draw are deliberately absent: `created -> failed`
+    /// and `planning -> failed | cancelling`. A run that cannot be planned
+    /// therefore has no way to terminate yet; §15 of the architecture doc
+    /// records that as an open question. Inventing the edge here would put the
+    /// code and the diagram back out of step, which is the drift this type
+    /// exists to stop.
+    pub fn can_transition_to(self, next: Self) -> bool {
+        match self {
+            Self::Created => matches!(next, Self::Planning),
+            Self::Planning => matches!(next, Self::Active),
+            Self::Active => matches!(
+                next,
+                Self::Sleeping | Self::Blocked | Self::Completed | Self::Failed | Self::Cancelling
+            ),
+            Self::Sleeping => {
+                matches!(next, Self::Active | Self::Blocked | Self::Cancelling)
+            }
+            Self::Blocked => matches!(next, Self::Planning | Self::Active | Self::Cancelling),
+            Self::Cancelling => matches!(next, Self::Cancelled | Self::Failed),
+            Self::Completed | Self::Failed | Self::Cancelled => false,
+        }
+    }
+}
+
+impl std::str::FromStr for SwarmStatus {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Ok(match value {
+            "created" => Self::Created,
+            "planning" => Self::Planning,
+            "active" => Self::Active,
+            "sleeping" => Self::Sleeping,
+            "blocked" => Self::Blocked,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "cancelling" => Self::Cancelling,
+            "cancelled" => Self::Cancelled,
+            other => anyhow::bail!("unknown swarm run status {other:?}"),
+        })
+    }
+}
+
+impl std::fmt::Display for SwarmStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// One persisted swarm run.
 #[derive(Debug, Clone)]
 pub struct SwarmRun {
     pub id: String,
     pub owner_session_id: String,
     pub project_root: String,
-    pub status: String,
+    pub status: SwarmStatus,
     pub protocol_version: i64,
     pub created_at: String,
     pub updated_at: String,
@@ -379,12 +522,17 @@ pub struct SwarmMessage {
 
 impl Store {
     /// Creates a swarm run row. Returns an error if the run id already exists.
+    ///
+    /// The caller chooses the initial status — a coordinator-created run starts
+    /// at [`SwarmStatus::Created`], while a run reconstructed from another
+    /// machine may start further along. The state machine governs *transitions*
+    /// (see [`Store::set_run_status`]), not the first row.
     pub fn create_run(
         &mut self,
         run_id: &str,
         owner_session_id: &str,
         project_root: &str,
-        status: &str,
+        status: SwarmStatus,
         protocol_version: i64,
     ) -> Result<SwarmRun> {
         let tx = self.conn.transaction()?;
@@ -392,12 +540,61 @@ impl Store {
             "INSERT INTO swarm_runs
              (id, owner_session_id, project_root, status, protocol_version)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![run_id, owner_session_id, project_root, status, protocol_version],
+            params![
+                run_id,
+                owner_session_id,
+                project_root,
+                status.as_str(),
+                protocol_version
+            ],
         )
         .with_context(|| format!("creating swarm run {run_id}"))?;
         tx.commit()?;
         self.fetch_run(run_id)?
             .ok_or_else(|| anyhow::anyhow!("run {run_id} disappeared after insert"))
+    }
+
+    /// Moves a run to `next`, refusing a transition §4 does not permit and
+    /// bumping `updated_at` in the same statement.
+    ///
+    /// The current status is read inside the `BEGIN IMMEDIATE` transaction, so
+    /// two coordinators racing the same run get one winner and one rejection
+    /// rather than a lost check.
+    pub fn set_run_status(&mut self, run_id: &str, next: SwarmStatus) -> Result<SwarmRun> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting set_run_status transaction")?;
+
+        let stored: String = tx
+            .query_row(
+                "SELECT status FROM swarm_runs WHERE id = ?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("run {run_id} does not exist"))?;
+        let current = stored
+            .parse::<SwarmStatus>()
+            .with_context(|| format!("run {run_id} carries an unreadable status"))?;
+        ensure!(
+            current.can_transition_to(next),
+            "run {run_id} cannot move from {current} to {next}"
+        );
+
+        let changed = tx
+            .execute(
+                "UPDATE swarm_runs
+                 SET status = ?2, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE id = ?1",
+                params![run_id, next.as_str()],
+            )
+            .context("updating swarm run status")?;
+        ensure!(changed == 1, "run {run_id} disappeared during the status update");
+        tx.commit()?;
+
+        self.fetch_run(run_id)?
+            .ok_or_else(|| anyhow::anyhow!("run {run_id} disappeared after the status update"))
     }
 
     /// Appends an event to a run under `BEGIN IMMEDIATE`, allocating a
@@ -474,19 +671,12 @@ impl Store {
         .context("inserting swarm event")?;
         tx.commit()?;
 
-        Ok(SwarmEvent {
-            id: event_id,
-            run_id: run_id.to_string(),
-            seq,
-            task_id: task_id.to_string(),
-            worker_id: worker_id.to_string(),
-            attempt_id: attempt_id.to_string(),
-            actor_kind: actor_kind.to_string(),
-            actor_id: actor_id.to_string(),
-            event_type: event_type.to_string(),
-            payload_json: payload.clone(),
-            created_at: "".to_string(),
-        })
+        // Read the row back so `created_at` is the database's value rather than
+        // an invented `""`: the timestamp is written by the column default, and
+        // an event whose time is empty is an event nothing can order or
+        // correlate against a mailbox message.
+        self.fetch_event(&event_id)?
+            .ok_or_else(|| anyhow::anyhow!("event {event_id} disappeared after insert"))
     }
 
     /// Lists events for a run with `seq > after_seq`, ordered by `seq`,
@@ -505,23 +695,7 @@ impl Store {
              ORDER BY seq
              LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![run_id, after_seq, limit as i64], |row| {
-            Ok(SwarmEvent {
-                id: row.get(0)?,
-                run_id: row.get(1)?,
-                seq: row.get(2)?,
-                task_id: row.get(3)?,
-                worker_id: row.get(4)?,
-                attempt_id: row.get(5)?,
-                actor_kind: row.get(6)?,
-                actor_id: row.get(7)?,
-                event_type: row.get(8)?,
-                payload_json: serde_json::from_str(&row.get::<_, String>(9)?)
-                    .context("decoding event payload")
-                    .map_err(into_rusqlite)?,
-                created_at: row.get(10)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![run_id, after_seq, limit as i64], event_from_row)?;
         let mut events = Vec::new();
         for row in rows {
             events.push(row.context("reading swarm event")?);
@@ -582,6 +756,16 @@ impl Store {
         Ok(messages)
     }
 
+    /// Reads one run, or `None` when the id is unknown.
+    ///
+    /// A row whose status this build cannot parse is an **error**, not `None`:
+    /// "this run is in a state I do not understand" and "there is no such run"
+    /// are different answers, and a monitor that shows the second for the first
+    /// is worse than one that shows a failure.
+    pub fn get_run(&self, run_id: &str) -> Result<Option<SwarmRun>> {
+        self.fetch_run(run_id)
+    }
+
     fn fetch_run(&self, run_id: &str) -> Result<Option<SwarmRun>> {
         self.conn
             .query_row(
@@ -594,12 +778,28 @@ impl Store {
                         id: row.get(0)?,
                         owner_session_id: row.get(1)?,
                         project_root: row.get(2)?,
-                        status: row.get(3)?,
+                        status: row
+                            .get::<_, String>(3)?
+                            .parse::<SwarmStatus>()
+                            .map_err(into_rusqlite)?,
                         protocol_version: row.get(4)?,
                         created_at: row.get(5)?,
                         updated_at: row.get(6)?,
                     })
                 },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn fetch_event(&self, event_id: &str) -> Result<Option<SwarmEvent>> {
+        self.conn
+            .query_row(
+                "SELECT id, run_id, seq, task_id, worker_id, attempt_id, actor_kind, actor_id,
+                        event_type, payload_json, created_at
+                 FROM swarm_events WHERE id = ?1",
+                params![event_id],
+                event_from_row,
             )
             .optional()
             .map_err(Into::into)

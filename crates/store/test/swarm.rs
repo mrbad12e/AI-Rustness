@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use crate::swarm::SqliteMailbox;
+use crate::swarm::{SqliteMailbox, SwarmStatus};
 use crate::Store;
 use mailbox::{
     Actor, ActorKind, Cursor, Mailbox, MessageId, MessageKind, NewMessage, Recipient, RecipientKind,
@@ -71,7 +71,7 @@ fn base_message(run_id: &RunId) -> NewMessage {
 
 fn create_run(store: &mut Store, run_id: &str) {
 	store
-		.create_run(run_id, "session-1", "/tmp/project", "planning", 1)
+		.create_run(run_id, "session-1", "/tmp/project", SwarmStatus::Planning, 1)
 		.unwrap();
 }
 
@@ -80,10 +80,10 @@ fn create_run_persists_and_reads_back() {
 	let mut store = temp_store();
 	let run_id = new_run_id();
 	let run = store
-		.create_run(&run_id, "session-1", "/tmp/project", "planning", 1)
+		.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Planning, 1)
 		.unwrap();
 	assert_eq!(run.id, run_id);
-	assert_eq!(run.status, "planning");
+	assert_eq!(run.status, SwarmStatus::Planning);
 	assert_eq!(run.protocol_version, 1);
 	assert_eq!(run.owner_session_id, "session-1");
 	assert_eq!(run.project_root, "/tmp/project");
@@ -97,7 +97,7 @@ fn duplicate_run_id_is_an_error() {
 	// A duplicate primary key is rejected: inserting the same run id twice must
 	// fail rather than silently overwriting the first row.
 	assert!(store
-		.create_run(&run_id, "session-1", "/tmp/project", "planning", 1)
+		.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Planning, 1)
 		.is_err());
 }
 
@@ -158,7 +158,7 @@ fn append_event_allocates_monotonic_seq_per_run() {
 fn append_event_rejects_invalid_actor_kind() {
 	let mut store = temp_store();
 	let run_id = new_run_id();
-	store.create_run(&run_id, "session-1", "/tmp/project", "planning", 1).unwrap();
+	store.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Planning, 1).unwrap();
 	let error = store
 		.append_event(&run_id, "", "", "", "alien", "x", "run_created", &json!({}))
 		.unwrap_err()
@@ -399,9 +399,9 @@ fn acknowledge_advances_cursor_and_re_read_is_empty() {
 fn cross_run_receive_never_sees_other_run_messages() {
 	let run_a = new_run_id();
 	let mut store = temp_store();
-	store.create_run(&run_a, "s", "/tmp", "planning", 1).unwrap();
+	store.create_run(&run_a, "s", "/tmp", SwarmStatus::Planning, 1).unwrap();
 	let run_b = new_run_id();
-	store.create_run(&run_b, "s", "/tmp", "planning", 1).unwrap();
+	store.create_run(&run_b, "s", "/tmp", SwarmStatus::Planning, 1).unwrap();
 
 	let mailbox_a = SqliteMailbox::new(store, RunId::new(run_a.clone()).unwrap());
 	let actor = new_actor(ActorKind::Orchestrator, "o-1");
@@ -448,4 +448,169 @@ fn migration_brings_user_version_to_17_and_tables_exist() {
 		.pragma_query_value(None, "user_version", |row| row.get(0))
 		.unwrap();
 	assert_eq!(version, crate::migrate::LATEST_SCHEMA_VERSION);
+}
+
+// --- the run state machine --------------------------------------------------
+
+#[test]
+fn run_status_round_trips_through_its_text_form() {
+	for status in SwarmStatus::ALL {
+		let parsed: SwarmStatus = status.as_str().parse().unwrap();
+		assert_eq!(parsed, status);
+		assert_eq!(parsed.to_string(), status.as_str());
+	}
+	assert_eq!(SwarmStatus::ALL.len(), 9);
+
+	let error = "paused".parse::<SwarmStatus>().unwrap_err().to_string();
+	assert!(error.contains("paused"), "{error}");
+}
+
+#[test]
+fn terminal_statuses_accept_no_transition() {
+	for terminal in [SwarmStatus::Completed, SwarmStatus::Failed, SwarmStatus::Cancelled] {
+		assert!(terminal.is_terminal());
+		for next in SwarmStatus::ALL {
+			assert!(!terminal.can_transition_to(next), "{terminal} -> {next}");
+		}
+	}
+	for status in [
+		SwarmStatus::Created,
+		SwarmStatus::Planning,
+		SwarmStatus::Active,
+		SwarmStatus::Sleeping,
+		SwarmStatus::Blocked,
+		SwarmStatus::Cancelling,
+	] {
+		assert!(!status.is_terminal(), "{status}");
+	}
+}
+
+#[test]
+fn set_run_status_walks_the_documented_path_and_bumps_updated_at() {
+	let mut store = temp_store();
+	let run_id = new_run_id();
+	let created = store
+		.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Created, 1)
+		.unwrap();
+	assert_eq!(created.status, SwarmStatus::Created);
+
+	// `strftime('%f')` is millisecond resolution, so a transition inside the same
+	// millisecond would be indistinguishable from one that never wrote.
+	std::thread::sleep(std::time::Duration::from_millis(5));
+	let planning = store.set_run_status(&run_id, SwarmStatus::Planning).unwrap();
+	assert_eq!(planning.status, SwarmStatus::Planning);
+	assert_eq!(planning.created_at, created.created_at);
+	assert_ne!(planning.updated_at, created.updated_at);
+
+	std::thread::sleep(std::time::Duration::from_millis(5));
+	let active = store.set_run_status(&run_id, SwarmStatus::Active).unwrap();
+	assert_eq!(active.status, SwarmStatus::Active);
+	assert_ne!(active.updated_at, planning.updated_at);
+}
+
+#[test]
+fn set_run_status_refuses_an_edge_the_state_machine_forbids() {
+	let mut store = temp_store();
+	let run_id = new_run_id();
+	store
+		.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Active, 1)
+		.unwrap();
+
+	let error = store
+		.set_run_status(&run_id, SwarmStatus::Created)
+		.unwrap_err()
+		.to_string();
+	assert!(error.contains("cannot move from active to created"), "{error}");
+
+	// A rejected transition writes nothing.
+	let unchanged = store.get_run(&run_id).unwrap().unwrap();
+	assert_eq!(unchanged.status, SwarmStatus::Active);
+
+	// A permitted one still works afterwards, and the next edge is refused.
+	let failed = store.set_run_status(&run_id, SwarmStatus::Failed).unwrap();
+	assert_eq!(failed.status, SwarmStatus::Failed);
+	assert!(store.set_run_status(&run_id, SwarmStatus::Active).is_err());
+}
+
+#[test]
+fn set_run_status_rejects_an_unknown_run() {
+	let mut store = temp_store();
+	let error = store
+		.set_run_status(&new_run_id(), SwarmStatus::Planning)
+		.unwrap_err()
+		.to_string();
+	assert!(error.contains("does not exist"), "{error}");
+}
+
+#[test]
+fn a_row_with_an_unreadable_status_fails_to_load() {
+	let mut store = temp_store();
+	let run_id = new_run_id();
+	create_run(&mut store, &run_id);
+	// Nothing in this module can write this value, which is the point: a
+	// hand-edited or future-versioned database must surface as an error rather
+	// than as a run whose status silently reads as something it is not.
+	store
+		.conn
+		.execute("UPDATE swarm_runs SET status = 'paused' WHERE id = ?1", [run_id.as_str()])
+		.unwrap();
+	let error = store.get_run(&run_id).unwrap_err().to_string();
+	assert!(error.contains("unknown swarm run status"), "{error}");
+	assert!(error.contains("paused"), "{error}");
+}
+
+#[test]
+fn append_event_returns_the_row_it_persisted() {
+	let mut store = temp_store();
+	let run_id = new_run_id();
+	create_run(&mut store, &run_id);
+
+	let event = store
+		.append_event(
+			&run_id,
+			"t-1",
+			"w-1",
+			"",
+			"orchestrator",
+			"o-1",
+			"task_assigned",
+			&json!({"k": 1}),
+		)
+		.unwrap();
+
+	// `created_at` comes from the column default, not from the caller: an event
+	// with no time cannot be ordered against the mailbox message it describes.
+	assert!(!event.created_at.is_empty());
+	assert!(event.created_at.ends_with('Z'), "{}", event.created_at);
+	assert_eq!(event.task_id, "t-1");
+	assert_eq!(event.worker_id, "w-1");
+	assert_eq!(event.payload_json, json!({"k": 1}));
+
+	let listed = store.list_events(&run_id, 0, 10).unwrap();
+	assert_eq!(listed.len(), 1);
+	assert_eq!(listed[0].id, event.id);
+	assert_eq!(listed[0].created_at, event.created_at);
+}
+
+#[test]
+fn send_leaves_delivery_state_at_its_schema_default() {
+	let run_id = new_run_id();
+	let mut store = temp_store();
+	create_run(&mut store, &run_id);
+	let mailbox = SqliteMailbox::new(store, RunId::new(run_id.clone()).unwrap());
+
+	let actor = new_actor(ActorKind::Orchestrator, "o-1");
+	mailbox.send(&actor, base_message(&RunId::new(run_id.clone()).unwrap())).unwrap();
+
+	// `delivery_state` is reserved: `send` does not write it, and cursor-based
+	// delivery (`receive` + `acknowledge`) is what records consumption, so the
+	// schema default is the honest value for a message nobody has read yet.
+	let messages = mailbox
+		.store
+		.lock()
+		.unwrap()
+		.list_messages(&run_id, "orchestrator", "o-1", 0, 10)
+		.unwrap();
+	assert_eq!(messages.len(), 1);
+	assert_eq!(messages[0].delivery_state, "pending");
 }
