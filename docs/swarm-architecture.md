@@ -325,13 +325,29 @@ Decisions taken while building it, because they are easier to defend in code:
 - **A task with no acceptance criterion is refused**: otherwise "completed" is the
   worker's own opinion, the one judgement a swarm must not take on trust.
 
-Still to come in Slice B: the orchestrator turn itself (prompt with `include_str!`,
-the plan/action tool set registered only for that turn), `coordinator::start`, and
-persisting an accepted plan through the ledger. The first-run mode is sequential.
+Still to come: Slice C's `spawn` and the first worker. **There is no `/swarm` command** —
+the entry point is the `@swarm-god <goal>` mention, which the repl resolves to
+`coordinator::start`; see the entry-point decision in [`swarm.md`](swarm.md) for why a
+mention is root-only by construction while a slash command needed a refusal check. A bare
+"what did my run do?" report is a store read (`Store::latest_run_for_session`), which
+belongs with the monitor rather than with the verb that spends money. The first-run mode is
+sequential.
 
 ### Slice C — one sequential worker + mailbox tools
 
-Run one worker at a time with explicit context. Add `mailbox_send/receive/ack`, status and checkpoint tools. A task completes/sleeps/blocks at turn boundaries. Resume manually. The monitor/query API can inspect this run.
+Run one worker at a time with explicit context. The orchestrator gets **`spawn`** — the
+only tool that turns an accepted task into work, intercepted by the turn loop because a
+worker is a nested async turn and `execute_tool` is synchronous. Workers get
+**`mailbox_send`** only; **`mailbox_recv`** is the orchestrator's, and **there is no
+`ack`** in v1 — the reader advances its cursor as it returns, since one reader cannot
+usefully do a two-phase read. `DeliveryState::Acknowledged` therefore stays unused beside
+`delivery_state`. A task completes/sleeps/blocks at turn boundaries. Resume manually. The
+monitor/query API can inspect this run.
+
+Two rules that come from measurement, not taste (see [`swarm.md`](swarm.md)): a worker
+attempt carries an **output cap** (nothing sends `max_tokens` today, and one child reached
+the provider's 32,000 ceiling) and its report is **clipped** before it enters the
+orchestrator's context.
 
 **Done when:** end-to-end run survives harness restart, duplicate delivery, cancellation, and worker failure without repeating non-idempotent effects silently.
 
