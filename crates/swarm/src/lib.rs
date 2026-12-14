@@ -45,3 +45,7 @@ mod plan_tests;
 #[cfg(test)]
 #[path = "../test/coordinator.rs"]
 mod coordinator_tests;
+
+#[cfg(test)]
+#[path = "../test/live.rs"]
+mod live_tests;

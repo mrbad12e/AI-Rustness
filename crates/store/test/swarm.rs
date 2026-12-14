@@ -486,6 +486,49 @@ fn terminal_statuses_accept_no_transition() {
 }
 
 #[test]
+fn runs_are_listed_newest_first_and_found_by_their_owning_session() {
+	let mut store = temp_store();
+	// Bare `/swarm` is a store read: it reports the owning session's newest run, so
+	// the two readers below are what it calls. `created_at` is millisecond-resolution,
+	// hence the sleeps.
+	let mut ids = Vec::new();
+	for index in 0..3 {
+		let run_id = new_run_id();
+		let owner = if index == 1 { "other-session" } else { "session-1" };
+		store
+			.create_run(&run_id, owner, "/tmp/project", SwarmStatus::Created, 1)
+			.unwrap();
+		ids.push(run_id);
+		std::thread::sleep(std::time::Duration::from_millis(5));
+	}
+
+	let listed: Vec<String> = store
+		.list_swarm_runs(10)
+		.unwrap()
+		.into_iter()
+		.map(|run| run.id)
+		.collect();
+	assert_eq!(listed, vec![ids[2].clone(), ids[1].clone(), ids[0].clone()]);
+
+	let newest = store.latest_run_for_session("session-1").unwrap().unwrap();
+	assert_eq!(newest.id, ids[2], "the newest run of *that* session");
+	assert!(store.latest_run_for_session("nothing").unwrap().is_none());
+
+	// A listing is bounded: the monitor must not be handed a whole history.
+	assert_eq!(store.list_swarm_runs(2).unwrap().len(), 2);
+
+	// An unreadable status is an error through every reader, not just `get_run`.
+	store
+		.conn
+		.execute("UPDATE swarm_runs SET status = 'paused' WHERE id = ?1", [&ids[0]])
+		.unwrap();
+	// `{:#}` because the cause is one level down: the listing adds a context line and
+	// `to_string` would show only that.
+	let error = format!("{:#}", store.list_swarm_runs(10).unwrap_err());
+	assert!(error.contains("unknown swarm run status"), "{error}");
+}
+
+#[test]
 fn a_run_that_cannot_be_planned_can_still_fail() {
 	let mut store = temp_store();
 	let run_id = new_run_id();

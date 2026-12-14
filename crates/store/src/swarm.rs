@@ -317,6 +317,27 @@ fn into_rusqlite(error: anyhow::Error) -> rusqlite::Error {
     )
 }
 
+/// Maps a `swarm_runs` row (in the column order every query in this module
+/// selects) to a [`SwarmRun`].
+///
+/// Shared for the reason [`event_from_row`] is: `fetch_run`, `list_runs` and
+/// `latest_run_for_session` must not disagree about what a row means, and the
+/// status parse in particular is the one place a reader could diverge.
+fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SwarmRun> {
+    Ok(SwarmRun {
+        id: row.get(0)?,
+        owner_session_id: row.get(1)?,
+        project_root: row.get(2)?,
+        status: row
+            .get::<_, String>(3)?
+            .parse::<SwarmStatus>()
+            .map_err(into_rusqlite)?,
+        protocol_version: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
+}
+
 /// Maps a `swarm_events` row (in the column order every query in this module
 /// selects) to a [`SwarmEvent`]. Shared so `append_event`'s read-back and
 /// `list_events` cannot disagree about what a row means.
@@ -766,6 +787,50 @@ impl Store {
         self.fetch_run(run_id)
     }
 
+    /// Runs newest first, bounded by `limit`.
+    ///
+    /// The listing exists for the two readers that need one without an id: bare
+    /// `/swarm` reporting the owning session's run, and (later) the monitor. It is
+    /// deliberately a plain list rather than a filter language — a query surface
+    /// that can express "every run with status X" is a control surface, and this
+    /// version is read-only.
+    pub fn list_swarm_runs(&self, limit: usize) -> Result<Vec<SwarmRun>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, owner_session_id, project_root, status, protocol_version,
+                    created_at, updated_at
+             FROM swarm_runs
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], run_from_row)?;
+        let mut runs = Vec::new();
+        for row in rows {
+            runs.push(row.context("reading swarm run")?);
+        }
+        Ok(runs)
+    }
+
+    /// The newest run owned by `owner_session_id`, or `None`.
+    ///
+    /// This is what a bare `/swarm` reports: a store read, so asking "what did my
+    /// run do?" costs no coordinator work and no model call.
+    pub fn latest_run_for_session(&self, owner_session_id: &str) -> Result<Option<SwarmRun>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, owner_session_id, project_root, status, protocol_version,
+                        created_at, updated_at
+                 FROM swarm_runs
+                 WHERE owner_session_id = ?1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1",
+                params![owner_session_id],
+                run_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     fn fetch_run(&self, run_id: &str) -> Result<Option<SwarmRun>> {
         self.conn
             .query_row(
@@ -773,20 +838,7 @@ impl Store {
                         created_at, updated_at
                  FROM swarm_runs WHERE id = ?1",
                 params![run_id],
-                |row| {
-                    Ok(SwarmRun {
-                        id: row.get(0)?,
-                        owner_session_id: row.get(1)?,
-                        project_root: row.get(2)?,
-                        status: row
-                            .get::<_, String>(3)?
-                            .parse::<SwarmStatus>()
-                            .map_err(into_rusqlite)?,
-                        protocol_version: row.get(4)?,
-                        created_at: row.get(5)?,
-                        updated_at: row.get(6)?,
-                    })
-                },
+                run_from_row,
             )
             .optional()
             .map_err(Into::into)

@@ -277,12 +277,13 @@ Tentative boundary, to validate with dependency graph before code:
 
 - `crates/mailbox`: ACP envelope/payload types, validation, actor/recipient/cursor domain types, `Mailbox` trait. No SQLite, HTTP, model/provider, or terminal UI dependency.
 - `crates/store`: migration and SQLite persistence for swarm rows/events/messages/mailbox. Expose domain-oriented methods or an implementation adapter without depending on `tools`/`chat`.
-- `crates/swarm`: **exists** — plan shape, `Limits`, `Candidates`, and validation. It
-  depends only on `agents` (name validation), `serde` and `serde_json`, which keeps the
-  judgement offline and testable. The runtime half (orchestrator turn, worker attempts,
-  scheduler) lands here too, and *that* half will need `chat`; keeping the validator in
-  its own module is what stops a plan test from needing a provider. `mailbox` and
-  `store` stay below it.
+- `crates/swarm`: **exists, both halves** — `plan`/`limits`/`candidates`/`validate` are
+  the offline contract, and `coordinator` + `format` are the run's first step. The
+  validator modules still depend only on `agents`, `serde` and `serde_json`, so the plan
+  tests need no provider; `coordinator` adds `chat`, `store` and `reqwest`, which is why
+  the split matters — a validation test never compiles the HTTP client's request path,
+  and the end-to-end tests are `#[ignore]`d so `cargo test` stays offline. `mailbox` and
+  `store` stay below both halves.
 - `crates/chat`: existing provider turn loop. Add explicit runtime context/worker-turn seams only as needed; avoid putting durable run state machine here.
 - `crates/tools`: worker tools and `ToolRuntimeContext` adapters; maintain permission and sandbox enforcement. Do not add a second shell execution path.
 - binary/app/repl/TUI: host provider/persona configuration, user-facing entry point (TBD), interaction/approval responder, dashboard/event forwarding.
