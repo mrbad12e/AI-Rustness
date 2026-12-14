@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::budget::Budget;
 use crate::candidates::Candidates;
 use crate::limits::Limits;
-use crate::plan::{Capability, ProposedPlan, WorkspaceMode};
+use crate::plan::{Capability, ProposedPlan, ProposedTask, WorkspaceMode};
 
 /// What the coordinator knows when it judges a proposal.
 #[derive(Debug, Clone)]
@@ -127,6 +127,10 @@ pub struct AcceptedTask {
     pub depends_on: Vec<String>,
     pub workspace_mode: WorkspaceMode,
     pub capability: Capability,
+    /// The checked write scopes, relative to the project root.
+    pub write_scopes: Vec<String>,
+    /// Whether the task must run with nothing else running.
+    pub exclusive: bool,
     /// Resolved absolute path, present only for an isolated worktree.
     pub workspace: Option<PathBuf>,
     pub acceptance: Vec<String>,
@@ -370,12 +374,27 @@ pub fn validate_plan(plan: &ProposedPlan, context: &Context) -> Result<AcceptedP
                 &mut refused,
                 "write-not-enabled",
                 format!(
-                    "{id} asks to edit files (`repo_write`), which this build cannot isolate: \
-                     writable workspaces are Slice F"
+                    "{id} asks to edit files (`repo_write`), which this run does not allow"
                 ),
             );
         }
-        if task.workspace_mode == WorkspaceMode::IsolatedWorktree && !context.allow_writes {
+        // One value, two surfaces: the compile here is the same one the runtime
+        // performs, so a plan cannot pass with scopes that a worker then fails to
+        // mount. It also refuses an empty scope list for `repo_write`.
+        let mut scopes: Vec<String> = Vec::new();
+        if context.allow_writes {
+            match crate::scope::compile(
+                task.capability_profile,
+                &task.write_scopes,
+                &context.root,
+            ) {
+                Ok(compiled) => {
+                    scopes = compiled.scopes.iter().map(|s| s.pattern.clone()).collect();
+                }
+                Err(error) => reject(&mut refused, error.code, format!("{id} {}", error.detail)),
+            }
+        }
+        if task.workspace_mode == WorkspaceMode::IsolatedWorktree {
             reject(
                 &mut refused,
                 "workspace-not-enabled",
@@ -456,12 +475,19 @@ pub fn validate_plan(plan: &ProposedPlan, context: &Context) -> Result<AcceptedP
                 depends_on: edges[index].iter().map(|dep| task_id(*dep)).collect(),
                 workspace_mode: task.workspace_mode,
                 capability: task.capability_profile,
+                write_scopes: scopes,
+                exclusive: task.exclusive,
                 workspace,
                 acceptance: task.acceptance.iter().map(|item| item.trim().to_string()).collect(),
                 budget: task.budget,
             })
         });
     }
+
+    // Conflicts are checked once the dependency graph is complete: the per-task
+    // walk above cannot see a later task's edges yet, and a false refusal would
+    // spend one of the run's few plan rounds on a plan that was already sound.
+    check_scope_conflicts(&proposed, &edges, &mut refused);
 
     if let Some(cycle) = find_cycle(&edges) {
         refused.push(
@@ -520,6 +546,58 @@ pub fn validate_plan(plan: &ProposedPlan, context: &Context) -> Result<AcceptedP
         .filter_map(|index| slots[index].take())
         .collect();
     Ok(AcceptedPlan { tasks })
+}
+
+/// Two writers of one subtree are refused unless one waits for the other.
+///
+/// A dependency is the ordering that makes an overlap safe: a docs task that runs
+/// after the builders may legitimately write `docs/**` beside them. Sorting that
+/// out at runtime would need a lock this slice does not have, so the plan is where
+/// it is decided — statically, with both task ids in the audit line.
+fn check_scope_conflicts(proposed: &[ProposedTask], edges: &[Vec<usize>], refused: &mut Refused) {
+    for left in 0..proposed.len() {
+        if proposed[left].capability_profile != Capability::RepoWrite {
+            continue;
+        }
+        for right in (left + 1)..proposed.len() {
+            if proposed[right].capability_profile != Capability::RepoWrite {
+                continue;
+            }
+            if has_path(edges, left, right) || has_path(edges, right, left) {
+                continue;
+            }
+            for mine in &proposed[left].write_scopes {
+                for theirs in &proposed[right].write_scopes {
+                    if let Some(shared) = crate::scope::overlap(mine, theirs) {
+                        refused.push(
+                            "conflicting-write-scope",
+                            format!(
+                                "{} and {} both write {shared} with no dependency between them",
+                                task_id(left),
+                                task_id(right)
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether `to` is reachable from `from` in the dependency graph.
+fn has_path(edges: &[Vec<usize>], from: usize, to: usize) -> bool {
+    let mut seen = vec![false; edges.len()];
+    let mut stack = vec![from];
+    while let Some(node) = stack.pop() {
+        if node == to {
+            return true;
+        }
+        if std::mem::replace(&mut seen[node], true) {
+            continue;
+        }
+        stack.extend(edges[node].iter().copied());
+    }
+    false
 }
 
 fn sum(values: impl Iterator<Item = u32>) -> u64 {

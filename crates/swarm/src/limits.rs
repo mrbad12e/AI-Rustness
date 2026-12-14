@@ -29,6 +29,22 @@ pub struct Limits {
     pub max_title_chars: usize,
     /// Brief length, in characters.
     pub max_brief_chars: usize,
+    /// Attempts one provider may have in flight at once.
+    ///
+    /// `1` is the safe reading: one account, one queue. A worker's report is worth
+    /// less than a 429 storm, and the run shares one credential per provider.
+    pub max_concurrent_per_provider: usize,
+    /// `max_tokens` one attempt may ask for.
+    ///
+    /// Measured missing: one child reached a provider's 32,000-token ceiling over
+    /// four minutes. A cap turns that into a truncated answer the coordinator sees.
+    pub max_output_tokens_per_attempt: u32,
+    /// How much of an attempt's answer is kept for the orchestrator.
+    ///
+    /// Measured missing: a looping child's 16,061-character answer became the
+    /// leader's input. The clip is announced, so a truncated report is never mistaken
+    /// for a short one.
+    pub max_report_chars: usize,
 }
 
 impl Default for Limits {
@@ -44,6 +60,9 @@ impl Default for Limits {
             max_acceptance: 8,
             max_title_chars: 120,
             max_brief_chars: 4_000,
+            max_concurrent_per_provider: 1,
+            max_output_tokens_per_attempt: 8_000,
+            max_report_chars: 8_000,
         }
     }
 }
@@ -69,6 +88,11 @@ impl Limits {
             format!(
                 "- at most {}s per task, {}s for the run",
                 self.max_wall_seconds_per_task, self.max_run_seconds
+            ),
+            format!(
+                "- at most {} worker(s) per provider at once, each answer capped at {} \
+                 token(s)",
+                self.max_concurrent_per_provider, self.max_output_tokens_per_attempt
             ),
         ]
         .join("\n")

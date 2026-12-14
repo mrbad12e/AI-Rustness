@@ -138,14 +138,15 @@ pub async fn start(
     )?;
     transition(store, &run_id, SwarmStatus::Planning, &request.owner_session_id)?;
 
-    // The plan context is built once: `allow_writes` is false because no build of this
-    // harness can isolate a writable workspace yet, and that is a property of the
-    // runtime, not of the request.
+    // The plan context is built once. `allow_writes` is true from Slice C on: a
+    // `repo_write` task is now bounded by its `write_scopes`, which compile into policy
+    // rules *and* sandbox mounts, so the plan can promise exactly what the runtime
+    // enforces. Worktrees stay refused separately — that is Slice F.
     let context = PlanContext {
         limits: request.limits,
         candidates: request.candidates.clone(),
         root: request.project_root.clone(),
-        allow_writes: false,
+        allow_writes: true,
     };
 
     let mut messages = vec![
@@ -197,6 +198,10 @@ pub async fn start(
                         "tasks": tasks_payload(&plan),
                     }),
                 )?;
+                // Tasks become rows before the run goes active, so a scheduler pass
+                // never sees an active run with no work in its ledger, and a restart
+                // recovers the plan from the database rather than from an event blob.
+                store_plan(store, &run_id, &plan)?;
                 transition(store, &run_id, SwarmStatus::Active, &request.owner_session_id)?;
                 return Ok(StartedRun {
                     id: run_id,
@@ -337,6 +342,38 @@ fn tasks_payload(plan: &AcceptedPlan) -> serde_json::Value {
         })
         .collect();
     serde_json::json!({ "tasks": tasks })
+}
+
+/// Stores every accepted task as a row, in execution order.
+///
+/// The ids and the order are the accepted plan's, not the proposal's: a scheduler that
+/// re-derived either would be the second writer this slice forbids.
+fn store_plan(store: &mut Store, run_id: &str, plan: &AcceptedPlan) -> Result<()> {
+    for (position, task) in plan.tasks.iter().enumerate() {
+        store
+            .create_task(store::NewSwarmTask {
+                run_id,
+                id: &task.id,
+                plan_index: position,
+                title: &task.title,
+                brief: &task.brief,
+                acceptance: &task.acceptance,
+                role: &task.role,
+                capability: &task.capability.to_string(),
+                write_scopes: &task.write_scopes,
+                depends_on: &task.depends_on,
+                exclusive: task.exclusive,
+            })
+            .with_context(|| format!("storing task {} of run {run_id}", task.id))?;
+    }
+    event(
+        store,
+        run_id,
+        "coordinator",
+        "",
+        "plan_stored",
+        serde_json::json!({ "tasks": plan.tasks.iter().map(|task| task.id.clone()).collect::<Vec<_>>() }),
+    )
 }
 
 /// Move the run and record the move.

@@ -54,6 +54,20 @@ pub struct ProposedTask {
     pub workspace_mode: WorkspaceMode,
     #[serde(default)]
     pub capability_profile: Capability,
+    /// Where a `repo_write` task may write, relative to the project root.
+    ///
+    /// Empty with [`Capability::RepoWrite`] is a refusal, not "everywhere": the
+    /// scope list is the task's whole write capacity, and an empty one is a plan
+    /// that never said what it would touch. See `crate::scope`.
+    #[serde(default)]
+    pub write_scopes: Vec<String>,
+    /// Whether this task must run alone (a build or a test suite).
+    ///
+    /// Plan-level rather than per command: two `cargo test` runs share one `target/`
+    /// and one lock, so "exclusive" is the task's property, and the scheduler owns
+    /// the marker.
+    #[serde(default)]
+    pub exclusive: bool,
     /// How a reviewer will know the task is done. At least one is required: a task
     /// with no stated outcome can only be "completed" by the worker's own opinion,
     /// which is the one judgement a swarm must not take on trust.
@@ -124,5 +138,22 @@ impl Capability {
     /// Whether this profile can change the project.
     pub fn writes(self) -> bool {
         matches!(self, Self::RepoWrite)
+    }
+}
+
+impl std::str::FromStr for Capability {
+    type Err = anyhow::Error;
+
+    /// Parses the stored spelling. The scheduler reads it back from the task row, so
+    /// an unknown value is an error rather than a silent default: a task whose
+    /// capability this build cannot name must not run with more than it was given.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(match value {
+            "repo_readonly" => Self::RepoReadonly,
+            "repo_write" => Self::RepoWrite,
+            "web_readonly" => Self::WebReadonly,
+            "none" => Self::NoTools,
+            other => anyhow::bail!("unknown capability {other:?}"),
+        })
     }
 }

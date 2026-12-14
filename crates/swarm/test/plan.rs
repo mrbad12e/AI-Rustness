@@ -35,6 +35,8 @@ fn task(title: &str) -> ProposedTask {
         depends_on: Vec::new(),
         workspace_mode: WorkspaceMode::SharedReadonly,
         capability_profile: Capability::RepoReadonly,
+        write_scopes: Vec::new(),
+        exclusive: false,
         acceptance: vec!["The report cites the files it looked at".to_string()],
         workspace: None,
         budget: Budget::default(),
@@ -265,29 +267,84 @@ fn a_model_without_a_provider_is_refused() {
 }
 
 #[test]
-fn a_write_capability_is_refused_because_it_cannot_be_isolated_yet() {
+fn a_write_capability_needs_a_scope_and_a_run_that_allows_writing() {
+    // With writes disabled the capability itself is refused: nothing in this run
+    // promised it a workspace.
     let mut proposed = task("t");
     proposed.capability_profile = Capability::RepoWrite;
     let refused = refuse(plan(vec![proposed.clone()]).into(), &context());
     assert_eq!(refused.codes(), vec!["write-not-enabled"]);
-    assert!(refused.audit().contains("Slice F"), "{}", refused.audit());
 
-    let mut with_worktree = proposed;
-    with_worktree.workspace_mode = WorkspaceMode::IsolatedWorktree;
-    with_worktree.workspace = Some("worktrees/w1".to_string());
-    let refused = refuse(plan(vec![with_worktree.clone()]).into(), &context());
-    assert!(refused.has("write-not-enabled"));
-    assert!(refused.has("workspace-not-enabled"));
-
-    // The knob Slice F flips: with isolation enabled the same plan is accepted, which
-    // is what stops this rule from being an untested special case.
+    // With writes enabled, an empty scope list is still a refusal: "no scopes" is a
+    // plan that never said what it would touch, not permission to touch anything.
     let mut enabled = context();
     enabled.allow_writes = true;
-    let accepted = validate_plan(&plan(vec![with_worktree]), &enabled).unwrap();
-    assert_eq!(
-        accepted.tasks[0].workspace.as_deref(),
-        Some(std::path::Path::new("/project/worktrees/w1"))
-    );
+    let refused = refuse(plan(vec![proposed.clone()]).into(), &enabled);
+    assert_eq!(refused.codes(), vec!["write-without-scope"]);
+
+    // A scoped write is accepted, and the compiled scope is what the runtime mounts.
+    let mut scoped = proposed;
+    scoped.write_scopes = vec!["src/components/**".to_string()];
+    let accepted = validate_plan(&plan(vec![scoped]), &enabled).unwrap();
+    assert_eq!(accepted.tasks[0].write_scopes, vec!["src/components/**".to_string()]);
+    assert!(!accepted.tasks[0].exclusive);
+
+    // A worktree is still refused: Slice F has not built creation or cleanup yet.
+    let mut with_worktree = task("w");
+    with_worktree.workspace_mode = WorkspaceMode::IsolatedWorktree;
+    with_worktree.workspace = Some("worktrees/w1".to_string());
+    let refused = refuse(plan(vec![with_worktree]).into(), &enabled);
+    assert!(refused.has("workspace-not-enabled"), "{}", refused.audit());
+}
+
+#[test]
+fn a_scope_that_leaves_the_project_is_refused_not_normalised() {
+    let mut enabled = context();
+    enabled.allow_writes = true;
+    for escape in ["/etc/**", "../outside/**", "src/../../outside/**"] {
+        let mut proposed = task("t");
+        proposed.capability_profile = Capability::RepoWrite;
+        proposed.write_scopes = vec![escape.to_string()];
+        let refused = refuse(plan(vec![proposed]).into(), &enabled);
+        assert!(
+            refused.has("write-scope-escape"),
+            "{escape:?} was not refused: {}",
+            refused.audit()
+        );
+    }
+}
+
+#[test]
+fn two_writers_of_one_subtree_are_refused_unless_one_waits_for_the_other() {
+    let mut enabled = context();
+    enabled.allow_writes = true;
+    let mut first = task("first");
+    first.capability_profile = Capability::RepoWrite;
+    first.write_scopes = vec!["src/components/**".to_string()];
+    let mut second = task("second");
+    second.capability_profile = Capability::RepoWrite;
+    second.write_scopes = vec!["src/components/buttons/**".to_string()];
+
+    // Parallel writers of one subtree: refused, with both ids in the audit.
+    let refused = refuse(plan(vec![first.clone(), second.clone()]).into(), &enabled);
+    assert_eq!(refused.codes(), vec!["conflicting-write-scope"]);
+    assert!(refused.audit().contains("t1"), "{}", refused.audit());
+    assert!(refused.audit().contains("t2"), "{}", refused.audit());
+
+    // A dependency is the ordering that makes the overlap safe.
+    let mut ordered = second;
+    ordered.depends_on = vec![0];
+    let accepted = validate_plan(&plan(vec![first, ordered]), &enabled).unwrap();
+    assert_eq!(accepted.tasks.len(), 2);
+
+    // Disjoint scopes never conflict.
+    let mut other = task("other");
+    other.capability_profile = Capability::RepoWrite;
+    other.write_scopes = vec!["docs/**".to_string()];
+    let mut first = task("first");
+    first.capability_profile = Capability::RepoWrite;
+    first.write_scopes = vec!["src/components/**".to_string()];
+    assert!(validate_plan(&plan(vec![first, other]), &enabled).is_ok());
 }
 
 // --- workspace escaping ----------------------------------------------------

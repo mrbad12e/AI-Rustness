@@ -26,7 +26,12 @@ pub mod coordinator;
 pub mod format;
 pub mod limits;
 pub mod plan;
+pub mod recover;
+pub mod run;
+pub mod scheduler;
+pub mod scope;
 pub mod validate;
+pub mod worker;
 
 pub use budget::Budget;
 pub use coordinator::{RunRequest, StartedRun, start, system_prompt};
@@ -34,6 +39,14 @@ pub use candidates::Candidates;
 pub use format::{extract_json, plan_format};
 pub use limits::Limits;
 pub use plan::{Capability, ProposedPlan, ProposedTask, WorkspaceMode};
+pub use scope::{Compiled, Scope, ScopeError, compile as compile_scope};
+pub use recover::{Recovery, recover};
+pub use run::{Finished, drive};
+pub use scheduler::{Decision, RunOutcome, Start, Wake, decide};
+pub use worker::{
+    AttemptOutcome, NoWorkerHost, WorkerHost, WorkerSpec, WorkerTarget, run_attempt,
+    set_worker_host, worker_host,
+};
 pub use validate::{
     AcceptedPlan, AcceptedTask, Context, Refused, Rejection, parse_plan, validate_plan,
 };
@@ -49,3 +62,15 @@ mod coordinator_tests;
 #[cfg(test)]
 #[path = "../test/live.rs"]
 mod live_tests;
+
+#[cfg(test)]
+#[path = "../test/scope.rs"]
+mod scope_tests;
+
+#[cfg(test)]
+#[path = "../test/scheduler.rs"]
+mod scheduler_tests;
+
+#[cfg(test)]
+#[path = "../test/hermetic.rs"]
+mod hermetic_tests;

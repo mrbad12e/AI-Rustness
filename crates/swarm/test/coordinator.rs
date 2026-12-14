@@ -209,9 +209,10 @@ fn every_enum_the_schema_advertises_is_a_spelling_serde_understands() {
 }
 
 #[test]
-fn the_schema_withholds_the_capability_this_build_cannot_enforce() {
-    // `repo_write` exists in the type (Slice F flips one flag) but must not be offered:
-    // advertising it would invite a plan the validator then refuses, wasting a round.
+fn the_schema_offers_every_capability_the_validator_can_enforce() {
+    // Slice C compiles write scopes into policy rules *and* sandbox mounts, so
+    // `repo_write` is advertised now; withholding it would invite a plan the
+    // validator accepts while the schema never mentioned it.
     let schema = plan_format().schema().clone();
     let capabilities = schema["properties"]["tasks"]["items"]["properties"]
         ["capability_profile"]["enum"]
@@ -220,9 +221,13 @@ fn the_schema_withholds_the_capability_this_build_cannot_enforce() {
         .iter()
         .map(|value| value.as_str().unwrap().to_string())
         .collect::<Vec<_>>();
-    assert!(!capabilities.contains(&"repo_write".to_string()), "{capabilities:?}");
+    assert!(capabilities.contains(&"repo_write".to_string()), "{capabilities:?}");
     assert!(Capability::RepoWrite.writes());
     assert!(!Capability::RepoReadonly.writes());
+    // The two fields a write plan needs are offered, or the model cannot say them.
+    let properties = &schema["properties"]["tasks"]["items"]["properties"];
+    assert!(properties.get("write_scopes").is_some());
+    assert!(properties.get("exclusive").is_some());
 }
 
 #[test]

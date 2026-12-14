@@ -31,8 +31,10 @@ pub fn plan_format() -> ResponseFormat {
             "workspace_mode": {"type": "string", "enum": ["shared_readonly"]},
             "capability_profile": {
                 "type": "string",
-                "enum": ["repo_readonly", "web_readonly", "none"]
+                "enum": ["repo_readonly", "repo_write", "web_readonly", "none"]
             },
+            "write_scopes": {"type": "array", "items": {"type": "string"}},
+            "exclusive": {"type": "boolean"},
             "workspace": {"type": "string"},
             "acceptance": {"type": "array", "items": {"type": "string"}},
             "budget": {

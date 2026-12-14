@@ -8,10 +8,14 @@ agents = { path = "../agents" }
 anyhow.workspace = true
 chat = { path = "../chat" }
 chat-protocol = { path = "../chat-protocol" }
+# Write scopes compile into permission rules; the value and the rules must come
+# from the same crate the session stores, or the two surfaces drift.
+permissions = { path = "../permissions" }
 reqwest.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 store = { path = "../store" }
+tools = { path = "../tools" }
 uuid.workspace = true
 
 [dev-dependencies]
