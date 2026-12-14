@@ -28,7 +28,8 @@
 
 ## Implementation status and design notes
 
-Start with [Swarm status](swarm.md) for what runs today. The following documents
+See [Swarm status](swarm.md) for what runs today and the [swarm roadmap](../plans/README.md)
+for upcoming work. The following documents
 explain design choices; they are not command references:
 
 - [Swarm architecture](swarm-architecture.md) — proposed coordinator, monitor and lifecycle
