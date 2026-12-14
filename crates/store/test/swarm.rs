@@ -794,3 +794,183 @@ fn send_leaves_delivery_state_at_its_schema_default() {
 	assert_eq!(messages.len(), 1);
 	assert_eq!(messages[0].delivery_state, "pending");
 }
+
+// --- Slice C: workers, tasks, attempts and slots ----------------------------
+
+use crate::swarm_work::{AttemptStatus, NewSwarmTask, TaskStatus, WorkerStatus};
+
+fn task<'a>(run_id: &'a str, id: &'a str, index: usize, title: &'a str) -> NewSwarmTask<'a> {
+	NewSwarmTask {
+		run_id,
+		id,
+		plan_index: index,
+		title,
+		brief: "do the thing",
+		acceptance: &[],
+		role: "builder",
+		capability: "repo_readonly",
+		write_scopes: &[],
+		depends_on: &[],
+		exclusive: false,
+	}
+}
+
+#[test]
+fn a_worker_row_is_a_session_plus_its_state() {
+	let mut store = temp_store();
+	let run_id = new_run_id();
+	create_run(&mut store, &run_id);
+
+	// `spawn` asks for a role; the row is `queued` with no session until the
+	// scheduler materialises one, which is what keeps credentials out of a tool.
+	let worker = store
+		.ensure_worker(&run_id, "builder", "builder-agent", "nvidia", "m1")
+		.unwrap();
+	assert_eq!(worker.status, WorkerStatus::Queued);
+	assert_eq!(worker.queued_for, "nvidia");
+	assert_eq!(worker.session_id, "");
+
+	// Asking again returns the same worker: one role, one worker, one session.
+	let same = store
+		.ensure_worker(&run_id, "builder", "builder-agent", "nvidia", "m1")
+		.unwrap();
+	assert_eq!(same.id, worker.id);
+
+	store.set_worker_session(&worker.id, "session-abc").unwrap();
+	let bound = store.get_worker(&worker.id).unwrap().unwrap();
+	assert_eq!(bound.status, WorkerStatus::Idle);
+	assert_eq!(bound.session_id, "session-abc");
+	assert_eq!(bound.queued_for, "");
+	// A second binding is refused: a worker's session is not replaceable.
+	assert!(store.set_worker_session(&worker.id, "other").is_err());
+}
+
+#[test]
+fn a_worker_status_change_outside_the_machine_is_refused() {
+	let mut store = temp_store();
+	let run_id = new_run_id();
+	create_run(&mut store, &run_id);
+	let worker = store
+		.ensure_worker(&run_id, "builder", "", "nvidia", "")
+		.unwrap();
+	// `queued -> running` skips `idle`: a worker with no session cannot be running.
+	assert!(
+		store
+			.set_worker_status(&worker.id, WorkerStatus::Running, "")
+			.is_err()
+	);
+	store.set_worker_session(&worker.id, "s-1").unwrap();
+	store
+		.set_worker_status(&worker.id, WorkerStatus::Running, "")
+		.unwrap();
+	// A finished worker is terminal.
+	store.set_worker_status(&worker.id, WorkerStatus::Done, "").unwrap();
+	assert!(
+		store
+			.set_worker_status(&worker.id, WorkerStatus::Idle, "")
+			.is_err()
+	);
+}
+
+#[test]
+fn tasks_keep_plan_order_and_their_edges() {
+	let mut store = temp_store();
+	let run_id = new_run_id();
+	create_run(&mut store, &run_id);
+
+	let scopes = vec!["src/components/**".to_string()];
+	let depends = vec!["t1".to_string()];
+	let mut second = task(&run_id, "t2", 1, "Docs");
+	second.write_scopes = &scopes;
+	second.depends_on = &depends;
+	second.exclusive = true;
+	store.create_task(task(&run_id, "t1", 0, "Build")).unwrap();
+	store.create_task(second).unwrap();
+
+	let tasks = store.list_tasks(&run_id).unwrap();
+	assert_eq!(tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["t1", "t2"]);
+	assert_eq!(tasks[1].write_scopes, scopes);
+	assert_eq!(tasks[1].depends_on, depends);
+	assert!(tasks[1].exclusive);
+	assert_eq!(tasks[0].status, TaskStatus::Pending);
+
+	// The plan's task graph is a state machine too.
+	store
+		.set_task_status(&run_id, "t1", TaskStatus::Ready)
+		.unwrap();
+	store
+		.set_task_status(&run_id, "t1", TaskStatus::Running)
+		.unwrap();
+	store
+		.set_task_status(&run_id, "t1", TaskStatus::Completed)
+		.unwrap();
+	assert!(
+		store
+			.set_task_status(&run_id, "t1", TaskStatus::Ready)
+			.is_err(),
+		"a completed task cannot be re-run in place"
+	);
+}
+
+#[test]
+fn in_flight_is_recomputed_from_the_ledger_not_trusted_from_a_column() {
+	let mut store = temp_store();
+	let run_id = new_run_id();
+	create_run(&mut store, &run_id);
+	store.create_task(task(&run_id, "t1", 0, "Build")).unwrap();
+	let worker = store
+		.ensure_worker(&run_id, "builder", "", "nvidia", "")
+		.unwrap();
+	store.set_worker_session(&worker.id, "s-1").unwrap();
+	let attempt = store
+		.start_attempt(&run_id, "t1", &worker.id, "s-1", &[])
+		.unwrap();
+	assert_eq!(attempt.status, AttemptStatus::Running);
+	assert_eq!(store.provider_in_flight(&run_id, "nvidia").unwrap(), 1);
+
+	store
+		.finish_attempt(&attempt.id, AttemptStatus::Completed, "", 12, &[])
+		.unwrap();
+	assert_eq!(store.provider_in_flight(&run_id, "nvidia").unwrap(), 0);
+
+	// The slot table follows the ledger; it is a cache of a query, never the truth.
+	let counts = store.recompute_provider_slots(&run_id).unwrap();
+	assert!(counts.is_empty(), "{counts:?}");
+}
+
+#[test]
+fn a_sleeping_attempt_wakes_back_into_running() {
+	let mut store = temp_store();
+	let run_id = new_run_id();
+	create_run(&mut store, &run_id);
+	store.create_task(task(&run_id, "t1", 0, "Build")).unwrap();
+	let worker = store
+		.ensure_worker(&run_id, "builder", "", "nvidia", "")
+		.unwrap();
+	store.set_worker_session(&worker.id, "s-1").unwrap();
+	let attempt = store
+		.start_attempt(&run_id, "t1", &worker.id, "s-1", &[])
+		.unwrap();
+	let wait = vec!["t2".to_string()];
+	let sleeping = store
+		.finish_attempt(&attempt.id, AttemptStatus::Sleeping, "", 40, &wait)
+		.unwrap();
+	assert_eq!(sleeping.wake_on, wait);
+	assert!(!sleeping.ended_at.is_empty(), "a sleeper records when it stopped");
+
+	// The same row is the wake: nothing about the wait lives in memory.
+	let woken = store
+		.finish_attempt(&attempt.id, AttemptStatus::Running, "", 40, &[])
+		.unwrap();
+	assert_eq!(woken.status, AttemptStatus::Running);
+
+	// The exclusive marker is read from the same rows.
+	store
+		.set_task_status(&run_id, "t1", TaskStatus::Ready)
+		.unwrap();
+	store
+		.set_task_status(&run_id, "t1", TaskStatus::Running)
+		.unwrap();
+	assert!(store.has_running_attempt(&run_id).unwrap());
+	assert!(!store.has_running_exclusive_attempt(&run_id).unwrap());
+}
