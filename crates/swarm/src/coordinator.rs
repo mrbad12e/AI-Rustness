@@ -98,6 +98,16 @@ pub async fn start(
     request: RunRequest,
     cancel: &chat::CancelToken,
 ) -> Result<StartedRun> {
+    start_with_policy(client, store, request, cancel, true).await
+}
+
+pub(crate) async fn start_with_policy(
+    client: &Client,
+    store: &mut Store,
+    request: RunRequest,
+    cancel: &chat::CancelToken,
+    allow_writes: bool,
+) -> Result<StartedRun> {
     ensure!(
         request.limits.max_plans > 0,
         "a run with max_plans = 0 could never propose a plan"
@@ -138,19 +148,21 @@ pub async fn start(
     )?;
     transition(store, &run_id, SwarmStatus::Planning, &request.owner_session_id)?;
 
-    // The plan context is built once. `allow_writes` is true from Slice C on: a
-    // `repo_write` task is now bounded by its `write_scopes`, which compile into policy
-    // rules *and* sandbox mounts, so the plan can promise exactly what the runtime
-    // enforces. Worktrees stay refused separately — that is Slice F.
+    // Review requests disable writes before validation; general runs can
+    // accept scoped writes. Worktrees are refused independently.
     let context = PlanContext {
         limits: request.limits,
         candidates: request.candidates.clone(),
         root: request.project_root.clone(),
-        allow_writes: true,
+        allow_writes,
     };
 
+    let mut prompt = system_prompt(&request);
+    if !allow_writes {
+        prompt.push_str("\nThis review is read-only. Do not propose writable tasks or write scopes.");
+    }
     let mut messages = vec![
-        ChatMessage::new(Role::SYSTEM, system_prompt(&request)),
+        ChatMessage::new(Role::SYSTEM, prompt),
         ChatMessage::new(Role::USER, "Propose the plan now."),
     ];
     let mut last_refusal = String::new();

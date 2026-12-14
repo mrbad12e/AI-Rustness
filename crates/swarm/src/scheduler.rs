@@ -60,6 +60,13 @@ pub struct Decision {
 pub enum RunOutcome {
     Completed,
     Failed,
+    /// Nothing ran this pass and a sleeper is still waiting for its wake condition.
+    /// The drive loop must not report success: a sleeping run is not done.
+    Waiting,
+    /// The run was cancelled before a worker could start or while it was running.
+    /// This is a distinct outcome from `Failed` so a report can tell a user
+    /// "you stopped it" from "a worker errored".
+    Cancelled,
 }
 
 impl RunOutcome {
@@ -67,6 +74,8 @@ impl RunOutcome {
         match self {
             Self::Completed => "completed",
             Self::Failed => "failed",
+            Self::Waiting => "waiting",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -95,7 +104,6 @@ pub fn decide(store: &mut Store, run_id: &str, limits: &Limits) -> Result<Decisi
         .map(|loaded| (loaded.session.provider, loaded.session.model))
         .unwrap_or_default();
 
-    let tasks = store.list_tasks(run_id)?;
     let workers = store.list_workers(run_id)?;
     let events = store.list_events(run_id, 0, 10_000)?;
     let mut notified: std::collections::HashSet<(String, String)> = events
@@ -121,59 +129,67 @@ pub fn decide(store: &mut Store, run_id: &str, limits: &Limits) -> Result<Decisi
 
     // 2. A task is ready once every dependency is complete. A failed dependency makes
     // it a failure too: waiting for something that will never finish is a hang with
-    // an event attached.
-    let by_id: std::collections::HashMap<String, SwarmTask> = tasks
-        .iter()
-        .map(|task| (task.id.clone(), task.clone()))
-        .collect();
-    for task in &tasks {
-        if task.status != TaskStatus::Pending {
-            continue;
-        }
-        let mut ready = true;
-        for dependency in &task.depends_on {
-            match by_id.get(dependency).map(|task| task.status) {
-                Some(TaskStatus::Completed) => {}
-                Some(TaskStatus::Failed | TaskStatus::Cancelled) => {
-                    store
-                        .set_task_status(run_id, &task.id, TaskStatus::Cancelled)
-                        .with_context(|| format!("cancelling task {}", task.id))?;
-                    event(
-                        store,
-                        run_id,
-                        &task.id,
-                        "",
-                        "system",
-                        "scheduler",
-                        "task_cancelled",
-                        serde_json::json!({
-                            "reason": format!("dependency {dependency} did not complete")
-                        }),
-                    )?;
-                    ready = false;
-                    break;
-                }
-                // Still pending or running: this task cannot start yet.
-                _ => {
-                    ready = false;
-                    break;
+    // an event attached. Loop until no more changes, so a failed dependency cancels
+    // its dependents in the same pass (a three-task chain fails together).
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let tasks = store.list_tasks(run_id)?;
+        let by_id: std::collections::HashMap<String, SwarmTask> = tasks
+            .iter()
+            .map(|task| (task.id.clone(), task.clone()))
+            .collect();
+        for task in &tasks {
+            if task.status != TaskStatus::Pending {
+                continue;
+            }
+            let mut ready = true;
+            for dependency in &task.depends_on {
+                match by_id.get(dependency).map(|task| task.status) {
+                    Some(TaskStatus::Completed) => {}
+                    Some(TaskStatus::Failed | TaskStatus::Cancelled) => {
+                        store
+                            .set_task_status(run_id, &task.id, TaskStatus::Cancelled)
+                            .with_context(|| format!("cancelling task {}", task.id))?;
+                        event(
+                            store,
+                            run_id,
+                            &task.id,
+                            "",
+                            "system",
+                            "scheduler",
+                            "task_cancelled",
+                            serde_json::json!({
+                                "reason": format!("dependency {dependency} did not complete")
+                            }),
+                        )?;
+                        changed = true;
+                        ready = false;
+                        break;
+                    }
+                    // Still pending or running: this task cannot start yet.
+                    _ => {
+                        ready = false;
+                        break;
+                    }
                 }
             }
-        }
-        if ready {
-            store
-                .set_task_status(run_id, &task.id, TaskStatus::Ready)
-                .with_context(|| format!("marking task {} ready", task.id))?;
-            event(
-                store,
-                run_id,
-                &task.id,
-                "",
-                "system",
-                "scheduler",
-                "task_ready",
-                serde_json::json!({}),
-            )?;
+            if ready {
+                store
+                    .set_task_status(run_id, &task.id, TaskStatus::Ready)
+                    .with_context(|| format!("marking task {} ready", task.id))?;
+                event(
+                    store,
+                    run_id,
+                    &task.id,
+                    "",
+                    "system",
+                    "scheduler",
+                    "task_ready",
+                    serde_json::json!({}),
+                )?;
+                changed = true;
+            }
         }
     }
 
@@ -184,7 +200,11 @@ pub fn decide(store: &mut Store, run_id: &str, limits: &Limits) -> Result<Decisi
         .into_iter()
         .filter(|attempt| attempt.status == AttemptStatus::Running)
         .collect();
-    let any_holder: Option<String> = running_attempts.first().map(|a| a.task_id.clone());
+    // Attempts already running when this pass began. They are the exclusive holder
+    // and the provider load for admission decisions made earlier in this pass; tasks
+    // started later in this pass are added to the same trackers so one pass never
+    // books two tasks on one worker or past a provider's cap.
+    let mut any_running_task: Option<String> = running_attempts.first().map(|a| a.task_id.clone());
     let mut running_exclusive: Option<String> = running_attempts
         .iter()
         .find(|attempt| {
@@ -195,6 +215,14 @@ pub fn decide(store: &mut Store, run_id: &str, limits: &Limits) -> Result<Decisi
                 .is_some_and(|task| task.exclusive)
         })
         .map(|attempt| attempt.task_id.clone());
+    // Providers of tasks started earlier in this pass, counted toward the cap.
+    // provider_in_flight queries live attempts, so tasks already started this
+    // pass are already reflected there; this tracks wakes decided this pass,
+    // whose attempt rows are still sleeping until finish_attempt runs below.
+    let mut woken_providers: Vec<String> = Vec::new();
+    // Workers this pass already started a task for: one role, one worker, one
+    // simultaneous task.
+    let mut started_worker_ids: Vec<String> = Vec::new();
 
     // 3. Start ready tasks in plan order.
     for task in tasks.iter().filter(|task| task.status == TaskStatus::Ready) {
@@ -236,10 +264,11 @@ pub fn decide(store: &mut Store, run_id: &str, limits: &Limits) -> Result<Decisi
             decision.unbound.push(worker.clone());
         }
 
-        // The exclusive marker, both directions. The holder is named so "why is
-        // nothing moving" has one answer in the ledger.
+        // The exclusive marker, both directions. An exclusive task waits for
+        // anything running; a non-exclusive task waits only for an exclusive
+        // holder. Tasks started earlier in this pass count too.
         let holder = if task.exclusive {
-            running_exclusive.clone().or_else(|| any_holder.clone())
+            running_exclusive.clone().or(any_running_task.clone())
         } else {
             running_exclusive.clone()
         };
@@ -264,12 +293,30 @@ pub fn decide(store: &mut Store, run_id: &str, limits: &Limits) -> Result<Decisi
             continue;
         }
 
+        // One role has one worker: this pass must not start two tasks on it. A
+        // task just started for this role keeps its worker busy for the rest of
+        // the pass.
+        if started_worker_ids.contains(&worker.id) {
+            decision.blocked.push((
+                task.id.clone(),
+                format!("worker {} already started a task this pass", worker.id),
+            ));
+            continue;
+        }
+
         // The provider cap: a worker that cannot start is visibly queued, naming the
-        // provider, because a hidden queue is indistinguishable from a hang.
+        // provider, because a hidden queue is indistinguishable from a hang. Tasks
+        // started earlier in this pass are reflected in provider_in_flight because
+        // their attempt rows were already written; only wakes decided this pass need
+        // a separate tracker.
         let in_flight = store
             .provider_in_flight(run_id, &worker.provider)
             .unwrap_or_default();
-        if in_flight >= limits.max_concurrent_per_provider as i64 {
+        let woken_for_provider = woken_providers
+            .iter()
+            .filter(|provider| provider == &&worker.provider)
+            .count() as i64;
+        if in_flight + woken_for_provider >= limits.max_concurrent_per_provider as i64 {
             if worker.status == WorkerStatus::Idle {
                 store
                     .set_worker_status(&worker.id, WorkerStatus::Queued, &worker.provider)
@@ -330,6 +377,8 @@ pub fn decide(store: &mut Store, run_id: &str, limits: &Limits) -> Result<Decisi
         if task.exclusive {
             running_exclusive = Some(task.id.clone());
         }
+        any_running_task = Some(task.id.clone());
+        started_worker_ids.push(worker.id.clone());
         decision.starts.push(Start {
             task: task.clone(),
             worker,
@@ -396,6 +445,24 @@ pub fn decide(store: &mut Store, run_id: &str, limits: &Limits) -> Result<Decisi
         let Some(reason) = reason else { continue };
 
         // The worker sleeps as a row; waking it is two legal edges, not a process.
+        // A waking attempt counts toward its provider's cap, same as a fresh start.
+        let provider_in_flight = store
+            .provider_in_flight(run_id, &worker.provider)
+            .unwrap_or_default();
+        let woken_for_provider = woken_providers
+            .iter()
+            .filter(|provider| provider == &&worker.provider)
+            .count() as i64;
+        if provider_in_flight + woken_for_provider >= limits.max_concurrent_per_provider as i64 {
+            // Cannot wake yet: leave it sleeping and record why so a reader does not
+            // confuse a paused run with a hung one.
+            decision.blocked.push((
+                task.id.clone(),
+                format!("provider {} is at its cap", worker.provider),
+            ));
+            continue;
+        }
+
         if worker.status == WorkerStatus::Sleeping {
             store
                 .set_worker_status(&worker.id, WorkerStatus::Idle, "")
@@ -417,12 +484,14 @@ pub fn decide(store: &mut Store, run_id: &str, limits: &Limits) -> Result<Decisi
             "attempt_woken",
             serde_json::json!({ "attempt_id": attempt.id, "reason": reason }),
         )?;
+        let provider = worker.provider.clone();
         decision.wakes.push(Wake {
             attempt,
             worker,
             task,
             reason,
         });
+        woken_providers.push(provider);
     }
 
     // 5. The run finishes when nothing is running, nothing can start and nothing

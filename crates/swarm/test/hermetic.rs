@@ -25,6 +25,68 @@ type Requests = Arc<Mutex<Vec<serde_json::Value>>>;
 use crate::{Limits, RunOutcome, WorkerHost, WorkerSpec, WorkerTarget, drive, set_worker_host};
 use store::{AttemptStatus, NewSwarmTask, Store, SwarmStatus, TaskStatus};
 
+/// Serialises every hermetic test so they cannot collide on the process-wide
+/// `set_worker_host` handle or the per-test provider URL. Each test installs its
+/// own provider, drives the run, and only then releases the lock — so two tests
+/// never point the host at different URLs at the same time.
+static HERMETIC: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The worker host's URL, retargeted per test so each test drives its own
+/// isolated provider. `set_worker_host` is `OnceLock`, so the host is installed
+/// once and every test points it at its own provider URL just before driving.
+static HOST_URL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static HOST_INSTALLED: std::sync::Once = std::sync::Once::new();
+
+fn install_host() {
+    HOST_INSTALLED.call_once(|| {
+        let _ = set_worker_host(Box::new(FakeHost));
+    });
+}
+
+/// Points the worker host at `url`. Called while [`HERMETIC`] is held, so no
+/// other test is driving a provider at the same time.
+fn point_host_at(url: &str) {
+    *HOST_URL.lock().unwrap() = url.to_string();
+}
+
+/// The provider and its isolated request log for one test. Each test creates its
+/// own, so no request log or round counter is shared between tests.
+struct TestProvider {
+    url: String,
+    requests: Requests,
+}
+
+async fn test_provider() -> TestProvider {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("binding a loopback port");
+    let addr: SocketAddr = listener.local_addr().expect("local address");
+    let requests = Requests::default();
+    tokio::spawn(serve(listener, Arc::clone(&requests)));
+    TestProvider {
+        url: format!("http://{addr}"),
+        requests,
+    }
+}
+
+/// A host that sends every worker to whatever URL `HOST_URL` currently holds.
+/// Retargeted per test via [`point_host_at`].
+struct FakeHost;
+
+impl WorkerHost for FakeHost {
+    fn resolve(&self, spec: &WorkerSpec) -> Result<WorkerTarget, String> {
+        Ok(WorkerTarget {
+            provider: "fake".to_string(),
+            base_url: HOST_URL.lock().unwrap().clone(),
+            model: "fake-model".to_string(),
+            dialect: "openai".to_string(),
+            api_key: "fake-key".to_string(),
+            agent: spec.agent.clone(),
+            persona: String::new(),
+        })
+    }
+}
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -49,10 +111,56 @@ impl Drop for Scratch {
     }
 }
 
-/// The fake provider: one JSON reply per request, with a long body so the clip fires.
-struct FakeProvider {
-    url: String,
-    requests: Requests,
+#[tokio::test]
+async fn writable_review_is_rejected_before_confirmation() {
+    let _lock = HERMETIC.lock().unwrap();
+    let scratch = Scratch::new("refused");
+    let (mut store, seed, provider) = setup(&scratch).await;
+    let owner = store.get_run(&seed).unwrap().unwrap().orchestrator_session_id;
+    let mut session = store.load_session(&owner).unwrap().session;
+    session.base_url = provider.url;
+    let result = crate::review(
+        &reqwest::Client::new(), &mut store, &session, "fake-key", "/tmp/project",
+        "writable-fixture", &mut chat::PrintObserver::default(), &chat::CancelToken::default(),
+        async |_| panic!("a writable plan must never reach confirmation"),
+    ).await;
+    assert!(result.is_err());
+    assert_eq!(store.list_swarm_runs(10).unwrap().len(), 2);
+    let run = store.latest_run_for_session(&owner).unwrap().unwrap();
+    assert_eq!(run.status, SwarmStatus::Failed);
+    assert!(store.list_tasks(&run.id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn review_drives_only_the_confirmed_run() {
+    let _lock = HERMETIC.lock().unwrap();
+    for accept in [false, true] {
+        let scratch = Scratch::new("review");
+        let (mut store, seed, provider) = setup(&scratch).await;
+        let owner = store.get_run(&seed).unwrap().unwrap().orchestrator_session_id;
+        let mut session = store.load_session(&owner).unwrap().session;
+        session.base_url = provider.url.clone();
+        let result = crate::review(
+            &reqwest::Client::new(), &mut store, &session, "fake-key", "/tmp/project",
+            "Review parser", &mut chat::PrintObserver::default(), &chat::CancelToken::default(),
+            async |summary| {
+                assert!(summary.contains("Inspect"));
+                assert_eq!(provider.requests.lock().unwrap().len(), 1);
+                accept
+            },
+        ).await.unwrap();
+        assert_eq!(store.list_swarm_runs(10).unwrap().len(), 2, "seed plus one review");
+        let status = if accept { "completed" } else { "cancelled" };
+        assert_eq!(result.outcome, status);
+        assert_eq!(result.tasks[0].status, status);
+        assert_eq!(store.get_run(&result.run_id).unwrap().unwrap().status.as_str(), status);
+        if accept {
+            assert!(crate::render(&result).contains("report #3"));
+        } else {
+            assert!(store.list_workers(&result.run_id).unwrap().is_empty());
+            assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        }
+    }
 }
 
 async fn serve(listener: tokio::net::TcpListener, requests: Requests) {
@@ -90,15 +198,25 @@ async fn serve(listener: tokio::net::TcpListener, requests: Requests) {
                 }
             }
             let start = find_headers_end(&buffer).unwrap() + 4;
-            let request = serde_json::from_slice(&buffer[start..]).unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&buffer[start..]).unwrap();
+            let planning = request.get("response_format").is_some();
+            let writable = request["messages"].to_string().contains("writable-fixture");
             let round = {
                 let mut log = requests.lock().unwrap();
                 log.push(request);
                 log.len()
             };
-            // Ignore the offered list on each no-tools task, then finish after
-            // the tool result so the test can inspect the refusal on the wire.
-            let message = if matches!(round, 2 | 4) {
+            let message = if planning && writable {
+                serde_json::json!({
+                    "role": "assistant",
+                    "content": r#"{"tasks":[{"title":"Edit","brief":"Edit parser","acceptance":["Done"],"capability_profile":"repo_write","write_scopes":["src/**"]}]}"#
+                })
+            } else if planning {
+                serde_json::json!({
+                    "role": "assistant",
+                    "content": r#"{"tasks":[{"title":"Inspect","brief":"Read the parser","acceptance":["Report findings"]}]}"#
+                })
+            } else if matches!(round, 2 | 4) {
                 serde_json::json!({
                     "role": "assistant", "content": null,
                     "tool_calls": [{"id": "forced", "type": "function", "function": {
@@ -131,41 +249,10 @@ fn find_headers_end(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-async fn provider() -> FakeProvider {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("binding a loopback port");
-    let addr: SocketAddr = listener.local_addr().expect("local address");
-    let requests = Requests::default();
-    tokio::spawn(serve(listener, Arc::clone(&requests)));
-    FakeProvider {
-        url: format!("http://{addr}"),
-        requests,
-    }
-}
-
-/// A host that sends every worker to the fake provider.
-struct FakeHost {
-    url: String,
-}
-
-static HOST_INSTALLED: std::sync::Once = std::sync::Once::new();
-
-impl WorkerHost for FakeHost {
-    fn resolve(&self, spec: &WorkerSpec) -> Result<WorkerTarget, String> {
-        Ok(WorkerTarget {
-            provider: "fake".to_string(),
-            base_url: self.url.clone(),
-            model: "fake-model".to_string(),
-            dialect: "openai".to_string(),
-            api_key: "fake-key".to_string(),
-            agent: spec.agent.clone(),
-            persona: String::new(),
-        })
-    }
-}
-
-fn setup(scratch: &Scratch) -> (Store, String) {
+async fn setup(scratch: &Scratch) -> (Store, String, TestProvider) {
+    let provider = test_provider().await;
+    point_host_at(&provider.url);
+    install_host();
     let mut store = Store::open(scratch.db()).expect("opening the database");
     let orchestrator = store
         .create_session(store::NewSession {
@@ -193,7 +280,7 @@ fn setup(scratch: &Scratch) -> (Store, String) {
             1,
         )
         .expect("creating the run");
-    (store, run_id)
+    (store, run_id, provider)
 }
 
 fn add_task(
@@ -223,19 +310,22 @@ fn add_task(
         .expect("creating a task");
 }
 
+/// Binds a session for a role's worker, as the host does.
+fn bind_worker_for_test(store: &mut Store, run_id: &str, role: &str) {
+    let worker = store
+        .ensure_worker(run_id, role, "", "fake", "fake-model")
+        .expect("ensuring a worker");
+    store
+        .set_worker_session(&worker.id, &format!("session-{}-{role}", run_id))
+        .expect("binding a session");
+}
+
 #[tokio::test]
 async fn a_run_executes_in_order_reuses_a_workers_session_and_finishes() {
+    let _lock = HERMETIC.lock().unwrap();
     let scratch = Scratch::new("run");
-    let fake = provider().await;
-    let url = fake.url.clone();
-    HOST_INSTALLED.call_once(|| {
-        assert!(
-            set_worker_host(Box::new(FakeHost { url })),
-            "the host is installed once per process"
-        );
-    });
 
-    let (mut store, run_id) = setup(&scratch);
+    let (mut store, run_id, provider) = setup(&scratch).await;
     add_task(&mut store, &run_id, "t1", 0, "builder", &[], false);
     add_task(&mut store, &run_id, "t2", 1, "builder", &["t1"], false);
     add_task(&mut store, &run_id, "t3", 2, "docs", &["t1", "t2"], false);
@@ -268,7 +358,7 @@ async fn a_run_executes_in_order_reuses_a_workers_session_and_finishes() {
         "a truncated report says so: {:?}",
         finished.reports
     );
-    let requests = fake.requests.lock().unwrap();
+    let requests = provider.requests.lock().unwrap();
     assert_eq!(requests.len(), 6);
     let offered = requests[0]["tools"].as_array().unwrap();
     assert!(offered.iter().any(|tool| tool["function"]["name"] == "read_file"));
@@ -348,4 +438,82 @@ async fn a_run_executes_in_order_reuses_a_workers_session_and_finishes() {
             "missing {expected}: {kinds:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_reused_worker_reports_this_attempt_not_the_previous_one() {
+    let _lock = HERMETIC.lock().unwrap();
+    let scratch = Scratch::new("report-isolation");
+
+    let (mut store, run_id, _provider) = setup(&scratch).await;
+    add_task(&mut store, &run_id, "t1", 0, "builder", &[], false);
+    add_task(&mut store, &run_id, "t2", 1, "builder", &["t1"], false);
+
+    let limits = Limits {
+        max_report_chars: usize::MAX,
+        ..Limits::default()
+    };
+    let client = reqwest::Client::new();
+    let mut observer = chat::PrintObserver::default();
+    let finished = drive(
+        &client,
+        &mut store,
+        &run_id,
+        "/tmp/project",
+        &limits,
+        &mut observer,
+        &chat::CancelToken::default(),
+    )
+    .await
+    .expect("the run should finish");
+
+    assert_eq!(finished.outcome, RunOutcome::Completed);
+    assert_eq!(finished.reports.len(), 2);
+    // Each report is for its own task, not the previous task's answer lingering in
+    // the shared session.
+    assert!(
+        finished.reports[0].contains("report #1"),
+        "t1's report is t1's answer: {:?}",
+        finished.reports[0]
+    );
+    assert!(
+        finished.reports[1].contains("report #3"),
+        "t2's report is t2's answer, not t1's: {:?}",
+        finished.reports[1]
+    );
+}
+
+#[tokio::test]
+async fn an_interrupted_run_recovers_and_reports_waiting() {
+    let _lock = HERMETIC.lock().unwrap();
+    let scratch = Scratch::new("recover-waiting");
+
+    let (mut store, run_id, _provider) = setup(&scratch).await;
+    add_task(&mut store, &run_id, "t1", 0, "builder", &[], false);
+    add_task(&mut store, &run_id, "t2", 1, "builder", &["t1"], false);
+    bind_worker_for_test(&mut store, &run_id, "builder");
+
+    let first = crate::decide(&mut store, &run_id, &Limits::default()).expect("a pass");
+    let attempt = first.starts[0].attempt.clone();
+    let task_id = first.starts[0].task.id.clone();
+
+    // Simulate an interrupted turn: `start_attempt` in `decide` already left the
+    // attempt Running with no live process to drive it. Recovery must fail it
+    // rather than retrying it.
+    // Recovering (as on restart) fails the interrupted attempt; the run now waits.
+    let recovery = crate::recover(&mut store, &run_id).expect("recovering");
+    assert_eq!(recovery.interrupted, vec![attempt.id.clone()]);
+    assert_eq!(
+        store.get_attempt(&attempt.id).unwrap().unwrap().status,
+        AttemptStatus::Failed
+    );
+    assert_eq!(
+        store.get_task(&run_id, &task_id).unwrap().unwrap().status,
+        TaskStatus::Failed
+    );
+
+    // A second recovery changes nothing: no repeated execution, no occupied slot.
+    let again = crate::recover(&mut store, &run_id).expect("recovering twice");
+    assert!(again.interrupted.is_empty(), "no repeat: {:?}", again.interrupted);
+    assert_eq!(store.provider_in_flight(&run_id, "fake").unwrap(), 0);
 }

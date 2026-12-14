@@ -115,6 +115,16 @@ pub async fn run_once(
     store: &mut Store,
     text: &str,
 ) -> Result<()> {
+    // `--prompt` is unattended: @swarm-god cannot start a review because no
+    // persona can confirm the plan. Refuse before anything else runs.
+    if mentions::swarm_god_goal(text).is_some() {
+        eprintln!(
+            "swarm review refused: --prompt is unattended; @swarm-god needs an \
+             interactive root session that can confirm the plan."
+        );
+        return Ok(());
+    }
+
     // `--prompt` never reads stdin, so an `ask` verdict fails closed here, and
     // `decision_ask` must fail *open*: with no responder and no listener
     // installed the process is not interactive, so the tool returns its
@@ -1264,8 +1274,12 @@ pub async fn run_chat(
             continue;
         }
 
-        // A typed line is not a command, so it takes the one path that expands
-        // `@` mentions: `run_once_with` with a plain stdout observer.
+        // The line REPL reads piped input and cannot confirm a worker plan.
+        if mentions::swarm_god_goal(&user_msg).is_some() {
+            eprintln!("@swarm-god <goal> requires the interactive TUI");
+            continue;
+        }
+
         let mut approver = StdinApprover;
         decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
         let cancel = CancelToken::default();

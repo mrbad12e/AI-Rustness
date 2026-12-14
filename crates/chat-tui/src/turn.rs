@@ -260,7 +260,32 @@ pub(super) async fn run_ui_turn(
     decision::decision_api().set_responder(Some(decision_responder.0.clone()));
     let turn = async {
         match submission {
-            Submission::Typed { text, .. } => {
+            Submission::Typed { text, display } => {
+                if display.is_none() && let Some(goal) = app::mentions::swarm_god_goal(text) {
+                    use decision::{DecisionReply, DecisionRequest, DecisionResponder};
+                    let confirm = async |summary: String| {
+                        let request = DecisionRequest {
+                            id: "swarm-review",
+                            question: "Run this read-only review?",
+                            options: &["Cancel".into(), "Run review".into()],
+                            context: &summary,
+                            multiple: false,
+                        };
+                        while !cancel.is_cancelled() {
+                            if let Some(reply) = decision_responder.0.respond(&request) {
+                                return matches!(reply, DecisionReply::One(1));
+                            }
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                        false
+                    };
+                    let result = swarm::review(
+                        client, store, session, api_key, &chat::launch_dir(), &goal,
+                        &mut observer, cancel, confirm,
+                    ).await?;
+                    let _ = updates_tx.send(Update::Info(swarm::render(&result)));
+                    return Ok(None);
+                }
                 run_once_report(
                     client,
                     session,
@@ -275,7 +300,7 @@ pub(super) async fn run_ui_turn(
                     steering,
                     cancel,
                 )
-                .await
+                .await.map(Some)
             }
             Submission::Composed {
                 prompt, images, ..
@@ -295,7 +320,7 @@ pub(super) async fn run_ui_turn(
                     steering,
                     cancel,
                 )
-                .await
+                .await.map(Some)
             }
         }
     };
@@ -445,8 +470,9 @@ pub(super) async fn run_ui_turn(
     // including on cancel/error.
     decision::decision_api().set_responder(None);
     app.clear_decision_prompt();
+    drain_updates(updates, app);
     let report = match outcome {
-        Ok(report) => Some(report),
+        Ok(report) => report,
         Err(error) => {
             app.apply(Update::Error(format!("{:#}", error)));
             None

@@ -41,6 +41,7 @@ repl = { path = "crates/repl" }
 reqwest.workspace = true
 serde_json.workspace = true
 store = { path = "crates/store" }
+swarm = { path = "crates/swarm" }
 tokio.workspace = true
 tools = { path = "crates/tools" }
 

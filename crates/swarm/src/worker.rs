@@ -282,7 +282,11 @@ pub async fn run_attempt(
 
     // Every attempt is one new user message: the task, or the wake reason that
     // resumed it. Persisted first, so a crash leaves a transcript that matches what
-    // the model saw.
+    // the model saw. `first_seq` marks where this attempt's messages begin, so the
+    // answer below is taken from this attempt only — a reused worker's session may
+    // already hold an earlier task's assistant message, which must not be mistaken
+    // for this one's report.
+    let first_seq = next_seq;
     let message = task_message(task, wake_reason);
     store
         .append_message(&session.id, next_seq, &store::NewMessage::user(&message))
@@ -325,12 +329,15 @@ pub async fn run_attempt(
     };
     let _ = steps_note;
 
-    // The answer is the last assistant message of this turn, read from the store so a
-    // resumed session's older answer cannot be mistaken for this one.
+    // The answer is the last assistant message of this attempt, read from the store
+    // so a resumed session's older answer cannot be mistaken for this one. Only
+    // messages at or after this attempt's first message count: a reused worker's
+    // session holds earlier tasks' answers, and those must not leak into this report.
     let answer = store
         .load_session(&session.id)?
         .messages
         .into_iter()
+        .filter(|message| message.seq >= first_seq)
         .rev()
         .find(|message| message.role == "assistant")
         .and_then(|message| message.content)

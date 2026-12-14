@@ -75,6 +75,11 @@ pub(super) async fn run_submission(
         .await;
     }
 
+    if app::mentions::swarm_god_goal(&text).is_some_and(|goal| goal.is_empty()) {
+        chat.error("Usage: @swarm-god <goal>".to_string());
+        return Ok(SubmissionResult::Continue);
+    }
+
     // Text queued after this submission was collected (for example by a steer
     // whose turn had already ended) still belongs to this turn.
     let mut parts = vec![text];

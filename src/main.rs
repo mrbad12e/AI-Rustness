@@ -11,10 +11,12 @@ use app::config::{self, AgentsConfig, load_active, load_config, save_provider_co
 use app::models::fetch_models;
 use app::prompt::prompt;
 use app::{clip, prompt_parts, remember_active, short_session_id};
+use agents::AgentStore;
 use chat::{SessionOptions, history_from_session, initial_history, system_prompt};
 use repl::{run_chat, run_once};
 use reqwest::Client;
 use store::{NewSession, Store};
+use swarm::WorkerHost;
 
 #[derive(Default)]
 struct Cli {
@@ -536,10 +538,54 @@ async fn run_due_schedules(
     Ok(())
 }
 
+/// Resolve worker targets from saved providers at attempt time.
+struct SwarmWorkerHost;
+
+impl WorkerHost for SwarmWorkerHost {
+    fn resolve(&self, spec: &swarm::WorkerSpec) -> Result<swarm::WorkerTarget, String> {
+        // Providers may be migrated or added after startup.
+        let config = load_config().map_err(|error| format!("loading swarm providers: {error}"))?;
+        let provider = config
+            .get(&spec.provider)
+            .ok_or_else(|| {
+                format!(
+                    "provider '{}' is not in ~/.agents/credential/config.json; a swarm worker \
+                     needs a saved endpoint",
+                    spec.provider
+                )
+            })?;
+
+        let dialect = provider.dialect();
+        let base_url = provider.base_url.clone();
+        let api_key = provider.key.clone();
+
+        // The persona text, when the plan named an installed agent. The worker's
+        // own prompt sits beside this; this is only the agent's instructions.
+        let persona = AgentStore::open()
+            .ok()
+            .and_then(|store| store.get(&spec.agent).ok().flatten())
+            .map(|agent| agent.system_prompt)
+            .unwrap_or_default();
+
+        Ok(swarm::WorkerTarget {
+            provider: spec.provider.clone(),
+            base_url,
+            model: spec.model.clone(),
+            dialect: dialect.as_str().to_string(),
+            api_key,
+            agent: spec.agent.clone(),
+            persona,
+        })
+    }
+}
+
+/// Installs `SwarmWorkerHost` at startup, before any turn can start a worker.
+fn install_swarm_worker_host() {
+    // First call wins: the host is resolved once per process.
+    let _ = swarm::set_worker_host(Box::new(SwarmWorkerHost));
+}
+
 /// The key for whichever provider the last session used.
-///
-/// Shared by `--run-schedules` and `--prompt`, which both run without a session row
-/// to read it from.
 fn active_api_key() -> Result<String, Box<dyn Error>> {
     let active = config::load_active()
         .map_err(|error| format!("reading the last-used model: {error}"))?
@@ -803,6 +849,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let db_path = database_path(&cli)?;
     let mut store = Store::open(&db_path)?;
+    // `--prompt` is unattended: `@swarm-god` cannot start a review because no
+    // persona can confirm the plan. Refuse locally, before any provider or
+    // credential is touched, so an unattended run never reaches provider access.
+    if let Some(text) = &cli.prompt {
+        if app::mentions::swarm_god_goal(text).is_some() {
+            eprintln!(
+                "swarm review refused: --prompt is unattended; @swarm-god needs an \
+                 interactive root session that can confirm the plan."
+            );
+            process::exit(2);
+        }
+    }
     // `--continue` names no id: it means "the newest conversation started here".
     // Resolved against the canonical working directory, the same spelling
     // `create_session` stores, so a resumed session only matches when the tools
@@ -829,6 +887,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // Delegation needs the provider table and the agent directory, neither of
     // which the chat crate owns. Installed before any turn can ask for it.
     subagent::install();
+    // A swarm worker pins to the root provider/model: the host resolves saved
+    // credentials so no key is written into the ledger. First call wins, like
+    // every other process-wide handle.
+    install_swarm_worker_host();
     // Older versions kept `config.json` and `active.json` directly in
     // `~/.agents`. Move them into `credential/` before anything reads them, so an
     // upgrade does not look like "the harness forgot my API key". Best effort:

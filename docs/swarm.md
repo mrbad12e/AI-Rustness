@@ -1,8 +1,10 @@
 # Swarm: implementation status
 
-**Library only.** The binary does not install a `WorkerHost` or start a swarm from
-user input. Neither `/swarm` nor `@swarm-god` currently launches a run. For delegation
-in a normal session, see [Sub-agents](subagents.md).
+In the TUI, enter `@swarm-god <goal>` from a root session. The coordinator requests
+one read-only plan (with bounded retries). Select **Run review** to start workers;
+**Cancel** is the default. Esc interrupts a running turn. The report lists each task's
+status and output. Piped input, `--prompt` and scheduled tasks cannot launch reviews.
+For ordinary delegation, see [Sub-agents](subagents.md).
 
 ## What runs today
 
@@ -25,14 +27,10 @@ project approvals. The task's tool list is narrowed by the orchestrator's tool
 rules, worker exclusions and disabled tools. `NoTools` offers nothing and denies
 unexpected calls on both fresh and reused sessions.
 
-## Before exposing the runtime
+## Remaining work
 
 - Verify writable scope isolation separately before enabling writable workers for users.
-- Do not assume parallel execution is safe. In particular, check exclusive tasks
-  against earlier starts in the same scheduler pass, not just prior running attempts.
-- The proposed entry point is an interactive root user's `@swarm-god <goal>` mention.
-  The installed agent would supply the interactive persona, not the trusted run prompt.
-  Unattended callers and child sessions must not start runs through that path.
+- Keep execution sequential until parallel scheduling and exclusivity are verified.
 
 ## Design references
 

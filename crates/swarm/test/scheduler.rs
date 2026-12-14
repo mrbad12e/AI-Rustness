@@ -410,3 +410,149 @@ fn recovery_fails_interrupted_attempts_and_leaves_sleepers_alone() {
         WorkerStatus::Sleeping
     );
 }
+
+#[test]
+fn an_exclusive_task_first_blocks_later_tasks() {
+    let scratch = Scratch::new("exclusive-first");
+    let (mut store, run_id) = setup(&scratch);
+    add_task(&mut store, &run_id, "t1", 0, "verify", &[], true);
+    add_task(&mut store, &run_id, "t2", 1, "builder", &[], false);
+    bind_worker(&mut store, &run_id, "verify");
+    bind_worker(&mut store, &run_id, "builder");
+
+    // The exclusive task starts first.
+    let first = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
+    let started: Vec<&str> = first.starts.iter().map(|s| s.task.id.as_str()).collect();
+    assert_eq!(started, vec!["t1"], "exclusive task goes first");
+
+    // While it is running, everything else waits even though it is not exclusive.
+    let second = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
+    assert!(second.starts.is_empty(), "nothing starts while exclusive holds");
+    assert!(
+        second
+            .blocked
+            .iter()
+            .any(|(task, holder)| task == "t2" && holder == "t1"),
+        "the block names its holder: {:?}",
+        second.blocked
+    );
+}
+
+#[test]
+fn two_ready_tasks_for_one_role_do_not_double_book() {
+    let scratch = Scratch::new("same-role");
+    let (mut store, run_id) = setup(&scratch);
+    add_task(&mut store, &run_id, "t1", 0, "builder", &[], false);
+    add_task(&mut store, &run_id, "t2", 1, "builder", &[], false);
+    bind_worker(&mut store, &run_id, "builder");
+
+    // Only one of them starts in this pass.
+    let first = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
+    let started: Vec<&str> = first.starts.iter().map(|s| s.task.id.as_str()).collect();
+    assert_eq!(started.len(), 1, "one role, one simultaneous task: {started:?}");
+
+    // The other is blocked because this pass already started a task on its worker.
+    assert!(
+        first
+            .blocked
+            .iter()
+            .any(|(task, _)| task == if started[0] == "t1" { "t2" } else { "t1" }),
+        "the unstarted task is blocked: {:?}",
+        first.blocked
+    );
+}
+
+#[test]
+fn a_failed_dependency_cancels_a_three_task_chain() {
+    let scratch = Scratch::new("chain");
+    let (mut store, run_id) = setup(&scratch);
+    add_task(&mut store, &run_id, "t1", 0, "builder", &[], false);
+    add_task(&mut store, &run_id, "t2", 1, "docs", &["t1"], false);
+    add_task(&mut store, &run_id, "t3", 2, "verify", &["t2"], false);
+    bind_worker(&mut store, &run_id, "builder");
+    bind_worker(&mut store, &run_id, "docs");
+    bind_worker(&mut store, &run_id, "verify");
+
+    let first = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
+    let started: Vec<&str> = first.starts.iter().map(|s| s.task.id.as_str()).collect();
+    assert_eq!(started, vec!["t1"], "only t1 starts");
+
+    // t1 fails; t2 and t3 must be cancelled without any of them running.
+    let attempt = &first.starts[0].attempt;
+    store
+        .finish_attempt(&attempt.id, AttemptStatus::Failed, "the model errored", 0, &[])
+        .expect("failing t1");
+    store
+        .set_task_status(&run_id, "t1", TaskStatus::Failed)
+        .expect("failing t1");
+    store
+        .set_worker_status(&first.starts[0].worker.id, WorkerStatus::Idle, "")
+        .expect("worker idle");
+
+    let second = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
+    let started: Vec<&str> = second.starts.iter().map(|s| s.task.id.as_str()).collect();
+    assert!(started.is_empty(), "nothing starts after t1 fails: {started:?}");
+
+    let tasks = store.list_tasks(&run_id).expect("tasks");
+    let by_id: std::collections::HashMap<_, _> =
+        tasks.iter().map(|task| (&task.id[..], task)).collect();
+    assert_eq!(by_id["t1"].status, TaskStatus::Failed);
+    assert_eq!(by_id["t2"].status, TaskStatus::Cancelled);
+    assert_eq!(by_id["t3"].status, TaskStatus::Cancelled);
+
+    let run_fails = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
+    assert_eq!(run_fails.finished, Some(RunOutcome::Failed));
+}
+
+#[test]
+fn a_sleeping_run_reports_waiting_not_completed() {
+    let scratch = Scratch::new("sleeping");
+    let (mut store, run_id) = setup(&scratch);
+    add_task(&mut store, &run_id, "t1", 0, "builder", &[], false);
+    add_task(&mut store, &run_id, "t2", 1, "builder", &["t1"], false);
+    bind_worker(&mut store, &run_id, "builder");
+
+    let first = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
+    let attempt = first.starts[0].attempt.clone();
+    store
+        .finish_attempt(&attempt.id, AttemptStatus::Sleeping, "", 5, &["t1".to_string()])
+        .expect("sleeping");
+    store
+        .set_worker_status(&first.starts[0].worker.id, WorkerStatus::Sleeping, "")
+        .expect("sleeping worker");
+
+    let after = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
+    assert!(after.finished.is_none(), "a sleeping run is not finished: {:?}", after.finished);
+}
+
+#[test]
+fn recovery_runs_twice_without_repeating_or_occupying() {
+    let scratch = Scratch::new("recover-twice");
+    let (mut store, run_id) = setup(&scratch);
+    add_task(&mut store, &run_id, "t1", 0, "builder", &[], false);
+    bind_worker(&mut store, &run_id, "builder");
+
+    let first = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
+    let running = first.starts[0].attempt.clone();
+
+    // First recovery fails the interrupted attempt.
+    let recovery = crate::recover(&mut store, &run_id).expect("recovering once");
+    assert_eq!(recovery.interrupted, vec![running.id.clone()]);
+    assert_eq!(
+        store.get_attempt(&running.id).unwrap().unwrap().status,
+        AttemptStatus::Failed
+    );
+    assert_eq!(
+        store.get_task(&run_id, "t1").unwrap().unwrap().status,
+        TaskStatus::Failed
+    );
+
+    // Second recovery is idempotent: nothing running, nothing changes.
+    let again = crate::recover(&mut store, &run_id).expect("recovering twice");
+    assert!(again.interrupted.is_empty(), "no repeat: {:?}", again.interrupted);
+    assert_eq!(
+        store.get_attempt(&running.id).unwrap().unwrap().status,
+        AttemptStatus::Failed
+    );
+    assert_eq!(store.provider_in_flight(&run_id, "nvidia").unwrap(), 0);
+}

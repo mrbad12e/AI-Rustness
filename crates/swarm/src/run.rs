@@ -24,7 +24,11 @@ use crate::worker::run_attempt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finished {
     pub outcome: RunOutcome,
-    /// The clipped report of each completed attempt, in execution order.
+    /// The ids of tasks that finished (completed, failed or cancelled), in
+    /// execution order. A caller that renders one report per task uses this to
+    /// match reports back to tasks, and to show which tasks never ran.
+    pub task_ids: Vec<String>,
+    /// One entry per task ID, including empty output or a failure reason.
     pub reports: Vec<String>,
 }
 
@@ -57,20 +61,23 @@ pub async fn drive(
         .context("recording the recovery")?;
 
     let mut reports = Vec::new();
+    let mut task_ids = Vec::new();
     // One pass per state change, and each pass either starts something or ends the
     // run. The bound makes a bug a failure instead of a hang.
     for _ in 0..10_000 {
         if cancel.is_cancelled() {
             cancel_run(store, run_id)?;
             return Ok(Finished {
-                outcome: RunOutcome::Failed,
+                outcome: RunOutcome::Cancelled,
                 reports,
+                task_ids,
             });
         }
         let decision = decide(store, run_id, limits).context("deciding the next step")?;
 
         let had_starts = !decision.starts.is_empty();
         for start in decision.starts {
+            task_ids.push(start.task.id.clone());
             let outcome = run_attempt(
                 client,
                 store,
@@ -96,13 +103,16 @@ pub async fn drive(
                 &outcome.reason,
                 &outcome.report,
             )?;
-            if !outcome.report.is_empty() {
-                reports.push(outcome.report);
-            }
+            reports.push(if outcome.report.is_empty() {
+                outcome.reason
+            } else {
+                outcome.report
+            });
         }
 
         let had_wakes = !decision.wakes.is_empty();
         for wake in decision.wakes {
+            task_ids.push(wake.task.id.clone());
             let outcome = run_attempt(
                 client,
                 store,
@@ -127,14 +137,20 @@ pub async fn drive(
                 &outcome.reason,
                 &outcome.report,
             )?;
-            if !outcome.report.is_empty() {
-                reports.push(outcome.report);
-            }
+            reports.push(if outcome.report.is_empty() {
+                outcome.reason
+            } else {
+                outcome.report
+            });
         }
 
         if let Some(outcome) = decision.finished {
             finish(store, run_id, outcome)?;
-            return Ok(Finished { outcome, reports });
+            return Ok(Finished {
+                outcome,
+                reports,
+                task_ids,
+            });
         }
         if !had_starts && !had_wakes {
             // Nothing ran and nothing is runnable. If a sleeper exists, the run waits
@@ -145,8 +161,9 @@ pub async fn drive(
                 .is_empty();
             if sleeping {
                 return Ok(Finished {
-                    outcome: RunOutcome::Completed,
+                    outcome: RunOutcome::Waiting,
                     reports,
+                    task_ids,
                 });
             }
             let blocked: Vec<String> = decision
@@ -209,7 +226,7 @@ fn record_outcome(
 }
 
 /// Cancels everything this run still holds, at a row boundary.
-fn cancel_run(store: &mut Store, run_id: &str) -> Result<()> {
+pub(crate) fn cancel_run(store: &mut Store, run_id: &str) -> Result<()> {
     for attempt in store.attempts_with_status(run_id, AttemptStatus::Running)? {
         store
             .finish_attempt(
@@ -286,7 +303,8 @@ fn finish(store: &mut Store, run_id: &str, outcome: RunOutcome) -> Result<()> {
                     run_id,
                     match outcome {
                         RunOutcome::Completed => SwarmStatus::Completed,
-                        RunOutcome::Failed => SwarmStatus::Failed,
+                        RunOutcome::Failed | RunOutcome::Waiting => SwarmStatus::Failed,
+                        RunOutcome::Cancelled => SwarmStatus::Cancelled,
                     },
                 )
                 .context("moving the run to its terminal status")?;
