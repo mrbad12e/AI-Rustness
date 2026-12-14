@@ -35,6 +35,12 @@ pub(super) async fn run_submission(
     if let Some(name) = state.pending_skill_remove.take() {
         return Ok(confirm_skill_remove(chat, &name, &text));
     }
+    if let Some((name, draft)) = state.pending_workflow_draft.take() {
+        return Ok(confirm_workflow_draft(chat, &name, &draft, &text));
+    }
+    if let Some(name) = state.pending_workflow_remove.take() {
+        return Ok(confirm_workflow_remove(chat, &name, &text));
+    }
     if let Some(flow) = state.mcp_flow.take() {
         state.mcp_flow = advance_mcp_add_input(flow, &text, chat.app()).await;
         return Ok(SubmissionResult::Continue);
@@ -279,6 +285,41 @@ async fn run_command(
             }
             Ok(SubmissionResult::Continue)
         }
+        CommandOutcome::WorkflowDraft { name, draft } => {
+            chat.info(format!(
+                "Workflow '{}' draft: {} included step(s), {} excluded. Type 'y' to save, anything else to cancel.",
+                name,
+                draft.included.len(),
+                draft.excluded.len()
+            ));
+            state.pending_workflow_draft = Some((name, draft));
+            Ok(SubmissionResult::Continue)
+        }
+        CommandOutcome::WorkflowEdit(workflow) => {
+            state.pending_workflow_edit = Some(workflow);
+            Ok(SubmissionResult::Continue)
+        }
+        CommandOutcome::WorkflowRemove(name) => {
+            chat.info(format!(
+                "Remove workflow '{}'? Type 'y' to confirm, anything else to cancel.",
+                name
+            ));
+            state.pending_workflow_remove = Some(name);
+            Ok(SubmissionResult::Continue)
+        }
+        CommandOutcome::WorkflowInvoke(invocation) => {
+            run_workflow_invocation(
+                chat,
+                state,
+                invocation,
+                client,
+                updates_tx,
+                events,
+                updates,
+                context_alert,
+            )
+            .await
+        }
         CommandOutcome::SkillRemove(name) => {
             state.pending_skill_remove = Some(name);
             Ok(SubmissionResult::Continue)
@@ -369,6 +410,58 @@ fn confirm_skill_remove(chat: &mut ChatSession<'_>, name: &str, text: &str) -> S
         }
     } else {
         chat.info(format!("Skill '{}' kept.", name));
+    }
+    SubmissionResult::Continue
+}
+
+/// `/workflow add` confirmation: saves the draft through `store.save`, which
+/// rejects an empty step list and duplicate names.
+fn confirm_workflow_draft(
+    chat: &mut ChatSession<'_>,
+    name: &str,
+    draft: &commands::WorkflowDraft,
+    text: &str,
+) -> SubmissionResult {
+    if text.trim().eq_ignore_ascii_case("y") {
+        let store = match commands::WorkflowStore::default() {
+            Ok(store) => store,
+            Err(error) => {
+                chat.error(format!("Could not open workflow store: {error:#}"));
+                return SubmissionResult::Continue;
+            }
+        };
+        if draft.included.is_empty() {
+            chat.error(format!("Workflow '{name}' has no steps; nothing saved."));
+        } else {
+            let workflow = commands::Workflow::new(name, "", draft.included.clone());
+            match store.save(&workflow) {
+                Ok(()) => chat.info(format!("Saved workflow '{name}'.")),
+                Err(error) => chat.error(format!("Could not save workflow '{name}': {error:#}")),
+            }
+        }
+    } else {
+        chat.info(format!("Workflow '{name}' not saved."));
+    }
+    SubmissionResult::Continue
+}
+
+/// `/workflow remove` confirmation.
+fn confirm_workflow_remove(chat: &mut ChatSession<'_>, name: &str, text: &str) -> SubmissionResult {
+    if text.trim().eq_ignore_ascii_case("y") {
+        let store = match commands::WorkflowStore::default() {
+            Ok(store) => store,
+            Err(error) => {
+                chat.error(format!("Could not open workflow store: {error:#}"));
+                return SubmissionResult::Continue;
+            }
+        };
+        match store.remove(name) {
+            Ok(true) => chat.info(format!("Removed workflow '{name}'.")),
+            Ok(false) => chat.warning(format!("Workflow '{name}' not found.")),
+            Err(error) => chat.error(format!("Could not remove workflow '{name}': {error:#}")),
+        }
+    } else {
+        chat.info(format!("Workflow '{name}' kept."));
     }
     SubmissionResult::Continue
 }
@@ -698,6 +791,65 @@ async fn run_skill_invocation(
         "Running skill '{}' from {}.",
         invocation.name,
         invocation.path.display()
+    ));
+    let prompt = invocation.prompt();
+    let display = invocation.display().to_string();
+    state.cancel.reset();
+    let quit = chat
+        .run_turn(
+            client,
+            Submission::Composed {
+                prompt: &prompt,
+                display: &display,
+                images: &images,
+            },
+            &state.steering,
+            &state.cancel,
+            updates_tx,
+            events,
+            updates,
+        )
+        .await?;
+    if matches!(quit, TurnOutcome::Quit) {
+        return Ok(SubmissionResult::Quit);
+    }
+    if chat.auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
+        .await?
+    {
+        return Ok(SubmissionResult::Quit);
+    }
+    Ok(SubmissionResult::Continue)
+}
+
+/// `/workflow invoke`: attach the recipe as reviewed context and run one
+/// ordinary turn. The task is `@`-expanded; the recipe steps are not.
+#[allow(clippy::too_many_arguments)]
+async fn run_workflow_invocation(
+    chat: &mut ChatSession<'_>,
+    state: &mut LoopState,
+    invocation: commands::WorkflowInvocation,
+    client: &Client,
+    updates_tx: &Sender<Update>,
+    events: &Receiver<Event>,
+    updates: &Receiver<Update>,
+    context_alert: &mut context::ContextAlert,
+) -> Result<SubmissionResult> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let expanded = { let (session, store) = chat.row_and_store();
+        crate::mentions::expand_and_activate(&invocation.task, &cwd, session, store).await
+    };
+    for warning in &expanded.warnings {
+        chat.app().apply(Update::Warning(warning.clone()));
+    }
+    let (images, image_warnings) = repl::read_pending_images(&expanded.images);
+    for warning in image_warnings {
+        chat.app().apply(Update::Warning(warning));
+    }
+    let invocation = invocation.with_task(expanded.text);
+    chat.info(format!(
+        "Running workflow recipe '{}' with {} step(s). This is a recipe, not deterministic replay: each command runs through the ordinary turn, subject to this session's policy, approvals, and sandboxing.",
+        invocation.workflow.name,
+        invocation.workflow.steps.len(),
     ));
     let prompt = invocation.prompt();
     let display = invocation.display().to_string();

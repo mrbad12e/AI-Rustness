@@ -21,6 +21,8 @@ pub enum MentionKind {
     Mcp,
     /// An installed skill, addressed as `@skill:<name>`.
     Skill,
+    /// An installed workflow recipe, addressed as `@workflow:<name>`.
+    Workflow,
 }
 
 impl MentionKind {
@@ -32,6 +34,7 @@ impl MentionKind {
             MentionKind::Directory => "dir",
             MentionKind::Mcp => "mcp",
             MentionKind::Skill => "skill",
+            MentionKind::Workflow => "workflow",
         }
     }
 }
@@ -96,6 +99,19 @@ impl MentionEntry {
             detail: detail.into(),
         }
     }
+
+    /// An installed workflow recipe, addressed as `@workflow:<name>`.
+    ///
+    /// The `workflow:` prefix is part of the target for the same reason as `mcp:`
+    /// and `skill:`: it is what the user types, and it keeps a workflow from
+    /// colliding with an agent or file that happens to share its name.
+    pub fn workflow(name: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            target: format!("workflow:{}", name.into()),
+            kind: MentionKind::Workflow,
+            detail: detail.into(),
+        }
+    }
 }
 
 /// Ranks `entries` for the fragment typed at the cursor.
@@ -112,10 +128,12 @@ pub fn suggest<'a>(query: &MentionQuery, entries: &'a [MentionEntry]) -> Vec<&'a
                 // A small, bounded nudge keeps agents above equal-scoring paths
                 // without letting a weak agent match beat a strong path match.
                 // Skills are nudged less: they are a short, deliberate list, but
-                // a persona is still the more common thing to reach for.
+                // a persona is still the more common thing to reach for. Workflows
+                // get the same small nudge as skills.
                 let bump = match entry.kind {
                     MentionKind::Agent => 5,
                     MentionKind::Skill => 3,
+                    MentionKind::Workflow => 3,
                     _ => 0,
                 };
                 (score + bump, entry)

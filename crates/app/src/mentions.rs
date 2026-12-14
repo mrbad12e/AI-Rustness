@@ -14,15 +14,22 @@
 //! `mentions` does not depend on, so the adapter is again the seam: it loads the
 //! `SKILL.md`, seeds the palette with `@skill:` rows, and reports which skills a
 //! message invoked so the turn path can run the turn under one.
+//!
+//! A fourth job is `@workflow:<name>`. Like skills, the workflows directory lives
+//! in `commands`, so the adapter is again the seam: it loads workflow names and
+//! descriptions, seeds the palette with `@workflow:` rows, and reports which
+//! workflows a message invoked so the turn path can compose the recipe prompt.
 
 use std::path::{Path, PathBuf};
 
 use agents::AgentStore;
+use commands::WorkflowStore;
 use store::Session;
 
 pub use mentions::{
     AgentInfo, Expanded, ImageRef, MAX_IMAGE_BYTES, McpInfo, MentionEntry, SkillInfo, ToolInfo,
-    collect_entries, expand_mentions_all, expand_mentions_full, expand_mentions_with,
+    WorkflowInfo, collect_entries, expand_mentions_all, expand_mentions_full,
+    expand_mentions_with,
 };
 
 /// Expands mentions relative to `base`, resolving `@<name>` against the
@@ -70,6 +77,27 @@ pub fn installed_skills() -> Vec<SkillInfo> {
     }
 }
 
+/// The installed workflows a mention may point at, as `@workflow:<name>` palette
+/// rows.
+///
+/// Loaded from `commands` (which owns the workflows directory and the TOML) rather
+/// than through a path here, so an invalid or unreadable workflow file is skipped
+/// in exactly one place for both front ends. Only names and descriptions come
+/// back: `mentions` cannot depend on `commands`, so it carries just the name and
+/// leaves the recipe wording to `WorkflowInvocation::prompt`.
+pub fn installed_workflows() -> Vec<WorkflowInfo> {
+    let Ok(store) = WorkflowStore::default() else {
+        return Vec::new();
+    };
+    match store.list() {
+        Ok(workflows) => workflows
+            .into_iter()
+            .map(|workflow| WorkflowInfo::new(workflow.name, workflow.description))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// The configured MCP servers, as names for the palette.
 ///
 /// Read from the process hub rather than from disk so the palette and the turn
@@ -95,12 +123,13 @@ pub fn configured_servers() -> Vec<MentionEntry> {
 }
 
 /// Seeds the `@` palette: every installed agent, then every installed skill, then
-/// a bounded walk of the current project.
+/// every installed workflow, then a bounded walk of the current project.
 pub fn palette_entries(base: &Path) -> Vec<MentionEntry> {
     let mut entries = collect_entries(
         base,
         &installed_agents(),
         &installed_skills(),
+        &installed_workflows(),
         mentions::DEFAULT_WALK_LIMIT,
     );
     // Servers go in front of the walked paths: `@mcp:` is a small, deliberate list
@@ -199,7 +228,14 @@ pub async fn expand_and_activate(
         }
     }
 
-    let mut expanded = expand_mentions_all(text, base, &agents, &servers, &installed_skills());
+    let mut expanded = expand_mentions_all(
+        text,
+        base,
+        &agents,
+        &servers,
+        &installed_skills(),
+        &installed_workflows(),
+    );
     // The activation lines travel with the expansion so the caller has one thing
     // to report instead of two independent channels.
     expanded.warnings.splice(0..0, messages);

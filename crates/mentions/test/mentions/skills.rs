@@ -13,7 +13,7 @@ fn a_skill_mention_is_reported_and_its_token_removed() {
         "/skills/swarm/SKILL.md",
     )];
 
-    let expanded = expand_mentions_all("@skill:swarm fix the flaky test", &dir, &[], &[], &skills);
+    let expanded = expand_mentions_all("@skill:swarm fix the flaky test", &dir, &[], &[], &skills, &[]);
 
     assert_eq!(expanded.skills.len(), 1);
     assert_eq!(expanded.skills[0].name, "swarm");
@@ -34,7 +34,7 @@ fn a_skill_mention_is_expanded_once() {
     fs::write(dir.join("main.rs"), "fn main() {}").unwrap();
     let skills = [SkillInfo::new("swarm", "", "# Swarm", "/skills/swarm/SKILL.md")];
 
-    let expanded = expand_mentions_all("@skill:swarm @main.rs", &dir, &[], &[], &skills);
+    let expanded = expand_mentions_all("@skill:swarm @main.rs", &dir, &[], &[], &skills, &[]);
 
     assert_eq!(expanded.skills.len(), 1);
     assert!(expanded.text.contains("<file path=\"main.rs\">"));
@@ -47,7 +47,7 @@ fn a_skill_mention_is_expanded_once() {
 #[test]
 fn an_unknown_skill_warns_and_leaves_the_token() {
     let dir = scratch_dir("skill-missing");
-    let expanded = expand_mentions_all("@skill:nope do it", &dir, &[], &[], &[]);
+    let expanded = expand_mentions_all("@skill:nope do it", &dir, &[], &[], &[], &[]);
 
     assert!(expanded.skills.is_empty());
     assert_eq!(expanded.warnings.len(), 1);
@@ -66,7 +66,7 @@ fn a_skill_mention_does_not_shadow_a_file_named_skill_colon_x() {
     fs::write(dir.join("skill:x"), "not a skill").unwrap();
     let skills = [SkillInfo::new("x", "", "# X", "/skills/x/SKILL.md")];
 
-    let expanded = expand_mentions_all("@skill:x", &dir, &[], &[], &skills);
+    let expanded = expand_mentions_all("@skill:x", &dir, &[], &[], &skills, &[]);
 
     assert_eq!(expanded.skills.len(), 1);
     assert_eq!(expanded.skills[0].name, "x");

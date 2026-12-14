@@ -163,6 +163,29 @@ impl McpInfo {
     }
 }
 
+/// An installed workflow recipe the tokenizer may resolve `@workflow:<name>` to.
+///
+/// Like [`McpInfo`]-minus-tools, this carries only the name and description:
+/// `mentions` deliberately does not depend on `commands` (where `WorkflowStore`
+/// and the `~/.agents/workflows` TOML live), so the caller hands the names over
+/// and composes the recipe prompt. `WorkflowInvocation::prompt()` in `commands`
+/// is the single place the wording lives, and the task is context-only, never
+/// interpolated into a command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowInfo {
+    pub name: String,
+    pub description: String,
+}
+
+impl WorkflowInfo {
+    pub fn new(name: impl Into<String>, description: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+        }
+    }
+}
+
 /// An image a mention pointed at, reported rather than read.
 ///
 /// This crate must not carry binary content: the bytes are the caller's to read,
@@ -213,6 +236,14 @@ pub struct Expanded {
     /// without parsing the message a second time. The token itself is removed from
     /// `text`, so what remains is the task.
     pub skills: Vec<SkillInfo>,
+    /// Workflows this message invoked, in the order they were mentioned. Empty in
+    /// the common case of a message that names none. Names only: the caller loads
+    /// the workflow from `commands::WorkflowStore` and composes
+    /// `WorkflowInvocation { workflow, task: expanded.text }.prompt()`, because
+    /// `mentions` cannot depend on `commands` where the store and the TOML live.
+    /// The token is removed from `text` exactly like `@skill:`, so what remains is
+    /// the task context.
+    pub workflows: Vec<String>,
     /// Images this message attached, in the order they were mentioned.
     ///
     /// Empty in the common case. The caller reads the bytes and turns them into
@@ -251,29 +282,35 @@ pub fn expand_mentions_with(text: &str, base: &Path, agents: &[AgentInfo]) -> Ex
 /// reads from this block is the server's identity and the tools the caller just
 /// listed for it.
 ///
-/// `@skill:<name>` is reported rather than attached, for the same reason: a skill
-/// mention is an invocation the caller has to run.
+/// `@skill:<name>` and `@workflow:<name>` are reported rather than attached, for
+/// the same reason: both are invocations the caller has to run, and `mentions`
+/// carries only their names because it cannot depend on `commands` where the
+/// store and the TOML live.
 pub fn expand_mentions_full(
     text: &str,
     base: &Path,
     agents: &[AgentInfo],
     servers: &[McpInfo],
 ) -> Expanded {
-    expand_mentions_all(text, base, agents, servers, &[])
+    expand_mentions_all(text, base, agents, servers, &[], &[])
 }
 
-/// Expands mentions with agents, MCP servers, and installed skills.
+/// Expands mentions with agents, MCP servers, installed skills, and installed
+/// workflows.
 ///
-/// This is the one place a mention is turned into anything. Order inside the loop
-/// matters: the `mcp:` and `skill:` namespaces are handled before anything touches
-/// the filesystem, so `@skill:x` can never be mistaken for a file named
-/// `skill:x` and cannot depend on what the cwd happens to contain.
+/// This is the one place a mention is turned into anything. Order inside the
+/// loop matters: the `mcp:`, `skill:` and `workflow:` namespaces are handled
+/// before anything touches the filesystem, so `@skill:x` and `@workflow:x` can
+/// never be mistaken for a file named `skill:x` or `workflow:x` and cannot depend
+/// on what the cwd happens to contain. "resolve before the filesystem fallback,
+/// never fall through to a path interpretation" is the security requirement.
 pub fn expand_mentions_all(
     text: &str,
     base: &Path,
     agents: &[AgentInfo],
     servers: &[McpInfo],
     skills: &[SkillInfo],
+    workflows: &[WorkflowInfo],
 ) -> Expanded {
     let mut expanded = text.to_string();
     let mut warnings = Vec::new();
@@ -281,6 +318,7 @@ pub fn expand_mentions_all(
     let mut remaining = MAX_TOTAL_BYTES;
     let mut mcp_servers: Vec<String> = Vec::new();
     let mut invoked: Vec<SkillInfo> = Vec::new();
+    let mut invoked_workflows: Vec<String> = Vec::new();
     let mut images: Vec<ImageRef> = Vec::new();
 
     for mention in parse_mentions(text) {
@@ -327,6 +365,27 @@ pub fn expand_mentions_all(
             continue;
         }
 
+        // `workflow:<name>` is the same shape of namespace. The recipe block is
+        // composed by the caller (`WorkflowInvocation::prompt`), which already
+        // defuses `</workflow>`; this crate only reports the name and removes the
+        // token so the remaining text is the task context.
+        if let Some(name) = workflow_target(&mention.target) {
+            if seen.insert(format!("workflow:{name}")) {
+                match workflows.iter().find(|workflow| workflow.name == name) {
+                    Some(_) => {
+                        invoked_workflows.push(name.to_string());
+                        expanded = expanded.replacen(&mention.raw, "", 1);
+                    }
+                    None => warnings.push(format!(
+                        "no workflow named '{name}' (from {}); see {}/<name>.toml or run /workflow list",
+                        mention.raw,
+                        workflow_directory_hint()
+                    )),
+                }
+            }
+            continue;
+        }
+
         if let Some(block) = resolve_mention(
             &mention,
             base,
@@ -346,6 +405,7 @@ pub fn expand_mentions_all(
         warnings,
         mcp_servers,
         skills: invoked,
+        workflows: invoked_workflows,
         images,
     }
 }
@@ -371,11 +431,28 @@ fn skill_target(target: &str) -> Option<&str> {
     Some(name)
 }
 
+/// The workflow name in a `workflow:<name>` target, under the same rules as
+/// [`skill_target`]: a namespace, never a path.
+fn workflow_target(target: &str) -> Option<&str> {
+    let name = target.strip_prefix("workflow:")?.trim_end_matches(':');
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some(name)
+}
+
 /// Where skills live, for the warning text. This crate cannot know the home
 /// directory (`commands::skill_dir` owns that), so the message names the layout
 /// instead of an absolute path that would be wrong when `HOME` is overridden.
 fn skill_directory_hint() -> &'static str {
     "~/.agents/skills"
+}
+
+/// Where workflows live, for the warning text. This crate cannot know the home
+/// directory (`commands::WorkflowStore` owns that), so the message names the
+/// layout instead of an absolute path.
+fn workflow_directory_hint() -> &'static str {
+    "~/.agents/workflows"
 }
 
 /// Renders `<mcp name="…">` for an activated server: enough for the model to know

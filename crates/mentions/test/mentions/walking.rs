@@ -41,7 +41,7 @@ fn collect_entries_puts_agents_first() {
     fs::write(dir.join("a.rs"), "").unwrap();
     let agents = [reviewer()];
 
-    let entries = collect_entries(&dir, &agents, &[], 100);
+    let entries = collect_entries(&dir, &agents, &[], &[], 100);
 
     assert_eq!(entries[0].kind, MentionKind::Agent);
     assert_eq!(entries[0].target, "reviewer");
@@ -57,7 +57,7 @@ fn collect_entries_puts_skills_after_agents_and_before_paths() {
     let agents = [reviewer()];
     let skills = [SkillInfo::new("swarm", "fan out", "# Swarm", "/skills/swarm/SKILL.md")];
 
-    let entries = collect_entries(&dir, &agents, &skills, 100);
+    let entries = collect_entries(&dir, &agents, &skills, &[], 100);
 
     assert_eq!(entries[0].kind, MentionKind::Agent);
     assert_eq!(entries[1].kind, MentionKind::Skill);

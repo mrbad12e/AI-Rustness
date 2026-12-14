@@ -1,6 +1,9 @@
 //! Slash commands available inside the chat REPL, plus the human-readable
 //! transcript summary shared with `--resume`.
 
+mod workflow;
+pub use workflow::{Workflow, WorkflowCommand, WorkflowDraft, WorkflowInfo, WorkflowInvocation, WorkflowReport, WorkflowStep, WorkflowStore, draft_from_history, render_workflow};
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -125,6 +128,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "run a task under an installed skill; /skill list, /skill:<name> shows one",
     },
     CommandSpec {
+        name: "/workflow",
+        arguments: "<name> [<task>|show|edit|remove]",
+        description: "save a reviewed command recipe from this conversation and replay it",
+    },
+    CommandSpec {
         name: "/agents",
         arguments: "[<name>|add|remove|show|edit]",
         description: "manage and switch assistant agents",
@@ -219,6 +227,41 @@ pub const MCP_SUBCOMMANDS: &[SubcommandSpec] = &[
     },
 ];
 
+/// The `/workflow` verbs. `invoke` is the one that runs a turn; the rest
+/// inspect or maintain the stored recipes.
+pub const WORKFLOW_SUBCOMMANDS: &[SubcommandSpec] = &[
+    SubcommandSpec {
+        name: "list",
+        arguments: "",
+        description: "show every saved recipe and its description",
+    },
+    SubcommandSpec {
+        name: "add",
+        arguments: "<name>",
+        description: "draft a recipe from this conversation's bash calls, review it, then save",
+    },
+    SubcommandSpec {
+        name: "show",
+        arguments: "<name>",
+        description: "print a recipe's exact saved steps",
+    },
+    SubcommandSpec {
+        name: "edit",
+        arguments: "<name>",
+        description: "open the recipe's TOML in $EDITOR, then re-validate it",
+    },
+    SubcommandSpec {
+        name: "remove",
+        arguments: "<name>",
+        description: "delete a saved recipe after a confirmation",
+    },
+    SubcommandSpec {
+        name: "invoke",
+        arguments: "<name> [<task>]",
+        description: "run a recipe as reviewed context for one ordinary turn",
+    },
+];
+
 /// The `/schedule` verbs, in the order the command's own usage message names them.
 ///
 /// The argument form is `key=value` rather than bare positionals because a job has
@@ -287,6 +330,7 @@ pub fn subcommands(command: &str) -> &'static [SubcommandSpec] {
         "/mcp" => MCP_SUBCOMMANDS,
         "/schedule" => SCHEDULE_SUBCOMMANDS,
         "/cost" => COST_SUBCOMMANDS,
+        "/workflow" => WORKFLOW_SUBCOMMANDS,
         _ => &[],
     }
 }
@@ -894,6 +938,7 @@ pub enum Command {
     Init,
     /// `/doctor` — run the local diagnostics plus the model probe.
     Doctor,
+    Workflow(WorkflowCommand),
     /// `/embed [<kind>…] [--rebuild]` — index the optional semantic search layer.
     /// Carries the parsed request only; the store, the provider key and the HTTP
     /// client stay with the caller.
@@ -996,6 +1041,19 @@ pub enum Handled {
     /// Run the local diagnostics and the model reachability probe; the caller
     /// owns the HTTP client and the provider key.
     Doctor,
+    /// Save a reviewed draft that `/workflow add` proposed. The caller runs the
+    /// confirmation and the write, because both need a person and a directory.
+    WorkflowDraft {
+        name: String,
+        draft: WorkflowDraft,
+    },
+    /// Open a saved workflow for editing: the caller owns `$EDITOR` and the
+    /// terminal release the TUI needs.
+    WorkflowEdit(Workflow),
+    /// Delete a workflow after a `y`, carried as the validated name.
+    WorkflowRemove(String),
+    /// Replay a saved recipe through the ordinary turn path.
+    WorkflowInvoke(WorkflowInvocation),
     /// Index the optional semantic search layer, or report its status. The caller
     /// owns the store, the embedding endpoint and the HTTP client.
     Embed(EmbedAction),
@@ -1093,6 +1151,10 @@ impl Command {
             "/sessions" => Command::Sessions,
             n if n == "/skill" || n.starts_with("/skill:") => {
                 Command::Skill(SkillSubcommand::parse(input, n))
+            }
+            n if n == "/workflow" || n.starts_with("/workflow:") => {
+                let rest = &input["/workflow".len()..];
+                Command::Workflow(WorkflowCommand::parse(rest))
             }
             "/new" => Command::New,
             "/help" => Command::Help,
@@ -1911,6 +1973,7 @@ pub struct CommandContext<'a> {
     pub session: &'a Session,
     pub history: &'a [ChatMessage],
     pub skills: SkillStore,
+    pub workflows: WorkflowStore,
 }
 
 impl<'a> CommandContext<'a> {
@@ -1927,6 +1990,7 @@ impl<'a> CommandContext<'a> {
             session,
             history,
             skills: SkillStore::default()?,
+            workflows: WorkflowStore::default()?,
         })
     }
 
@@ -2011,6 +2075,13 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
         }
         Some(Command::Init) => Ok(Handled::Init),
         Some(Command::Doctor) => Ok(Handled::Doctor),
+        Some(Command::Workflow(action)) => match action.report(&cx.workflows, cx.history) {
+            WorkflowReport::Info(text) | WorkflowReport::Error(text) => { println!("{text}"); Ok(Handled::Done) }
+            WorkflowReport::Draft { name, draft } => Ok(Handled::WorkflowDraft { name, draft }),
+            WorkflowReport::Edit(workflow) => Ok(Handled::WorkflowEdit(workflow)),
+            WorkflowReport::Remove(name) => Ok(Handled::WorkflowRemove(name)),
+            WorkflowReport::Invoke(invocation) => Ok(Handled::WorkflowInvoke(invocation)),
+        },
         Some(Command::Embed(action)) => Ok(Handled::Embed(action)),
         Some(Command::Export(request)) => Ok(Handled::Export(request)),
         Some(Command::Import(path)) => {

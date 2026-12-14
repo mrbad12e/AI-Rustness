@@ -58,7 +58,7 @@ fn palette_entries_include_agents_then_project_files() {
     fs::write(dir.join("main.rs"), "").unwrap();
     let agents = [AgentInfo::new("reviewer", "reviews code", "prompt")];
 
-    let entries = collect_entries(&dir, &agents, &[], 100);
+    let entries = collect_entries(&dir, &agents, &[], &[], 100);
 
     assert_eq!(entries[0].kind, mentions::MentionKind::Agent);
     assert!(entries.iter().any(|entry| entry.target == "main.rs"));
@@ -77,7 +77,7 @@ fn the_palette_offers_installed_skills_as_the_namespaced_form() {
         "/skills/swarm/SKILL.md",
     )];
 
-    let entries = collect_entries(&dir, &[], &skills, 100);
+    let entries = collect_entries(&dir, &[], &skills, &[], 100);
 
     let skill = entries
         .iter()
@@ -88,6 +88,78 @@ fn the_palette_offers_installed_skills_as_the_namespaced_form() {
     assert_eq!(mentions::MentionKind::Skill.label(), "skill");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_palette_offers_installed_workflows_as_the_namespaced_form() {
+    // The palette row must be the `@workflow:<name>` text itself, so selecting
+    // it does not require rewriting the token (the same rule `@mcp:` and
+    // `@skill:` follow).
+    let dir = scratch_dir("palette-workflows");
+    let workflows = [WorkflowInfo::new(
+        "smoke",
+        "run the smoke checks",
+    )];
+
+    let entries = collect_entries(&dir, &[], &[], &workflows, 100);
+
+    let workflow = entries
+        .iter()
+        .find(|entry| entry.kind == mentions::MentionKind::Workflow)
+        .expect("a workflow row");
+    assert_eq!(workflow.target, "workflow:smoke");
+    assert_eq!(workflow.detail, "run the smoke checks");
+    assert_eq!(mentions::MentionKind::Workflow.label(), "workflow");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_workflow_mention_resolves_through_the_turn_path() {
+    let dir = scratch_dir("turn-workflow");
+    let workflows = [WorkflowInfo::new(
+        "smoke",
+        "run the smoke checks",
+    )];
+
+    let expanded = expand_mentions_all(
+        "@workflow:smoke fix the flaky test",
+        &dir,
+        &[],
+        &[],
+        &[],
+        &workflows,
+    );
+
+    assert_eq!(expanded.workflows, vec!["smoke"]);
+    assert_eq!(expanded.text.trim(), "fix the flaky test");
+    // The token is removed; nothing is attached here — the caller composes the
+    // recipe block from `WorkflowInvocation::prompt()`.
+    assert!(!expanded.text.contains("<workflow"), "{}", expanded.text);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_skill_and_workflow_mention_together_warns_that_the_workflow_is_ignored() {
+    let dir = scratch_dir("turn-skill-and-workflow");
+    let skills = [SkillInfo::new("swarm", "fan out", "# Swarm", "/skills/swarm/SKILL.md")];
+    let workflows = [WorkflowInfo::new("smoke", "run the smoke checks")];
+
+    let expanded = expand_mentions_all(
+        "@skill:swarm @workflow:smoke fix it",
+        &dir,
+        &[],
+        &[],
+        &skills,
+        &workflows,
+    );
+
+    assert_eq!(expanded.skills.len(), 1);
+    assert_eq!(expanded.workflows, vec!["smoke"]);
+    // Both tokens are removed by the expander; the turn path decides which one
+    // actually runs (the skill wins, the workflow is reported but ignored).
+    assert!(!expanded.text.contains("swarm") && !expanded.text.contains("smoke"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
 
 #[test]
 fn a_skill_mention_resolves_through_the_turn_path() {
@@ -102,7 +174,7 @@ fn a_skill_mention_resolves_through_the_turn_path() {
         "/skills/swarm/SKILL.md",
     )];
 
-    let expanded = expand_mentions_all("@skill:swarm fix it", &dir, &[], &[], &skills);
+    let expanded = expand_mentions_all("@skill:swarm fix it", &dir, &[], &[], &skills, &[]);
 
     assert_eq!(expanded.skills.len(), 1);
     assert_eq!(expanded.text.trim(), "fix it");

@@ -7,7 +7,7 @@ use chat::{
     CancelToken, ChatMessage, ChatObserver, PrintObserver, Role, SessionOptions, Steering,
     initial_history, run_turn,
 };
-use commands::{Handled, handle, is_command, is_exit, print_history};
+use commands::{Handled, handle, is_command, is_exit, print_history, WorkflowInvocation, WorkflowStore};
 use permissions::{Approval, ApprovalRequest, Approver, DenyApprover};
 use reqwest::Client;
 use store::{NewMessage, NewSession, Session, Store};
@@ -36,6 +36,7 @@ mod session;
 mod skill;
 mod turn;
 mod usage;
+mod workflow;
 
 pub use agent_cli::*;
 pub use knowledge::*;
@@ -224,11 +225,54 @@ pub async fn run_once_report(
     // REPL on the same behaviour — this is the one path every typed turn takes.
     // A skill mention is expanded once: the block wraps the already-expanded task,
     // so text inside a `SKILL.md` is never re-read as a mention.
+    //
+    // Precedence: if a message names both a skill and a workflow, the skill wins
+    // and the workflow mention is ignored with a warning. A mention is expanded
+    // once (both tokens already removed from `text`), so the turn runs under the
+    // skill's instructions and the workflow's name is only reported, never silently
+    // executed alongside it.
     let composed;
     let text = if let Some(skill) = expanded.skills.first() {
+        if !expanded.workflows.is_empty() {
+            observer.warning(&format!(
+                "workflow '{}' ignored: this turn already runs under skill '{}'",
+                expanded.workflows.join(", "), skill.name
+            ));
+        }
         composed = skill.prompt(&expanded.text);
         observer.info(&format!("Running skill '{}' from {}", skill.name, skill.path));
         composed.as_str()
+    } else if let Some(name) = expanded.workflows.first() {
+        // `@workflow:<name> <task>` is a recipe prompt, not deterministic replay:
+        // the task is context only and the steps are executed through ordinary
+        // model tools under this session's rules. Load the workflow here (the
+        // front end owns the store and the launch directory) and compose the
+        // prompt; if the workflow vanished between the palette and this turn,
+        // warn and fall through to the plain expanded text so the turn still runs.
+        let workflow = WorkflowStore::default()
+            .and_then(|store| store.read(name))
+            .ok();
+        match workflow {
+            Some(workflow) => {
+                let invocation = WorkflowInvocation {
+                    workflow,
+                    task: expanded.text.clone(),
+                };
+                composed = invocation.prompt();
+                observer.info(&format!(
+                    "Running workflow recipe '{}' ({} step(s)); the steps are context, not a deterministic replay.",
+                    invocation.workflow.name,
+                    invocation.workflow.steps.len(),
+                ));
+                composed.as_str()
+            }
+            None => {
+                observer.warning(&format!(
+                    "could not load workflow '{name}'; running the turn without it"
+                ));
+                expanded.text.as_str()
+            }
+        }
     } else {
         expanded.text.as_str()
     };
@@ -503,6 +547,11 @@ struct ReplContext<'a> {
     options: &'a mut SessionOptions,
     history: &'a mut Vec<ChatMessage>,
     next_seq: &'a mut i64,
+    /// `WorkflowStore` is just a `PathBuf`, so cloning it into `ReplContext` is
+    /// cheap and lets the workflow methods access it without borrowing back into
+    /// `cx` (which holds `&mut options`, `&mut store`, etc. and would conflict
+    /// with `ctx`'s own borrows).
+    workflows: commands::WorkflowStore,
 }
 
 impl<'a> ReplContext<'a> {
@@ -1139,6 +1188,7 @@ pub async fn run_chat(
             let mut cx =
                 commands::CommandContext::new(&mut options, store, &current_session, &history)?;
             let handled = handle(&user_msg, &mut cx)?;
+            let workflows = cx.workflows.clone();
             let mut ctx = ReplContext {
                 client,
                 api_key: &mut *api_key,
@@ -1147,6 +1197,7 @@ pub async fn run_chat(
                 options: &mut options,
                 history: &mut history,
                 next_seq: &mut next_seq,
+                workflows,
             };
             match handled {
                 Handled::Compact => ctx.compact().await?,
@@ -1178,6 +1229,10 @@ pub async fn run_chat(
                 Handled::Review(path) => ctx.review(path.as_deref()).await?,
                 Handled::Loop(request) => ctx.run_loop(request).await?,
                 Handled::SkillInvoke(invocation) => ctx.skill(invocation).await?,
+                Handled::WorkflowDraft { name, draft } => ctx.workflow_draft(&name, &draft)?,
+                Handled::WorkflowEdit(workflow) => ctx.workflow_edit(&workflow)?,
+                Handled::WorkflowRemove(name) => ctx.workflow_remove(&name)?,
+                Handled::WorkflowInvoke(invocation) => ctx.workflow_invoke(invocation).await?,
                 Handled::Decide(n) => ctx.decide(n),
                 Handled::New => ctx.start_session()?,
                 Handled::Done => {}

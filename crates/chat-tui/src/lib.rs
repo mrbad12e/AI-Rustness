@@ -5,6 +5,7 @@
 //! event loop so the UI stays responsive while a request is in flight.
 
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use chat::{
     CancelToken, ChatMessage, ChatObserver, Role, SessionOptions, Steering, SubagentEvent,
     SubagentInfo, complete,
 };
-use commands::{COMMANDS, Command, ToggleArg, help_text, is_command, is_exit, subcommands};
+use commands::{COMMANDS, ToggleArg, help_text, is_command, is_exit, subcommands};
 use reqwest::Client;
 use store::{NewMessage, Session, Store};
 use tokio::sync::oneshot;
@@ -104,6 +105,12 @@ pub(crate) struct LoopState {
     generation: Option<AgentGeneration>,
     pending_skill_remove: Option<String>,
     pending_skill_edit: Option<String>,
+    /// A `/workflow add` draft waiting for a `y` confirmation.
+    pending_workflow_draft: Option<(String, commands::WorkflowDraft)>,
+    /// A `/workflow edit` waiting for `$EDITOR`.
+    pending_workflow_edit: Option<commands::Workflow>,
+    /// A `/workflow remove` waiting for a `y` confirmation.
+    pending_workflow_remove: Option<String>,
     /// A `/memorize` plan waiting for `y`. The handle is captured with the plan
     /// so applying it cannot pick up a different project.
     pending_memorize: Option<(app::memorize::Plan, store::MemoryStore)>,
@@ -370,6 +377,11 @@ pub async fn run_chat(
             dirty = true;
         }
 
+        if let Some(workflow) = state.pending_workflow_edit.take() {
+            run_workflow_editor(workflow, &mut chat, &reader);
+            dirty = true;
+        }
+
         if let Some(text) = state.take_submission(chat.app(), &polled) {
             if chat.app().busy() {
                 if state.steer_while_busy(&text, chat.app()) {
@@ -592,6 +604,53 @@ fn run_editor(name: &str, chat: &mut ChatSession<'_>, reader: &EventReader) {
             }
         }
         Err(error) => format!("Could not edit skill '{}': {:#}", name, error),
+    };
+    if outcome.starts_with("Could not") {
+        chat.error(outcome);
+    } else if outcome.starts_with("The editor") {
+        chat.warning(outcome);
+    } else {
+        chat.info(outcome);
+    }
+}
+
+/// Opens a saved workflow TOML in `$EDITOR`, then re-reads and re-validates it
+/// in place. The editor needs raw mode off and stdin, so the background reader
+/// is paused for the duration.
+fn run_workflow_editor(workflow: commands::Workflow, chat: &mut ChatSession<'_>, reader: &EventReader) {
+    let path = match commands::WorkflowStore::default().and_then(|store| store.workflow_path(&workflow.name)) {
+        Ok(path) => path,
+        Err(error) => {
+            chat.error(format!("Could not open workflow '{}': {error:#}", workflow.name));
+            return;
+        }
+    };
+    let editor = commands::editor_command();
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("sh")
+        .arg(&path);
+    reader.pause();
+    let result = chat.terminal().run_external(&mut command);
+    reader.resume();
+    let outcome = match result {
+        Ok(true) => {
+            match commands::WorkflowStore::default().and_then(|store| store.read(&workflow.name)) {
+                Ok(_) => format!("Re-read and validated {}.", path.display()),
+                Err(error) => {
+                    let message = error.to_string();
+                    if message.contains("does not match its filename") {
+                        format!("{message}\n  Hint: the workflow name inside the file no longer matches the filename. The file was not moved or deleted — edit the name back, or rename the file to match, then try again.")
+                    } else {
+                        format!("{message}")
+                    }
+                }
+            }
+        }
+        Ok(false) => format!("The editor exited with an error while editing {}.", path.display()),
+        Err(error) => format!("Could not run the editor for workflow '{}': {}", workflow.name, error),
     };
     if outcome.starts_with("Could not") {
         chat.error(outcome);

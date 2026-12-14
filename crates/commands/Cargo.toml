@@ -8,3 +8,6 @@ anyhow.workspace = true
 agents = { path = "../agents" }
 chat-protocol = { path = "../chat-protocol" }
 store = { path = "../store" }
+serde.workspace = true
+toml.workspace = true
+serde_json.workspace = true

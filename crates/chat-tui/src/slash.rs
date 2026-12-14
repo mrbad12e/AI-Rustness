@@ -1,4 +1,5 @@
 use super::*;
+use commands::Command;
 
 /// Applies one slash command.
 ///
@@ -58,6 +59,31 @@ impl ChatSession<'_> {
                 ));
             }
             Command::Sessions => self.open_session_picker(),
+            Command::Workflow(action) => {
+                let Ok(store) = commands::WorkflowStore::default() else {
+                    return Ok(CommandOutcome::None);
+                };
+                match action.report(&store, self.history()) {
+                    commands::WorkflowReport::Info(text) => self.info(text),
+                    commands::WorkflowReport::Error(text) => self.error(text),
+                    commands::WorkflowReport::Draft { name, draft } => {
+                        return Ok(CommandOutcome::WorkflowDraft { name, draft })
+                    }
+                    commands::WorkflowReport::Edit(workflow) => {
+                        return Ok(CommandOutcome::WorkflowEdit(workflow))
+                    }
+                    commands::WorkflowReport::Remove(name) => {
+                        self.info(format!(
+                            "Remove workflow '{}'? Type 'y' to confirm, anything else to cancel.",
+                            name
+                        ));
+                        return Ok(CommandOutcome::WorkflowRemove(name));
+                    }
+                    commands::WorkflowReport::Invoke(invocation) => {
+                        return Ok(CommandOutcome::WorkflowInvoke(invocation));
+                    }
+                }
+            }
             Command::Skill(subcommand) => {
                 let Ok(store) = commands::SkillStore::default() else {
                     return Ok(CommandOutcome::None);
@@ -304,6 +330,17 @@ pub(super) enum CommandOutcome {
     SkillRemove(String),
     /// Open a skill's `SKILL.md` in `$EDITOR`; the caller owns the terminal.
     SkillEdit(String),
+    /// `/workflow add` proposed a draft; the caller shows the review and takes
+    /// the confirmation from the input line.
+    WorkflowDraft { name: String, draft: commands::WorkflowDraft },
+    /// `/workflow edit` wants `$EDITOR` on the saved TOML; the caller owns the
+    /// terminal release.
+    WorkflowEdit(commands::Workflow),
+    /// `/workflow remove` is waiting for a `y` confirmation.
+    WorkflowRemove(String),
+    /// Run a saved recipe through an ordinary turn; the caller owns the turn
+    /// runner.
+    WorkflowInvoke(commands::WorkflowInvocation),
     /// Run a turn under an installed skill; the caller owns the turn runner.
     SkillInvoke(commands::SkillInvocation),
     /// Discover or install an MCP server from the Official MCP Registry; the
