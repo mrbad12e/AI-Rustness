@@ -23,6 +23,24 @@
 
   Consequences, all accepted: the procedure text exists twice (code copy authoritative for runs, agent copy for humans), and the two will drift — that is the cheaper failure, because a drifting agent copy changes how a *person* talks to the orchestrator and cannot change what a run offers. Budgets, limits and candidates are never restated in the prompt; the coordinator appends them per turn from `RunRequest`. There is no user override in v1; if one is added it must be validated, and its absence must fall back to the built-in prompt, never to none.
 
+## Multi-provider evidence (measured)
+
+The `subagent` tool already takes `provider` and `model` per call, so a leader can put each child on a different saved provider today. That was measured, not assumed, on 2026-12-14:
+
+| Run | Leader | Children | Result |
+| --- | --- | --- | --- |
+| fixture (`fake-model/run_swarm_providers.py`) | `prov-a` (scripted) | three scripted providers, one server and log each | 21/21 checks: every child's request reached **its own** endpoint with its own model id, four session rows carried the right `provider`/`model`/`dialect`, every request wrote a `usage_events` row naming its model |
+| real, three distinct providers | `qwen-token-plan` / `deepseek-v4.1-flash-1017` | `nvidia`, `nvidia-2` (both `nemotron-3.5-super-vl`), `100millionseek` (`deepseek-v4.1-flash-free`) | the two nvidia children answered in ~1 s; the third looped |
+| real, two providers, three children | same | `nvidia` twice + `nvidia-2` | 3/3 correct in ~1 s each — **reusing one provider for two children is not a problem** |
+
+What the real runs exposed, all of it design-relevant rather than cosmetic:
+
+- **Nothing caps a worker's output.** The OpenAI dialect sends no `max_tokens`, so a degenerate child is bounded only by the provider's default: one produced **3,781** output tokens and 16,061 characters to answer a one-line question, and another hit the provider's **32,000** ceiling over four minutes. Its report then entered the leader's context, growing that request from ~8.7k to 12.6k tokens (40.8k in the worst run). A swarm with N workers multiplies this, so `Limits` needs a per-attempt output cap **and** a report-length cap, and they must be enforced by the coordinator, not requested in the prompt.
+- **A looping worker is a model-selection failure, not a plumbing failure.** The same `deepseek-v4.1-flash-free` answered the same prompt directly in 6 output tokens; the loop appeared only under the sub-agent system prompt. Admit a worker model only after a one-line probe task survives the child framing, and record the probe result with the model's allowance.
+- **An in-stream `5xx` is misclassified as unretryable.** OpenRouter's free tier failed intermittently with `{"error":{"code":504}}` **before any delta**; `OpenAiStream::payload` (`crates/chat/src/dialect/openai.rs`) reduces that to a string, `retry::Failure` classifies it `Malformed`, and the parent is told it is "a harness/provider mismatch rather than a transient fault". It is transient, and nothing was streamed, so the turn should be retried. This is the same class of bug the retry module exists to prevent, and a swarm makes it worse: one flaky provider ends a delegation that a retry would have completed.
+
+Also measured: children are **sequential** — three 0.6 s children cost 2.07 s of wall clock, because the turn loop awaits each tool call. Concurrency is Slice E work, and the blockers are the ones already listed under baseline constraints (process-wide sandbox grants, `Store: !Sync`).
+
 ## Architecture documents
 
 - [`mailbox-acp.md`](mailbox-acp.md): protocol envelope, message kinds, delivery semantics, SQLite ledger proposal, mailbox API, worker identity, event/log/command separation, and a crate boundary that avoids a `store` dependency cycle.
@@ -43,7 +61,7 @@ Swarm must account for concrete runtime constraints before enabling concurrency:
 ## Decisions still needed
 
 1. **Entry point:** decided — the `/swarm` slash command, calling `coordinator::start`. A CLI subcommand or TUI action may be added later, and must call the same function. (Was: keep undecided.)
-2. **Initial run mode:** sequential worker execution or bounded concurrent read-only workers. Parallel writes should wait for isolated workspaces and per-run tool contexts.
+2. **Initial run mode:** sequential worker execution or bounded concurrent read-only workers. Parallel writes should wait for isolated workspaces and per-run tool contexts. (Measured: today is sequential — three 0.6 s children cost 2.07 s.)
 3. **Process model:** in-process worker turns first, or separate OS processes. Do not overload a logical worker ID with an OS PID. The architecture doc describes both explicitly.
 4. **Orchestrator selection:** fixed configured provider/model versus a separately selected model per run; define fallback behavior and cost attribution.
 5. **Workspace policy:** read-only shared checkout, one designated writer, or managed worktree per worker. Git worktrees are a candidate implementation, not part of ACP.
