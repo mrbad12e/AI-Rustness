@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/app", "crates/chat-protocol", "crates/tools", "crates/store", "crates/context", "crates/chat", "crates/commands", "crates/agents", "crates/mentions", "crates/todo", "crates/decision", "crates/tui-markdown", "crates/tui", "crates/shells", "crates/permissions", "crates/mcp", "crates/repl", "crates/chat-tui"]
-default-members = [".", "crates/app", "crates/chat-protocol", "crates/tools", "crates/store", "crates/context", "crates/chat", "crates/commands", "crates/agents", "crates/mentions", "crates/todo", "crates/decision", "crates/tui-markdown", "crates/tui", "crates/shells", "crates/permissions", "crates/mcp", "crates/repl", "crates/chat-tui"]
+members = [".", "crates/app", "crates/chat-protocol", "crates/tools", "crates/store", "crates/context", "crates/chat", "crates/commands", "crates/agents", "crates/mentions", "crates/todo", "crates/decision", "crates/tui-markdown", "crates/tui", "crates/shells", "crates/permissions", "crates/mcp", "crates/repl", "crates/chat-tui", "crates/mailbox"]
+default-members = [".", "crates/app", "crates/chat-protocol", "crates/tools", "crates/store", "crates/context", "crates/chat", "crates/commands", "crates/agents", "crates/mentions", "crates/todo", "crates/decision", "crates/tui-markdown", "crates/tui", "crates/shells", "crates/permissions", "crates/mcp", "crates/repl", "crates/chat-tui", "crates/mailbox"]
 resolver = "3"
 
 [workspace.package]

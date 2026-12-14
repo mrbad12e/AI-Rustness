@@ -14,6 +14,9 @@ Single-binary Rust workspace that talks to an OpenAI-compatible chat API with **
 | [`PLATFORM.md`](PLATFORM.md) | the plan for the platform/sandbox gaps: Windows, Landlock, resource limits |
 | [`docs/mcp.md`](docs/mcp.md) | the MCP client, manifests, `@mcp:` activation, timeouts |
 | [`docs/subagents.md`](docs/subagents.md) | delegation, the child's rules, lanes, the notes bus |
+| [`docs/swarm.md`](docs/swarm.md) | swarm design index and decisions still open |
+| [`docs/mailbox-acp.md`](docs/mailbox-acp.md) | proposed internal ACP envelope, mailbox API, event/message schema |
+| [`docs/swarm-architecture.md`](docs/swarm-architecture.md) | proposed coordinator, swarm-god role, workers, monitor and lifecycle |
 | [`docs/notes-memory-dream.md`](docs/notes-memory-dream.md) | notes, memory, `/dream` |
 | [`docs/semantic.md`](docs/semantic.md) | the optional embedding index, `semantic_search`, `/embed` |
 | [`docs/clear-memorize.md`](docs/clear-memorize.md) | `/clear` and `/memorize` |

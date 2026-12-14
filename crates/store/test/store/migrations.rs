@@ -52,6 +52,11 @@ fn an_older_database_gains_the_dialect_column_as_openai() {
 				 -- Migration 16's table has to go too: the rollback is meant to leave a
 				 -- version-12 database, not one that merely claims to be.
 				 DROP TABLE admin_requests;
+				 -- Migration 17's tables have to go too, for the same reason.
+				 DROP TABLE IF EXISTS swarm_mailbox_cursors;
+				 DROP TABLE IF EXISTS swarm_messages;
+				 DROP TABLE IF EXISTS swarm_events;
+				 DROP TABLE IF EXISTS swarm_runs;
 				 ALTER TABLE sessions DROP COLUMN dialect;
 				 PRAGMA user_version = 12;",
 			)

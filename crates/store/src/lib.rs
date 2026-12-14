@@ -34,6 +34,7 @@ mod notes;
 mod recall;
 mod schedule;
 mod sessions;
+mod swarm;
 mod usage;
 pub mod vector;
 
@@ -60,6 +61,7 @@ pub use recall::RecallHit;
 pub use schedule::{Kind, Mode, NewSchedule, Run, Schedule, validate_rules};
 pub use sessions::{LoadedSession, NewSession, Session, SessionSummary};
 pub use migrate::LATEST_SCHEMA_VERSION;
+pub use swarm::{SwarmEvent, SwarmMessage, SwarmRun};
 pub use usage::{RequestKind, UsageEvent, UsageReport};
 
 #[cfg(test)]
@@ -80,6 +82,10 @@ mod dream_tests;
 #[cfg(test)]
 #[path = "../test/schedule.rs"]
 mod schedule_tests;
+
+#[cfg(test)]
+#[path = "../test/swarm.rs"]
+mod swarm_tests;
 
 #[cfg(test)]
 #[path = "../test/embeddings/mod.rs"]
