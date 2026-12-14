@@ -422,16 +422,16 @@ impl SwarmStatus {
 
     /// The transitions §4 permits.
     ///
-    /// Two edges §4 does not draw are deliberately absent: `created -> failed`
-    /// and `planning -> failed | cancelling`. A run that cannot be planned
-    /// therefore has no way to terminate yet; §15 of the architecture doc
-    /// records that as an open question. Inventing the edge here would put the
-    /// code and the diagram back out of step, which is the drift this type
-    /// exists to stop.
+    /// `created -> failed` and `planning -> failed | cancelling` are drawn there
+    /// because a run whose plan cannot be produced has to be able to end: §15 q11
+    /// records that the first version of this table omitted them, which left a
+    /// coordinator with nothing to do but leak the row. They are the only edges
+    /// added — a `created -> completed` shortcut would let a run claim work it
+    /// never planned.
     pub fn can_transition_to(self, next: Self) -> bool {
         match self {
-            Self::Created => matches!(next, Self::Planning),
-            Self::Planning => matches!(next, Self::Active),
+            Self::Created => matches!(next, Self::Planning | Self::Failed),
+            Self::Planning => matches!(next, Self::Active | Self::Failed | Self::Cancelling),
             Self::Active => matches!(
                 next,
                 Self::Sleeping | Self::Blocked | Self::Completed | Self::Failed | Self::Cancelling

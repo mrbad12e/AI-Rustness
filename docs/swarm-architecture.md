@@ -70,11 +70,17 @@ The orchestrator turn should receive a **plan/action tool set**, not the full wo
 ### Run
 
 ```text
-created -> planning -> active -> (sleeping | blocked | completed | failed | cancelling)
+created -> planning | failed
+planning -> active | failed | cancelling
+active -> sleeping | blocked | completed | failed | cancelling
 sleeping -> active | blocked | cancelling
 blocked -> planning | active | cancelling
 cancelling -> cancelled | failed
 ```
+
+`created -> failed` and `planning -> failed | cancelling` exist so a run whose plan
+cannot be produced can terminate instead of leaking a row; there is deliberately no
+`created -> completed` shortcut, because a run must not claim work it never planned.
 
 `completed`, `failed`, and `cancelled` are terminal unless a future explicit `reopen` transition is designed. A new user request should ordinarily create a new run linked to the previous run rather than mutate its history.
 

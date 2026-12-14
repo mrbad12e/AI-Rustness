@@ -486,6 +486,61 @@ fn terminal_statuses_accept_no_transition() {
 }
 
 #[test]
+fn a_run_that_cannot_be_planned_can_still_fail() {
+	let mut store = temp_store();
+	let run_id = new_run_id();
+	store
+		.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Created, 1)
+		.unwrap();
+
+	// §15 q11: without this edge a coordinator whose orchestrator turn errored had
+	// no legal way to end the run it had just created.
+	let failed = store.set_run_status(&run_id, SwarmStatus::Failed).unwrap();
+	assert_eq!(failed.status, SwarmStatus::Failed);
+	assert!(failed.status.is_terminal());
+
+	// The shortcut that would let a run claim work it never planned is still refused.
+	let run_id = new_run_id();
+	store
+		.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Created, 1)
+		.unwrap();
+	let error = store
+		.set_run_status(&run_id, SwarmStatus::Completed)
+		.unwrap_err()
+		.to_string();
+	assert!(error.contains("cannot move from created to completed"), "{error}");
+}
+
+#[test]
+fn planning_can_fail_or_be_cancelled() {
+	let mut store = temp_store();
+	for (next, label) in [
+		(SwarmStatus::Failed, "failed"),
+		(SwarmStatus::Cancelling, "cancelling"),
+	] {
+		let run_id = new_run_id();
+		store
+			.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Created, 1)
+			.unwrap();
+		store.set_run_status(&run_id, SwarmStatus::Planning).unwrap();
+		let moved = store.set_run_status(&run_id, next).unwrap();
+		assert_eq!(moved.status, next, "{label}");
+	}
+	// ... and `planning` still has no direct path to `completed`: finishing needs
+	// work to have been done.
+	let run_id = new_run_id();
+	store
+		.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Created, 1)
+		.unwrap();
+	store.set_run_status(&run_id, SwarmStatus::Planning).unwrap();
+	let error = store
+		.set_run_status(&run_id, SwarmStatus::Completed)
+		.unwrap_err()
+		.to_string();
+	assert!(error.contains("cannot move from planning to completed"), "{error}");
+}
+
+#[test]
 fn set_run_status_walks_the_documented_path_and_bumps_updated_at() {
 	let mut store = temp_store();
 	let run_id = new_run_id();
