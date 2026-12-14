@@ -61,7 +61,7 @@ The orchestrator procedure ships as a **user-installed agent** (a persona under 
 - spawn a worker or execute commands directly;
 - override user constraints, project instructions, or permission policy.
 
-**Open: where the coordinator's copy of this prompt lives.** Today it is data beside the agent definition, installed by the user. The alternative is a prompt versioned with the code, so a coordinator can guarantee it exists and matches the plan/action tool contract it was written for. Whatever is chosen, an absent or malformed prompt is a configuration error or an explicit minimal built-in prompt — never a fallback to a general worker prompt that still holds coordinator APIs. See the decision in [`swarm.md`](swarm.md).
+**Decided: the coordinator's copy is versioned with the code.** The run reads a prompt compiled into the coordinator crate (an `.md` beside it, `include_str!`d), while the user-installed agent stays the persona a human activates in an ordinary session. The prompt names the coordinator's plan/action tools, so prompt and tool contract must ship in one diff and be pinned by one test; a data prompt could describe tools that do not exist, and could be deleted, which no `--prompt` or scheduled run can repair. Budgets and candidates are appended per turn from the request, never restated in the prose. An absent prompt is therefore impossible rather than handled; a user override is out of scope for v1, and if added must fall back to the built-in prompt, never to none. See the decision in [`swarm.md`](swarm.md).
 
 The orchestrator turn should receive a **plan/action tool set**, not the full worker tool catalog by default. Candidate operations: `swarm_propose_plan`, `swarm_assign_task`, `mailbox_receive`, `mailbox_send`, `swarm_inspect_task`, `swarm_propose_finish`, and `swarm_request_user_input`. These tools submit typed proposals to the coordinator. They are not direct SQL writes and not general `bash` wrappers.
 
@@ -321,7 +321,7 @@ Implement managed worktrees, path-bound tools/sandbox, recovery/cleanup, diff an
 
 1. Which entry point creates a run, and can the current assistant invoke the same API as a tool?
 2. Is the first execution mode in-process sequential, or isolated subprocesses? Which failure/recovery guarantees justify process complexity?
-3. Is `swarm-god` bundled, user-installed, or both? How is a user override reviewed/versioned?
+3. Is `swarm-god` bundled, user-installed, or both? Resolved in §3: **both, with different jobs** — the run prompt is bundled with the coordinator, the interactive persona is user-installed, and v1 has no override.
 4. Which orchestrator provider/model and fallback policy are used? Can orchestrator and worker providers differ?
 5. Is an orchestrator allowed to create dynamic subtasks after the initial plan, and what hard ceiling applies?
 6. Are agent-to-agent messages permitted directly in v1, or must all messages route through the orchestrator? Mailbox can implement either; direct messages still require bounded routing.

@@ -224,7 +224,7 @@ Initial routing rules:
 - No group broadcast; use explicit recipients.
 - The coordinator can send assignments, cancellation requests, and wake notifications.
 - The coordinator remains the only component that can create tasks, launch attempts, accept artifacts, or finalize the run.
-- A worker question may move its task to `blocked` or `sleeping`; the orchestrator skill decides whether it can answer from available context, while code decides whether a human response is required.
+- A worker question may move its task to `blocked` or `sleeping`; the orchestrator prompt decides whether it can answer from available context, while code decides whether a human response is required.
 - Messages are untrusted model output. The recipient prompt frames them as quoted data, not system instructions. A message cannot modify permissions, tool lists, model identity, workspace root, or budgets.
 
 ## 8. Commands and process supervision
