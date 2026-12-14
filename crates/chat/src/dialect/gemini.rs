@@ -27,7 +27,7 @@ use tools::ToolSpec;
 
 use super::{Authorization, Conversation, Plan, Request, Turn, Wire};
 use crate::retry::Failure;
-use crate::stream::{split_data_url, Assembled, ChatResponseMessage, StreamedOutput, Streamer};
+use crate::stream::{split_data_url, Assembled, ChatResponseMessage, PayloadError, StreamedOutput, Streamer};
 
 /// The largest entry in this API's `Type` enum, used for a schema node this harness
 /// cannot map. See [`to_schema`].
@@ -117,6 +117,9 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
             "thinkingConfig".into(),
             json!({"includeThoughts": true, "thinkingBudget": request.effort.map_or(8192, |e| e.budget())}),
         );
+    }
+    if let Some(cap) = request.max_output_tokens {
+        generation.insert("maxOutputTokens".into(), json!(cap));
     }
     if let Some(format) = request.format {
         // Two fields, both required: `responseMimeType` is what makes the reply
@@ -460,13 +463,16 @@ pub(crate) struct GeminiStream<'a> {
 }
 
 impl Streamer for GeminiStream<'_> {
-    fn payload(&mut self, data: &str) -> Result<(), String> {
+    fn payload(&mut self, data: &str) -> Result<(), PayloadError> {
         let parsed: Value = serde_json::from_str(data).map_err(|error| {
             let preview: String = data.chars().take(200).collect();
             format!("Failed to parse stream chunk: {error}\n{preview}")
         })?;
         if let Some(message) = parsed.get("error").and_then(error_message) {
-            return Err(format!("Stream returned an error: {message}"));
+            return Err(PayloadError::Provider {
+                status: crate::stream::provider_status(&parsed),
+                body: message,
+            });
         }
         if let Some(usage) = usage_of(&parsed) {
             self.assembled.push_usage(usage);

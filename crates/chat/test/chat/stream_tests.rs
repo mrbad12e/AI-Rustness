@@ -94,7 +94,7 @@ fn openai_stream_errors_are_reported() {
     let error = streamer
         .payload(r#"{"error":{"message":"bad key"}}"#)
         .unwrap_err();
-    assert!(error.contains("bad key"));
+    assert!(error.to_string().contains("bad key"));
 }
 
 #[test]
@@ -281,7 +281,7 @@ fn anthropic_stream_reports_a_mid_stream_error_event() {
     let error = streamer
         .payload(r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#)
         .unwrap_err();
-    assert!(error.contains("Overloaded"), "{error}");
+    assert!(error.to_string().contains("Overloaded"), "{error}");
 }
 
 #[test]
@@ -380,7 +380,7 @@ fn gemini_stream_reports_an_error_frame() {
     let error = streamer
         .payload(r#"{"error":{"code":429,"message":"Quota exceeded"}}"#)
         .unwrap_err();
-    assert!(error.contains("Quota exceeded"), "{error}");
+    assert!(error.to_string().contains("Quota exceeded"), "{error}");
 }
 
 #[test]

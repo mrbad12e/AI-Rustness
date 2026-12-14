@@ -68,6 +68,13 @@ pub(crate) struct Request<'a> {
     /// but `run_turn` never does.
     pub format: Option<&'a ResponseFormat>,
     pub api_key: &'a str,
+    /// `max_tokens` for this request, when the caller needs an output ceiling.
+    ///
+    /// `None` for every ordinary turn: the dialects' own defaults are the largest
+    /// window they document, and a target-shaped cap on an interactive turn would
+    /// truncate long edits. A swarm attempt sets it, because a looping worker that
+    /// reaches a provider's ceiling is the failure the cap exists to make visible.
+    pub max_output_tokens: Option<u32>,
 }
 
 /// How a dialect wants to be authorized.
@@ -256,6 +263,22 @@ pub(crate) fn dialect_plan(
     format: Option<&ResponseFormat>,
     api_key: &str,
 ) -> Result<Box<dyn Plan>, Failure> {
+    dialect_plan_with_cap(wire, model, base_url, history, options, tools, format, api_key, None)
+}
+
+/// [`dialect_plan`] with an explicit output ceiling, for the caller that needs one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dialect_plan_with_cap(
+    wire: &dyn Wire,
+    model: &str,
+    base_url: &str,
+    history: &[ChatMessage],
+    options: &chat_protocol::SessionOptions,
+    tools: &[ToolSpec],
+    format: Option<&ResponseFormat>,
+    api_key: &str,
+    max_output_tokens: Option<u32>,
+) -> Result<Box<dyn Plan>, Failure> {
     wire.plan(Request {
         model,
         base_url,
@@ -267,6 +290,7 @@ pub(crate) fn dialect_plan(
         tool_choice: &options.tool_choice,
         format,
         api_key,
+        max_output_tokens,
     })
 }
 

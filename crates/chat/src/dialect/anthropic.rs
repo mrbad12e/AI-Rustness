@@ -26,7 +26,7 @@ use tools::ToolSpec;
 
 use super::{Authorization, Conversation, Plan, Request, Turn, Wire};
 use crate::retry::Failure;
-use crate::stream::{split_data_url, Assembled, ChatResponseMessage, StreamedOutput, Streamer};
+use crate::stream::{split_data_url, Assembled, ChatResponseMessage, PayloadError, StreamedOutput, Streamer};
 
 /// The `anthropic-version` this module speaks.
 ///
@@ -88,7 +88,14 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
     let messages = body_messages(&conversation);
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
-    body.insert("max_tokens".into(), json!(MAX_TOKENS));
+    // The API requires a ceiling. A caller that asked for a smaller one gets it; the
+    // dialect default stays for everyone else. It is never *raised* above MAX_TOKENS,
+    // which is the largest window this model family documents.
+    let max_tokens = request
+        .max_output_tokens
+        .map(|cap| u64::from(cap).min(MAX_TOKENS))
+        .unwrap_or(MAX_TOKENS);
+    body.insert("max_tokens".into(), json!(max_tokens));
     body.insert("messages".into(), Value::Array(messages));
     if !conversation.system.trim().is_empty() {
         body.insert("system".into(), json!(conversation.system));
@@ -110,7 +117,15 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
         // at or above `max_tokens` is rejected, so the clamp is not optional.
         body.insert(
             "thinking".into(),
-            json!({"type": "enabled", "budget_tokens": request.effort.map_or(THINKING_BUDGET, |e| e.budget()).min(MAX_TOKENS / 2)}),
+            json!({
+                "type": "enabled",
+                // A budget at or above `max_tokens` is a 400, so the cap (when one
+                // was set) wins over the effort.
+                "budget_tokens": request
+                    .effort
+                    .map_or(THINKING_BUDGET, |e| e.budget())
+                    .min(max_tokens / 2)
+            }),
         );
     }
     if let Some(format) = request.format {
@@ -457,7 +472,7 @@ pub(crate) struct AnthropicStream<'a> {
 }
 
 impl Streamer for AnthropicStream<'_> {
-    fn payload(&mut self, data: &str) -> Result<(), String> {
+    fn payload(&mut self, data: &str) -> Result<(), PayloadError> {
         let parsed: Value = serde_json::from_str(data).map_err(|error| {
             let preview: String = data.chars().take(200).collect();
             format!("Failed to parse stream event: {error}\n{preview}")
@@ -471,7 +486,10 @@ impl Streamer for AnthropicStream<'_> {
                 .get("error")
                 .and_then(error_message)
                 .unwrap_or_else(|| "the stream returned an error".to_string());
-            return Err(format!("Stream returned an error: {message}"));
+            return Err(PayloadError::Provider {
+                status: crate::stream::provider_status(&parsed),
+                body: message,
+            });
         }
 
         let event = parsed.get("type").and_then(Value::as_str).unwrap_or_default();

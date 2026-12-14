@@ -171,10 +171,11 @@ pub(super) async fn run_turn_inner<'a>(
         // re-send a body built for an endpoint the previous attempt already left.
         let mut plan_failure: Option<Failure> = None;
         let planned = crate::tool_guidance::with_prompt(history, &extra, |messages| {
-            dialect::dialect_plan(
+            dialect::dialect_plan_with_cap(
                 wire, session.model.as_str(), clean_base, messages, options, &offered,
                 None, // Structured output belongs to the tool-less one-shots.
                 active_api_key.as_str(),
+                options.max_output_tokens,
             )
         });
         let plan = match planned {

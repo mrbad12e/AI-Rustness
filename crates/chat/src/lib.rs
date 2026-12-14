@@ -141,3 +141,7 @@ mod tests;
 #[cfg(test)]
 #[path = "../test/http.rs"]
 mod http_tests;
+
+#[cfg(test)]
+#[path = "../test/payload.rs"]
+mod payload_tests;

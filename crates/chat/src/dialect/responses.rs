@@ -24,7 +24,7 @@ use tools::ToolSpec;
 
 use super::{Authorization, Conversation, Plan, Request, Turn, Wire};
 use crate::retry::Failure;
-use crate::stream::{split_data_url, Assembled, ChatResponseMessage, StreamedOutput, Streamer};
+use crate::stream::{split_data_url, Assembled, ChatResponseMessage, PayloadError, StreamedOutput, Streamer};
 
 /// The endpoint: `{base}/responses`.
 pub(crate) fn endpoint(base_url: &str, _model: &str, _stream: bool) -> String {
@@ -77,6 +77,12 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
     // the field rejects an empty `reasoning` object.
     if request.thinking && let Some(effort) = request.effort {
         body.insert("reasoning".into(), json!({ "effort": effort }));
+    }
+    // Sent only when a caller asked for a ceiling (a swarm attempt). Absent
+    // otherwise: providers disagree about whether this field is supported, and a
+    // default here would be a behaviour change for every turn.
+    if let Some(cap) = request.max_output_tokens {
+        body.insert("max_output_tokens".into(), json!(cap));
     }
     if let Some(format) = request.format {
         // `text.format` — the same inner object chat-completions calls
@@ -347,7 +353,7 @@ pub(crate) struct ResponsesStream<'a> {
 }
 
 impl Streamer for ResponsesStream<'_> {
-    fn payload(&mut self, data: &str) -> Result<(), String> {
+    fn payload(&mut self, data: &str) -> Result<(), PayloadError> {
         let parsed: Value = serde_json::from_str(data).map_err(|error| {
             let preview: String = data.chars().take(200).collect();
             format!("Failed to parse stream event: {error}\n{preview}")
@@ -367,7 +373,10 @@ impl Streamer for ResponsesStream<'_> {
                         .and_then(error_message)
                 })
                 .unwrap_or_else(|| "the stream returned an error".to_string());
-            return Err(format!("Stream returned an error: {message}"));
+            return Err(PayloadError::Provider {
+                status: crate::stream::provider_status(&parsed),
+                body: message,
+            });
         }
 
         match event {

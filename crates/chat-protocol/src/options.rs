@@ -70,6 +70,14 @@ pub struct SessionOptions {
     pub retry_max_wait_secs: u64,
     #[serde(skip, default = "default_request_timeout_secs")]
     pub request_timeout_secs: u64,
+    /// An output ceiling for this session's requests, when one is needed.
+    ///
+    /// Not persisted for the same reason as the retry knobs: it describes one run's
+    /// budget, not the conversation. A swarm attempt sets it so a looping worker
+    /// stops at a number the coordinator can see, instead of a provider's own
+    /// ceiling four minutes later; every ordinary session leaves it `None`.
+    #[serde(skip, default)]
+    pub max_output_tokens: Option<u32>,
 }
 
 fn default_thinking() -> bool {
@@ -102,6 +110,7 @@ impl Default for SessionOptions {
             retry_attempts: default_retry_attempts(),
             retry_max_wait_secs: default_retry_max_wait_secs(),
             request_timeout_secs: default_request_timeout_secs(),
+            max_output_tokens: None,
         }
     }
 }

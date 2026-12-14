@@ -14,7 +14,7 @@ use tools::ToolSpec;
 
 use super::{Authorization, Plan, Request, Wire};
 use crate::retry::Failure;
-use crate::stream::{Assembled, ChatResponseMessage, StreamedOutput, Streamer};
+use crate::stream::{Assembled, ChatResponseMessage, PayloadError, StreamedOutput, Streamer};
 
 /// One entry of the `tools` array.
 #[derive(Serialize, Clone)]
@@ -37,6 +37,10 @@ pub(crate) struct ChatRequest {
     pub tool_choice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_format: Option<Value>,
+    /// The caller's output ceiling, when it set one. Absent otherwise, so an
+    /// ordinary turn keeps the provider's own default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -210,6 +214,7 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
                 }
             })
         }),
+        max_tokens: request.max_output_tokens,
     })
     .map_err(|error| Failure::malformed(format!("could not build the request body: {error}")))?;
 
@@ -284,16 +289,18 @@ pub(crate) struct OpenAiStream<'a> {
 }
 
 impl Streamer for OpenAiStream<'_> {
-    fn payload(&mut self, data: &str) -> Result<(), String> {
+    fn payload(&mut self, data: &str) -> Result<(), PayloadError> {
         let chunk: StreamChunk = serde_json::from_str(data).map_err(|error| {
             let preview: String = data.chars().take(200).collect();
             format!("Failed to parse stream chunk: {error}\n{preview}")
         })?;
         if let Some(error) = chunk.error {
-            return Err(format!(
-                "Stream returned an error: {}",
-                crate::stream::format_value(&error)
-            ));
+            // An error chunk before any delta may carry a `5xx`/`429` code; it is
+            // reported as the provider event it is so the retry policy can act on it.
+            return Err(PayloadError::Provider {
+                status: crate::stream::provider_status(&error),
+                body: crate::stream::format_value(&error),
+            });
         }
 
         if let Some(reported) = chunk.usage.map(|usage| usage.to_usage()) {
