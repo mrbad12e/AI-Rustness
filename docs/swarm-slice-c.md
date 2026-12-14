@@ -1,9 +1,7 @@
 # Swarm — Slice C plan: persistent workers, write scopes, scheduler
 
-**Status: landed (2026-12-14), with the deviations listed at the end of this page.**
-Slice A (ledger + mailbox) and Slice B (plan contract + `coordinator::start`) were
-already in. This page is the design for the slice that turns an accepted plan into
-work, and it settles the four questions asked of it:
+**Design record.** For current behavior and limitations, see [Swarm status](swarm.md).
+Section 14 compares the implementation with this original plan, which addresses four questions:
 
 | Question | Decision |
 | --- | --- |
@@ -421,9 +419,8 @@ bugs), which is the point of the order: nothing later is a prerequisite for them
 
 ## 14. What landed, and where it differs from the plan above
 
-The eight commits are in; each was build-clean and test-green on its own. What a reader
-of the design should know is where the code made a different (smaller, or differently
-placed) decision:
+The table compares the original design with the library implementation. See
+[Swarm status](swarm.md) for current limitations before relying on these features.
 
 | Plan | Landed | Why |
 | --- | --- | --- |

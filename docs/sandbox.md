@@ -203,8 +203,8 @@ This is the honest list, and the reason for the opt-in:
 
 `masked_home()` still reports the home directory, with the "no rule covers it"
 meaning rather than "removed from the namespace". `/tmp/.X11-unix` is
-deliberately *not* reported (see [`PLATFORM.md`](../PLATFORM.md) Task 2 for why
-this needs user namespaces before it can match bwrap).
+deliberately *not* reported: matching bwrap's namespace isolation here would
+require user namespaces.
 
 ## Resource limits
 

@@ -187,37 +187,9 @@ and `--choose` clears everything because it is an explicit request to be asked.
 
 ### Request/response caching
 
-The `cache_ttl_secs` setting enables a process-wide in-memory cache for
-non-streaming, tool-less completions. When enabled, identical requests — such as
-`/compact` on unchanged history, `/dream` with the same notes, or agent
-system-prompt generation with the same input — return the cached response
-instantly without hitting the API.
-
-The cache is content-addressed: the key is a hash of the model and the full
-request payload (messages, tools, options), so a different request always gets a
-different key. Entries expire after the configured TTL. The cache is in-memory
-and does not survive restarts.
-
-**Scope:** Only `complete` and `complete_responses` use the cache. The main turn
-loop (`run_turn`) is not cached: each tool round changes the history, so exact
-matches are essentially impossible, and a cached tool-calling response would
-replay stale tool calls.
-
-**Configuration:**
-- `cache_ttl_secs = 3600` in `.agents/config.toml` enables caching with a 1-hour TTL
-- `HARNESS_CACHE_TTL_SECS=3600` environment variable overrides the config
-- Zero (the default) disables caching entirely
-
-**Example:**
-```toml
-# Cache identical /compact, /dream, and agent prompt requests for 1 hour
-cache_ttl_secs = 3600
-```
-
-A startup message confirms when caching is enabled:
-```
-config: response caching enabled (TTL 3600s)
-```
+Set `cache_ttl_secs` to a positive number to reuse one-shot responses in this
+process. The default is off. See [Response cache](cache.md) for environment
+precedence, key fields and limitations. Interactive tool turns are never cached.
 
 ### The project's rules are prepended
 

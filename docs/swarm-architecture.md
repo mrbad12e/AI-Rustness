@@ -1,6 +1,8 @@
 # Swarm runtime architecture
 
-**Status: technical proposal.** This doc specifies an intended runtime shape, not implemented behavior. It uses internal ACP as specified in [`mailbox-acp.md`](mailbox-acp.md). The human-facing entry point remains deliberately undecided.
+**Technical proposal.** This document describes the intended architecture and
+[internal ACP](mailbox-acp.md). See [Swarm status](swarm.md) for the implemented
+library and the proposed interactive entry point.
 
 ## 1. System context
 
@@ -41,7 +43,7 @@ Roles such as `leader`, `explorer`, `builder`, `reviewer`, `integrator`, and `cr
 
 ## 3. `swarm-god` orchestrator prompt
 
-The orchestrator procedure ships as a **user-installed agent** (a persona under `~/.agents/agents/`, with the procedure text beside it). That is what makes it leader-only without a visibility mechanism: an agent is inert until activated, while a skill is advertised in the palette and forwarded to every sub-agent's hint. Prompts in this harness are prompt inputs, not executable modules and not permission grants; see [`skillZ.md`](skillZ.md) for skills and [`subagents.md`](subagents.md) for agents. The prompt should explain how to:
+The orchestrator procedure ships as a **user-installed agent** (a persona under `~/.agents/agents/`, with the procedure text beside it). That is what makes it leader-only without a visibility mechanism: an agent is inert until activated, while a skill is advertised in the palette and forwarded to every sub-agent's hint. Prompts in this harness are prompt inputs, not executable modules and not permission grants; see [skills](skills.md) for skills and [`subagents.md`](subagents.md) for agents. The prompt should explain how to:
 
 1. Restate the goal and list assumptions/constraints.
 2. Produce a typed, bounded plan: task IDs assigned by coordinator, task brief, role, dependencies, required capability profile, workspace mode, completion evidence, and estimated budget.
