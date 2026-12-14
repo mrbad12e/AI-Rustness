@@ -145,6 +145,9 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
             ..store::NewSession::default()
         })
         .unwrap();
+    let mut worker = next.clone();
+    worker.agent = "swarm-worker:review".into();
+    assert!(crate::turn::turn_grants(&worker).is_empty());
     let grants = crate::turn::turn_grants(&next);
     assert!(
         grants

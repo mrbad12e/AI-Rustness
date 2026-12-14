@@ -187,8 +187,12 @@ pub(crate) fn policy_for_session(session: &Session) -> Policy {
     rules.extend(project_settings(session).rules());
     // 3. The user's approvals, which *do* grant. They sit behind the vault for the
     //    same reason, and ahead of the profile so an approved program stops asking.
-    rules.extend(project_approvals(session));
-    rules.extend(user_approvals(session).allow.iter().cloned());
+    // A worker's attempt is its entire allowance. Project approvals must not
+    // precede its tool deny or restore grants from a different session.
+    if !session.agent.starts_with("swarm-worker:") {
+        rules.extend(project_approvals(session));
+        rules.extend(user_approvals(session).allow.iter().cloned());
+    }
     // 4. The profile itself.
     rules.extend(session.permissions.iter().cloned());
     Policy::new().with_rules(rules)
@@ -242,6 +246,9 @@ struct CachedSettings {
 
 /// The user's recorded approvals for this session's project directory.
 pub(crate) fn user_approvals(session: &Session) -> permissions::Settings {
+    if session.agent.starts_with("swarm-worker:") {
+        return permissions::Settings::default();
+    }
     settings_for(&session.cwd).1
 }
 

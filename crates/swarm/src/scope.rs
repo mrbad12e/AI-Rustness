@@ -180,7 +180,7 @@ impl Compiled {
     /// decide anything.
     pub fn rules(&self) -> Vec<Rule> {
         let root = self.root.display().to_string();
-        match self.capability {
+        let mut rules = match self.capability {
             Capability::RepoWrite => {
                 let mut rules = Vec::new();
                 if self.scopes.iter().any(|scope| scope.dir == self.root) {
@@ -229,7 +229,10 @@ impl Compiled {
                 Rule::allow_tool("mailbox_send"),
             ],
             Capability::NoTools => Vec::new(),
-        }
+        };
+        // Unmatched tools are allowed even on a default-deny policy.
+        rules.push(Rule::deny_tool("*"));
+        rules
     }
 
     /// The sandbox mounts the attempt's `bash` runs inside.

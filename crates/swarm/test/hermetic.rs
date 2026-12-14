@@ -18,8 +18,9 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+type Requests = Arc<Mutex<Vec<serde_json::Value>>>;
 
 use crate::{Limits, RunOutcome, WorkerHost, WorkerSpec, WorkerTarget, drive, set_worker_host};
 use store::{AttemptStatus, NewSwarmTask, Store, SwarmStatus, TaskStatus};
@@ -51,10 +52,10 @@ impl Drop for Scratch {
 /// The fake provider: one JSON reply per request, with a long body so the clip fires.
 struct FakeProvider {
     url: String,
-    requests: Arc<AtomicUsize>,
+    requests: Requests,
 }
 
-async fn serve(listener: tokio::net::TcpListener, requests: Arc<AtomicUsize>) {
+async fn serve(listener: tokio::net::TcpListener, requests: Requests) {
     loop {
         let Ok((mut socket, _)) = listener.accept().await else {
             return;
@@ -88,18 +89,30 @@ async fn serve(listener: tokio::net::TcpListener, requests: Arc<AtomicUsize>) {
                     break;
                 }
             }
-            requests.fetch_add(1, Ordering::SeqCst);
+            let start = find_headers_end(&buffer).unwrap() + 4;
+            let request = serde_json::from_slice(&buffer[start..]).unwrap();
+            let round = {
+                let mut log = requests.lock().unwrap();
+                log.push(request);
+                log.len()
+            };
+            // Ignore the offered list on each no-tools task, then finish after
+            // the tool result so the test can inspect the refusal on the wire.
+            let message = if matches!(round, 2 | 4) {
+                serde_json::json!({
+                    "role": "assistant", "content": null,
+                    "tool_calls": [{"id": "forced", "type": "function", "function": {
+                        "name": "read_file", "arguments": r#"{"path":"README.md"}"#
+                    }}]
+                })
+            } else {
+                serde_json::json!({
+                    "role": "assistant",
+                    "content": format!("report #{round}: {}", "x".repeat(400))
+                })
+            };
             let body = serde_json::json!({
-                "choices": [{
-                    "message": {
-                        "role": "assistant",
-                        "content": format!(
-                            "report #{}: {}",
-                            requests.load(Ordering::SeqCst),
-                            "x".repeat(400)
-                        )
-                    }
-                }],
+                "choices": [{"message": message}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 5}
             })
             .to_string();
@@ -123,7 +136,7 @@ async fn provider() -> FakeProvider {
         .await
         .expect("binding a loopback port");
     let addr: SocketAddr = listener.local_addr().expect("local address");
-    let requests = Arc::new(AtomicUsize::new(0));
+    let requests = Requests::default();
     tokio::spawn(serve(listener, Arc::clone(&requests)));
     FakeProvider {
         url: format!("http://{addr}"),
@@ -164,7 +177,7 @@ fn setup(scratch: &Scratch) -> (Store, String) {
             system_prompt: "orchestrator",
             options_json: "{}",
             context_window: 128_000,
-            permissions: &[],
+            permissions: &[permissions::Rule::deny_tool("grep")],
             parent_id: "",
             agent: "swarm-god",
         })
@@ -202,7 +215,7 @@ fn add_task(
             brief: "produce a report",
             acceptance: &[],
             role,
-            capability: "repo_readonly",
+            capability: if matches!(id, "t2" | "t3") { "none" } else { "repo_readonly" },
             write_scopes: &[],
             depends_on: &depends,
             exclusive,
@@ -255,7 +268,22 @@ async fn a_run_executes_in_order_reuses_a_workers_session_and_finishes() {
         "a truncated report says so: {:?}",
         finished.reports
     );
-    assert_eq!(fake.requests.load(Ordering::SeqCst), 4, "one request per attempt");
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    let offered = requests[0]["tools"].as_array().unwrap();
+    assert!(offered.iter().any(|tool| tool["function"]["name"] == "read_file"));
+    for forbidden in ["grep", "write_file", "spawn", "web_search"] {
+        assert!(!offered.iter().any(|tool| tool["function"]["name"] == forbidden));
+    }
+    // t2 reuses the builder; t3 starts a fresh docs session.
+    for index in [1, 3] {
+        for request in &requests[index..=index + 1] {
+            assert!(request["tools"].is_null() || request["tools"] == serde_json::json!([]));
+        }
+        let result = requests[index + 1]["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(result["role"], "tool");
+        assert!(result["content"].as_str().unwrap().contains("denied"), "{result}");
+    }
 
     // Every task completed, in dependency order.
     let tasks = store.list_tasks(&run_id).expect("tasks");

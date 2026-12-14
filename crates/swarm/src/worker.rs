@@ -180,7 +180,28 @@ pub async fn run_attempt(
     // refused; the attempt fails rather than running with an unset scope.
     let compiled = compile(capability, &task.write_scopes, std::path::Path::new(project_root))
         .map_err(|error| anyhow::anyhow!("task {}: {error}", task.id))?;
-    let rules = compiled.rules();
+    let run = store.get_run(run_id)?.context("missing worker run")?;
+    let parent = store.load_session(&run.orchestrator_session_id)?.session;
+    let parent_policy = permissions::Policy::new().with_rules(parent.permissions);
+    let available = worker_tool_names();
+    let mut rules = compiled.rules();
+    let mut tool_names = Vec::new();
+    // Capability tool allows name individual tools. Remove unavailable ones from
+    // the session as well as the offer; the trailing wildcard refuses forced calls.
+    rules.retain(|rule| {
+        if rule.kind != permissions::ActionKind::Tool || !rule.is_allow() {
+            return true;
+        }
+        let name = &rule.pattern;
+        if available.contains(name)
+            && matches!(parent_policy.allows(&permissions::Action::tool(name)), Ok(permissions::Verdict::Allowed))
+        {
+            tool_names.push(name.clone());
+            true
+        } else {
+            false
+        }
+    });
     let mounts = compiled.mounts();
 
     let worker = store
@@ -189,7 +210,7 @@ pub async fn run_attempt(
 
     // The session is created once per role and reused: `set_worker_session` refuses a
     // second binding, so the reuse is the only path after the first attempt.
-    let mut session = if worker.session_id.is_empty() {
+    let session_id = if worker.session_id.is_empty() {
         let host = worker_host().unwrap_or(&NoWorkerHost);
         let target = host
             .resolve(&WorkerSpec {
@@ -234,25 +255,22 @@ pub async fn run_attempt(
             })
             .context("creating the worker's session")?;
         store.set_worker_session(worker_id, &session.id)?;
-        session
+        session.id
     } else {
-        // The role's session may have been used for a task with another scope, so the
-        // rules are recompiled *per attempt* and written over the old ones.
-        store
-            .update_permissions(&worker.session_id, &rules)
-            .context("replacing the worker's rules for this attempt")?;
-        store
-            .update_sandbox_grants(&worker.session_id, &mounts)
-            .context("replacing the worker's sandbox grants for this attempt")?;
-        let loaded = store.load_session(&worker.session_id)?;
-        loaded.session
+        worker.session_id
     };
 
-    // Build history from the stored transcript, so a second task keeps the reading
-    // that was the point of reusing the session.
-    let loaded = store.load_session(&session.id)?;
+    // Replace both surfaces before building history, even for an empty grant set.
+    store
+        .update_permissions(&session_id, &rules)
+        .context("replacing the worker's rules for this attempt")?;
+    store
+        .update_sandbox_grants(&session_id, &mounts)
+        .context("replacing the worker's sandbox grants for this attempt")?;
+    let loaded = store.load_session(&session_id)?;
+    let mut session = loaded.session;
     let (mut history, mut next_seq) = chat::history_from_session(
-        &loaded.session,
+        &session,
         &loaded.messages,
         &chat::PromptParts {
             launch_dir: project_root,
@@ -279,7 +297,6 @@ pub async fn run_attempt(
     let mut options = SessionOptions::from_json(&session.options_json);
     options.max_output_tokens = Some(limits.max_output_tokens_per_attempt);
 
-    let tool_names = worker_tool_names();
     let api_key = worker_api_key(store, &session)?;
     let mut deny = permissions::DenyApprover;
     let report = chat::run_turn_with(

@@ -20,11 +20,14 @@ Workers can send reports with `mailbox_send`; `mailbox_recv` is for the orchestr
 and advances its read cursor. The [loopback fixture](../crates/swarm/test/hermetic.rs)
 exercises the driver without a live provider.
 
+Each attempt replaces the worker's rules and sandbox grants, without inheriting
+project approvals. The task's tool list is narrowed by the orchestrator's tool
+rules, worker exclusions and disabled tools. `NoTools` offers nothing and denies
+unexpected calls on both fresh and reused sessions.
+
 ## Before exposing the runtime
 
-- Verify capability enforcement on both new and reused sessions. `NoTools` currently
-  produces an empty rule list, which normally means unrestricted. The first session
-  creation path does not install the sandbox grants used on subsequent attempts.
+- Verify writable scope isolation separately before enabling writable workers for users.
 - Do not assume parallel execution is safe. In particular, check exclusive tasks
   against earlier starts in the same scheduler pass, not just prior running attempts.
 - The proposed entry point is an interactive root user's `@swarm-god <goal>` mention.

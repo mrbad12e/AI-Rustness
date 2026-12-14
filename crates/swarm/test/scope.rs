@@ -18,6 +18,17 @@ fn compiled(scopes: &[&str]) -> crate::Compiled {
 }
 
 #[test]
+fn no_tools_denies_even_unlisted_tools() {
+    use permissions::{Action, Policy, Verdict};
+
+    let rules = compile_scope(Capability::NoTools, &[], &root()).unwrap().rules();
+    let policy = Policy::allow_all().with_rules(rules);
+    for name in ["read_file", "bash", "mailbox_send", "future_tool"] {
+        assert_eq!(policy.allows(&Action::tool(name)).unwrap(), Verdict::Denied, "{name}");
+    }
+}
+
+#[test]
 fn a_write_scope_becomes_a_rule_and_a_mount() {
     let plan = compiled(&["src/components/**"]);
     assert_eq!(plan.scopes.len(), 1);
