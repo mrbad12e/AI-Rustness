@@ -41,6 +41,25 @@ What the real runs exposed, all of it design-relevant rather than cosmetic:
 
 Also measured: children are **sequential** — three 0.6 s children cost 2.07 s of wall clock, because the turn loop awaits each tool call. Concurrency is Slice E work, and the blockers are the ones already listed under baseline constraints (process-wide sandbox grants, `Store: !Sync`).
 
+### Can workers talk to each other?
+
+Yes, but only through the run's **shared note bus** — there is no addressed message, no reply, and no worker-to-worker tool. Measured with three real providers (child A on `nvidia`, children B and C on `nvidia-2` and `100millionseek`):
+
+| Channel | How | Verified |
+| --- | --- | --- |
+| push | the handoff digest ("Already established this run: …") built into a child's **system prompt** when it starts | A, the first child, had **no** digest; B and C had A's note in theirs |
+| pull | `note_search` with `scope: "run"` | B's transcript holds a real `[tool result: note_search]` row naming A's note id |
+| neither | `recall` | it queries the whole `messages_fts` with **no session or run filter**, so it is an unscoped channel, not a run channel — a worker can read any transcript in the database |
+
+What that topology cannot do, and what the coordinator must therefore supply:
+
+- **It only travels backwards in time.** The digest is frozen when a child starts, so a note written later is invisible to an earlier worker. A worker can never ask a sibling a question and wait for the answer — with sequential children, the leader is the only party positioned to relay.
+- **A worker has to know to look.** C (`100millionseek`) had the digest and still made no tool call, spending 32k tokens deliberating about `note_search` instead of running it. Passive injection is the reliable half; the model choosing to search is not.
+- **The digest is clipped** to the 8 newest notes (subject ≤40 chars, first line ≤90), and the newest are rarely the foundational ones. So the coordinator must restate a load-bearing fact inline in the task rather than tell a worker to search for it.
+- **`recall` needs run scoping** before a swarm uses it as a channel at all: today one run's worker can read another run's transcript, which is not a boundary a ledger-and-mailbox design can rely on.
+
+A directed channel (assign, ask, reply, timeout) is what the `mailbox` crate exists for; until it is wired, "workers communicating" means findings broadcast, not negotiation.
+
 ## Architecture documents
 
 - [`mailbox-acp.md`](mailbox-acp.md): protocol envelope, message kinds, delivery semantics, SQLite ledger proposal, mailbox API, worker identity, event/log/command separation, and a crate boundary that avoids a `store` dependency cycle.
