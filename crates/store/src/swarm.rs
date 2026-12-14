@@ -37,18 +37,63 @@ use mailbox::{
 
 /// A SQLite-backed mailbox bound to one swarm run.
 #[allow(dead_code)]
-pub(crate) struct SqliteMailbox {
+pub struct SqliteMailbox {
     pub(crate) store: Arc<Mutex<Store>>,
     pub(crate) run_id: RunId,
 }
 
 impl SqliteMailbox {
-    #[allow(dead_code)]
-    pub(crate) fn new(store: Store, run_id: RunId) -> Self {
+    /// Binds a mailbox to one run. Two mailboxes for the same run must share one
+    /// `Store` when they are used concurrently, which is why the constructor takes
+    /// ownership and the type is cheap to `Clone`.
+    pub fn new(store: Store, run_id: RunId) -> Self {
         Self {
             store: Arc::new(Mutex::new(store)),
             run_id,
         }
+    }
+}
+
+impl SqliteMailbox {
+    /// The durable read position of `recipient` in this run.
+    pub fn cursor(&self, recipient: &Recipient) -> Result<i64> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|e| anyhow::anyhow!("store lock poisoned: {e}"))?;
+        store.mailbox_cursor(
+            self.run_id.as_str(),
+            &recipient.kind.to_string(),
+            &recipient.id,
+        )
+    }
+
+    /// Hands `recipient` everything it has not read yet and advances its durable
+    /// cursor to the last message returned.
+    ///
+    /// This is the one pull a reader performs, and it is `receive` + `acknowledge`
+    /// in one call for a reason: a tool call has no memory between invocations, so
+    /// a reader that received without acknowledging would re-serve its whole mailbox
+    /// on the next call, and one that acknowledged a guessed cursor would skip a
+    /// report. Both halves want the same lock, so they belong together.
+    ///
+    /// `receive` is still the primitive: `Cursor` stays the caller's decision
+    /// wherever a reader needs to re-read (a monitor resuming at a position).
+    pub fn receive_next(
+        &self,
+        recipient: &Recipient,
+        limit: usize,
+    ) -> Result<(Vec<Envelope>, Cursor)> {
+        let after = self.cursor(recipient)?;
+        let envelopes = mailbox::Mailbox::receive(self, recipient, Cursor::new(after), limit)?;
+        let through = envelopes
+            .last()
+            .map(|envelope| envelope.recipient_seq)
+            .unwrap_or(after);
+        if through > after {
+            mailbox::Mailbox::acknowledge(self, recipient, Cursor::new(through))?;
+        }
+        Ok((envelopes, Cursor::new(through)))
     }
 }
 
@@ -335,6 +380,7 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SwarmRun> {
         protocol_version: row.get(4)?,
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
+        orchestrator_session_id: row.get(7)?,
     })
 }
 
@@ -496,7 +542,11 @@ impl std::fmt::Display for SwarmStatus {
 #[derive(Debug, Clone)]
 pub struct SwarmRun {
     pub id: String,
+    /// The human's session: what a report is asked for.
     pub owner_session_id: String,
+    /// The session that speaks for this run (the orchestrator's). Empty for a row
+    /// created before migration 018.
+    pub orchestrator_session_id: String,
     pub project_root: String,
     pub status: SwarmStatus,
     pub protocol_version: i64,
@@ -552,6 +602,7 @@ impl Store {
         &mut self,
         run_id: &str,
         owner_session_id: &str,
+        orchestrator_session_id: &str,
         project_root: &str,
         status: SwarmStatus,
         protocol_version: i64,
@@ -559,11 +610,13 @@ impl Store {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO swarm_runs
-             (id, owner_session_id, project_root, status, protocol_version)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             (id, owner_session_id, orchestrator_session_id, project_root, status,
+              protocol_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 run_id,
                 owner_session_id,
+                orchestrator_session_id,
                 project_root,
                 status.as_str(),
                 protocol_version
@@ -777,6 +830,55 @@ impl Store {
         Ok(messages)
     }
 
+    /// A recipient's durable read cursor in this run: the highest
+    /// `recipient_seq` it has acknowledged (`0` when it never has).
+    ///
+    /// `mailbox_recv` reads this, asks the mailbox for what is after it, and
+    /// acknowledges up to the last message it handed back. The cursor lives here
+    /// rather than in the tool because a tool call has no memory between calls, and
+    /// a reader that guessed would either re-serve a report or skip one.
+    pub fn mailbox_cursor(
+        &self,
+        run_id: &str,
+        recipient_kind: &str,
+        recipient_id: &str,
+    ) -> Result<i64> {
+        let cursor: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT cursor_seq FROM swarm_mailbox_cursors
+                 WHERE run_id = ?1 AND recipient_kind = ?2 AND recipient_id = ?3",
+                params![run_id, recipient_kind, recipient_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(cursor.unwrap_or(0))
+    }
+
+    /// The run whose orchestrator is `session_id`, or `None`.
+    ///
+    /// This is the lookup that makes `spawn` and `mailbox_send` scoped without a
+    /// run identifier anywhere in a prompt or a tool argument: the turn loop knows
+    /// which session it is running, and the run row knows which session speaks for
+    /// it. A session that speaks for no run gets `None`, so a tool reached from an
+    /// ordinary session fails as "outside a run" rather than acting on a stale one.
+    pub fn run_for_orchestrator(&self, session_id: &str) -> Result<Option<SwarmRun>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, owner_session_id, project_root, status, protocol_version,
+                        created_at, updated_at, orchestrator_session_id
+                 FROM swarm_runs
+                 WHERE orchestrator_session_id = ?1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1",
+                params![session_id],
+                run_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     /// Reads one run, or `None` when the id is unknown.
     ///
     /// A row whose status this build cannot parse is an **error**, not `None`:
@@ -797,7 +899,7 @@ impl Store {
     pub fn list_swarm_runs(&self, limit: usize) -> Result<Vec<SwarmRun>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, owner_session_id, project_root, status, protocol_version,
-                    created_at, updated_at
+                    created_at, updated_at, orchestrator_session_id
              FROM swarm_runs
              ORDER BY created_at DESC, id DESC
              LIMIT ?1",
@@ -819,7 +921,7 @@ impl Store {
             .conn
             .query_row(
                 "SELECT id, owner_session_id, project_root, status, protocol_version,
-                        created_at, updated_at
+                        created_at, updated_at, orchestrator_session_id
                  FROM swarm_runs
                  WHERE owner_session_id = ?1
                  ORDER BY created_at DESC, id DESC
@@ -835,7 +937,7 @@ impl Store {
         self.conn
             .query_row(
                 "SELECT id, owner_session_id, project_root, status, protocol_version,
-                        created_at, updated_at
+                        created_at, updated_at, orchestrator_session_id
                  FROM swarm_runs WHERE id = ?1",
                 params![run_id],
                 run_from_row,

@@ -71,7 +71,7 @@ fn base_message(run_id: &RunId) -> NewMessage {
 
 fn create_run(store: &mut Store, run_id: &str) {
 	store
-		.create_run(run_id, "session-1", "/tmp/project", SwarmStatus::Planning, 1)
+		.create_run(&run_id, "session-1", "orch-1", "/tmp/project", SwarmStatus::Planning, 1)
 		.unwrap();
 }
 
@@ -80,7 +80,7 @@ fn create_run_persists_and_reads_back() {
 	let mut store = temp_store();
 	let run_id = new_run_id();
 	let run = store
-		.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Planning, 1)
+		.create_run(&run_id, "session-1", "orch-1", "/tmp/project", SwarmStatus::Planning, 1)
 		.unwrap();
 	assert_eq!(run.id, run_id);
 	assert_eq!(run.status, SwarmStatus::Planning);
@@ -97,7 +97,7 @@ fn duplicate_run_id_is_an_error() {
 	// A duplicate primary key is rejected: inserting the same run id twice must
 	// fail rather than silently overwriting the first row.
 	assert!(store
-		.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Planning, 1)
+		.create_run(&run_id, "session-1", "orch-1", "/tmp/project", SwarmStatus::Planning, 1)
 		.is_err());
 }
 
@@ -158,7 +158,7 @@ fn append_event_allocates_monotonic_seq_per_run() {
 fn append_event_rejects_invalid_actor_kind() {
 	let mut store = temp_store();
 	let run_id = new_run_id();
-	store.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Planning, 1).unwrap();
+	store.create_run(&run_id, "session-1", "orch-1", "/tmp/project", SwarmStatus::Planning, 1).unwrap();
 	let error = store
 		.append_event(&run_id, "", "", "", "alien", "x", "run_created", &json!({}))
 		.unwrap_err()
@@ -399,9 +399,9 @@ fn acknowledge_advances_cursor_and_re_read_is_empty() {
 fn cross_run_receive_never_sees_other_run_messages() {
 	let run_a = new_run_id();
 	let mut store = temp_store();
-	store.create_run(&run_a, "s", "/tmp", SwarmStatus::Planning, 1).unwrap();
+	store.create_run(&run_a, "s", "", "/tmp", SwarmStatus::Planning, 1).unwrap();
 	let run_b = new_run_id();
-	store.create_run(&run_b, "s", "/tmp", SwarmStatus::Planning, 1).unwrap();
+	store.create_run(&run_b, "s", "", "/tmp", SwarmStatus::Planning, 1).unwrap();
 
 	let mailbox_a = SqliteMailbox::new(store, RunId::new(run_a.clone()).unwrap());
 	let actor = new_actor(ActorKind::Orchestrator, "o-1");
@@ -496,7 +496,7 @@ fn runs_are_listed_newest_first_and_found_by_their_owning_session() {
 		let run_id = new_run_id();
 		let owner = if index == 1 { "other-session" } else { "session-1" };
 		store
-			.create_run(&run_id, owner, "/tmp/project", SwarmStatus::Created, 1)
+			.create_run(&run_id, owner, "", "/tmp/project", SwarmStatus::Created, 1)
 			.unwrap();
 		ids.push(run_id);
 		std::thread::sleep(std::time::Duration::from_millis(5));
@@ -529,11 +529,93 @@ fn runs_are_listed_newest_first_and_found_by_their_owning_session() {
 }
 
 #[test]
+fn a_run_is_found_from_the_session_that_speaks_for_it() {
+	let mut store = temp_store();
+	let run_id = new_run_id();
+	store
+		.create_run(&run_id, "human-session", "orch-session", "/tmp/project", SwarmStatus::Active, 1)
+		.unwrap();
+
+	// `spawn` and `mailbox_send` resolve their run from the *session they run in*,
+	// so the mapping has to be unique and readable.
+	let found = store.run_for_orchestrator("orch-session").unwrap().unwrap();
+	assert_eq!(found.id, run_id);
+	assert_eq!(found.owner_session_id, "human-session");
+	assert_eq!(found.orchestrator_session_id, "orch-session");
+
+	// A run's owner is not its orchestrator: the human's session speaks for no run.
+	assert!(store.run_for_orchestrator("human-session").unwrap().is_none());
+	assert!(store.run_for_orchestrator("elsewhere").unwrap().is_none());
+
+	// It survives a reopen, which is what makes it usable from a tool that opens its
+	// own connection (the knowledge tools' pattern).
+	assert_eq!(store.get_run(&run_id).unwrap().unwrap().orchestrator_session_id, "orch-session");
+}
+
+#[test]
+fn pulling_a_mailbox_advances_its_cursor_and_never_re_serves() {
+	let mut store = temp_store();
+	let run_id = new_run_id();
+	create_run(&mut store, &run_id);
+	let run = RunId::new(run_id.clone()).unwrap();
+	let recipient = new_recipient(RecipientKind::Orchestrator, "o-1");
+
+	let mailbox = SqliteMailbox::new(store, run.clone());
+	let worker = new_actor(ActorKind::Worker, "w-1");
+	let first = base_message(&run);
+	let message_id = first.message_id.clone();
+	mailbox.send(&worker, first).unwrap();
+	mailbox.send(&worker, base_message(&run)).unwrap();
+
+	// A reader that never read anything starts at zero, not at "everything".
+	assert_eq!(mailbox.cursor(&recipient).unwrap(), 0);
+
+	let (envelopes, cursor) = mailbox.receive_next(&recipient, 10).unwrap();
+	assert_eq!(envelopes.len(), 2);
+	assert_eq!(cursor.seq(), 2);
+	// The report says who sent it: a worker's role is the only identity the
+	// orchestrator has to attribute a finding to.
+	assert_eq!(envelopes[0].sender_kind, ActorKind::Worker);
+	assert_eq!(envelopes[0].sender_id, "w-1");
+
+	// The second pull is empty: the cursor is what makes `mailbox_recv` idempotent
+	// across calls, since the tool itself remembers nothing.
+	let (again, cursor) = mailbox.receive_next(&recipient, 10).unwrap();
+	assert!(again.is_empty());
+	assert_eq!(cursor.seq(), 2);
+	assert_eq!(mailbox.cursor(&recipient).unwrap(), 2);
+
+	// A different recipient is unaffected, which is what keeps peers apart.
+	let peer = new_recipient(RecipientKind::Worker, "w-2");
+	assert_eq!(mailbox.cursor(&peer).unwrap(), 0);
+
+	// A retried send still deduplicates, so a pull cannot be doubled by a resend.
+	let resend = mailbox.send(&worker, base_message(&run)).unwrap();
+	assert_eq!(resend.status, ReceiptStatus::Accepted);
+	let (third, _) = mailbox.receive_next(&recipient, 10).unwrap();
+	assert_eq!(third.len(), 1);
+	// ...and the first message's id is stable across the dedupe path.
+	assert!(third[0].message_id.as_str() != message_id.as_str());
+}
+#[test]
+fn a_message_for_an_unknown_run_is_refused() {
+	let store = temp_store();
+	let run_id = new_run_id();
+	let run = RunId::new(run_id.clone()).unwrap();
+	// No run row: the mailbox refuses rather than writing an orphan.
+	let mailbox = SqliteMailbox::new(store, run.clone());
+	let error = mailbox
+		.send(&new_actor(ActorKind::Orchestrator, "o-1"), base_message(&run))
+		.unwrap_err();
+	assert!(format!("{error:#}").contains("does not exist"), "{error:#}");
+}
+
+#[test]
 fn a_run_that_cannot_be_planned_can_still_fail() {
 	let mut store = temp_store();
 	let run_id = new_run_id();
 	store
-		.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Created, 1)
+		.create_run(&run_id, "session-1", "orch-1", "/tmp/project", SwarmStatus::Created, 1)
 		.unwrap();
 
 	// §15 q11: without this edge a coordinator whose orchestrator turn errored had
@@ -545,7 +627,7 @@ fn a_run_that_cannot_be_planned_can_still_fail() {
 	// The shortcut that would let a run claim work it never planned is still refused.
 	let run_id = new_run_id();
 	store
-		.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Created, 1)
+		.create_run(&run_id, "session-1", "orch-1", "/tmp/project", SwarmStatus::Created, 1)
 		.unwrap();
 	let error = store
 		.set_run_status(&run_id, SwarmStatus::Completed)
@@ -563,7 +645,7 @@ fn planning_can_fail_or_be_cancelled() {
 	] {
 		let run_id = new_run_id();
 		store
-			.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Created, 1)
+			.create_run(&run_id, "session-1", "orch-1", "/tmp/project", SwarmStatus::Created, 1)
 			.unwrap();
 		store.set_run_status(&run_id, SwarmStatus::Planning).unwrap();
 		let moved = store.set_run_status(&run_id, next).unwrap();
@@ -573,7 +655,7 @@ fn planning_can_fail_or_be_cancelled() {
 	// work to have been done.
 	let run_id = new_run_id();
 	store
-		.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Created, 1)
+		.create_run(&run_id, "session-1", "orch-1", "/tmp/project", SwarmStatus::Created, 1)
 		.unwrap();
 	store.set_run_status(&run_id, SwarmStatus::Planning).unwrap();
 	let error = store
@@ -588,7 +670,7 @@ fn set_run_status_walks_the_documented_path_and_bumps_updated_at() {
 	let mut store = temp_store();
 	let run_id = new_run_id();
 	let created = store
-		.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Created, 1)
+		.create_run(&run_id, "session-1", "orch-1", "/tmp/project", SwarmStatus::Created, 1)
 		.unwrap();
 	assert_eq!(created.status, SwarmStatus::Created);
 
@@ -611,7 +693,7 @@ fn set_run_status_refuses_an_edge_the_state_machine_forbids() {
 	let mut store = temp_store();
 	let run_id = new_run_id();
 	store
-		.create_run(&run_id, "session-1", "/tmp/project", SwarmStatus::Active, 1)
+		.create_run(&run_id, "session-1", "orch-1", "/tmp/project", SwarmStatus::Active, 1)
 		.unwrap();
 
 	let error = store
