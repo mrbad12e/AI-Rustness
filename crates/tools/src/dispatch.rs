@@ -185,6 +185,7 @@ fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
 		"recall" => recall(args.text("query")?, args.count("limit", 8))?,
 		"mailbox_send" => mailbox_send(&args)?,
 		"mailbox_recv" => mailbox_recv(&args)?,
+		"spawn" => spawn(&args)?,
 		"note_add" => {
 			let body = args.text("body")?;
 			let kind = args.text_or("kind", "fact");

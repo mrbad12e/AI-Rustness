@@ -290,3 +290,77 @@ pub(super) fn mailbox_recv(args: &Args) -> Result<String, String> {
         out.trim_end()
     ))
 }
+
+/// `spawn`: the orchestrator asks the run for a worker that covers one role.
+///
+/// It is deliberately only a *request*. The scheduler owns every task and worker
+/// transition (see `crates/swarm/src/scheduler.rs`), so this tool cannot assign a
+/// task, start a turn or change a status — a model tool that could would be the
+/// second scheduler the slice's design forbids. The row it creates is `queued` with
+/// no session, and the scheduler binds a real session on its next pass, because
+/// credentials and prompts are the host's business and a tool has neither.
+pub(super) fn spawn(args: &Args) -> Result<String, String> {
+    let scope = current_swarm_scope().ok_or(
+        "spawn needs a swarm run, and this call has no session context".to_string(),
+    )?;
+    let mut store = knowledge_store()?;
+    let (run, side) = resolve(&store, &scope)?;
+    if side != Role::Orchestrator {
+        // The tool list withholds `spawn` from workers; this is the second lock,
+        // because a replayed transcript can name a tool a config change removed.
+        return Err(
+            "only the run's orchestrator spawns workers: a worker runs the task it was \
+             given and reports back"
+                .to_string(),
+        );
+    }
+
+    let role = args.text("role")?.trim().to_string();
+    let is_label = !role.is_empty()
+        && role.chars().count() <= 32
+        && role
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
+    if !is_label {
+        return Err(format!(
+            "role must be 1-32 characters of ASCII letters, digits, '-' or '_' (got {role:?})"
+        ));
+    }
+    let agent = args.text_or("agent", "").trim().to_string();
+    if !agent.is_empty() {
+        agents::validate_name(&agent).map_err(|error| format!("agent {agent:?}: {error}"))?;
+    }
+    let provider = args.text_or("provider", "").trim().to_string();
+    let model = args.text_or("model", "").trim().to_string();
+
+    // Default to the orchestrator's own provider/model, which is the run's known-good
+    // endpoint. A worker on another provider is a plan decision, so it is passed in.
+    let (provider, model) = if provider.is_empty() {
+        let loaded = store
+            .load_session(&run.orchestrator_session_id)
+            .map_err(|error| format!("reading the orchestrator session: {error:#}"))?;
+        let chosen = if model.is_empty() {
+            loaded.session.model.clone()
+        } else {
+            model
+        };
+        (loaded.session.provider, chosen)
+    } else {
+        (provider, model)
+    };
+
+    let worker = store
+        .ensure_worker(&run.id, &role, &agent, &provider, &model)
+        .map_err(|error| format!("asking the run for a worker: {error:#}"))?;
+    let state = if worker.session_id.is_empty() {
+        format!(
+            "queued on {provider}; the scheduler creates its session on its next pass"
+        )
+    } else {
+        format!("already bound to session {}", worker.session_id)
+    };
+    Ok(format!(
+        "Worker for role '{role}' is {state}. It takes the run's tasks whose role is \
+         '{role}'; it does not take a task from this call."
+    ))
+}

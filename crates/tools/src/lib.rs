@@ -37,7 +37,7 @@ pub(crate) use memory::*;
 pub(crate) use search::*;
 pub(crate) use semantic::*;
 pub(crate) use spec::*;
-pub(crate) use swarm::{mailbox_recv, mailbox_send};
+pub(crate) use swarm::{mailbox_recv, mailbox_send, spawn};
 pub(crate) use todos::*;
 pub(crate) use web::*;
 

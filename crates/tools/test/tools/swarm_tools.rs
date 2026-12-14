@@ -157,3 +157,87 @@ fn a_worker_cannot_address_another_run() {
 	.expect("addressing a peer role is allowed");
 	assert!(sent.contains("worker 'reviewer'"), "{sent}");
 }
+
+#[test]
+fn spawn_records_a_request_and_never_assigns_work() {
+	let path = knowledge_db();
+	let mut store = store::Store::open(path).expect("opening the knowledge database");
+	// `spawn` defaults to the orchestrator's provider, so the run must point at a real
+	// session row: cost and failure attribution follow that row.
+	let orchestrator = store
+		.create_session(store::NewSession {
+			provider: "nvidia",
+			base_url: "http://127.0.0.1:1",
+			model: "m1",
+			dialect: "openai",
+			cwd: "/tmp/project",
+			system_prompt: "orchestrator",
+			options_json: "{}",
+			context_window: 128_000,
+			permissions: &[],
+			parent_id: "",
+			agent: "swarm-god",
+		})
+		.expect("creating the orchestrator session");
+	let run_id = unique_id();
+	store
+		.create_run(
+			&run_id,
+			"human",
+			&orchestrator.id,
+			"/tmp/project",
+			store::SwarmStatus::Active,
+			1,
+		)
+		.expect("creating a run");
+	let session = SwarmSession {
+		session_id: orchestrator.id.clone(),
+		parent_id: String::new(),
+		agent: "swarm-god".to_string(),
+	};
+	let replied = with_swarm_scope(Some(&session), || {
+		execute_tool("spawn", &serde_json::json!({"role": "builder"}))
+	})
+	.expect("the orchestrator may ask for a worker");
+	assert!(replied.contains("queued"), "{replied}");
+	assert!(replied.contains("does not take a task"), "{replied}");
+
+	// The row exists and is queued with no session: the scheduler, not the tool,
+	// creates the worker's session.
+	let worker = store
+		.worker_for_role(&run_id, "builder")
+		.expect("reading the worker")
+		.expect("the worker row exists");
+	assert_eq!(worker.provider, "nvidia");
+	assert_eq!(worker.session_id, "");
+	assert_eq!(worker.status, store::WorkerStatus::Queued);
+
+	// Asking twice is the same worker, not a second one for one role.
+	let again = with_swarm_scope(Some(&session), || {
+		execute_tool("spawn", &serde_json::json!({"role": "builder"}))
+	})
+	.expect("a second request is idempotent");
+	assert!(again.contains("queued"), "{again}");
+	assert_eq!(store.list_workers(&run_id).expect("listing workers").len(), 1);
+}
+
+#[test]
+fn a_worker_cannot_spawn_and_a_role_must_be_a_label() {
+	let (_store, _run_id, orchestrator, _owner) = swarm_run();
+	let error = with_swarm_scope(Some(&worker_scope(&orchestrator)), || {
+		execute_tool("spawn", &serde_json::json!({"role": "builder"}))
+	})
+	.expect_err("a worker must not spawn");
+	assert!(error.contains("only the run's orchestrator"), "{error}");
+
+	let error = with_swarm_scope(
+		Some(&SwarmSession {
+			session_id: orchestrator.clone(),
+			parent_id: String::new(),
+			agent: "swarm-god".to_string(),
+		}),
+		|| execute_tool("spawn", &serde_json::json!({"role": "../escape"})),
+	)
+	.expect_err("a role is a label");
+	assert!(error.contains("role must be"), "{error}");
+}
