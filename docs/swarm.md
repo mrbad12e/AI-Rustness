@@ -6,7 +6,8 @@
 
 - **ACP means an internal Agent Communication Protocol.** It is not the editor-facing Agent Client Protocol and does not claim compatibility with an external protocol. Message types and semantics are described in [`mailbox-acp.md`](mailbox-acp.md).
 - **The orchestrator is a dedicated model role.** It plans and coordinates a run, while code enforces task state transitions, resource limits, permissions, message routing, and workspace boundaries. It assigns worker roles such as `explorer`, `builder`, `reviewer`, or a user-defined role; role names do not grant capabilities.
-- **`swarm-god` is the proposed orchestrator skill.** It contains planning and delegation procedure, not trusted policy. Its recommendations are validated by the coordinator before execution.
+- **`swarm-god` is the orchestrator's procedure prompt, shipped as a user-installed agent.** It contains planning and delegation procedure, not trusted policy; its recommendations are validated by the coordinator before execution. It is **not a skill**: a skill is ambient — offered by the `@skill:` palette and named in every sub-agent's hint — whereas an agent is inert until someone activates it, and activating a run coordinator should be a deliberate root action. The prompt lives with the agent definition under `~/.agents/agents/`, not under `.agents/skills/`.
+- **Skill visibility is out of scope.** No leader-only skill mechanism (`visibility: root` in front matter, or a per-skill deny in `bounded_rules`) is planned: shipping the procedure as an agent already makes it leader-only, and no non-swarm need has appeared. Revisit only when one does, and then as its own design — a prompt-level warning is not a boundary, so it would need a deny rule, not just an omitted hint.
 - **A monitor web crate is a proposed, separate consumer.** It observes run state and logs through read-only APIs; it is not the coordinator and cannot issue commands in the initial version.
 - **The user-facing entry point is undecided.** It is intentionally not prescribed here. Whatever entry surface is chosen must call the same coordinator API and must not implement separate execution or permission logic.
 
@@ -43,5 +44,5 @@ Swarm must account for concrete runtime constraints before enabling concurrency:
 - External ACP compatibility, remote agents, or a distributed broker.
 - Exactly-once tool execution or exactly-once external side effects.
 - An OS process manager, shell command execution from the event log, or a monitor that can mutate runs.
-- Implicit capability escalation from an agent persona, orchestrator skill, or ACP payload.
+- Implicit capability escalation from an agent persona, an orchestrator prompt, or ACP payload.
 - Concurrent writes into one shared working tree.

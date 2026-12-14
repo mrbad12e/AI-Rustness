@@ -39,9 +39,9 @@ The current `subagent` path remains a separate synchronous feature until there i
 
 Roles such as `leader`, `explorer`, `builder`, `reviewer`, `integrator`, and `critic` are strings/enum labels for task routing and prompt composition. They are not permission classes. The same `builder` role may be read-only in one run and writable in another, depending on explicit run policy and workspace.
 
-## 3. `swarm-god` orchestrator skill
+## 3. `swarm-god` orchestrator prompt
 
-Propose a user-installed or bundled skill named **`swarm-god`** that teaches the orchestrator procedure. Skills in this harness are prompt inputs, not executable modules and not permission grants; see [`skillZ.md`](skillZ.md). The skill should explain how to:
+The orchestrator procedure ships as a **user-installed agent** (a persona under `~/.agents/agents/`, with the procedure text beside it). That is what makes it leader-only without a visibility mechanism: an agent is inert until activated, while a skill is advertised in the palette and forwarded to every sub-agent's hint. Prompts in this harness are prompt inputs, not executable modules and not permission grants; see [`skillZ.md`](skillZ.md) for skills and [`subagents.md`](subagents.md) for agents. The prompt should explain how to:
 
 1. Restate the goal and list assumptions/constraints.
 2. Produce a typed, bounded plan: task IDs assigned by coordinator, task brief, role, dependencies, required capability profile, workspace mode, completion evidence, and estimated budget.
@@ -53,7 +53,7 @@ Propose a user-installed or bundled skill named **`swarm-god`** that teaches the
 
 ### Skill trust boundary
 
-`swarm-god` is a **workflow prompt**, not the orchestrator's authority source. The coordinator validates its structured output against hard limits and allowlists. The skill cannot:
+`swarm-god` is a **workflow prompt**, not the orchestrator's authority source. The coordinator validates its structured output against hard limits and allowlists. The prompt cannot:
 
 - raise the maximum workers/tasks/retries/budget;
 - grant tools, filesystem paths, network, permissions, or approval authority;
@@ -61,7 +61,7 @@ Propose a user-installed or bundled skill named **`swarm-god`** that teaches the
 - spawn a worker or execute commands directly;
 - override user constraints, project instructions, or permission policy.
 
-Prefer a packaged/default skill that is versioned with code, with optional user override under existing skill conventions. If the skill is absent or malformed, the coordinator should fail with a configuration error or use a minimal built-in orchestrator prompt explicitly; it must not fall back to a general worker prompt while retaining coordinator APIs.
+**Open: where the coordinator's copy of this prompt lives.** Today it is data beside the agent definition, installed by the user. The alternative is a prompt versioned with the code, so a coordinator can guarantee it exists and matches the plan/action tool contract it was written for. Whatever is chosen, an absent or malformed prompt is a configuration error or an explicit minimal built-in prompt — never a fallback to a general worker prompt that still holds coordinator APIs. See the decision in [`swarm.md`](swarm.md).
 
 The orchestrator turn should receive a **plan/action tool set**, not the full worker tool catalog by default. Candidate operations: `swarm_propose_plan`, `swarm_assign_task`, `mailbox_receive`, `mailbox_send`, `swarm_inspect_task`, `swarm_propose_finish`, and `swarm_request_user_input`. These tools submit typed proposals to the coordinator. They are not direct SQL writes and not general `bash` wrappers.
 
