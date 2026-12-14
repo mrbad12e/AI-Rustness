@@ -17,6 +17,7 @@ Single-binary Rust workspace that talks to an OpenAI-compatible chat API with **
 | [`docs/swarm.md`](docs/swarm.md) | swarm design index and decisions still open |
 | [`docs/mailbox-acp.md`](docs/mailbox-acp.md) | proposed internal ACP envelope, mailbox API, event/message schema |
 | [`docs/swarm-architecture.md`](docs/swarm-architecture.md) | proposed coordinator, swarm-god role, workers, monitor and lifecycle |
+| [`docs/swarm-slice-c.md`](docs/swarm-slice-c.md) | Slice C plan: persistent workers, write scopes, the scheduler, sleep/wake, provider queue |
 | [`docs/notes-memory-dream.md`](docs/notes-memory-dream.md) | notes, memory, `/dream` |
 | [`docs/semantic.md`](docs/semantic.md) | the optional embedding index, `semantic_search`, `/embed` |
 | [`docs/clear-memorize.md`](docs/clear-memorize.md) | `/clear` and `/memorize` |
