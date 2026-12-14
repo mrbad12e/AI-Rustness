@@ -1,8 +1,9 @@
 # Swarm — Slice C plan: persistent workers, write scopes, scheduler
 
-**Status: plan, not code.** Slice A (ledger + mailbox) and Slice B (plan contract +
-`coordinator::start`) are landed. This page is the design for the slice that turns an
-accepted plan into work, and it settles the four questions asked of it:
+**Status: landed (2026-12-14), with the deviations listed at the end of this page.**
+Slice A (ledger + mailbox) and Slice B (plan contract + `coordinator::start`) were
+already in. This page is the design for the slice that turns an accepted plan into
+work, and it settles the four questions asked of it:
 
 | Question | Decision |
 | --- | --- |
@@ -415,3 +416,33 @@ bugs), which is the point of the order: nothing later is a prerequisite for them
    attributes per session; should `/cost <run>` aggregate a run? That is a `store` query
    (`usage_events` has `session_id`, and workers belong to a run by their row), and it
    belongs with the monitor read model, not the scheduler.
+
+---
+
+## 14. What landed, and where it differs from the plan above
+
+The eight commits are in; each was build-clean and test-green on its own. What a reader
+of the design should know is where the code made a different (smaller, or differently
+placed) decision:
+
+| Plan | Landed | Why |
+| --- | --- | --- |
+| §1 commit 1: a `5xx` in-stream before any delta is retryable | `chat::stream::PayloadError` keeps a provider error event distinct from an unreadable payload; `payload_failure(err, started)` classifies a `429`/`5xx` as transient **only before the first delta**, and `send_request` now retries a failed *read* through the same `back_off`. `crates/chat/test/payload.rs` pins the misclassified `504`. | The `String` payload error could not say "the provider refused with a status", which is how a streamed `504` became permanent. |
+| §2 commit 2: schema at v19, typed status enums | `019_swarm_workers.sql`; `store::swarm_work` with `WorkerStatus`/`TaskStatus`/`AttemptStatus`, transition-checked setters, and `provider_in_flight` recomputed from attempts. `swarm_tasks` is keyed `(run_id, id)`. | A run-local `t1` must not collide across runs, and a status change that skips an edge is a bug the code can catch. |
+| §3 commit 3: `scope::compile` + three validation codes | `swarm::scope::compile` returns one `Compiled` with `rules()` and `mounts()`; `write-scope-escape`, `write-without-scope` and `conflicting-write-scope` are in the one-pass validator (`src/components/buttons/**` conflicts with `src/components/**` unless a dependency orders them). `repo_write` is now advertised in the plan schema and `coordinator::start` sets `allow_writes: true`. Worktrees stay refused. | One value compiled twice is the only way `write_file` and `bash` cannot disagree. |
+| §7 `CapabilityProfile { capability, write_scopes }` | Two fields on the task (`capability_profile` + `write_scopes`), not one nested object. | The wire shape already had `capability_profile`; a nested object would have invalidated every plan an orchestrator learned to write, for no gain in meaning. |
+| §4/§5 `spawn` calls `ensure_worker`, which creates the session | `spawn` writes a **`queued` worker row with no session**; the scheduler's `decide` starts the attempt and `worker::run_attempt` creates the session through the host. | A tool has no credentials and no prompt; the host owns both. `spawn` still cannot assign a task or change a status, which is the property that matters. |
+| §4 sleep between a role's tasks | A sleeping attempt is a row with `wake_on`, and `decide` wakes it on a completed or failed dependency, or on a mailbox message. Between two of its own tasks the driver leaves the worker `idle`. | Idle holds no process either, and the attempt-based wake is the one a restart test can prove. |
+| §5 step 4: started attempts "may overlap" | `run::drive` executes attempts **one at a time**, in plan order. `decide` still returns the whole batch, and the exclusive marker and provider cap are enforced. | There is no `futures` crate in the offline registry and `Store` is `!Sync`, so a concurrent executor needs its own connection and observer per attempt. It is the next slice's work, not a scheduler change. |
+| §6 per-attempt `/tmp` tmpfs | Not added. Every sandboxed command already runs in its own mount namespace with a private `/tmp`. | A per-attempt tmpfs is a `tools::sandbox` change; the collision it prevents needs two attempts running at once, which the driver does not do yet. |
+| §9 TUI status line `⌁ running / queued / asleep` | Not added: there is no `/swarm` surface yet (the entry point is `@swarm-god`, which lands with the mention). The events the line will read (`worker_queued`, `attempt_started`, …) are recorded. | A status line with no screen to draw on is not testable. |
+
+New files: `crates/swarm/src/{scope,scheduler,worker,recover,run}.rs`,
+`crates/store/src/{swarm_work.rs,migrations/019_swarm_workers.sql}`,
+`crates/chat/test/payload.rs`, and `crates/swarm/test/{scope,scheduler,hermetic}.rs`.
+
+The hermetic test (`crates/swarm/test/hermetic.rs`) drives a four-task plan against a
+loopback HTTP provider: it asserts dependency ordering from the `attempt_started`
+events, that the builder role's two tasks **reused one session**, that a clipped report
+says so, and that the run finishes `completed`. It cannot assert wall-clock overlap: the
+driver is sequential (see the table).

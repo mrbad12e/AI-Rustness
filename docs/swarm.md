@@ -26,12 +26,19 @@
 
   Consequences, all accepted: the procedure text exists twice (code copy authoritative for runs, agent copy for humans), and the two will drift — that is the cheaper failure, because a drifting agent copy changes how a *person* talks to the orchestrator and cannot change what a run offers. Budgets, limits and candidates are never restated in the prompt; the coordinator appends them per turn from `RunRequest`. There is no user override in v1; if one is added it must be validated, and its absence must fall back to the built-in prompt, never to none.
 
-## Slice C plan
+## Slice C (implemented)
 
 The design for turning an accepted plan into work — persistent workers per role, write
 scopes, the scheduler, sleep/wake, the provider queue and the exclusive marker — is
 [`swarm-slice-c.md`](swarm-slice-c.md). It settles the four questions this design left
-open and numbers the commits that land it.
+open, numbers the commits that landed it, and §14 lists the places the code took a
+smaller or differently placed decision.
+
+One of those matters here: **`spawn` is an ordinary tool, not an intercepted one.** It
+runs through `execute_tool` and can only write a `queued` worker row — it assigns no
+task and changes no status, and the worker's session (with its prompt and credentials)
+is created later by the scheduler's attempt through the installed `WorkerHost`. The
+"one scheduler" property is kept, without threading credentials into a tool.
 
 ## Multi-provider evidence (measured)
 
