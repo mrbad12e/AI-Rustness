@@ -9,7 +9,13 @@
 - **`swarm-god` is the orchestrator's procedure prompt, shipped as a user-installed agent.** It contains planning and delegation procedure, not trusted policy; its recommendations are validated by the coordinator before execution. It is **not a skill**: a skill is ambient — offered by the `@skill:` palette and named in every sub-agent's hint — whereas an agent is inert until someone activates it, and activating a run coordinator should be a deliberate root action. The prompt lives with the agent definition under `~/.agents/agents/`, not under `.agents/skills/`.
 - **Skill visibility is out of scope.** No leader-only skill mechanism (`visibility: root` in front matter, or a per-skill deny in `bounded_rules`) is planned: shipping the procedure as an agent already makes it leader-only, and no non-swarm need has appeared. Revisit only when one does, and then as its own design — a prompt-level warning is not a boundary, so it would need a deny rule, not just an omitted hint.
 - **A monitor web crate is a proposed, separate consumer.** It observes run state and logs through read-only APIs; it is not the coordinator and cannot issue commands in the initial version.
-- **The user-facing entry point is undecided.** It is intentionally not prescribed here. Whatever entry surface is chosen must call the same coordinator API and must not implement separate execution or permission logic.
+- **The entry point is the `/swarm` slash command — one entry point, not four.** `/swarm <goal>` starts a run; a bare `/swarm` reports the owning session's newest run from the ledger (a store read, no coordinator work). Rationale:
+  - A run spends real budget and starts workers, so the consent should be a human act. A model tool would turn a large side effect into something the model decides mid-turn, and `execute_tool` is synchronous: a `swarm_start` tool would block one whole turn for the life of the run, with cancellation only at tool boundaries and no way to steer.
+  - `/swarm` reaches both front ends through the existing `Handled` seam (`commands::handle` → the binary runs the turn), the same one `/loop`, `/review` and `/doctor` use. No new argv parser, no second UI code path, and the REPL and TUI cannot drift.
+  - It is **not** reachable from `--prompt`, `/schedule`, or a sub-agent, and that is the correct failure mode: those carry a `DenyApprover`, and a run that cannot answer an approval must fail closed instead of starting unattended.
+  - The coordinator's own `swarm_propose_plan` / `swarm_assign_task` tools exist *inside* a run and are offered to the orchestrator turn only. Keeping the user's entry a command and the model's operations tools stops the two kinds being confused in one tool list.
+  - A CLI subcommand and a TUI action are additive later, and must call the same function below.
+- **The shared API is `coordinator::start(RunRequest) -> Result<RunId>`.** `RunRequest` carries the goal, project root, hard limits, execution mode, and an approval responder; every surface constructs it and nothing else. Resolving the orchestrator persona, compiling the plan, assigning tasks, and enforcing the state machine live behind that call, so an entry point cannot carry its own execution or permission logic.
 
 ## Architecture documents
 
@@ -30,7 +36,7 @@ Swarm must account for concrete runtime constraints before enabling concurrency:
 
 ## Decisions still needed
 
-1. **Entry point:** slash command, model tool, CLI subcommand, TUI action, or more than one. Keep undecided; all entry points must delegate to the same API.
+1. **Entry point:** decided — the `/swarm` slash command, calling `coordinator::start`. A CLI subcommand or TUI action may be added later, and must call the same function. (Was: keep undecided.)
 2. **Initial run mode:** sequential worker execution or bounded concurrent read-only workers. Parallel writes should wait for isolated workspaces and per-run tool contexts.
 3. **Process model:** in-process worker turns first, or separate OS processes. Do not overload a logical worker ID with an OS PID. The architecture doc describes both explicitly.
 4. **Orchestrator selection:** fixed configured provider/model versus a separately selected model per run; define fallback behavior and cost attribution.
