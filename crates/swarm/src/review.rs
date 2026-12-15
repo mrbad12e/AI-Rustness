@@ -42,7 +42,10 @@ pub async fn review(
         owner_session_id: session.id.clone(),
         project_root: project_root.into(),
         limits,
-        candidates: Candidates::new(vec![session.provider.clone()], Vec::new()),
+        // The installed personas are what the plan may name. Advertising none made
+        // `unknown-agent` refuse every named agent, so a task could never pick up
+        // the rules `~/.agents/agents/<name>.json` carries.
+        candidates: Candidates::new(vec![session.provider.clone()], installed_agents()),
         orchestrator: session.clone(),
         api_key: api_key.to_string(),
     };
@@ -73,6 +76,16 @@ pub async fn review(
         });
     }
     Ok(ReviewResult { run_id, outcome: outcome.as_str().to_string(), tasks })
+}
+
+/// The installed agent names a plan may name, or none when the directory cannot be
+/// read. Empty is the fail-closed answer: every named agent is then refused rather
+/// than accepted without the rules it was supposed to bring.
+fn installed_agents() -> Vec<String> {
+    agents::AgentStore::open()
+        .and_then(|store| store.list())
+        .map(|agents| agents.into_iter().map(|agent| agent.name).collect())
+        .unwrap_or_default()
 }
 
 pub fn render(result: &ReviewResult) -> String {

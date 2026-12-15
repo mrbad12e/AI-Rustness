@@ -70,6 +70,10 @@ mod live_tests;
 mod scope_tests;
 
 #[cfg(test)]
+#[path = "../test/worker_rules.rs"]
+mod worker_rules_tests;
+
+#[cfg(test)]
 #[path = "../test/scheduler.rs"]
 mod scheduler_tests;
 

@@ -23,9 +23,18 @@ and advances its read cursor. The [loopback fixture](../crates/swarm/test/hermet
 exercises the driver without a live provider.
 
 Each attempt replaces the worker's rules and sandbox grants, without inheriting
-project approvals. The task's tool list is narrowed by the orchestrator's tool
-rules, worker exclusions and disabled tools. `NoTools` offers nothing and denies
-unexpected calls on both fresh and reused sessions.
+project approvals. A task that names an installed agent takes that agent file's
+`permissions` as its policy, composed with the orchestrator's denies by the same
+`permissions::bounded_rules` a delegated sub-agent uses; a task that names none
+keeps the capability rules alone. Those rules carry the default profile's read
+shape — the project root, its absolute subtree and a relative `**` twin behind a
+`/**` deny — and the same `permissions::basic_command_rules` the default profile
+installs, so an unnamed read-only task can `git diff` and list the project instead
+of having every path and command refused. The tool list is narrowed by the
+capability, the orchestrator's tool rules, a named agent's rules, worker exclusions
+and disabled tools. `NoTools`, and `repo_write` (which cannot also honour a named
+profile yet), keep the capability rules and ignore the profile. `NoTools` offers
+nothing and denies unexpected calls on both fresh and reused sessions.
 
 ## Remaining work
 

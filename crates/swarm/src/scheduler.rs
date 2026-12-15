@@ -554,7 +554,9 @@ fn worker_preference(
         );
     }
     (
-        String::new(),
+        // The plan's agent decides the worker's policy, so it has to survive into
+        // the row the attempt reads (`worker.agent`).
+        task.agent.clone(),
         default_provider.to_string(),
         default_model.to_string(),
     )

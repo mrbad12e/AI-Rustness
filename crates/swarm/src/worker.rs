@@ -25,9 +25,11 @@ use std::sync::OnceLock;
 use anyhow::{Context as _, Result};
 use chat::{ChatObserver, SessionOptions};
 use chat_protocol::ChatMessage;
+use permissions::{Action, ActionKind, Policy, Rule, Verdict};
 use store::{AttemptStatus, Store, SwarmTask};
 
 use crate::limits::Limits;
+use crate::plan::Capability;
 use crate::scope::compile;
 
 /// What the host must supply for a worker attempt.
@@ -47,6 +49,10 @@ pub struct WorkerTarget {
     pub agent: String,
     /// The persona text, or empty. It sits beside the code-owned worker prompt.
     pub persona: String,
+    /// The named agent's rules, or empty when the task named none. The host reads
+    /// `~/.agents/agents/<name>.json`; this crate never does, and bounds them with
+    /// the orchestrator's denies before writing them on the session.
+    pub permissions: Vec<Rule>,
 }
 
 /// What the host is asked to resolve.
@@ -182,47 +188,46 @@ pub async fn run_attempt(
         .map_err(|error| anyhow::anyhow!("task {}: {error}", task.id))?;
     let run = store.get_run(run_id)?.context("missing worker run")?;
     let parent = store.load_session(&run.orchestrator_session_id)?.session;
-    let parent_policy = permissions::Policy::new().with_rules(parent.permissions);
+    let parent_policy = Policy::new().with_rules(parent.permissions.clone());
     let available = worker_tool_names();
-    let mut rules = compiled.rules();
-    let mut tool_names = Vec::new();
-    // Capability tool allows name individual tools. Remove unavailable ones from
-    // the session as well as the offer; the trailing wildcard refuses forced calls.
-    rules.retain(|rule| {
-        if rule.kind != permissions::ActionKind::Tool || !rule.is_allow() {
-            return true;
-        }
-        let name = &rule.pattern;
-        if available.contains(name)
-            && matches!(parent_policy.allows(&permissions::Action::tool(name)), Ok(permissions::Verdict::Allowed))
-        {
-            tool_names.push(name.clone());
-            true
-        } else {
-            false
-        }
-    });
-    let mounts = compiled.mounts();
-
     let worker = store
         .get_worker(worker_id)?
         .ok_or_else(|| anyhow::anyhow!("worker {worker_id} does not exist"))?;
 
+    // Resolved once per attempt, not only when the session is created: a reused
+    // worker must still be bound by the agent its task names, and the key belongs to
+    // the provider the row records.
+    let host = worker_host().unwrap_or(&NoWorkerHost);
+    let target = host
+        .resolve(&WorkerSpec {
+            run_id: run_id.to_string(),
+            project_root: project_root.to_string(),
+            role: worker.role.clone(),
+            agent: worker.agent.clone(),
+            provider: worker.provider.clone(),
+            model: worker.model.clone(),
+            session_id: worker.session_id.clone(),
+        })
+        .map_err(|error| anyhow::anyhow!("resolving the worker's endpoint: {error}"))?;
+    // The profile a task names is bounded by the orchestrator's denies, exactly as a
+    // delegated sub-agent's is; an unnamed task keeps the capability rules alone.
+    let agent_rules = if target.permissions.is_empty() {
+        Vec::new()
+    } else {
+        permissions::bounded_rules(&parent.permissions, &target.permissions, project_root)
+    };
+    let (rules, tool_names) = attempt_policy(
+        capability,
+        compiled.rules(),
+        &agent_rules,
+        &parent_policy,
+        &available,
+    );
+    let mounts = compiled.mounts();
+
     // The session is created once per role and reused: `set_worker_session` refuses a
     // second binding, so the reuse is the only path after the first attempt.
     let session_id = if worker.session_id.is_empty() {
-        let host = worker_host().unwrap_or(&NoWorkerHost);
-        let target = host
-            .resolve(&WorkerSpec {
-                run_id: run_id.to_string(),
-                project_root: project_root.to_string(),
-                role: worker.role.clone(),
-                agent: worker.agent.clone(),
-                provider: worker.provider.clone(),
-                model: worker.model.clone(),
-                session_id: String::new(),
-            })
-            .map_err(|error| anyhow::anyhow!("resolving the worker's endpoint: {error}"))?;
         let prompt = format!(
             "{WORKER_PROMPT}\n\n# You are\n\nRole: {}\nProject root: {project_root}\n{}",
             worker.role,
@@ -301,12 +306,11 @@ pub async fn run_attempt(
     let mut options = SessionOptions::from_json(&session.options_json);
     options.max_output_tokens = Some(limits.max_output_tokens_per_attempt);
 
-    let api_key = worker_api_key(store, &session)?;
     let mut deny = permissions::DenyApprover;
     let report = chat::run_turn_with(
         client,
         &mut session,
-        &api_key,
+        &target.api_key,
         &options,
         &mut history,
         &mut next_seq,
@@ -364,30 +368,59 @@ pub async fn run_attempt(
     })
 }
 
-/// The key this worker's session authenticates with.
+/// The session rules and offered tools for one attempt.
 ///
-/// Keys live in the credential file, not the database, so the host supplies one per
-/// worker session. It is re-resolved here rather than stored, which is why an attempt
-/// asks the host again on a resumed worker.
-fn worker_api_key(store: &Store, session: &store::Session) -> Result<String> {
-    let host = worker_host().unwrap_or(&NoWorkerHost);
-    let _ = store;
-    let target = host
-        .resolve(&WorkerSpec {
-            run_id: String::new(),
-            project_root: session.cwd.clone(),
-            role: session
-                .agent
-                .rsplit_once(':')
-                .map(|(_, role)| role.to_string())
-                .unwrap_or_default(),
-            agent: session.agent.clone(),
-            provider: session.provider.clone(),
-            model: session.model.clone(),
-            session_id: session.id.clone(),
-        })
-        .map_err(|error| anyhow::anyhow!("resolving the worker's credentials: {error}"))?;
-    Ok(target.api_key)
+/// Without a named agent this is the capability's compile output, narrowed by the
+/// tools this build can offer and by the orchestrator's rules — the historical
+/// behaviour. An agent replaces the *read surface* with its own profile, because
+/// that profile is the policy a user wrote for the task and `bounded_rules` has
+/// already put the orchestrator's denies in front of it. The capability still
+/// decides which tools are offered, and a write or no-tool capability keeps the
+/// compiled rules: a write scope and an agent's allow-list cannot both be honoured
+/// by concatenation, so that combination stays fail-closed.
+pub(crate) fn attempt_policy(
+    capability: Capability,
+    compiled: Vec<Rule>,
+    agent: &[Rule],
+    parent: &Policy,
+    available: &[String],
+) -> (Vec<Rule>, Vec<String>) {
+    let agent = match capability {
+        Capability::RepoReadonly | Capability::WebReadonly => agent,
+        Capability::RepoWrite | Capability::NoTools => &[],
+    };
+    let agent_policy = Policy::new().with_rules(agent.to_vec());
+    let mut rules = compiled;
+    let mut offered = Vec::new();
+    // Capability tool allows name individual tools. Remove unavailable ones from the
+    // session as well as the offer; the trailing wildcard refuses forced calls.
+    rules.retain(|rule| {
+        if rule.kind != ActionKind::Tool || !rule.is_allow() {
+            return true;
+        }
+        let name = &rule.pattern;
+        let parent_allows = matches!(
+            parent.allows(&Action::tool(name)),
+            Ok(Verdict::Allowed)
+        );
+        // A tool the agent does not mention is left to the capability; only a rule it
+        // states can narrow the offer.
+        let agent_allows = agent.is_empty()
+            || matches!(agent_policy.allows(&Action::tool(name)), Ok(Verdict::Allowed));
+        if available.contains(name) && parent_allows && agent_allows {
+            offered.push(name.clone());
+            true
+        } else {
+            false
+        }
+    });
+    if !agent.is_empty() {
+        // `Tool` is allowed when no rule matches, so the profile needs its own tail.
+        let mut profile = agent.to_vec();
+        profile.push(Rule::deny_tool("*"));
+        rules = profile;
+    }
+    (rules, offered)
 }
 
 /// Clips a report to the orchestrator's budget, announcing the clip in the text.

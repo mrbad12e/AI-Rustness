@@ -371,6 +371,7 @@ fn store_plan(store: &mut Store, run_id: &str, plan: &AcceptedPlan) -> Result<()
                 brief: &task.brief,
                 acceptance: &task.acceptance,
                 role: &task.role,
+                agent: task.agent.as_deref().unwrap_or(""),
                 capability: &task.capability.to_string(),
                 write_scopes: &task.write_scopes,
                 depends_on: &task.depends_on,

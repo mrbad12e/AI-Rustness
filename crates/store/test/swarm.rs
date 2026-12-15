@@ -808,6 +808,7 @@ fn task<'a>(run_id: &'a str, id: &'a str, index: usize, title: &'a str) -> NewSw
 		brief: "do the thing",
 		acceptance: &[],
 		role: "builder",
+		agent: "",
 		capability: "repo_readonly",
 		write_scopes: &[],
 		depends_on: &[],
@@ -884,6 +885,7 @@ fn tasks_keep_plan_order_and_their_edges() {
 	second.write_scopes = &scopes;
 	second.depends_on = &depends;
 	second.exclusive = true;
+	second.agent = "code-reviewer";
 	store.create_task(task(&run_id, "t1", 0, "Build")).unwrap();
 	store.create_task(second).unwrap();
 
@@ -892,6 +894,9 @@ fn tasks_keep_plan_order_and_their_edges() {
 	assert_eq!(tasks[1].write_scopes, scopes);
 	assert_eq!(tasks[1].depends_on, depends);
 	assert!(tasks[1].exclusive);
+	// The agent survives the row: it decides the worker's policy later.
+	assert_eq!(tasks[1].agent, "code-reviewer");
+	assert_eq!(tasks[0].agent, "");
 	assert_eq!(tasks[0].status, TaskStatus::Pending);
 
 	// The plan's task graph is a state machine too.

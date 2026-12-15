@@ -559,13 +559,19 @@ impl WorkerHost for SwarmWorkerHost {
         let base_url = provider.base_url.clone();
         let api_key = provider.key.clone();
 
-        // The persona text, when the plan named an installed agent. The worker's
-        // own prompt sits beside this; this is only the agent's instructions.
-        let persona = AgentStore::open()
+        // The persona and rules, when the plan named an installed agent. The
+        // worker's own prompt sits beside this; this is only the agent's
+        // instructions and the policy its JSON declares.
+        let agent = AgentStore::open()
             .ok()
-            .and_then(|store| store.get(&spec.agent).ok().flatten())
-            .map(|agent| agent.system_prompt)
-            .unwrap_or_default();
+            .and_then(|store| store.get(&spec.agent).ok().flatten());
+        // Empty rules mean "no profile named", not "unrestricted": the worker then
+        // keeps the capability rules `scope::compile` produced. The worker bounds
+        // them with the orchestrator's denies before writing them on the session.
+        let (persona, permissions) = match agent {
+            Some(agent) => (agent.system_prompt, agent.permissions),
+            None => (String::new(), Vec::new()),
+        };
 
         Ok(swarm::WorkerTarget {
             provider: spec.provider.clone(),
@@ -575,6 +581,7 @@ impl WorkerHost for SwarmWorkerHost {
             api_key,
             agent: spec.agent.clone(),
             persona,
+            permissions,
         })
     }
 }

@@ -86,6 +86,7 @@ fn add_task(
             brief: "do it",
             acceptance: &[],
             role,
+            agent: "",
             capability: "repo_readonly",
             write_scopes: &[],
             depends_on: &depends,
@@ -460,6 +461,35 @@ fn two_ready_tasks_for_one_role_do_not_double_book() {
         "the unstarted task is blocked: {:?}",
         first.blocked
     );
+}
+
+#[test]
+fn a_task_naming_an_agent_creates_a_worker_with_that_agent() {
+    let scratch = Scratch::new("agent");
+    let (mut store, run_id) = setup(&scratch);
+    store
+        .create_task(NewSwarmTask {
+            run_id: &run_id,
+            id: "t1",
+            plan_index: 0,
+            title: "review",
+            brief: "do it",
+            acceptance: &[],
+            role: "reviewer",
+            agent: "code-reviewer",
+            capability: "repo_readonly",
+            write_scopes: &[],
+            depends_on: &[],
+            exclusive: false,
+        })
+        .expect("creating a task");
+
+    decide(&mut store, &run_id, &Limits::default()).expect("a pass");
+
+    // The profile is the worker's policy, so the row the attempt reads must carry it.
+    let workers = store.list_workers(&run_id).expect("listing workers");
+    assert_eq!(workers.len(), 1, "{workers:?}");
+    assert_eq!(workers[0].agent, "code-reviewer");
 }
 
 #[test]

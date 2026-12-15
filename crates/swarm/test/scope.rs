@@ -65,6 +65,23 @@ fn a_read_only_capability_mounts_nothing_and_refuses_scopes() {
 }
 
 #[test]
+fn a_read_only_capability_reads_the_root_relatively_and_runs_basic_commands() {
+    use permissions::{Action, Policy, Verdict};
+
+    let rules = compile_scope(Capability::RepoReadonly, &[], &root()).unwrap().rules();
+    let policy = Policy::new().with_rules(rules);
+    // The three denials a worker without a named agent used to hit.
+    assert_eq!(policy.allows(&Action::read_file("/project")).unwrap(), Verdict::Allowed);
+    assert_eq!(policy.allows(&Action::read_file("/project/src/main.rs")).unwrap(), Verdict::Allowed);
+    assert_eq!(policy.allows(&Action::read_file("src/main.rs")).unwrap(), Verdict::Allowed);
+    assert_eq!(policy.allows_bash("git diff -- src").unwrap().verdict, Verdict::Allowed);
+    // The relative twin is behind the blanket deny, so it cannot reach outside.
+    assert_eq!(policy.allows(&Action::read_file("/etc/passwd")).unwrap(), Verdict::Denied);
+    // A language runtime is not in the basic list, and a worker has no approver.
+    assert_eq!(policy.allows_bash("cargo test").unwrap().verdict, Verdict::Ask);
+}
+
+#[test]
 fn a_write_capability_with_no_scope_is_refused_rather_than_unlimited() {
     let error = compile_scope(Capability::RepoWrite, &[], &root()).unwrap_err();
     assert_eq!(error.code, "write-without-scope");

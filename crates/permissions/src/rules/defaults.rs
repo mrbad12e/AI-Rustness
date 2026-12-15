@@ -33,6 +33,9 @@ pub struct PathRules {
 /// `chat::run_turn` hands the policy the *resolved* path (see [`resolve_path`]),
 /// not the raw one, so `~` and symlinks are judged in the form the filesystem
 /// will use.
+///
+/// The shell axis below is [`basic_command_rules`], shared with a swarm worker's
+/// compiled rules so an unattended task and an interactive session cannot drift.
 pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 	// Skills are instructions rather than project files, so they sit outside the
 	// launch directory and are granted before the blanket `/**` deny below, which
@@ -138,7 +141,23 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		Rule::allow_write("**"),
 		Rule::allow_write("todo:todos"),
 	]);
-	rules.extend([
+	rules.extend(basic_command_rules());
+	rules
+}
+
+/// The shell command list the default profile and a swarm worker share.
+///
+/// The replacement programs are denied, the basic shell and version-control
+/// commands are allowed, and everything else asks. A worker has no approver, so
+/// an `ask` is a refusal there; the same list therefore says "these commands are
+/// available unattended" while leaving a language runtime (`cargo`, `rustc`,
+/// `python3`) out of the read-only surface. It is one function rather than two
+/// lists so `default_session_rules` and `scope::Compiled::rules` cannot drift.
+///
+/// Order is the policy, first match wins: the denies precede the allows, and
+/// `ask_command("*")` is last.
+pub fn basic_command_rules() -> Vec<Rule> {
+	vec![
 		// ---- bash programs: use the built-in instead of these ----
 		Rule::deny_command("sed"),
 		Rule::deny_command("awk"),
@@ -181,8 +200,7 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 		// includes `cargo`, `rustc`, `python3` and `python`: a language runtime can
 		// execute arbitrary code, so it is not part of the basic profile.
 		Rule::ask_command("*"),
-	]);
-	rules
+	]
 }
 
 /// The user's home directory as a rule prefix, empty when it cannot be found.

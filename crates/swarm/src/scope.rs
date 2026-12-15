@@ -20,7 +20,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use permissions::{AccessGrant, Rule};
+use permissions::{basic_command_rules, AccessGrant, Rule};
 
 use crate::plan::Capability;
 
@@ -178,6 +178,16 @@ impl Compiled {
     /// Prepended to whatever else the session holds, because the policy is
     /// first-match-wins: a workspace allow placed after a `/**` deny would never
     /// decide anything.
+    ///
+    /// The read surface is the same shape the default profile uses — the bare
+    /// root, the absolute subtree, a blanket `/**` deny, then a relative `**`
+    /// allow behind it. The bare root is what `list_dir(root)` needs; the
+    /// relative twin is what lets a model name `src/main.rs`, since glob matching
+    /// is textual. Putting the twin *behind* the deny is what keeps it from also
+    /// matching `/etc/passwd`. The shell surface is the shared
+    /// [`basic_command_rules`], so a worker without a named agent can run
+    /// `git diff` and the basic shell commands instead of having every command
+    /// refused by the default-deny command axis.
     pub fn rules(&self) -> Vec<Rule> {
         let root = self.root.display().to_string();
         let mut rules = match self.capability {
@@ -211,18 +221,29 @@ impl Compiled {
                 rules.push(Rule::allow_tool("find_files"));
                 rules.push(Rule::allow_tool("grep"));
                 rules.push(Rule::allow_tool("bash"));
+                rules.extend(basic_command_rules());
                 rules
             }
-            Capability::RepoReadonly => vec![
-                Rule::allow_read(format!("{root}/**")),
-                Rule::allow_tool("read_file"),
-                Rule::allow_tool("read_lines"),
-                Rule::allow_tool("list_dir"),
-                Rule::allow_tool("find_files"),
-                Rule::allow_tool("grep"),
-                Rule::allow_tool("bash"),
-                Rule::allow_tool("mailbox_send"),
-            ],
+            Capability::RepoReadonly => {
+                let mut rules = vec![
+                    Rule::allow_read(root.clone()),
+                    Rule::allow_read(format!("{root}/**")),
+                    // The blanket deny precedes the relative twin: `**` also
+                    // matches an absolute path, so the order is what keeps
+                    // `/etc/passwd` out while `src/main.rs` stays readable.
+                    Rule::deny_read("/**"),
+                    Rule::allow_read("**"),
+                    Rule::allow_tool("read_file"),
+                    Rule::allow_tool("read_lines"),
+                    Rule::allow_tool("list_dir"),
+                    Rule::allow_tool("find_files"),
+                    Rule::allow_tool("grep"),
+                    Rule::allow_tool("bash"),
+                    Rule::allow_tool("mailbox_send"),
+                ];
+                rules.extend(basic_command_rules());
+                rules
+            }
             Capability::WebReadonly => vec![
                 Rule::allow_tool("web_search"),
                 Rule::allow_tool("web_fetch"),

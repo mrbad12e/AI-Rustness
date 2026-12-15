@@ -83,6 +83,7 @@ impl WorkerHost for FakeHost {
             api_key: "fake-key".to_string(),
             agent: spec.agent.clone(),
             persona: String::new(),
+            permissions: Vec::new(),
         })
     }
 }
@@ -302,6 +303,7 @@ fn add_task(
             brief: "produce a report",
             acceptance: &[],
             role,
+            agent: "",
             capability: if matches!(id, "t2" | "t3") { "none" } else { "repo_readonly" },
             write_scopes: &[],
             depends_on: &depends,

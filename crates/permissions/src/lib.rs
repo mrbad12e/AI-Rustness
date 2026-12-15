@@ -28,8 +28,9 @@ pub use admin::{
 	AdminContext, AdminMode, AdminOperation, AdminOutcome, AdminReply, AdminRequest, AdminSettings,
 };
 pub use rules::{
-	default_session_rules, expand_tilde, home_dir, resolve_path, scoped_path_rules,
-	skill_read_rules, AccessGrant, Action, ActionKind, Approval, ApprovalRequest, Approver,
+	basic_command_rules, bounded_rules, default_session_rules, expand_tilde, home_dir, resolve_path,
+	scoped_path_rules, skill_read_rules, AccessGrant, Action, ActionKind, Approval,
+	ApprovalRequest, Approver,
 	BashVerdict, CommandLine, Command, Decision, DenyApprover, Invocation, PathRules, PathTarget,
 	Policy, ProjectSettings, Rule, Settings, load_settings, load_user_approvals, path_for,
 	parse_programs, record_access_grant, record_allowance, user_approval_path, user_approval_root,

@@ -5,6 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::{glob_matches, Verdict};
 
 mod action;
+mod bounded;
 mod command;
 mod defaults;
 mod grant;
@@ -14,6 +15,7 @@ mod rule;
 mod settings;
 
 pub use action::*;
+pub use bounded::bounded_rules;
 pub use command::*;
 pub use defaults::*;
 pub use grant::*;

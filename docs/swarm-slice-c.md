@@ -39,7 +39,13 @@ A worker is **a session plus a row**, per (run, role):
 - The worker's **rules** come from the plan's `capability_profile` and the task's write
   scopes, compiled at each attempt (§5, §7) — not copied once at creation. A worker that
   finishes a components task and is then given a docs task must not keep the components
-  write scope.
+  write scope. The compile also carries the default profile's read shape (bare root,
+  absolute subtree, relative `**` behind a `/**` deny) and its
+  `permissions::basic_command_rules`, so a task with no named agent is not left unable
+  to list the project or run `git diff`. When the task names an installed agent, that
+  agent file's `permissions` are composed with the orchestrator's denies by
+  `permissions::bounded_rules` and become the read/command surface; the capability
+  still bounds the offered tools.
 - One worker holds at most one task at a time. Two parallel tasks for one role means two
   workers; the coordinator says so rather than interleaving two briefs in one context.
 

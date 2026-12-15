@@ -253,6 +253,10 @@ pub struct SwarmTask {
     pub brief: String,
     pub acceptance: Vec<String>,
     pub role: String,
+    /// The installed agent the plan named, or empty. The worker's policy comes from
+    /// this profile, so losing it at the task level would silently fall back to the
+    /// bare capability rules.
+    pub agent: String,
     /// The `capability_profile` spelling.
     pub capability: String,
     pub write_scopes: Vec<String>,
@@ -290,6 +294,8 @@ pub struct NewSwarmTask<'a> {
     pub brief: &'a str,
     pub acceptance: &'a [String],
     pub role: &'a str,
+    /// Empty when the plan named no agent.
+    pub agent: &'a str,
     pub capability: &'a str,
     pub write_scopes: &'a [String],
     pub depends_on: &'a [String],
@@ -328,17 +334,18 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SwarmTask> {
         brief: row.get(4)?,
         acceptance: ids(row.get(5)?),
         role: row.get(6)?,
-        capability: row.get(7)?,
-        write_scopes: ids(row.get(8)?),
-        depends_on: ids(row.get(9)?),
-        exclusive: row.get::<_, i64>(10)? != 0,
+        agent: row.get(7)?,
+        capability: row.get(8)?,
+        write_scopes: ids(row.get(9)?),
+        depends_on: ids(row.get(10)?),
+        exclusive: row.get::<_, i64>(11)? != 0,
         status: row
-            .get::<_, String>(11)?
+            .get::<_, String>(12)?
             .parse::<TaskStatus>()
             .map_err(into_rusqlite)?,
-        worker_id: row.get(12)?,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
+        worker_id: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
     })
 }
 
@@ -386,7 +393,7 @@ const WORKER_COLUMNS: &str =
      last_cursor, created_at, updated_at";
 
 const TASK_COLUMNS: &str = "id, run_id, plan_index, title, brief, acceptance_json, role, \
-     capability, write_scopes_json, depends_on_json, exclusive, status, worker_id, \
+     agent, capability, write_scopes_json, depends_on_json, exclusive, status, worker_id, \
      created_at, updated_at";
 
 const ATTEMPT_COLUMNS: &str = "id, run_id, task_id, worker_id, session_id, status, \
@@ -569,9 +576,9 @@ impl Store {
         self.conn
             .execute(
                 "INSERT INTO swarm_tasks
-                 (id, run_id, plan_index, title, brief, acceptance_json, role, capability,
-                  write_scopes_json, depends_on_json, exclusive, status)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending')",
+                 (id, run_id, plan_index, title, brief, acceptance_json, role, agent,
+                  capability, write_scopes_json, depends_on_json, exclusive, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending')",
                 params![
                     task.id,
                     task.run_id,
@@ -580,6 +587,7 @@ impl Store {
                     task.brief,
                     acceptance,
                     task.role,
+                    task.agent,
                     task.capability,
                     scopes,
                     depends_on,
