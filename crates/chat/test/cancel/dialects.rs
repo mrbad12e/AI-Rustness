@@ -889,8 +889,57 @@ async fn a_one_shot_completion_speaks_the_sessions_dialect() {
     let requests = captured.lock().unwrap();
     assert_eq!(requests[0].path, "/messages");
     assert_eq!(requests[0].header("anthropic-version"), Some("2023-06-01"));
+    // Streamed even though the session's stored option says otherwise: a relay may
+    // refuse a non-streamed body, and a one-shot has no user to retry it.
+    assert_eq!(requests[0].body["stream"], true, "{}", requests[0].body);
     // No tools are offered: this is the one-shot path, and a `tools` array here
     // would invite a reply the caller cannot answer.
+    assert!(
+        requests[0].body.get("tools").is_none(),
+        "{}",
+        requests[0].body
+    );
+}
+
+/// A one-shot must ask for a stream and put the deltas back together. It used to ask
+/// for one body, which a growing number of relays refuse outright — one answers
+/// `400 {"type":"upstream_error"}` with no field to correct — and a background
+/// summarization has nobody to ask for a retry.
+#[tokio::test]
+async fn a_one_shot_streams_and_reassembles_the_reply() {
+    let events = concat!(
+        r#"data: {"choices":[{"delta":{"content":"one "}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"delta":{"content":"line"}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}"#,
+        "\n\n",
+    );
+    let (base_url, captured) = serve(vec![events.to_string()], "text/event-stream");
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let (mut store, session, _cleanup) =
+        session_on(chat_protocol::Dialect::OpenAi, &base_url, &options);
+    let _ = &mut store;
+
+    let mut usage = None;
+    let text = crate::complete(
+        &reqwest::Client::new(),
+        &session,
+        "",
+        &[ChatMessage::new(Role::USER, "summarize")],
+        None,
+        &CancelToken::default(),
+        &mut usage,
+    )
+    .await
+    .expect("the streamed reply parses");
+    assert_eq!(text, "one line");
+    assert_eq!(usage.map(|usage| usage.output), Some(2));
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests[0].path, "/chat/completions");
+    assert_eq!(requests[0].body["stream"], true, "{}", requests[0].body);
     assert!(
         requests[0].body.get("tools").is_none(),
         "{}",
@@ -926,10 +975,16 @@ async fn compaction_uses_the_dialects_own_endpoint_when_there_is_no_responses_ap
     assert_eq!(usage.map(|usage| usage.input), Some(40));
 
     let requests = captured.lock().unwrap();
-    // The dialect's endpoint, *not* `/responses`.
-    assert_eq!(
-        requests[0].path, "/models/test-model:generateContent",
+    // The dialect's streamed endpoint, *not* `/responses`. Streaming is not
+    // cosmetic: a relay may refuse a non-streamed body, and this path has no user.
+    assert!(
+        requests[0].path.contains(":streamGenerateContent"),
         "{}",
+        requests[0].path
+    );
+    assert!(
+        requests[0].path.contains("alt=sse"),
+        "a streamed Gemini reply is only streamed with alt=sse: {}",
         requests[0].path
     );
     assert!(
@@ -1040,6 +1095,7 @@ async fn a_rejected_schema_is_retried_once_without_it() {
     let requests = captured.lock().unwrap();
     // Two requests: the schema was sent, refused, and then dropped.
     assert_eq!(requests[0].path, "/responses");
+    assert_eq!(requests[0].body["stream"], true, "{}", requests[0].body);
     assert!(requests[0].body.get("text").is_some(), "{}", requests[0].body);
     assert_eq!(requests[1].path, "/responses");
     assert!(

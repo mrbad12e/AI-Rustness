@@ -3,6 +3,15 @@
 
 use chat_protocol::{ChatMessage, Role, SessionOptions};
 
+/// The one-shot path decodes through the Responses wire now (its streamed and
+/// whole-body replies are assembled by the same code), so these pin the gateway
+/// shapes that wire accepts.
+fn decoded_text(body: &str) -> Result<String, String> {
+    crate::dialect::responses::decode(body)
+        .map(|(message, _)| message.content.unwrap_or_default())
+        .map_err(|failure| failure.message("responses request"))
+}
+
 #[test]
 fn responses_body_text_is_extracted_from_output_items() {
     // Shape documented for `POST /compatible-mode/v1/responses`.
@@ -19,7 +28,7 @@ fn responses_body_text_is_extracted_from_output_items() {
         ]
     }"#;
     assert_eq!(
-        crate::responses::extract_text(body).unwrap(),
+        decoded_text(body).unwrap(),
         "Summary: the user asked four questions."
     );
 }
@@ -29,26 +38,26 @@ fn responses_body_text_is_extracted_from_output_items() {
 fn responses_body_text_falls_back_to_output_text_and_chat_shape() {
     // Some gateways aggregate the text at the top level.
     let aggregated = r#"{"output_text": "one line"}"#;
-    assert_eq!(crate::responses::extract_text(aggregated).unwrap(), "one line");
+    assert_eq!(decoded_text(aggregated).unwrap(), "one line");
 
     // Others answer with the chat-completions shape.
     let chat = r#"{"choices": [{"message": {"role": "assistant", "content": "chat shape"}}]}"#;
-    assert_eq!(crate::responses::extract_text(chat).unwrap(), "chat shape");
+    assert_eq!(decoded_text(chat).unwrap(), "chat shape");
 }
 
 
 #[test]
 fn responses_body_errors_and_empty_output_are_reported() {
-    let error = crate::responses::extract_text(r#"{"error": {"message": "bad key"}}"#).unwrap_err();
-    assert!(error.to_string().contains("bad key"));
+    let error = decoded_text(r#"{"error": {"message": "bad key"}}"#).unwrap_err();
+    assert!(error.contains("bad key"), "{error}");
 
-    let error = crate::responses::extract_text(r#"{"error": "overloaded"}"#).unwrap_err();
-    assert!(error.to_string().contains("overloaded"));
+    let error = decoded_text(r#"{"error": "overloaded"}"#).unwrap_err();
+    assert!(error.contains("overloaded"), "{error}");
 
     // An empty or unparsable body must not silently summarize to nothing.
-    let error = crate::responses::extract_text(r#"{"output": []}"#).unwrap_err();
-    assert!(error.to_string().contains("empty response"));
-    assert!(crate::responses::extract_text("not json").is_err());
+    let error = decoded_text(r#"{"output": []}"#).unwrap_err();
+    assert!(error.contains("no output"), "{error}");
+    assert!(decoded_text("not json").is_err());
 }
 
 
@@ -64,11 +73,14 @@ fn responses_request_matches_the_documented_body() {
         json["input"],
         "Please briefly introduce artificial intelligence."
     );
+    // Streamed: a relay may refuse a non-streamed body outright, and this path
+    // has no user to retry it.
+    assert_eq!(json["stream"], true, "{}", json);
     // No output cap: providers disagree about `max_output_tokens`, and omitting it
     // lets each model stop at its own ceiling. Nothing else is sent either: the
     // endpoint rejects unknown control fields.
     assert!(json.get("max_output_tokens").is_none(), "{}", json);
-    assert_eq!(json.as_object().unwrap().len(), 2);
+    assert_eq!(json.as_object().unwrap().len(), 3);
 }
 
 
@@ -91,6 +103,7 @@ fn a_structured_responses_request_carries_the_schema_under_text_format() {
         json["text"]["format"]["schema"]["type"],
         serde_json::json!("object")
     );
+    assert_eq!(json["stream"], true, "{json}");
     // The chat-completions spelling must not appear here.
     assert!(json.get("response_format").is_none(), "{json}");
 }

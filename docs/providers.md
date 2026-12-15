@@ -367,12 +367,17 @@ the header, not the key.
 ### Gateways that only answer streamed requests
 
 A second, unrelated rule of the same kind: some relays refuse non-streamed
-responses (`403 batch_processing_not_allowed`, "Error error error").
-The tool loop streams by default (`SessionOptions::stream` is `true`), so a session
-works; a **one-shot** — `/compact`, `/dream`, `/memorize`, a scheduled `propose` run,
-an agent's generated system prompt — is non-streaming by construction (`complete` and
-`complete_responses` force `stream: false`) and will be refused by such a gateway.
-The advice for that `403` says so instead of suggesting a flag that cannot help.
+requests. The refusal is not always specific — `403 batch_processing_not_allowed`
+and `"Error error error"` are two spellings, and one relay answers
+`400 {"error":{"message":"Upstream request failed","type":"upstream_error"}}`,
+which no schema or other field fallback can recognise.
+
+Every request the harness sends is streamed, including the **one-shots** —
+`/compact`, `/dream`, `/memorize`, a scheduled `propose` run, an agent's generated
+system prompt and a swarm plan. `complete` and `complete_responses` ask for a
+stream and reassemble the deltas, because a background job has no user to retry a
+refused request. Nothing has to be configured for such a relay; it is the reason
+the one-shots are not cheaper non-streamed calls.
 
 ---
 
@@ -381,7 +386,7 @@ The advice for that `403` says so instead of suggesting a flag that cannot help.
 | Where | What it pins |
 | --- | --- |
 | `crates/chat/test/chat/stream_tests.rs` | per-dialect SSE assembly: fragment keys, block indices, whole `parts`, usage from two events, error frames, positional ids |
-| `crates/chat/test/cancel/dialects.rs` | a real `run_turn` against a loopback server per protocol — path, auth header, where the system prompt went, what a tool result is keyed by, translated tool declarations, `alt=sse`, a blocked prompt; the Responses item shapes and named events; the switch when `/chat/completions` is disabled (and that an unrelated `400` is not); plus the four schema spellings, and the re-ask without a schema when one is refused |
+| `crates/chat/test/cancel/dialects.rs` | a real `run_turn` against a loopback server per protocol — path, auth header, where the system prompt went, what a tool result is keyed by, translated tool declarations, `alt=sse`, a blocked prompt; the Responses item shapes and named events; the switch when `/chat/completions` is disabled (and that an unrelated `400` is not); plus the four schema spellings, the re-ask without a schema when one is refused, and a one-shot that asks for a stream and reassembles it |
 | `crates/chat-protocol/src/dialect.rs` | the spellings, the URL guess, explicit-vs-legacy resolution, and which dialects have a Responses fallback |
 | `crates/chat-protocol/src/format.rs` | the response-format name alphabet, and that the cache key covers the schema |
 | `crates/app/test/config_dialect.rs` | the credential-file rules: legacy constant, explicit type, missing field, typo |

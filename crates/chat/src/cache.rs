@@ -1,4 +1,4 @@
-//! Request/response cache for non-streaming, tool-less completions.
+//! Request/response cache for the one-shot, tool-less completions.
 //!
 //! Only [`crate::complete`] and [`crate::complete_responses`] use it. `run_turn`
 //! deliberately does not: every tool round changes the history, so an exact match

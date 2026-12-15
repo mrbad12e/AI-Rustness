@@ -62,12 +62,15 @@ fn the_responses_api_spells_the_counts_differently() {
         "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
         "usage": {"input_tokens": 4096, "output_tokens": 128, "total_tokens": 4224}
     }"#;
-    let usage = crate::responses::extract_usage(body).expect("usage");
+    let usage = crate::dialect::responses::decode(body)
+        .expect("usage")
+        .1
+        .expect("usage");
     assert_eq!(usage, TokenUsage::new(4096, 128));
 }
 
 #[test]
 fn a_responses_body_without_usage_reports_none() {
     let body = r#"{"output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]}"#;
-    assert_eq!(crate::responses::extract_usage(body), None);
+    assert_eq!(crate::dialect::responses::decode(body).unwrap().1, None);
 }

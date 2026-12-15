@@ -8,26 +8,33 @@
 //! {"model": "qwen4-max", "input": "..."}
 //! ```
 //!
-//! The whole summarization prompt travels as one `input` string. No output cap
-//! is sent: providers disagree about whether `max_output_tokens` is supported,
-//! and the reply is bounded afterwards by the stored-summary limit
-//! ([`context::SUMMARY_MAX_CHARS`]) instead.
-
-use std::time::Duration;
+//! The whole summarization prompt travels as one `input` string, and the request
+//! is streamed: some relays refuse a non-streamed body with a generic
+//! `400 upstream_error`, which no schema or field fallback can recover from. The
+//! deltas are reassembled into the one string the caller wanted.
+//!
+//! No output cap is sent: providers disagree about whether
+//! `max_output_tokens` is supported, and the reply is bounded afterwards by the
+//! stored-summary limit ([`context::SUMMARY_MAX_CHARS`]) instead.
 
 use anyhow::{anyhow, Result};
-use chat_protocol::{ChatMessage, ResponseFormat, Role, SessionOptions};
+use chat_protocol::{ChatMessage, ChatObserver, ResponseFormat, Role, SessionOptions};
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::{json, Value};
 use store::Session;
 
 use crate::cancel::CancelToken;
-use crate::retry::{retry_after_seconds, wait_before_retry, Failure};
+use crate::retry::Failure;
 
 /// Body of a Responses API request. Only the fields the endpoint needs are sent:
-/// the model, the single `input` string, and — when a caller asked for a
-/// machine-readable answer — `text.format`.
+/// the model, the single `input` string, `stream`, and — when a caller asked for
+/// a machine-readable answer — `text.format`.
+///
+/// `stream` is always `true`: some relays answer a non-streamed request with a
+/// generic `400 upstream_error`, and a one-shot has no user to retry it. The
+/// response is reassembled by the Responses streamer, so the caller still gets
+/// one string.
 ///
 /// `max_output_tokens` is deliberately absent. Providers that implement the
 /// Responses API do not agree on the parameter — some reject it outright, which
@@ -39,6 +46,7 @@ use crate::retry::{retry_after_seconds, wait_before_retry, Failure};
 pub(crate) struct ResponsesRequest<'a> {
     pub(crate) model: &'a str,
     pub(crate) input: &'a str,
+    pub(crate) stream: bool,
     /// `{"format": {"type": "json_schema", "name": …, "strict": …, "schema": …}}`.
     ///
     /// The Responses API moved the schema here from chat-completions'
@@ -54,6 +62,7 @@ impl<'a> ResponsesRequest<'a> {
         Self {
             model,
             input,
+            stream: true,
             text: None,
         }
     }
@@ -63,6 +72,7 @@ impl<'a> ResponsesRequest<'a> {
         Self {
             model,
             input,
+            stream: true,
             text: Some(json!({
                 "format": {
                     "type": "json_schema",
@@ -186,6 +196,12 @@ impl ResponsesError {
 }
 
 /// One Responses API request, with the shared retry policy.
+///
+/// Streamed, like every other request the harness sends. A relay that refuses a
+/// non-streamed body cannot be worked around from here — the refusal carries no
+/// field to correct, just `{"type":"upstream_error"}` — so the one-shot asks for
+/// the shape every provider accepts and reassembles it with the same
+/// [`crate::stream::send_request`] loop the turn uses.
 async fn send_responses(
     client: &Client,
     session: &Session,
@@ -195,13 +211,6 @@ async fn send_responses(
     usage: &mut Option<chat_protocol::TokenUsage>,
 ) -> Result<String, ResponsesError> {
     let options = SessionOptions::from_json(&session.options_json).with_retry_overrides_from_env();
-    let max_attempts = options.effective_retry_attempts();
-    let max_wait = options
-        .effective_retry_max_wait_secs()
-        .map(Duration::from_secs);
-    let attempt_timeout = options
-        .effective_request_timeout_secs()
-        .map(Duration::from_secs);
     let url = format!("{}/responses", session.base_url.trim_end_matches('/'));
     let payload = match format {
         Some(format) => ResponsesRequest::with_format(&session.model, input, format),
@@ -221,224 +230,41 @@ async fn send_responses(
         return Ok(cached);
     }
 
-    let mut last_error = Failure::Connection {
-        detail: "responses request failed".to_string(),
-    };
-    for attempt in 0..max_attempts {
-        let mut request = client.post(&url).json(&payload);
-        if !api_key.is_empty() {
-            request = request.bearer_auth(api_key);
-        }
-
-        // Compaction is a background job the user is waiting on, so the same
-        // silence bound as a chat attempt applies: a hung summary is a frozen
-        // `/compact`.
-        let sent = match attempt_timeout {
-            Some(limit) => match tokio::time::timeout(limit, request.send()).await {
-                Ok(result) => result,
-                Err(_) => {
-                    last_error = Failure::Timeout {
-                        detail: format!("no response within {}s", limit.as_secs()),
-                    };
-                    if attempt + 1 < max_attempts {
-                        tokio::time::sleep(wait_before_retry(None, attempt, max_wait)).await;
-                    }
-                    continue;
-                }
-            },
-            None => request.send().await,
-        };
-
-        let response = match sent {
-            Ok(response) => response,
-            Err(error) => {
-                last_error = Failure::from_transport(&error, error.to_string());
-                if attempt + 1 < max_attempts {
-                    tokio::time::sleep(wait_before_retry(None, attempt, max_wait)).await;
-                }
-                continue;
+    let wire = crate::dialect::wire_for(chat_protocol::Dialect::Responses);
+    let mut silent = Silent;
+    let (message, streamed) = crate::stream::send_request(
+        || {
+            let mut request = client.post(&url).json(&payload);
+            if !api_key.is_empty() {
+                request = request.bearer_auth(api_key);
             }
-        };
+            request
+        },
+        wire,
+        true,
+        false,
+        &mut silent,
+        &options,
+        &CancelToken::default(),
+    )
+    .await
+    .map_err(ResponsesError::Failure)?;
 
-        let status = response.status();
-        let wait = retry_after_seconds(response.headers()).map(Duration::from_secs);
-        // The body is read under the same bound: a provider that sends headers and
-        // then stalls would otherwise hang here with no retry left to have.
-        let body = match attempt_timeout {
-            Some(limit) => match tokio::time::timeout(limit, response.text()).await {
-                Ok(Ok(body)) => body,
-                Ok(Err(error)) => {
-                    last_error = Failure::interrupted(
-                        format!("Failed to read responses body: {}", error),
-                        false,
-                    );
-                    return Err(ResponsesError::Failure(last_error));
-                }
-                Err(_) => {
-                    last_error = Failure::Timeout {
-                        detail: format!("no body within {}s", limit.as_secs()),
-                    };
-                    if attempt + 1 < max_attempts {
-                        tokio::time::sleep(wait_before_retry(None, attempt, max_wait)).await;
-                    }
-                    continue;
-                }
-            },
-            None => response
-                .text()
-                .await
-                .map_err(|error| {
-                    ResponsesError::Unreadable(anyhow!(
-                        "Failed to read responses body: {}",
-                        error
-                    ))
-                })?,
-        };
-        if !status.is_success() {
-            last_error = Failure::from_status(status, body, wait);
-            // Same rule as the chat turn: a wait longer than this session will
-            // honour means the window is shut for longer than the turn lasts.
-            let too_long = last_error
-                .wait()
-                .zip(max_wait)
-                .is_some_and(|(asked, max)| asked > max);
-            if last_error.is_retryable() && !too_long && attempt + 1 < max_attempts {
-                // The provider's own instruction wins; the schedule is the fallback.
-                let delay = last_error
-                    .wait()
-                    .map(|asked| max_wait.map_or(asked, |max| asked.min(max)))
-                    .unwrap_or_else(|| wait_before_retry(None, attempt, max_wait));
-                tokio::time::sleep(delay).await;
-                continue;
-            }
-            return Err(ResponsesError::Failure(last_error));
-        }
-
-        return match extract_text(&body) {
-            Ok(text) => {
-                // Only on success: a failed attempt is retried, and its usage (if
-                // the provider sent any) describes a request that produced nothing
-                // the user kept.
-                let response_usage = extract_usage(&body);
-                *usage = response_usage;
-                // Store the successful response in the cache for future identical
-                // requests.
-                crate::cache::insert(key, &text, response_usage);
-                Ok(text)
-            }
-            Err(error) => Err(ResponsesError::Unreadable(error)),
-        };
-    }
-
-    Err(ResponsesError::Failure(last_error))
-}
-
-/// Pulls the token counts out of a Responses API body, if it reported any.
-///
-/// The Responses API puts them in a top-level `usage` object with the same two
-/// keys as the chat-completions shape, so one reader serves both.
-pub(crate) fn extract_usage(body: &str) -> Option<chat_protocol::TokenUsage> {
-    let parsed: Value = serde_json::from_str(body).ok()?;
-    let usage = parsed.get("usage")?;
-    let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-    let reported = chat_protocol::TokenUsage::new(count("input_tokens"), count("output_tokens"));
-    reported.is_reported().then_some(reported)
-}
-
-/// Pulls the assistant text out of a Responses API body.
-///
-/// Text normally lives in `output[].content[].text` for `output_text` parts, but
-/// gateways also send a top-level `output_text` aggregate or fall back to the
-/// chat-completions shape, so all three are accepted.
-pub(crate) fn extract_text(body: &str) -> Result<String> {
-    let parsed: Value = serde_json::from_str(body).map_err(|error| {
-        anyhow!(
-            "Failed to parse responses JSON: {}\nRaw body: {}",
-            error,
-            body
-        )
-    })?;
-
-    if let Some(message) = parsed.get("error").and_then(error_message) {
-        return Err(anyhow!("responses request failed: {}", message));
-    }
-
-    let text = output_items_text(&parsed)
-        .or_else(|| parsed.get("output_text").and_then(flatten_text))
-        .or_else(|| chat_completions_text(&parsed))
-        .unwrap_or_default();
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        return Err(anyhow!(
-            "the model returned an empty response\nRaw body: {}",
-            body
-        ));
-    }
+    // Only on success: a failed attempt is retried, and its usage (if the
+    // provider sent any) describes a request that produced nothing the user kept.
+    *usage = streamed.usage;
+    let text = message
+        .content
+        .map(|content| content.trim().to_string())
+        .filter(|content| !content.is_empty())
+        .ok_or_else(|| ResponsesError::Unreadable(anyhow!("the model returned an empty response")))?;
+    // Store the successful response in the cache for future identical requests.
+    crate::cache::insert(key, &text, streamed.usage);
     Ok(text)
 }
 
-/// Concatenates every `output_text`/`text` part of the `output` array.
-fn output_items_text(parsed: &Value) -> Option<String> {
-    let items = parsed.get("output")?.as_array()?;
-    let mut text = String::new();
-    for item in items {
-        let Some(contents) = item.get("content").and_then(Value::as_array) else {
-            continue;
-        };
-        for content in contents {
-            let kind = content.get("type").and_then(Value::as_str).unwrap_or("");
-            if !matches!(kind, "output_text" | "text" | "") {
-                continue;
-            }
-            if let Some(piece) = content.get("text").and_then(Value::as_str) {
-                text.push_str(piece);
-            } else if let Some(piece) = content.get("text").and_then(flatten_text) {
-                text.push_str(&piece);
-            }
-        }
-    }
-    (!text.trim().is_empty()).then_some(text)
-}
+/// A [`ChatObserver`] for a path nobody is watching: a streamed one-shot forwards
+/// deltas to nobody, exactly as the turn does when its observer is silent.
+struct Silent;
 
-/// Text from `output_text`, which providers send as a string or as an array of
-/// strings/parts.
-fn flatten_text(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) => Some(text.clone()),
-        Value::Array(parts) => {
-            let mut text = String::new();
-            for part in parts {
-                if let Some(piece) = part.as_str() {
-                    text.push_str(piece);
-                } else if let Some(piece) = part.get("text").and_then(Value::as_str) {
-                    text.push_str(piece);
-                }
-            }
-            (!text.is_empty()).then_some(text)
-        }
-        _ => None,
-    }
-}
-
-/// Fallback for providers that answer with the chat-completions shape.
-fn chat_completions_text(parsed: &Value) -> Option<String> {
-    parsed
-        .get("choices")?
-        .get(0)?
-        .get("message")?
-        .get("content")?
-        .as_str()
-        .map(str::to_string)
-}
-
-fn error_message(error: &Value) -> Option<String> {
-    match error {
-        Value::String(message) => Some(message.clone()),
-        Value::Object(fields) => fields
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| fields.get("code").and_then(Value::as_str).map(str::to_string)),
-        _ => None,
-    }
-}
+impl ChatObserver for Silent {}

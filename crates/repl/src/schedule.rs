@@ -185,8 +185,8 @@ impl<'a> ScheduleRun<'a> {
     async fn propose(&mut self, session_id: &mut Option<String>) -> Result<RunOutcome> {
         let session = self.ensure_session()?;
         *session_id = Some(session.id.clone());
-        // `complete_responses` sends `{model, input}` and no `tools` field at
-        // all, so this run cannot execute anything even if asked.
+        // `complete_responses` sends `{model, input, stream}` and no `tools`
+        // field at all, so this run cannot execute anything even if asked.
         let mut usage = None;
         let input = format!(
             "You are running as an unattended scheduled job named '{}'. This run may only \
