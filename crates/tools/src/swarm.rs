@@ -314,6 +314,17 @@ pub(super) fn spawn(args: &Args) -> Result<String, String> {
                 .to_string(),
         );
     }
+    // A finished run has no scheduler left to bind the worker, so the row would be
+    // `queued` forever while the model is told it will run. A root session stays its
+    // run's orchestrator after the run ends, which is exactly when this happens: the
+    // human cancels a review, then asks the same session to try a worker.
+    if run.status.is_terminal() {
+        return Err(format!(
+            "this run has already ended ({}), so there is no scheduler to start a new \
+             worker; start a new run for more work",
+            run.status.as_str()
+        ));
+    }
 
     let role = args.text("role")?.trim().to_string();
     let is_label = !role.is_empty()
@@ -337,14 +348,14 @@ pub(super) fn spawn(args: &Args) -> Result<String, String> {
     // endpoint. A worker on another provider is a plan decision, so it is passed in.
     let (provider, model) = if provider.is_empty() {
         let loaded = store
-            .load_session(&run.orchestrator_session_id)
+            .load_session_row(&run.orchestrator_session_id)
             .map_err(|error| format!("reading the orchestrator session: {error:#}"))?;
         let chosen = if model.is_empty() {
-            loaded.session.model.clone()
+            loaded.model.clone()
         } else {
             model
         };
-        (loaded.session.provider, chosen)
+        (loaded.provider, chosen)
     } else {
         (provider, model)
     };

@@ -158,6 +158,10 @@ impl Store {
 			.ok_or_else(|| anyhow!("session {} disappeared after insert", id))
 	}
 
+	/// Loads a session for replay, repairing a crashed trailing tool round.
+	///
+	/// Not for a metadata read made *inside* a live turn: the repair would answer
+	/// the calls still running. Use [`Store::load_session_row`] there.
 	pub fn load_session(&mut self, target: &str) -> Result<LoadedSession> {
 		let id = self.resolve_session_id(target)?;
 		let session = self
@@ -168,6 +172,23 @@ impl Store {
 		messages.retain(|message| message.role == "system" || message.seq > session.compacted_until);
 		self.repair_interrupted_tool_calls(&id, &mut messages)?;
 		Ok(LoadedSession { session, messages })
+	}
+
+	/// Loads one session's row without reading or repairing its transcript.
+	///
+	/// [`Store::load_session`] repairs a *crashed* transcript by inventing an error
+	/// result for the trailing tool calls. That repair must not run while a turn is
+	/// live: the trailing round is unanswered precisely because those tools are still
+	/// executing, so the invented rows take the `seq`s the turn is about to write and
+	/// the real results collide on `UNIQUE (session_id, seq)`, aborting the turn.
+	///
+	/// A caller that needs only metadata — a tool defaulting a worker to its own
+	/// orchestrator's provider, the scheduler, an attempt reading its parent's rules —
+	/// uses this method instead.
+	pub fn load_session_row(&self, target: &str) -> Result<Session> {
+		let id = self.resolve_session_id(target)?;
+		self.fetch_session(&id)?
+			.ok_or_else(|| anyhow!("session {} not found", id))
 	}
 
 	/// The newest session a human started in `cwd`, if any.

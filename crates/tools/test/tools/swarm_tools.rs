@@ -241,3 +241,138 @@ fn a_worker_cannot_spawn_and_a_role_must_be_a_label() {
 	.expect_err("a role is a label");
 	assert!(error.contains("role must be"), "{error}");
 }
+
+/// `spawn` runs inside the orchestrator's own turn, reading its session row to
+/// default the provider. That read must leave the in-flight tool round alone.
+///
+/// Regression: `load_session` repaired the live transcript, inventing results for
+/// the calls still running at the `seq`s the turn was about to write. The real
+/// results then failed `UNIQUE (session_id, seq)` and the turn aborted, leaving
+/// only "interrupted before the tool result was saved" in the transcript.
+#[test]
+fn spawn_in_a_live_turn_leaves_the_round_to_the_turn() {
+	let path = knowledge_db();
+	let mut store = store::Store::open(path).expect("opening the knowledge database");
+	let orchestrator = store
+		.create_session(store::NewSession {
+			provider: "nvidia",
+			base_url: "http://127.0.0.1:1",
+			model: "m1",
+			dialect: "openai",
+			cwd: "/tmp/project",
+			system_prompt: "orchestrator",
+			options_json: "{}",
+			context_window: 128_000,
+			permissions: &[],
+			parent_id: "",
+			agent: "swarm-god",
+		})
+		.expect("creating the orchestrator session");
+	let run_id = unique_id();
+	store
+		.create_run(
+			&run_id,
+			"human",
+			&orchestrator.id,
+			"/tmp/project",
+			store::SwarmStatus::Active,
+			1,
+		)
+		.expect("creating a run");
+
+	// The transcript a live turn has at the moment its tools run: an assistant
+	// message with the calls and no results yet.
+	let calls = r#"[{"id":"c1","type":"function","function":{"name":"spawn","arguments":"{}"}},{"id":"c2","type":"function","function":{"name":"list_subagents","arguments":"{}"}}]"#;
+	store
+		.append_message(
+			&orchestrator.id,
+			1,
+			&store::NewMessage::assistant(None, Some(calls), None),
+		)
+		.expect("recording the assistant tool calls");
+
+	let session = SwarmSession {
+		session_id: orchestrator.id.clone(),
+		parent_id: String::new(),
+		agent: "swarm-god".to_string(),
+	};
+	with_swarm_scope(Some(&session), || {
+		execute_tool("spawn", &serde_json::json!({"role": "tester"}))
+	})
+	.expect("the orchestrator may ask for a worker");
+
+	// The turn still owns seq 2 and 3, so its own results are writable.
+	store
+		.append_message(
+			&orchestrator.id,
+			2,
+			&store::NewMessage::tool("c1", "spawn", "[tool result: spawn]\nqueued", false),
+		)
+		.expect("the spawn result belongs to the live turn");
+	store
+		.append_message(
+			&orchestrator.id,
+			3,
+			&store::NewMessage::tool(
+				"c2",
+				"list_subagents",
+				"[tool result: list_subagents]\nnone",
+				false,
+			),
+		)
+		.expect("the list_subagents result belongs to the live turn");
+
+	let loaded = store.load_session(&orchestrator.id).expect("loading the transcript");
+	assert_eq!(loaded.messages.len(), 4);
+	assert!(
+		loaded.messages.iter().all(|message| !message.is_error),
+		"{:?}",
+		loaded.messages
+	);
+}
+
+#[test]
+fn a_finished_run_cannot_spawn_a_worker_nothing_would_start() {
+	let path = knowledge_db();
+	let mut store = store::Store::open(path).expect("opening the knowledge database");
+	let orchestrator = store
+		.create_session(store::NewSession {
+			provider: "nvidia",
+			base_url: "http://127.0.0.1:1",
+			model: "m1",
+			dialect: "openai",
+			cwd: "/tmp/project",
+			system_prompt: "orchestrator",
+			options_json: "{}",
+			context_window: 128_000,
+			permissions: &[],
+			parent_id: "",
+			agent: "swarm-god",
+		})
+		.expect("creating the orchestrator session");
+	let run_id = unique_id();
+	store
+		.create_run(
+			&run_id,
+			"human",
+			&orchestrator.id,
+			"/tmp/project",
+			store::SwarmStatus::Cancelled,
+			1,
+		)
+		.expect("creating a cancelled run");
+	let session = SwarmSession {
+		session_id: orchestrator.id.clone(),
+		parent_id: String::new(),
+		agent: "swarm-god".to_string(),
+	};
+	let error = with_swarm_scope(Some(&session), || {
+		execute_tool("spawn", &serde_json::json!({"role": "tester"}))
+	})
+	.expect_err("a cancelled run has no scheduler left");
+	assert!(error.contains("already ended"), "{error}");
+	assert!(
+		store.worker_for_role(&run_id, "tester").expect("reading the worker").is_none(),
+		"a refused spawn must not leave a queued row behind"
+	);
+}

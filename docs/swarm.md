@@ -12,7 +12,7 @@ For ordinary delegation, see [Sub-agents](subagents.md).
 | --- | --- | --- |
 | Plan | `coordinator::start` creates a run, requests structured output with a compiled-in prompt and records validation results. Acceptance stores tasks in dependency order; it does not execute them. | [Coordinator](../crates/swarm/src/coordinator.rs) |
 | Validate | The validator collects rejections for one correction round at a time. It checks budgets, dependencies and write scopes. The coordinator enables scoped `repo_write`; isolated worktrees are refused. | [Validator](../crates/swarm/src/validate.rs) |
-| Queue | `spawn` goes through ordinary tool dispatch. It requests a worker by role and does not assign a task, create a session or start a turn. | [Run tools](../crates/tools/src/swarm.rs) |
+| Queue | `spawn` goes through ordinary tool dispatch. It requests a worker by role and does not assign a task, create a session or start a turn. A run that has already ended refuses it. | [Run tools](../crates/tools/src/swarm.rs) |
 | Schedule | `decide` examines dependencies, running attempts, provider load and wake conditions. A sleep is persisted state, not a waiting process. | [Scheduler](../crates/swarm/src/scheduler.rs) |
 | Execute | `drive` runs attempts sequentially. `run_attempt` resolves a host target, creates or reuses the role's session, sets the output limit and clips long reports. | [Driver](../crates/swarm/src/run.rs) · [Worker](../crates/swarm/src/worker.rs) |
 | Recover | Interrupted running attempts fail rather than replaying possibly completed writes. | [Recovery](../crates/swarm/src/recover.rs) |

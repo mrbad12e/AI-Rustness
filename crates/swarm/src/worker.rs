@@ -187,7 +187,10 @@ pub async fn run_attempt(
     let compiled = compile(capability, &task.write_scopes, std::path::Path::new(project_root))
         .map_err(|error| anyhow::anyhow!("task {}: {error}", task.id))?;
     let run = store.get_run(run_id)?.context("missing worker run")?;
-    let parent = store.load_session(&run.orchestrator_session_id)?.session;
+    // Row only: an attempt can start while the orchestrator's own turn is still
+    // running, and `load_session` would repair that live transcript (see
+    // `Store::load_session_row`).
+    let parent = store.load_session_row(&run.orchestrator_session_id)?;
     let parent_policy = Policy::new().with_rules(parent.permissions.clone());
     let available = worker_tool_names();
     let worker = store

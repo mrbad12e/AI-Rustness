@@ -191,7 +191,12 @@ would multiply by N workers and fire in the wrong order.
 **One loop, one writer.** `crates/swarm/src/scheduler.rs` owns every task and worker
 transition. `spawn` (the orchestrator's tool) and the run's start-up path call the same
 `ensure_worker(run, role)`; neither assigns a task or changes a status. That is the
-property that keeps a model's tool call from becoming a second scheduler.
+property that keeps a model's tool call from becoming a second scheduler. A run that has
+already ended refuses `spawn`: no scheduler is left to bind the worker, and the model
+would otherwise be told a `queued` row will run. Both paths read the orchestrator session
+with `Store::load_session_row`, not `load_session`: a `spawn` happens inside the
+orchestrator's own turn, and repairing that live transcript would invent results at the
+`seq`s the turn is about to write.
 
 Each pass, in this order, so the result is deterministic for the same ledger:
 

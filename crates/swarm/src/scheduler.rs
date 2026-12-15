@@ -100,8 +100,8 @@ pub fn decide(store: &mut Store, run_id: &str, limits: &Limits) -> Result<Decisi
         .get_run(run_id)?
         .ok_or_else(|| anyhow::anyhow!("run {run_id} does not exist"))?;
     let (default_provider, default_model) = store
-        .load_session(&run.orchestrator_session_id)
-        .map(|loaded| (loaded.session.provider, loaded.session.model))
+        .load_session_row(&run.orchestrator_session_id)
+        .map(|session| (session.provider, session.model))
         .unwrap_or_default();
 
     let workers = store.list_workers(run_id)?;
