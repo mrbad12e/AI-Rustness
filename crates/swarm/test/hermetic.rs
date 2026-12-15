@@ -532,3 +532,85 @@ async fn an_interrupted_run_recovers_and_reports_waiting() {
     assert!(again.interrupted.is_empty(), "no repeat: {:?}", again.interrupted);
     assert_eq!(store.provider_in_flight(&run_id, "fake").unwrap(), 0);
 }
+
+/// Records the progress narrative a driven run emits, so the transcript the user
+/// reads can be asserted rather than eyeballed.
+#[derive(Default)]
+struct RecordingObserver {
+    /// Every `info` line, in order.
+    notes: Vec<String>,
+    /// The attribution stack, so a missing `attribution_end` shows up as a
+    /// non-empty stack rather than as a silently inherited label.
+    open: Vec<String>,
+    /// What each `tool_call` was attributed to, paired with the tool name.
+    calls: Vec<(String, String)>,
+}
+
+impl chat_protocol::ChatObserver for RecordingObserver {
+    fn info(&mut self, text: &str) {
+        self.notes.push(text.to_string());
+    }
+
+    fn attribution(&mut self, who: &str) {
+        self.open.push(who.to_string());
+    }
+
+    fn attribution_end(&mut self) {
+        self.open.pop();
+    }
+
+    fn tool_call(&mut self, name: &str, _arguments: &str) {
+        let owner = self.open.last().cloned().unwrap_or_default();
+        self.calls.push((owner, name.to_string()));
+    }
+}
+
+#[tokio::test]
+async fn every_attempt_is_labelled_with_its_plan_position() {
+    let _lock = HERMETIC.lock().unwrap();
+    let scratch = Scratch::new("progress");
+
+    let (mut store, run_id, _provider) = setup(&scratch).await;
+    add_task(&mut store, &run_id, "t1", 0, "builder", &[], false);
+    add_task(&mut store, &run_id, "t2", 1, "builder", &["t1"], false);
+
+    let client = reqwest::Client::new();
+    let mut observer = RecordingObserver::default();
+    drive(
+        &client,
+        &mut store,
+        &run_id,
+        "/tmp/project",
+        &Limits::default(),
+        &mut observer,
+        &chat::CancelToken::default(),
+    )
+    .await
+    .expect("the run should finish");
+
+    // Each task is announced once, by position in the plan. `add_task` writes
+    // `title = id`, so the label carries the id the plan used.
+    let labels: Vec<&String> = observer
+        .notes
+        .iter()
+        .filter(|note| note.starts_with("task "))
+        .collect();
+    assert_eq!(
+        labels,
+        vec!["task 1/2 \u{b7} t1", "task 2/2 \u{b7} t2"],
+        "one labelled announcement per task, in plan order: {:?}",
+        observer.notes
+    );
+    assert_eq!(observer.open, Vec::<String>::new(), "every block is closed");
+
+    // The label is what the worker's tool calls are attributed to, so the TUI
+    // transcript says which task produced a line. `repo_readonly` offers read_file,
+    // so there is at least one call to attribute.
+    assert!(!observer.calls.is_empty(), "the fake provider should call tools");
+    for (owner, tool) in &observer.calls {
+        assert!(
+            owner.starts_with("task "),
+            "{tool} ran with no task attribution: {owner:?}"
+        );
+    }
+}

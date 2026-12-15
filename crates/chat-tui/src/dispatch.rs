@@ -75,10 +75,23 @@ pub(super) async fn run_submission(
         .await;
     }
 
-    if app::mentions::swarm_god_goal(&text).is_some_and(|goal| goal.is_empty()) {
-        chat.error("Usage: @swarm-god <goal>".to_string());
-        return Ok(SubmissionResult::Continue);
-    }
+    // A leading `@swarm-god` addresses the orchestrator persona itself: activate
+    // it as this session's main agent so it has `subagent`, then send only the
+    // goal as the turn. Generic `@agent` expansion would instead run it as a
+    // child, where it has no `subagent` tool and ends up doing the exploration
+    // itself.
+    let text = if let Some(goal) = app::mentions::swarm_god_goal(&text) {
+        if goal.is_empty() {
+            chat.error("Usage: @swarm-god <goal>".to_string());
+            return Ok(SubmissionResult::Continue);
+        }
+        if !run_agent_activation(chat, cfg, app::mentions::SWARM_GOD_AGENT, updates_tx).await {
+            return Ok(SubmissionResult::Continue);
+        }
+        goal
+    } else {
+        text
+    };
 
     // Text queued after this submission was collected (for example by a steer
     // whose turn had already ended) still belongs to this turn.
@@ -215,7 +228,7 @@ async fn run_command(
             Ok(SubmissionResult::Continue)
         }
         CommandOutcome::AgentActivated(name) => {
-            run_agent_activation(chat, cfg, &name, updates_tx).await;
+            let _ = run_agent_activation(chat, cfg, &name, updates_tx).await;
             Ok(SubmissionResult::Continue)
         }
         CommandOutcome::Doctor => {
@@ -657,12 +670,15 @@ async fn run_clear_command(
 }
 
 /// Applies an activated agent to the current session and reseeds the screen.
+///
+/// Returns whether the agent was applied, so an entry point such as `@swarm-god`
+/// can stop locally instead of running the goal under the previous prompt.
 async fn run_agent_activation(
     chat: &mut ChatSession<'_>,
     cfg: &AgentsConfig,
     name: &str,
     updates_tx: &Sender<Update>,
-) {
+) -> bool {
     let previous = chat.row().id.clone();
     let mut observer = TuiObserver::new(updates_tx.clone());
     // Destructured for one call: `activate_agent` needs six mutable pieces at
@@ -704,9 +720,13 @@ async fn run_agent_activation(
             }
             // A new session may have a different window; reseed without warning.
             chat.update_context_gauge();
+            true
         }
-        Ok(false) => {}
-        Err(error) => chat.error(format!("Could not activate agent '{}': {:#}", name, error)),
+        Ok(false) => false,
+        Err(error) => {
+            chat.error(format!("Could not activate agent '{}': {:#}", name, error));
+            false
+        }
     }
 }
 

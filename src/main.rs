@@ -856,14 +856,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let db_path = database_path(&cli)?;
     let mut store = Store::open(&db_path)?;
-    // `--prompt` is unattended: `@swarm-god` cannot start a review because no
-    // persona can confirm the plan. Refuse locally, before any provider or
-    // credential is touched, so an unattended run never reaches provider access.
+    // `--prompt` is unattended: `@swarm-god` activates the orchestrator persona
+    // for an interactive session, so refuse locally before any provider or
+    // credential is touched.
     if let Some(text) = &cli.prompt {
         if app::mentions::swarm_god_goal(text).is_some() {
             eprintln!(
-                "swarm review refused: --prompt is unattended; @swarm-god needs an \
-                 interactive root session that can confirm the plan."
+                "`@swarm-god` refused: --prompt is unattended; use the interactive session."
             );
             process::exit(2);
         }

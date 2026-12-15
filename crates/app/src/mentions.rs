@@ -41,13 +41,18 @@ pub fn expand_with_installed_agents(text: &str, base: &Path) -> Expanded {
     expand_mentions_with(text, base, &installed_agents())
 }
 
+/// The installed orchestrator persona addressed by the reserved `@swarm-god`
+/// mention.
+pub const SWARM_GOD_AGENT: &str = "swarm-god";
+
 /// If `text` starts with a leading `@swarm-god` mention, returns the goal text
 /// after it (trimmed). Returns `None` when the text does not start with
 /// `@swarm-god`. A reserved mention without a goal returns `Some("")`.
 ///
 /// Called before generic `@`-expansion so `@swarm-god` never lands in the
-/// agent-attachment path: it is its own entry point, and a `swarm-god` agent
-/// installed under that name must not shadow it.
+/// agent-attachment path: it is its own entry point, and the installed
+/// `swarm-god` persona is activated as the session's main agent rather than
+/// delegated to as a child (a child could not delegate further).
 pub fn swarm_god_goal(text: &str) -> Option<String> {
     let rest = text.trim_start();
     let rest = rest.strip_prefix("@swarm-god")?;

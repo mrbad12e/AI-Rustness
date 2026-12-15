@@ -49,6 +49,10 @@ use skill::*;
 use turn::{StdinApprover, StdinDecisionResponder};
 pub use usage::record_usage;
 
+#[cfg(test)]
+#[path = "../test/agent_activation.rs"]
+mod agent_activation_tests;
+
 async fn handle_mcp(action: commands::McpAction) -> Result<String, String> {
     match action {
         commands::McpAction::Search(term) => mcp_search(&term).await,
@@ -115,12 +119,12 @@ pub async fn run_once(
     store: &mut Store,
     text: &str,
 ) -> Result<()> {
-    // `--prompt` is unattended: @swarm-god cannot start a review because no
-    // persona can confirm the plan. Refuse before anything else runs.
+    // `--prompt` cannot activate the swarm-god persona and drive its delegation
+    // interactively. Refuse locally instead of letting generic `@agent` expansion
+    // run the orchestrator as a child that cannot delegate.
     if mentions::swarm_god_goal(text).is_some() {
         eprintln!(
-            "swarm review refused: --prompt is unattended; @swarm-god needs an \
-             interactive root session that can confirm the plan."
+            "`@swarm-god` refused: --prompt is unattended; use the interactive session."
         );
         return Ok(());
     }
@@ -1185,7 +1189,7 @@ pub async fn run_chat(
     loop {
         // A closed stdin ends the session the same way `/quit` does. Treating
         // EOF as a blank line made scripted runs print `You:` forever.
-        let Some(user_msg) = prompt_or_eof("\nYou: ")? else {
+        let Some(mut user_msg) = prompt_or_eof("\nYou: ")? else {
             break;
         };
         if is_exit(&user_msg) {
@@ -1274,10 +1278,30 @@ pub async fn run_chat(
             continue;
         }
 
-        // The line REPL reads piped input and cannot confirm a worker plan.
-        if mentions::swarm_god_goal(&user_msg).is_some() {
-            eprintln!("@swarm-god <goal> requires the interactive TUI");
-            continue;
+        // A leading `@swarm-god` addresses the orchestrator persona itself:
+        // activate it as the session's main agent so it has `subagent`, then
+        // send only the goal. Generic `@agent` expansion would run it as a child
+        // with no `subagent` tool.
+        if let Some(goal) = mentions::swarm_god_goal(&user_msg) {
+            if goal.is_empty() {
+                eprintln!("Usage: @swarm-god <goal>");
+                continue;
+            }
+            let activated = activate_agent(
+                app::mentions::SWARM_GOD_AGENT,
+                &mut current_session,
+                &mut history,
+                &mut next_seq,
+                api_key,
+                &options,
+                cfg,
+                store,
+                &mut PrintObserver::default(),
+            )?;
+            if !activated {
+                continue;
+            }
+            user_msg = goal;
         }
 
         let mut approver = StdinApprover;

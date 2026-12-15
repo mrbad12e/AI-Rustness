@@ -283,7 +283,7 @@ impl<'a> ScheduleRun<'a> {
         let result = match self.schedule.kind {
             Kind::Dream => self.run_dream_job(&mut session_id).await,
             Kind::Task if app::mentions::swarm_god_goal(&self.schedule.task).is_some() => {
-                Err(anyhow::anyhow!("@swarm-god requires the interactive TUI"))
+                Err(anyhow::anyhow!("`@swarm-god` requires an interactive session"))
             }
             Kind::Task => match self.schedule.mode {
                 Mode::Propose => self.propose(&mut session_id).await,

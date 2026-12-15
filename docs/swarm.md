@@ -1,26 +1,67 @@
 # Swarm: implementation status
 
-In the TUI, enter `@swarm-god <goal>` from a root session. The coordinator requests
-one read-only plan (with bounded retries). Select **Run review** to start workers;
-**Cancel** is the default. Esc interrupts a running turn. The report lists each task's
-status and output. Piped input, `--prompt` and scheduled tasks cannot launch reviews.
+In the interactive TUI or REPL, enter `@swarm-god <goal>` from a root session. The
+prefix activates the installed `swarm-god` orchestrator persona as the session's
+main agent (so it keeps the `subagent` tool) and sends the goal as the turn. The
+orchestrator delegates immediately: `explorer` children map the repository and
+`builder` children implement and test, while the orchestrator verifies their
+reports and answers the user. It does not explore or brainstorm on its own first.
+Piped input, `--prompt` and scheduled tasks refuse the mention because they cannot
+start an interactive delegation session.
+
+The earlier code-coordinated read-only review path (`swarm::review`) remains as a
+library API and its tests; it is no longer the `@swarm-god` entry point.
+
+For the library review path, while a run executes each attempt announces itself in
+the transcript as `task 2/5 · <title>`, and every line the worker produces — tool
+calls, their results and its answer — stays attributed to that label until the task
+stops, so the view says which task is running and how far the run has got. A woken
+task keeps its position and adds why it resumed. The label is planned once, from the
+whole plan, so it is a position the user can count against rather than a running
+tally.
 For ordinary delegation, see [Sub-agents](subagents.md).
+
+## Choosing a provider and model
+
+The planner may name a provider/model per task. To let it choose, write a roster at
+`~/.agents/workers.json` and/or `<project>/.agents/workers.json` (the project file
+overlays the user's, per use-case and per provider):
+
+```json
+{ "text": { "nvidia": ["nemotron-3.5"], "openai": ["gpt-4o", "gpt-4o-mini"] },
+  "image": { "nvidia": ["flux-1"] } }
+```
+
+Only the `text` use case is offered to worker planning today, and a roster provider
+with no saved credential is dropped. A provider whose list is empty or absent accepts
+any model id, because "we did not ask" must not read as "it has none"; a provider with
+a non-empty list is exact and a name outside it is refused with `unknown-model`. The
+orchestrator's own provider is always offered even with no roster, so a missing file
+costs the per-task model choice, not the run. A task that names no provider keeps the
+orchestrator's endpoint.
+
+Where the roster is read: [workers.rs](../crates/app/src/workers.rs). The plan's
+per-task endpoint is stored on the task row (migration 021) and the scheduler builds
+that role's worker on it.
 
 ## What runs today
 
 | Stage | Behavior | Source |
 | --- | --- | --- |
-| Plan | `coordinator::start` creates a run, requests structured output with a compiled-in prompt and records validation results. Acceptance stores tasks in dependency order; it does not execute them. | [Coordinator](../crates/swarm/src/coordinator.rs) |
-| Validate | The validator collects rejections for one correction round at a time. It checks budgets, dependencies and write scopes. The coordinator enables scoped `repo_write`; isolated worktrees are refused. | [Validator](../crates/swarm/src/validate.rs) |
+| Orchestrate | `@swarm-god` activates the installed `swarm-god` agent in the current session; the model calls `subagent` for `explorer`/`builder` tasks, which return reports to the orchestrator. | [TUI dispatch](../crates/chat-tui/src/dispatch.rs) · [REPL](../crates/repl/src/lib.rs) |
+| Review (library) | `coordinator::start` can still create a run, request a structured read-only plan, validate it, and `drive` workers for API callers and tests. | [Coordinator](../crates/swarm/src/coordinator.rs) |
+| Validate | The validator collects rejections for one correction round at a time. It checks budgets, dependencies, write scopes, and a named provider/model against the roster. The coordinator enables scoped `repo_write`; isolated worktrees are refused. | [Validator](../crates/swarm/src/validate.rs) |
 | Queue | `spawn` goes through ordinary tool dispatch. It requests a worker by role and does not assign a task, create a session or start a turn. A run that has already ended refuses it. | [Run tools](../crates/tools/src/swarm.rs) |
 | Schedule | `decide` examines dependencies, running attempts, provider load and wake conditions. A sleep is persisted state, not a waiting process. | [Scheduler](../crates/swarm/src/scheduler.rs) |
-| Execute | `drive` runs attempts sequentially. `run_attempt` resolves a host target, creates or reuses the role's session, sets the output limit and clips long reports. | [Driver](../crates/swarm/src/run.rs) · [Worker](../crates/swarm/src/worker.rs) |
+| Execute | `drive` runs attempts sequentially. Each attempt opens a `task N/M · title` attribution and closes it before returning, so streamed worker output arrives labelled. `run_attempt` resolves a host target, creates or reuses the role's session, sets the output limit and clips long reports. | [Driver](../crates/swarm/src/run.rs) · [Worker](../crates/swarm/src/worker.rs) |
 | Recover | Interrupted running attempts fail rather than replaying possibly completed writes. | [Recovery](../crates/swarm/src/recover.rs) |
 
 The [ledger](../crates/store/src/swarm_work.rs) stores workers, tasks and attempts.
-Workers can send reports with `mailbox_send`; `mailbox_recv` is for the orchestrator
-and advances its read cursor. The [loopback fixture](../crates/swarm/test/hermetic.rs)
-exercises the driver without a live provider.
+Workers can send reports with `mailbox_send`: a worker's session names the orchestrator
+as `parent_id`, which is what resolves its `SwarmSession` to the run. `mailbox_recv` is
+for the orchestrator and advances its read cursor. The
+[loopback fixture](../crates/swarm/test/hermetic.rs) exercises the driver without a
+live provider.
 
 Each attempt replaces the worker's rules and sandbox grants, without inheriting
 project approvals. A task that names an installed agent takes that agent file's

@@ -260,38 +260,7 @@ pub(super) async fn run_ui_turn(
     decision::decision_api().set_responder(Some(decision_responder.0.clone()));
     let turn = async {
         match submission {
-            Submission::Typed { text, display } => {
-                if display.is_none() && let Some(goal) = app::mentions::swarm_god_goal(text) {
-                    use decision::{DecisionReply, DecisionRequest, DecisionResponder};
-                    let confirm = async |summary: String| {
-                        let request = DecisionRequest {
-                            id: "swarm-review",
-                            question: "Run this read-only review?",
-                            options: &["Cancel".into(), "Run review".into()],
-                            context: &summary,
-                            multiple: false,
-                        };
-                        while !cancel.is_cancelled() {
-                            if let Some(reply) = decision_responder.0.respond(&request) {
-                                return matches!(reply, DecisionReply::One(1));
-                            }
-                            tokio::time::sleep(Duration::from_millis(25)).await;
-                        }
-                        false
-                    };
-                    let saved: Vec<String> = config::load_config()
-                        .map(|config| config.into_keys().collect())
-                        .unwrap_or_default();
-                    let models = app::workers::load(&chat::launch_dir())
-                        .map(|roster| app::workers::text_models(&roster, &saved))
-                        .map_err(anyhow::Error::msg)?;
-                    let result = swarm::review(
-                        client, store, session, api_key, &chat::launch_dir(), &goal, &models,
-                        &mut observer, cancel, confirm,
-                    ).await?;
-                    let _ = updates_tx.send(Update::Info(swarm::render(&result)));
-                    return Ok(None);
-                }
+            Submission::Typed { text, .. } => {
                 run_once_report(
                     client,
                     session,

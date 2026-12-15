@@ -60,6 +60,19 @@ pub async fn drive(
         )
         .context("recording the recovery")?;
 
+    // A stable handle per planned task, built from the whole plan rather than from
+    // what has run so far: "task 2/5" must be a position the user can count against,
+    // so it cannot shift when an attempt retries or sleeps.
+    let plan: Vec<(String, String)> = {
+        let tasks = store.list_tasks(run_id)?;
+        let total = tasks.len();
+        tasks
+            .into_iter()
+            .enumerate()
+            .map(|(index, task)| (task.id, task_label(index + 1, total, &task.title)))
+            .collect()
+    };
+
     let mut reports = Vec::new();
     let mut task_ids = Vec::new();
     // One pass per state change, and each pass either starts something or ends the
@@ -78,6 +91,11 @@ pub async fn drive(
         let had_starts = !decision.starts.is_empty();
         for start in decision.starts {
             task_ids.push(start.task.id.clone());
+            // Bracket the attempt so the transcript says whose output this is. The
+            // worker's own turn would otherwise stream into the orchestrator's view
+            // unlabelled, which is what made a run unreadable at length.
+            let label = label_for(&plan, &start.task.id, &start.task.title);
+            begin_task(observer, &label);
             let outcome = run_attempt(
                 client,
                 store,
@@ -91,8 +109,12 @@ pub async fn drive(
                 observer,
                 cancel,
             )
-            .await
-            .with_context(|| format!("running task {}", start.task.id))?;
+            .await;
+            // Closed before the `?`: an error must not leave the next entry stamped
+            // with a task that has already stopped running.
+            observer.attribution_end();
+            let outcome =
+                outcome.with_context(|| format!("running task {}", start.task.id))?;
 
             record_outcome(
                 store,
@@ -113,6 +135,14 @@ pub async fn drive(
         let had_wakes = !decision.wakes.is_empty();
         for wake in decision.wakes {
             task_ids.push(wake.task.id.clone());
+            // A wake is the same task continuing, so it keeps the same handle and
+            // only says why it resumed.
+            let label = format!(
+                "{} (resuming: {})",
+                label_for(&plan, &wake.task.id, &wake.task.title),
+                wake.reason
+            );
+            begin_task(observer, &label);
             let outcome = run_attempt(
                 client,
                 store,
@@ -126,8 +156,11 @@ pub async fn drive(
                 observer,
                 cancel,
             )
-            .await
-            .with_context(|| format!("resuming task {}", wake.task.id))?;
+            .await;
+            observer.attribution_end();
+            let outcome =
+                outcome.with_context(|| format!("resuming task {}", wake.task.id))?;
+
             record_outcome(
                 store,
                 run_id,
@@ -178,6 +211,38 @@ pub async fn drive(
         }
     }
     anyhow::bail!("run {run_id} did not settle within its scheduler budget")
+}
+
+/// How a task announces itself in the transcript: its position in the plan, then
+/// the title. Truncated because a plan title can be a whole sentence, and a label
+/// that wraps is worse than no label.
+fn task_label(index: usize, total: usize, title: &str) -> String {
+    const MAX_TITLE_CHARS: usize = 60;
+    let title = title.trim();
+    let mut short: String = title.chars().take(MAX_TITLE_CHARS).collect();
+    if short.chars().count() < title.chars().count() {
+        short.push('\u{2026}');
+    }
+    format!("task {index}/{total} \u{b7} {short}")
+}
+
+/// The label for `task_id`, or a title-only fallback for a task the plan snapshot
+/// missed, which would mean the ledger changed under the loop.
+fn label_for(plan: &[(String, String)], task_id: &str, title: &str) -> String {
+    plan.iter()
+        .find(|(id, _)| id == task_id)
+        .map(|(_, label)| label.clone())
+        .unwrap_or_else(|| format!("task \u{b7} {title}"))
+}
+
+/// Opens a labelled block: the transcript entry that says which task is running.
+///
+/// `info` is what a non-TUI front end reads; `attribution` is what makes every
+/// following line in the TUI carry that task's name. Both are emitted so the two
+/// front ends agree on the narrative instead of only one of them showing it.
+fn begin_task(observer: &mut dyn ChatObserver, label: &str) {
+    observer.info(label);
+    observer.attribution(label);
 }
 
 /// Applies one attempt's outcome to its task and worker.

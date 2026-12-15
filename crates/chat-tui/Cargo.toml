@@ -14,7 +14,6 @@ permissions = { path = "../permissions" }
 repl = { path = "../repl" }
 reqwest.workspace = true
 store = { path = "../store" }
-swarm = { path = "../swarm" }
 todo = { path = "../todo" }
 tools = { path = "../tools" }
 decision = { path = "../decision" }
