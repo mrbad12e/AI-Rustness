@@ -225,7 +225,9 @@ rather than floats.
 with:
 
 - **tool list** `tools::worker_tools(...)` — `mailbox_send` in, `mailbox_recv`/`spawn`/
-  `subagent` out. Already implemented and tested.
+  `subagent` out. Already implemented and tested. The run channel is kept even when a
+  named agent's profile does not mention it: an orchestrator `ask` is not a refusal for a
+  worker with no approver, and the profile's explicit denies still win.
 - **rules** compiled per attempt from the task's capability and write scopes (§7), written
   onto the attempt's session for the duration and restored after, so a worker cannot keep a
   scope it no longer holds.

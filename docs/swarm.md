@@ -31,10 +31,13 @@ shape — the project root, its absolute subtree and a relative `**` twin behind
 `/**` deny — and the same `permissions::basic_command_rules` the default profile
 installs, so an unnamed read-only task can `git diff` and list the project instead
 of having every path and command refused. The tool list is narrowed by the
-capability, the orchestrator's tool rules, a named agent's rules, worker exclusions
-and disabled tools. `NoTools`, and `repo_write` (which cannot also honour a named
-profile yet), keep the capability rules and ignore the profile. `NoTools` offers
-nothing and denies unexpected calls on both fresh and reused sessions.
+capability, the orchestrator's *denies*, a named agent's rules, worker exclusions
+and disabled tools; an orchestrator `ask` is not a refusal, because a worker has no
+approver, and `mailbox_send` is re-added behind a named profile so every worker keeps
+its report channel without every persona repeating it. `NoTools`, and `repo_write`
+(which cannot also honour a named profile yet), keep the capability rules and ignore
+the profile. `NoTools` offers nothing and denies unexpected calls on both fresh and
+reused sessions.
 
 ## Remaining work
 

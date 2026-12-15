@@ -368,6 +368,14 @@ pub async fn run_attempt(
     })
 }
 
+/// The worker's report channel.
+///
+/// This is not a capability a profile or a parent grant: the run gives every worker
+/// one way to report, and a profile that had to repeat it would silently break the
+/// channel for every persona that forgot (`code-reviewer.json` did). An explicit
+/// `deny` still wins, because the profile's rules are read first.
+const RUN_CHANNEL_TOOLS: &[&str] = &["mailbox_send"];
+
 /// The session rules and offered tools for one attempt.
 ///
 /// Without a named agent this is the capability's compile output, narrowed by the
@@ -378,6 +386,11 @@ pub async fn run_attempt(
 /// decides which tools are offered, and a write or no-tool capability keeps the
 /// compiled rules: a write scope and an agent's allow-list cannot both be honoured
 /// by concatenation, so that combination stays fail-closed.
+///
+/// The orchestrator's tool rules narrow by **denying**, not by asking. A worker has
+/// no approver, so an `ask` could never be honoured; `bounded_rules` reads a
+/// delegated child's gate the same way, carrying only its denies. The capability's
+/// own `deny_tool("*")` tail still refuses anything it does not name.
 pub(crate) fn attempt_policy(
     capability: Capability,
     compiled: Vec<Rule>,
@@ -399,15 +412,19 @@ pub(crate) fn attempt_policy(
             return true;
         }
         let name = &rule.pattern;
-        let parent_allows = matches!(
+        // Only a refusal removes a tool. The orchestrator's default profile says
+        // `ask_tool("*")` for everything it never named, and reading that as a
+        // refusal stripped `mailbox_send` from every worker. An error stays
+        // fail-closed.
+        let parent_refuses = !matches!(
             parent.allows(&Action::tool(name)),
-            Ok(Verdict::Allowed)
+            Ok(Verdict::Allowed | Verdict::Ask)
         );
         // A tool the agent does not mention is left to the capability; only a rule it
         // states can narrow the offer.
         let agent_allows = agent.is_empty()
             || matches!(agent_policy.allows(&Action::tool(name)), Ok(Verdict::Allowed));
-        if available.contains(name) && parent_allows && agent_allows {
+        if available.contains(name) && !parent_refuses && agent_allows {
             offered.push(name.clone());
             true
         } else {
@@ -417,6 +434,13 @@ pub(crate) fn attempt_policy(
     if !agent.is_empty() {
         // `Tool` is allowed when no rule matches, so the profile needs its own tail.
         let mut profile = agent.to_vec();
+        // A profile narrows the capability; it does not own the run channel. Re-add
+        // it behind the profile's rules, so an explicit deny there still wins.
+        for name in RUN_CHANNEL_TOOLS {
+            if offered.iter().any(|offered| offered == name) {
+                profile.push(Rule::allow_tool(*name));
+            }
+        }
         profile.push(Rule::deny_tool("*"));
         rules = profile;
     }

@@ -92,8 +92,10 @@ fn without_an_agent_the_capability_rules_read_and_run_basic_commands() {
     assert_eq!(policy.allows_bash("sed -i s/x/y/ src/main.rs").unwrap().verdict, Verdict::Denied);
     assert!(offered.contains(&"read_file".to_string()), "{offered:?}");
     assert!(offered.contains(&"bash".to_string()), "{offered:?}");
-    // `mailbox_send` is merely asked about by the orchestrator, so it is not offered.
-    assert!(!offered.contains(&"mailbox_send".to_string()), "{offered:?}");
+    // The orchestrator only *asks* about `mailbox_send`; a worker has no approver, and
+    // the capability names it as the report channel, so it is offered and allowed.
+    assert!(offered.contains(&"mailbox_send".to_string()), "{offered:?}");
+    assert_eq!(policy.allows(&Action::tool("mailbox_send")).unwrap(), Verdict::Allowed);
 }
 
 #[test]
@@ -119,6 +121,41 @@ fn a_named_agent_can_read_relatively_list_the_root_and_run_git() {
     assert_eq!(policy.allows_bash("sed -i s/x/y/ src/main.rs").unwrap().verdict, Verdict::Denied);
     // A tool the profile never names does not inherit the policy's allow default.
     assert_eq!(policy.allows(&Action::tool("subagent")).unwrap(), Verdict::Denied);
+    // The run channel is re-added behind the profile: `code-reviewer.json` does not
+    // mention `mailbox_send`, and a worker that cannot report has no channel back.
+    assert!(offered.contains(&"mailbox_send".to_string()), "{offered:?}");
+    assert_eq!(policy.allows(&Action::tool("mailbox_send")).unwrap(), Verdict::Allowed);
+}
+
+#[test]
+fn a_parent_or_profile_deny_still_removes_the_run_channel() {
+    // The parent's rules are first-match-wins, so a specific deny precedes the
+    // profile's `ask_tool("*")` catch-all — the order `default_session_rules` uses.
+    let denied_parent = Policy::new()
+        .with_rule(Rule::deny_tool("mailbox_send"))
+        .with_rule(Rule::ask_tool("*"));
+    let (_, offered) = attempt_policy(
+        Capability::RepoReadonly,
+        compiled(Capability::RepoReadonly),
+        &[],
+        &denied_parent,
+        &available(),
+    );
+    assert!(!offered.contains(&"mailbox_send".to_string()), "{offered:?}");
+
+    // A profile that explicitly denies it wins over the re-added allow.
+    let mut agent = reviewer();
+    agent.push(Rule::deny_tool("mailbox_send"));
+    let (rules, offered) = attempt_policy(
+        Capability::RepoReadonly,
+        compiled(Capability::RepoReadonly),
+        &agent,
+        &parent(),
+        &available(),
+    );
+    assert!(!offered.contains(&"mailbox_send".to_string()), "{offered:?}");
+    let policy = Policy::new().with_rules(rules);
+    assert_eq!(policy.allows(&Action::tool("mailbox_send")).unwrap(), Verdict::Denied);
 }
 
 #[test]
