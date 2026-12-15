@@ -269,6 +269,27 @@ pub fn system_prompt(request: &RunRequest) -> String {
     } else {
         format!("- providers: {}", request.candidates.providers.join(", "))
     };
+    // Models are listed per provider, because a model id names a model *on* an
+    // endpoint: the plan names both together (`model-without-provider` is already a
+    // refusal), so the planner has to see which list each model belongs to. A
+    // provider with no recorded list says so rather than listing nothing, which
+    // would read as "it serves no model".
+    let mut models = String::new();
+    for provider in &request.candidates.providers {
+        let known = request.candidates.models_for(provider);
+        if known.is_empty() {
+            models.push_str(&format!(
+                "\n  - {provider}: any model (no roster entry for it)"
+            ));
+        } else {
+            models.push_str(&format!("\n  - {provider}: {}", known.join(", ")));
+        }
+    }
+    let models = if models.is_empty() {
+        "- models: none recorded".to_string()
+    } else {
+        format!("- models:{models}")
+    };
     let agents = if request.candidates.agents.is_empty() {
         "- agents: none installed".to_string()
     } else {
@@ -283,6 +304,7 @@ pub fn system_prompt(request: &RunRequest) -> String {
          {limits}\n\n\
          ## What is installed\n\n\
          {candidates}\n\
+         {models}\n\
          {agents}\n",
         goal = request.goal.trim(),
         root = request.project_root.display(),
@@ -372,6 +394,8 @@ fn store_plan(store: &mut Store, run_id: &str, plan: &AcceptedPlan) -> Result<()
                 acceptance: &task.acceptance,
                 role: &task.role,
                 agent: task.agent.as_deref().unwrap_or(""),
+                provider: task.provider.as_deref().unwrap_or(""),
+                model: task.model.as_deref().unwrap_or(""),
                 capability: &task.capability.to_string(),
                 write_scopes: &task.write_scopes,
                 depends_on: &task.depends_on,

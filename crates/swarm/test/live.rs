@@ -108,14 +108,14 @@ async fn a_goal_is_planned_and_the_plan_lands_in_the_ledger() {
     assert_eq!(ids, vec!["t1", "t2"], "execution order: t1 before its dependant");
     assert_eq!(started.plan.tasks[1].depends_on, vec!["t1".to_string()]);
 
-    // The ledger, in order: created, planning, accepted, active.
+    // The ledger, in order: created, planning, accepted, stored, active.
     let kinds: Vec<String> = events(&store, &started.id)
         .into_iter()
         .map(|(kind, _)| kind)
         .collect();
     assert_eq!(
         kinds,
-        vec!["run_created", "run_status", "plan_accepted", "run_status"],
+        vec!["run_created", "run_status", "plan_accepted", "plan_stored", "run_status"],
         "{kinds:?}"
     );
 
@@ -163,6 +163,7 @@ async fn a_refused_plan_is_corrected_in_a_second_round() {
             "run_status",
             "plan_refused",
             "plan_accepted",
+            "plan_stored",
             "run_status"
         ],
         "{kinds:?}"

@@ -87,6 +87,8 @@ fn add_task(
             acceptance: &[],
             role,
             agent: "",
+            provider: "",
+            model: "",
             capability: "repo_readonly",
             write_scopes: &[],
             depends_on: &depends,
@@ -477,6 +479,8 @@ fn a_task_naming_an_agent_creates_a_worker_with_that_agent() {
             acceptance: &[],
             role: "reviewer",
             agent: "code-reviewer",
+            provider: "",
+            model: "",
             capability: "repo_readonly",
             write_scopes: &[],
             depends_on: &[],
@@ -490,6 +494,39 @@ fn a_task_naming_an_agent_creates_a_worker_with_that_agent() {
     let workers = store.list_workers(&run_id).expect("listing workers");
     assert_eq!(workers.len(), 1, "{workers:?}");
     assert_eq!(workers[0].agent, "code-reviewer");
+}
+
+#[test]
+fn a_task_naming_a_provider_and_model_creates_its_worker_on_that_endpoint() {
+    let scratch = Scratch::new("endpoint");
+    let (mut store, run_id) = setup(&scratch);
+    store
+        .create_task(NewSwarmTask {
+            run_id: &run_id,
+            id: "t1",
+            plan_index: 0,
+            title: "review",
+            brief: "do it",
+            acceptance: &[],
+            role: "reviewer",
+            agent: "",
+            provider: "openrouter",
+            model: "cheap-model",
+            capability: "repo_readonly",
+            write_scopes: &[],
+            depends_on: &[],
+            exclusive: false,
+        })
+        .expect("creating a task");
+
+    decide(&mut store, &run_id, &Limits::default()).expect("a pass");
+
+    // The plan's per-task endpoint choice survives into the worker row, which is
+    // what the attempt resolves its target from.
+    let workers = store.list_workers(&run_id).expect("listing workers");
+    assert_eq!(workers.len(), 1, "{workers:?}");
+    assert_eq!(workers[0].provider, "openrouter");
+    assert_eq!(workers[0].model, "cheap-model");
 }
 
 #[test]

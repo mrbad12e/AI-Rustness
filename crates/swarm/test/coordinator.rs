@@ -73,6 +73,31 @@ fn the_prompt_carries_the_procedure_and_this_runs_facts() {
     assert!(prompt.contains("96 for the run"), "the run total, not the per-task cap");
     assert!(prompt.contains("nvidia, openrouter"));
     assert!(prompt.contains("agents: explorer"));
+    // No roster recorded: the prompt says so per provider rather than listing nothing,
+    // because an empty line reads as "it serves no model".
+    assert!(
+        prompt.contains("- nvidia: any model (no roster entry for it)"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("- openrouter: any model"), "{prompt}");
+}
+
+#[test]
+fn the_prompt_lists_each_providers_recorded_models() {
+    use std::collections::BTreeMap;
+    let mut request = request();
+    let mut models = BTreeMap::new();
+    models.insert(
+        "nvidia".to_string(),
+        vec!["nemotron".to_string(), "llama-3.1".to_string()],
+    );
+    request.candidates = request.candidates.with_models(models);
+    let prompt = system_prompt(&request);
+    assert!(prompt.contains("- nvidia: nemotron, llama-3.1"), "{prompt}");
+    assert!(
+        prompt.contains("- openrouter: any model (no roster entry for it)"),
+        "{prompt}"
+    );
 }
 
 #[test]

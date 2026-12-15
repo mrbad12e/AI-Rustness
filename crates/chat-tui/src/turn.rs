@@ -279,8 +279,14 @@ pub(super) async fn run_ui_turn(
                         }
                         false
                     };
+                    let saved: Vec<String> = config::load_config()
+                        .map(|config| config.into_keys().collect())
+                        .unwrap_or_default();
+                    let models = app::workers::load(&chat::launch_dir())
+                        .map(|roster| app::workers::text_models(&roster, &saved))
+                        .map_err(anyhow::Error::msg)?;
                     let result = swarm::review(
-                        client, store, session, api_key, &chat::launch_dir(), &goal,
+                        client, store, session, api_key, &chat::launch_dir(), &goal, &models,
                         &mut observer, cancel, confirm,
                     ).await?;
                     let _ = updates_tx.send(Update::Info(swarm::render(&result)));

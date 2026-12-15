@@ -553,12 +553,27 @@ fn worker_preference(
             worker.model.clone(),
         );
     }
+    // A new worker takes the endpoint the plan chose for this task when it named one,
+    // so the planner's per-task model decision survives into the attempt. A task that
+    // named no provider keeps the orchestrator's endpoint, which the run has already
+    // proved works. The model alone is not enough (the validator refuses a model
+    // without a provider), so the fallback stays paired.
+    let (provider, model) = if task.provider.trim().is_empty() {
+        (default_provider.to_string(), default_model.to_string())
+    } else {
+        let model = if task.model.trim().is_empty() {
+            default_model.to_string()
+        } else {
+            task.model.clone()
+        };
+        (task.provider.clone(), model)
+    };
     (
         // The plan's agent decides the worker's policy, so it has to survive into
         // the row the attempt reads (`worker.agent`).
         task.agent.clone(),
-        default_provider.to_string(),
-        default_model.to_string(),
+        provider,
+        model,
     )
 }
 

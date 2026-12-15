@@ -367,6 +367,28 @@ pub fn validate_plan(plan: &ProposedPlan, context: &Context) -> Result<AcceptedP
                 "unknown-model",
                 format!("{id} names an empty model"),
             );
+        } else if let (Some(provider), Some(model)) = (provider, model) {
+            // Only checkable when the provider is one the machine has: an unknown
+            // provider already has its own rejection above, and a second one for the
+            // model would be noise the orchestrator cannot act on.
+            if context.candidates.knows_provider(provider)
+                && !context.candidates.knows_model(provider, model)
+            {
+                let known = context.candidates.models_for(provider);
+                reject(
+                    &mut refused,
+                    "unknown-model",
+                    format!(
+                        "{id} names model {model:?}, which provider {provider:?} does not record \
+                         ({})",
+                        if known.is_empty() {
+                            "no models recorded".to_string()
+                        } else {
+                            known.join(", ")
+                        }
+                    ),
+                );
+            }
         }
 
         if task.capability_profile.writes() && !context.allow_writes {

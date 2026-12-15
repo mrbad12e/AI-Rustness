@@ -122,7 +122,8 @@ async fn writable_review_is_rejected_before_confirmation() {
     session.base_url = provider.url;
     let result = crate::review(
         &reqwest::Client::new(), &mut store, &session, "fake-key", "/tmp/project",
-        "writable-fixture", &mut chat::PrintObserver::default(), &chat::CancelToken::default(),
+        "writable-fixture", &std::collections::BTreeMap::new(),
+        &mut chat::PrintObserver::default(), &chat::CancelToken::default(),
         async |_| panic!("a writable plan must never reach confirmation"),
     ).await;
     assert!(result.is_err());
@@ -143,7 +144,8 @@ async fn review_drives_only_the_confirmed_run() {
         session.base_url = provider.url.clone();
         let result = crate::review(
             &reqwest::Client::new(), &mut store, &session, "fake-key", "/tmp/project",
-            "Review parser", &mut chat::PrintObserver::default(), &chat::CancelToken::default(),
+            "Review parser", &std::collections::BTreeMap::new(),
+            &mut chat::PrintObserver::default(), &chat::CancelToken::default(),
             async |summary| {
                 assert!(summary.contains("Inspect"));
                 assert_eq!(provider.requests.lock().unwrap().len(), 1);
@@ -304,6 +306,8 @@ fn add_task(
             acceptance: &[],
             role,
             agent: "",
+            provider: "",
+            model: "",
             capability: if matches!(id, "t2" | "t3") { "none" } else { "repo_readonly" },
             write_scopes: &[],
             depends_on: &depends,
@@ -420,7 +424,16 @@ async fn a_run_executes_in_order_reuses_a_workers_session_and_finishes() {
         .expect("t3 ran");
     assert_ne!(docs_session, builder_sessions[0].to_string());
 
+    // The worker's session names its orchestrator as parent, so the run channel
+    // (`mailbox_send`) resolves the worker to the run instead of "no run".
     let run = store.get_run(&run_id).expect("the run").expect("it exists");
+    for session_id in [builder_sessions[0], docs_session.as_str()] {
+        let row = store.load_session_row(session_id).expect("reading a worker session");
+        assert_eq!(
+            row.parent_id, run.orchestrator_session_id,
+            "worker session {session_id} must name the orchestrator as parent"
+        );
+    }
     assert_eq!(run.status, SwarmStatus::Completed);
     let kinds: Vec<String> = store
         .list_events(&run_id, 0, 1000)

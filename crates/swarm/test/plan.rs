@@ -267,6 +267,37 @@ fn a_model_without_a_provider_is_refused() {
 }
 
 #[test]
+fn a_model_outside_the_recorded_roster_is_refused() {
+    use std::collections::BTreeMap;
+    let mut recorded = BTreeMap::new();
+    recorded.insert(
+        "nvidia".to_string(),
+        vec!["nemotron".to_string(), "llama-3.1".to_string()],
+    );
+    let mut with_roster = context();
+    with_roster.candidates = with_roster.candidates.with_models(recorded);
+
+    let mut good = task("t");
+    good.provider = Some("nvidia".to_string());
+    good.model = Some("nemotron".to_string());
+    assert!(validate_plan(&plan(vec![good]), &with_roster).is_ok());
+
+    let mut outside = task("t");
+    outside.provider = Some("nvidia".to_string());
+    outside.model = Some("gpt-4o".to_string());
+    let refused = refuse(plan(vec![outside]).into(), &with_roster);
+    assert_eq!(refused.codes(), vec!["unknown-model"]);
+    assert!(refused.audit().contains("nemotron"), "{}", refused.audit());
+
+    // A provider with no recorded list accepts any non-empty model: "we did not ask"
+    // must not read as "it has none".
+    let mut unknown_list = task("t");
+    unknown_list.provider = Some("openrouter".to_string());
+    unknown_list.model = Some("anything-at-all".to_string());
+    assert!(validate_plan(&plan(vec![unknown_list]), &with_roster).is_ok());
+}
+
+#[test]
 fn a_write_capability_needs_a_scope_and_a_run_that_allows_writing() {
     // With writes disabled the capability itself is refused: nothing in this run
     // promised it a workspace.

@@ -24,6 +24,7 @@ pub mod prompt;
 pub mod schedule;
 pub mod semantic;
 pub mod transcript;
+pub mod workers;
 
 use store::Store;
 

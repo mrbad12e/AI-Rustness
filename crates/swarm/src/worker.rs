@@ -258,7 +258,11 @@ pub async fn run_attempt(
                 // `chat::run_turn`; a worker that means to be bounded must carry its
                 // rules on the session, not merely hold them here.
                 permissions: &rules,
-                parent_id: "",
+                // The worker's session names its orchestrator as parent, so the
+                // note bus, the `/sessions` picker and the mailbox all see the run
+                // the worker belongs to. Without it a worker's `mailbox_send`
+                // resolved to no run at all and every report was lost.
+                parent_id: &run.orchestrator_session_id,
                 agent: &format!("swarm-worker:{}", worker.role),
             })
             .context("creating the worker's session")?;

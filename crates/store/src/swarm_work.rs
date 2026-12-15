@@ -257,6 +257,13 @@ pub struct SwarmTask {
     /// this profile, so losing it at the task level would silently fall back to the
     /// bare capability rules.
     pub agent: String,
+    /// The saved provider the plan named for this task, or empty when it named none.
+    /// The scheduler prefers it when it creates the role's worker, so a plan's choice
+    /// of endpoint survives into the attempt.
+    pub provider: String,
+    /// The model the plan named for this task, or empty. Meaningful only beside
+    /// `provider`; the validator refuses a model with no provider.
+    pub model: String,
     /// The `capability_profile` spelling.
     pub capability: String,
     pub write_scopes: Vec<String>,
@@ -296,6 +303,10 @@ pub struct NewSwarmTask<'a> {
     pub role: &'a str,
     /// Empty when the plan named no agent.
     pub agent: &'a str,
+    /// Empty when the plan named no provider.
+    pub provider: &'a str,
+    /// Empty when the plan named no model.
+    pub model: &'a str,
     pub capability: &'a str,
     pub write_scopes: &'a [String],
     pub depends_on: &'a [String],
@@ -346,6 +357,8 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SwarmTask> {
         worker_id: row.get(13)?,
         created_at: row.get(14)?,
         updated_at: row.get(15)?,
+        provider: row.get(16)?,
+        model: row.get(17)?,
     })
 }
 
@@ -394,7 +407,7 @@ const WORKER_COLUMNS: &str =
 
 const TASK_COLUMNS: &str = "id, run_id, plan_index, title, brief, acceptance_json, role, \
      agent, capability, write_scopes_json, depends_on_json, exclusive, status, worker_id, \
-     created_at, updated_at";
+     created_at, updated_at, provider, model";
 
 const ATTEMPT_COLUMNS: &str = "id, run_id, task_id, worker_id, session_id, status, \
      wake_on_json, reason, output_chars, started_at, ended_at";
@@ -577,8 +590,9 @@ impl Store {
             .execute(
                 "INSERT INTO swarm_tasks
                  (id, run_id, plan_index, title, brief, acceptance_json, role, agent,
-                  capability, write_scopes_json, depends_on_json, exclusive, status)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending')",
+                  capability, write_scopes_json, depends_on_json, exclusive, status,
+                  provider, model)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending', ?13, ?14)",
                 params![
                     task.id,
                     task.run_id,
@@ -592,6 +606,8 @@ impl Store {
                     scopes,
                     depends_on,
                     i64::from(task.exclusive),
+                    task.provider,
+                    task.model,
                 ],
             )
             .with_context(|| format!("storing task {} for run {}", task.id, task.run_id))?;

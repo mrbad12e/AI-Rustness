@@ -37,8 +37,10 @@ judged by code and then, once accepted, its tasks are handed to workers.
 - `agent`: the name of an installed agent to run the task as (its persona and rules
   bound the worker), or omit it for a plain worker. Only names from the list below are
   accepted.
-- `provider` / `model`: optional, and both together. Choose from the list below when a
-  task suits a particular model; otherwise omit both and the coordinator resolves them.
+- `provider` / `model`: optional, and both together. Choose from the models listed
+  per provider below when a task suits a particular model; otherwise omit both and the
+  coordinator resolves them from the orchestrator's own endpoint. A provider listed as
+  "any model" accepts any model id it serves.
 - `role`: a short label for a human (`explorer`, `reviewer`, `analyst`). It grants
   nothing — permissions come from the agent and the run, never from this word.
 

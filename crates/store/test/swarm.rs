@@ -809,6 +809,8 @@ fn task<'a>(run_id: &'a str, id: &'a str, index: usize, title: &'a str) -> NewSw
 		acceptance: &[],
 		role: "builder",
 		agent: "",
+		provider: "",
+		model: "",
 		capability: "repo_readonly",
 		write_scopes: &[],
 		depends_on: &[],
