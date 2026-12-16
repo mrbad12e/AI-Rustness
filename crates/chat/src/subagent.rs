@@ -418,10 +418,11 @@ impl SubagentReport {
             // permanent failure and the work is silently dropped.
             if crate::retry::is_retryable_failure(stopped) {
                 out.push_str(
-                    "\n\n[retryable: this failure is temporary (a rate limit, a server error, or \
-                     a dropped connection). Re-issue the same `subagent` call — with the same task \
-                     — if you still need this result; another attempt will usually get through. \
-                     Do not re-issue it if the answer above is already enough.]",
+                    "\n\n[retryable: this failure is temporary (a rate limit, a server error, a \
+                     dropped connection, or a stream that died before it answered). Re-issue the \
+                     same `subagent` call — with the same task — if you still need this result; \
+                     another attempt will usually get through. Do not re-issue it if the answer \
+                     above is already enough.]",
                 );
             }
         }

@@ -8,10 +8,11 @@
 //! hammered by one of them.
 //!
 //! What is retried is deliberately narrow: a `429`, a server error, a connection
-//! failure, and a timeout are all safe to re-issue. A `401`/`404`/`400` is not —
-//! retrying a bad key only delays the message the user needs — and neither is a
-//! failure after a response body has started streaming, because those deltas were
-//! already shown and a second attempt would duplicate them.
+//! failure, a timeout, and a stream that died **before any delta** are all safe to
+//! re-issue. A `401`/`404`/`400` is not — retrying a bad key only delays the
+//! message the user needs — and neither is a failure after a response body has
+//! started streaming, because those deltas were already shown and a second attempt
+//! would duplicate them.
 //!
 //! [`Failure`] is the classification those rules produce: the status (or the
 //! transport error) is matched **once**, here, and the rest of the crate carries
@@ -40,6 +41,18 @@ pub const ERROR_BODY_LIMIT: usize = 500;
 /// that stopped this way can distinguish an interruption from a provider error.
 pub const CANCELLED_WHILE_RETRYING: &str =
     "cancelled by the user while waiting to retry the model request";
+
+/// Appended to a [`Failure::StreamInterrupted`] message when the stream died
+/// **before** any delta reached the user, so [`is_retryable_failure`] can still
+/// see the distinction after the failure has been flattened to a string for a
+/// `SubagentReport`.
+///
+/// A marker inside the message rather than a prefix, because the reported text
+/// keeps the historical `Failed while reading {request}: …` shape for both
+/// branches — only one of the two is worth another attempt. Deliberately short:
+/// it lands in `TurnReport::failure` and in a sub-agent's `[stopped: …]` caveat,
+/// while the sentence a *user* reads is [`Failure::advice`]'s.
+pub const STREAM_DIED_BEFORE_OUTPUT: &str = "(no output received)";
 
 /// How a model request failed, as far as the retry policy is concerned.
 ///
@@ -75,10 +88,12 @@ pub enum Failure {
     /// or a failure while reading one.
     ///
     /// Distinguishable from [`Failure::Malformed`] because retrying it is *safe in
-    /// principle* — the bytes were fine, the connection was not — while retrying it
-    /// here is not, because the deltas already seen are in the transcript and a
-    /// second attempt would duplicate them. `received_output` records whether any
-    /// reached the user, which is what the message and the advice describe.
+    /// principle* — the bytes were fine, the connection was not. `received_output`
+    /// records whether any delta reached the user, and that is the whole rule: with
+    /// nothing shown the reply can be re-issued (so `is_retryable` is true), and
+    /// once something is shown a second attempt would duplicate it in the
+    /// transcript. The same error before the response headers is a
+    /// [`Failure::Connection`]; this variant is the one that arrived after them.
     StreamInterrupted { detail: String, received_output: bool },
     /// The user stopped the turn while it waited to retry. Not a provider failure
     /// at all, which is why it is not retryable *and* not reported as an error.
@@ -152,6 +167,16 @@ impl Failure {
     /// transiently — the sub-agent caveat says so, and it is right — but the turn
     /// stops, because four more attempts inside the same exhausted window is the
     /// hammering the header exists to prevent.
+    ///
+    /// An interrupted stream is retryable **only while nothing reached the user**
+    /// (`received_output: false`). That is the same line
+    /// [`crate::stream::payload_failure`] draws for an in-stream provider error,
+    /// and for the same reason: a `Connection reset by peer` that lands before the
+    /// first delta lost nothing, so it is exactly as repeatable as the same error
+    /// during `send()` — which is a [`Failure::Connection`] and has always been
+    /// retried. Deciding by which side of the response headers the reset fell on
+    /// made the outcome a timing accident. Once a delta has been forwarded, the
+    /// partial reply is the user's and a second attempt would duplicate it.
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
@@ -159,6 +184,10 @@ impl Failure {
                 | Failure::ServerError { .. }
                 | Failure::Connection { .. }
                 | Failure::Timeout { .. }
+                | Failure::StreamInterrupted {
+                    received_output: false,
+                    ..
+                }
         )
     }
 
@@ -247,6 +276,15 @@ impl Failure {
             Failure::Connection { detail } => format!("Failed to send {request}: {detail}"),
             Failure::Timeout { detail } => format!("Timed out sending {request}: {detail}"),
             Failure::Malformed { detail } => format!("Unreadable {request}: {}", detail),
+            // The empty-stream branch carries [`STREAM_DIED_BEFORE_OUTPUT`] so
+            // `is_retryable_failure` can tell it from a cut-off reply once this
+            // has been flattened to a string; the reported shape stays the same.
+            Failure::StreamInterrupted {
+                detail,
+                received_output: false,
+            } => format!(
+                "Failed while reading {request}: {detail} ({STREAM_DIED_BEFORE_OUTPUT})"
+            ),
             Failure::StreamInterrupted { detail, .. } => {
                 format!("Failed while reading {request}: {}", detail)
             }
@@ -377,7 +415,8 @@ pub fn wait_before_retry(
 }
 
 /// Whether a failure string describes something that may succeed on a new
-/// attempt: a rate limit, a server error, a connection failure, or a timeout.
+/// attempt: a rate limit, a server error, a connection failure, a timeout, or a
+/// stream that died before any output arrived.
 ///
 /// The turn reports a provider failure as text, so this reads the same
 /// `HTTP error {status}: …` / `Failed to send chat request: …` /
@@ -395,6 +434,14 @@ pub fn is_retryable_failure(message: &str) -> bool {
         || message.starts_with("Failed to send responses request")
         || message.starts_with("Timed out sending")
     {
+        return true;
+    }
+    // A stream that died before its first delta lost nothing, so it is worth
+    // another attempt; a cut-off reply is not, because its deltas are shown. It is
+    // a marker rather than a prefix, because one spelling ("Failed while reading
+    // …") covers both branches. `received_output` is the same distinction
+    // [`Failure::is_retryable`] acts on, carried across the flattening to a string.
+    if message.contains(STREAM_DIED_BEFORE_OUTPUT) {
         return true;
     }
     let Some(rest) = message.strip_prefix("HTTP error ") else {
@@ -636,15 +683,20 @@ mod tests {
     }
 
     /// Retrying is decided by the failure, not by whether the provider asked for
-    /// patience: an interrupted stream is never retried, because its deltas are
-    /// already in the transcript.
+    /// patience: an interrupted stream is retried only while **nothing** has
+    /// reached the user, because after that its deltas are already in the
+    /// transcript.
     #[test]
     fn only_a_response_that_can_be_reissued_is_retryable() {
         assert!(Failure::Timeout { detail: String::new() }.is_retryable());
         assert!(Failure::Connection { detail: String::new() }.is_retryable());
         assert!(!Failure::malformed("bad json").is_retryable());
+        // A stream that died before its first delta lost nothing, so it is as
+        // re-issuable as the same error during `send` — which is a `Connection`
+        // and has always been retried. Deciding this by which side of the
+        // response headers the reset fell on made the outcome a timing accident.
+        assert!(Failure::interrupted("dropped", false).is_retryable());
         assert!(!Failure::interrupted("dropped", true).is_retryable());
-        assert!(!Failure::interrupted("dropped", false).is_retryable());
         assert!(!Failure::cancelled().is_retryable());
 
         // The two stream-interruption advices differ: one says nothing was lost.
@@ -682,5 +734,21 @@ mod tests {
         assert!(!is_retryable_failure(
             "Unreadable chat request: Failed to parse JSON response"
         ));
+
+        // A stream that died **before any delta** reads as the same
+        // `Failed while reading …` prefix, so the marker is what tells the two
+        // apart after the failure was flattened to a string. Both directions are
+        // pinned, because getting this wrong makes the parent model either give up
+        // on recoverable work or re-issue a call whose answer it already has.
+        let empty = Failure::interrupted("connection reset", false).message("chat request");
+        assert!(
+            is_retryable_failure(&empty),
+            "an empty stream lost nothing and is worth another attempt: {empty}"
+        );
+        let partial = Failure::interrupted("connection reset", true).message("chat request");
+        assert!(
+            !is_retryable_failure(&partial),
+            "a cut-off reply must not be re-issued: {partial}"
+        );
     }
 }
