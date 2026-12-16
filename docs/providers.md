@@ -436,6 +436,9 @@ answer enough to know which protocol to speak. A gateway that only serves
 `/responses` will still be guessed as `openai` (its URL says nothing), but the first
 turn's `400 chat_completions_disabled` switches the session automatically and
 persists `"responses"`, so a manual edit is only needed to skip one round trip.
+If the provider's `/models` request fails or lists nothing (some gateways refuse
+`/models` while serving chat completions), `/provider` asks for a model ID directly
+instead of ending the switch.
 
 By hand, in `~/.agents/credential/config.json`:
 

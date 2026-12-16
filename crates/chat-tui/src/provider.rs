@@ -24,6 +24,14 @@ pub(super) enum ProviderFlow {
         dialect: chat::Dialect,
         models: Vec<(String, Option<usize>)>,
     },
+    /// The provider's `/models` request failed or returned nothing; ask for a
+    /// model ID directly so a chat-only gateway can still be selected.
+    EnterModel {
+        provider: String,
+        base_url: String,
+        api_key: String,
+        dialect: chat::Dialect,
+    },
 }
 
 impl ProviderFlow {
@@ -207,6 +215,29 @@ impl ChatSession<'_> {
                 ));
                 Ok(None)
             }
+            ProviderFlow::EnterModel {
+                provider,
+                base_url,
+                api_key: key,
+                dialect,
+            } => {
+                self.adopt_provider_model(
+                    &provider,
+                    &base_url,
+                    dialect,
+                    text,
+                    None,
+                    key,
+                )?;
+                self.info(format!(
+                    "Switched to provider '{}' ({}), model '{}' (session {}).",
+                    self.session.provider,
+                    chat::Dialect::parse(&self.session.dialect).label(),
+                    self.session.model,
+                    crate::short_session_id(&self.session.id)
+                ));
+                Ok(None)
+            }
         }
     }
 }
@@ -230,7 +261,15 @@ pub(super) async fn fetch_models_flow(
                 "Provider '{}' reports no models.",
                 provider
             )));
-            Ok(None)
+            app.apply(Update::Info(
+                "Enter a model ID manually (type 'cancel' to abort):".to_string(),
+            ));
+            Ok(Some(ProviderFlow::EnterModel {
+                provider: provider.to_string(),
+                base_url: base_url.to_string(),
+                api_key: api_key.to_string(),
+                dialect,
+            }))
         }
         Ok(response) => {
             let mut text = format!("Available models for provider '{}':\n", provider);
@@ -257,7 +296,15 @@ pub(super) async fn fetch_models_flow(
                 "Could not fetch models for provider '{}': {}",
                 provider, error
             )));
-            Ok(None)
+            app.apply(Update::Info(
+                "Enter a model ID manually (type 'cancel' to abort):".to_string(),
+            ));
+            Ok(Some(ProviderFlow::EnterModel {
+                provider: provider.to_string(),
+                base_url: base_url.to_string(),
+                api_key: api_key.to_string(),
+                dialect,
+            }))
         }
     }
 }
