@@ -172,6 +172,39 @@ pub async fn run_turn(
         // An interactive turn is bounded by the user's patience and Esc, not by a
         // tool-call budget.
         None,
+        false,
+    )
+    .await
+}
+
+/// Runs `/init` with a harness-issued explorer call before the first parent
+/// model request. All tool calls still go through the normal policy and history.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_init_turn(
+    client: &Client,
+    session: &mut Session,
+    api_key: &str,
+    options: &SessionOptions,
+    history: &mut Vec<ChatMessage>,
+    next_seq: &mut i64,
+    store: &mut Store,
+    observer: &mut dyn ChatObserver,
+    approver: &mut dyn Approver,
+    cancel: &CancelToken,
+) -> Result<TurnReport> {
+    let available: Vec<String> = [
+        "subagent", "write_file", "read_file", "read_lines", "list_dir", "find_files", "grep",
+    ]
+    .into_iter()
+    .filter(|name| !tools::is_tool_disabled(name))
+    .map(str::to_owned)
+    .collect();
+    for name in ["subagent", "write_file"] {
+        anyhow::ensure!(available.iter().any(|tool| tool == name), "/init requires {name}, but it is disabled");
+    }
+    run_turn_inner(
+        client, session, api_key, options, history, next_seq, store, observer,
+        approver, &Steering::default(), cancel, &available, None, true,
     )
     .await
 }
@@ -220,6 +253,7 @@ pub async fn run_turn_with<'a>(
         cancel,
         tool_names,
         counter,
+        false,
     ))
     .await
 }

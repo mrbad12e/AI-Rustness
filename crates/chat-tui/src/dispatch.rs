@@ -95,14 +95,17 @@ pub(super) async fn run_submission(
     let mut parts = vec![text];
     parts.append(&mut state.steer_queue);
     let prompt = parts.join("\n\n");
-    run_turn(chat, state, prompt, client, updates_tx, events, updates, context_alert).await
+    run_turn(
+        chat, state, Submission::Typed { text: &prompt, display: None },
+        client, updates_tx, events, updates, context_alert,
+    ).await
 }
 
 /// A fresh turn, with the gauge refreshed and the thresholds checked afterwards.
 async fn run_turn(
     chat: &mut ChatSession<'_>,
     state: &mut LoopState,
-    prompt: String,
+    submission: Submission<'_>,
     client: &Client,
     updates_tx: &Sender<Update>,
     events: &Receiver<Event>,
@@ -112,13 +115,11 @@ async fn run_turn(
     // A fresh turn starts with a clear token: Esc only cancels the turn it is
     // pressed during.
     state.cancel.reset();
+    let init = matches!(submission, Submission::Init);
     let quit = chat
         .run_turn(
             client,
-            Submission::Typed {
-                text: &prompt,
-                display: None,
-            },
+            submission,
             &state.steering,
             &state.cancel,
             updates_tx,
@@ -129,8 +130,9 @@ async fn run_turn(
     if matches!(quit, TurnOutcome::Quit) {
         return Ok(SubmissionResult::Quit);
     }
-    if chat.auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
-        .await?
+    if !init
+        && chat.auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
+            .await?
     {
         return Ok(SubmissionResult::Quit);
     }
@@ -152,6 +154,9 @@ async fn run_command(
 ) -> Result<SubmissionResult> {
     match chat.handle_command(input)? {
         CommandOutcome::None => Ok(SubmissionResult::Continue),
+        CommandOutcome::Init => run_turn(
+            chat, state, Submission::Init, client, updates_tx, events, updates, context_alert,
+        ).await,
         CommandOutcome::Compact => {
             let quit = chat
                 .run_compact(client, updates_tx, events, updates)

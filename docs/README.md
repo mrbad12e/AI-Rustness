@@ -11,6 +11,8 @@
 
 ## Work with a session
 
+- `/init` (terminal UI or line REPL) runs the installed `explorer` sub-agent with read-only repository tools, then asks the current model to turn its findings into a short, project-specific `AGENTS.md`. Launch from the project root. The command uses normal providers and tool permissions, and never overwrites an existing `AGENTS.md`.
+
 - [Skills](skills.md) and [workflows](workflows.md) — invoke instructions or reuse a reviewed command recipe
 - [Sub-agents](subagents.md) — delegate a task and bound its permissions
 - [Loops](loop.md) and [schedules](schedule.md) — repeat a task now or run it later

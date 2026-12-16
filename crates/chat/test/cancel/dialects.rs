@@ -143,6 +143,66 @@ fn parse_request(raw: &[u8]) -> Captured {
     }
 }
 
+#[tokio::test]
+async fn init_runs_read_only_explorer_before_prompting_the_writer() {
+    struct ExplorerHost;
+    impl SubagentHost for ExplorerHost {
+        fn resolve(&self, request: &SubagentRequest, parent: &store::Session) -> anyhow::Result<SubagentTarget> {
+            assert_eq!(&request.agent, "explorer");
+            assert_eq!(request.scope, SubagentScope::Repo);
+            Ok(SubagentTarget {
+                provider: parent.provider.clone(),
+                base_url: parent.base_url.clone(),
+                api_key: String::new(),
+                model: "explorer-model".to_owned(),
+                dialect: Dialect::OpenAi,
+                agent: request.agent.clone(),
+                system_prompt: "Explore the repository.".to_owned(),
+                skills: String::new(),
+                permissions: Vec::new(),
+            })
+        }
+    }
+    let tool = |id, name, args: serde_json::Value| {
+        serde_json::json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}})
+    };
+    let reply = |message| serde_json::json!({"choices":[{"message":message}]}).to_string();
+    let (base_url, captured) = serve(vec![
+        reply(serde_json::json!({"role":"assistant","content":null,"tool_calls":[
+            tool("inspect", "list_dir", serde_json::json!({"path":"/tmp", "max_results":1})),
+        ]})),
+        reply(serde_json::json!({"role":"assistant","content":"Verified test command: cargo test."})),
+        reply(serde_json::json!({"role":"assistant","content":null,"tool_calls":[
+            tool("wrong-target", "write_file", serde_json::json!({"path":"not-AGENTS.md","content":"must not write"})),
+        ]})),
+        reply(serde_json::json!({"role":"assistant","content":"Stopping without writing."})),
+    ], "application/json");
+    let (mut store, mut session, _scratch) = denial_fixture(&base_url, &[], "init-explorer");
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let mut history = vec![ChatMessage::new(Role::USER, "Create AGENTS.md")];
+    let report = crate::subagent::TEST_HOST.scope(&ExplorerHost, async {
+        run_init_turn(
+            &reqwest::Client::new(), &mut session, "", &options, &mut history, &mut 1,
+            &mut store, &mut PrintObserver::default(), &mut permissions::DenyApprover,
+            &CancelToken::default(),
+        ).await.unwrap()
+    }).await;
+    assert_eq!(report.failure.as_deref(), Some("/init finished without creating AGENTS.md"));
+
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured.len(), 4);
+    assert_eq!(captured[0].body["model"], "explorer-model");
+    let child_tools = captured[0].body["tools"].as_array().unwrap();
+    assert!(child_tools.iter().any(|tool| tool["function"]["name"] == "list_dir"));
+    assert!(child_tools.iter().all(|tool| tool["function"]["name"] != "write_file"));
+    assert_eq!(captured[2].body["model"], "test-model");
+    assert!(captured[2].body["messages"].to_string().contains("Verified test command: cargo test."));
+    let writer_tools = captured[2].body["tools"].as_array().unwrap();
+    assert_eq!(writer_tools.len(), 1);
+    assert_eq!(writer_tools[0]["function"]["name"], "write_file");
+    assert!(captured[3].body["messages"].to_string().contains("/init only permits creating AGENTS.md"));
+}
+
 /// A scratch store with one session on `dialect`, plus its cleanup guard.
 fn session_on(
     dialect: chat_protocol::Dialect,

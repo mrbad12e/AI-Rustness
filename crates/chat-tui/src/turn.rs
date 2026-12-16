@@ -183,13 +183,14 @@ pub(super) enum TurnOutcome {
 
 /// What the turn loop should send for one submission.
 ///
-/// Two kinds, because they differ in one thing that matters: who expands
+/// Typed and composed prompts differ in who expands
 /// `@`-mentions. A typed line is expanded by the turn, since the user may have
 /// written `@src/main.rs` into it. A composed prompt (a `/skill` invocation) is
 /// already assembled — the caller expanded the *task* and deliberately left the
 /// skill file alone — so running the expander over it again would treat text
 /// inside a `SKILL.md` as mentions.
 pub(super) enum Submission<'a> {
+    Init,
     /// Text the user typed. `display` overrides the transcript line, which
     /// `/loop` uses to show the user's task while sending a longer protocol.
     Typed {
@@ -210,6 +211,7 @@ impl Submission<'_> {
     /// The line the transcript shows for this submission.
     fn display(&self) -> &str {
         match self {
+            Submission::Init => "/init",
             Submission::Typed { text, display } => display.unwrap_or(text),
             Submission::Composed { display, .. } => display,
         }
@@ -243,6 +245,7 @@ pub(super) async fn run_ui_turn(
     app: &mut App,
     terminal: &mut Terminal,
 ) -> Result<TurnOutcome> {
+    let init = matches!(submission, Submission::Init);
     app.apply(Update::User(submission.display().to_string()));
     app.apply(Update::Busy(true));
     app.tick();
@@ -260,6 +263,10 @@ pub(super) async fn run_ui_turn(
     decision::decision_api().set_responder(Some(decision_responder.0.clone()));
     let turn = async {
         match submission {
+            Submission::Init => repl::init_project(
+                client, session, api_key, options, history, next_seq, store,
+                &mut observer, &mut approver, cancel,
+            ).await.map(Some),
             Submission::Typed { text, .. } => {
                 run_once_report(
                     client,
@@ -342,6 +349,9 @@ pub(super) async fn run_ui_turn(
                                             std::time::Instant::now() + GRACE_PERIOD,
                                         );
                                     }
+                                }
+                                Some(Action::Steer(_)) if init => {
+                                    app.apply(Update::Info("/init does not take follow-up input while running. Esc cancels it.".to_string()));
                                 }
                                 Some(Action::Steer(text)) => {
                                     // Enter while busy steers the running turn

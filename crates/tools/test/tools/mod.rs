@@ -42,6 +42,16 @@ fn temp_dir(name: &str) -> Scratch {
 	Scratch(dir)
 }
 
+#[test]
+fn write_file_create_new_does_not_overwrite() {
+	let scratch = temp_dir("write-create-new");
+	let path = scratch.join("AGENTS.md");
+	let path = path.to_str().unwrap();
+	write_file(path, "original", true).unwrap();
+	assert!(write_file(path, "replacement", true).is_err());
+	assert_eq!(fs::read_to_string(path).unwrap(), "original");
+}
+
 fn replace(path: &Path, old_str: &str, new_str: &str) -> Result<String, String> {
 	str_replace(path.to_str().expect("utf-8 path"), old_str, new_str, false)
 }

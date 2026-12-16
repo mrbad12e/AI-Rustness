@@ -1244,12 +1244,16 @@ pub async fn run_chat(
                 Handled::Decide(n) => ctx.decide(n),
                 Handled::New => ctx.start_session()?,
                 Handled::Done => {}
-                Handled::Init => match init_project() {
-                    Ok(path) => {
-                        println!("Project instructions initialized at {}.", path.display());
-                        println!("Edit that file to describe the project for coding agents.");
+                Handled::Init => {
+                    decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
+                    let mut observer = ctx.observer();
+                    if let Err(error) = init_project(
+                        ctx.client, ctx.session, ctx.api_key, ctx.options, ctx.history,
+                        ctx.next_seq, ctx.store, &mut observer, &mut StdinApprover,
+                        &CancelToken::default(),
+                    ).await {
+                        observer.error(&format!("Could not initialize project: {error:#}"));
                     }
-                    Err(error) => println!("Could not initialize project: {}", error),
                 },
                 Handled::Doctor => ctx.doctor().await,
                 Handled::Embed(action) => ctx.embed(action).await?,

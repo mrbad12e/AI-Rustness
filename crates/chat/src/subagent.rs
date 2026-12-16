@@ -143,7 +143,16 @@ pub fn set_subagent_host(host: impl SubagentHost + 'static) -> bool {
     HOST.set(Box::new(host)).is_ok()
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_HOST: &'static dyn SubagentHost;
+}
+
 fn subagent_host() -> &'static dyn SubagentHost {
+    #[cfg(test)]
+    if let Ok(host) = TEST_HOST.try_with(|host| *host) {
+        return host;
+    }
     HOST.get().map_or(&NoSubagentHost, |host| &**host)
 }
 

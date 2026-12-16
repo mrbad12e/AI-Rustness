@@ -96,7 +96,7 @@ fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
 			args.text("new_str")?,
 			args.flag("replace_all"),
 		)?,
-		"write_file" => write_file(args.text("path")?, args.text("content")?)?,
+		"write_file" => write_file(args.text("path")?, args.text("content")?, args.flag("create_new"))?,
 		"list_dir" => {
 			let path = args.text_or("path", ".");
 			let recursive = args.flag("recursive");

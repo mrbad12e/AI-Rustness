@@ -347,6 +347,7 @@ impl permissions::Approver for ProjectApprover {
 
 
 mod token;
+mod init;
 mod denial;
 mod turn_tests;
 mod retry_tests;

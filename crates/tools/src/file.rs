@@ -478,8 +478,14 @@ impl<'a> NearMiss<'a> {
 	}
 }
 
-pub(super) fn write_file(path: &str, content: &str) -> Result<String, String> {
-	fs::write(path, content).map_err(|e| format!("write_file({}): {}", path, e))?;
+pub(super) fn write_file(path: &str, content: &str, create_new: bool) -> Result<String, String> {
+	use std::io::Write;
+	let result = if create_new {
+		fs::File::create_new(path).and_then(|mut file| file.write_all(content.as_bytes()))
+	} else {
+		fs::write(path, content)
+	};
+	result.map_err(|e| format!("write_file({}): {}", path, e))?;
 	Ok(format!("Wrote {} bytes to {}", content.len(), path))
 }
 

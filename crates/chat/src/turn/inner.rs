@@ -20,7 +20,10 @@ pub(super) async fn run_turn_inner<'a>(
     cancel: &'a CancelToken,
     tool_names: &'a [String],
     counter: Option<StepCounter>,
+    init: bool,
 ) -> Result<TurnReport> {
+    let mut explore = init;
+    let mut init_written = false;
     let mut counter = counter;
     let mut metrics = counter.as_ref().map(|_| crate::subagent::RequestMetrics::default());
     // The active API key: starts as the caller's key and is reassigned when a
@@ -95,6 +98,7 @@ pub(super) async fn run_turn_inner<'a>(
     let mut offered: Vec<tools::ToolSpec> = tools()
         .iter()
         .filter(|spec| tool_names.iter().any(|n| n == spec.name.as_ref()))
+        .filter(|spec| !init || spec.name == "write_file")
         .cloned()
         .collect();
     // MCP tools are discovered at runtime, so they cannot come from the static
@@ -155,6 +159,25 @@ pub(super) async fn run_turn_inner<'a>(
             observer.steering(&text);
         }
 
+        let exploring = std::mem::take(&mut explore);
+        let (msg, streamed) = if exploring {
+            let args = serde_json::json!({
+                "agent": "explorer",
+                "scope": "repo",
+                "task": "Inspect this repository read-only to prepare a short root AGENTS.md. Look at the README, manifests, CI and nearby docs for verified setup, build, test and lint commands, key directories, and important local conventions or gotchas. Report concrete findings with source paths. Omit guesses and generic AI advice. Do not create or edit files."
+            });
+            (
+                crate::stream::ChatResponseMessage {
+                    content: None,
+                    tool_calls: vec![chat_protocol::ToolCall::function(
+                        format!("init_explorer_{next_seq}"), SUBAGENT_TOOL, args.to_string(),
+                    )],
+                    role: "assistant".to_string(),
+                    reasoning_content: None,
+                },
+                crate::stream::StreamedOutput::default(),
+            )
+        } else {
         // Recomputed each iteration, because a fallback switch changes
         // `session.base_url`, `session.model` *and* `session.dialect` — a fallback
         // may be a different vendor, not merely a different host, so the request has
@@ -323,6 +346,8 @@ pub(super) async fn run_turn_inner<'a>(
                 prompt, msg.tool_calls.len(),
             );
         }
+        (msg, streamed)
+        };
 
         // The provider's own numbers for this request, recorded before anything
         // else is done with the reply. Every tool round is another request, and a
@@ -392,6 +417,12 @@ pub(super) async fn run_turn_inner<'a>(
         }
 
         if msg.tool_calls.is_empty() {
+            if init {
+                let message = "/init finished without creating AGENTS.md".to_string();
+                observer.warning(&message);
+                failure = Some(message);
+                break 'tool_round;
+            }
             // The model finished its answer. If the user steered while it was
             // generating, answering with a fresh request is better than
             // dropping their message until after the current answer, so go
@@ -428,6 +459,24 @@ pub(super) async fn run_turn_inner<'a>(
             observer.tool_call(&call.function.name, &call.function.arguments);
             let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
             let tool_name = call.function.name.clone();
+            let unavailable = !exploring && !tool_names.contains(&tool_name);
+            let wrong_init_call = init && !exploring
+                && (tool_name != "write_file"
+                    || args.get("path").and_then(Value::as_str) != Some("AGENTS.md")
+                    || args.get("content").and_then(Value::as_str).is_none_or(|text| text.trim().is_empty()));
+            if unavailable || wrong_init_call {
+                let reason = if wrong_init_call {
+                    "/init only permits creating AGENTS.md in the working directory"
+                } else {
+                    "this tool was not offered for this turn"
+                };
+                let result = format!("[tool error: {tool_name}]\n{reason}");
+                observer.tool_result(&tool_name, &result, true);
+                store.append_message(&session.id, *next_seq, &NewMessage::tool(&call.id, &tool_name, &result, true))?;
+                *next_seq += 1;
+                history.push(ChatMessage::tool_result(call.id, result));
+                continue;
+            }
 
             // Permission check: a session with no stored rules stays
             // unrestricted (the historical behavior). Otherwise the policy is
@@ -741,6 +790,12 @@ pub(super) async fn run_turn_inner<'a>(
                     ));
                 }
                 history.push(ChatMessage::tool_result(call.id, result_str));
+                if exploring {
+                    let message = format!("/init stopped: {reason}");
+                    observer.error(&message);
+                    failure = Some(message);
+                    break 'tool_round;
+                }
                 continue;
             }
 
@@ -802,6 +857,7 @@ pub(super) async fn run_turn_inner<'a>(
                         tool_names,
                         cancel,
                         approval,
+                        exploring,
                     ))
                     .await,
                     None,
@@ -849,7 +905,15 @@ pub(super) async fn run_turn_inner<'a>(
                 // The tool gets the same resolved path the policy just approved,
                 // so the file checked and the file opened cannot differ. Only a
                 // path argument is rewritten (see `with_resolved_paths`).
-                let args = with_resolved_paths(&tool_name, &args);
+                let args = if init {
+                    // Keep the literal destination: create_new refuses even a
+                    // dangling symlink instead of following it to a missing target.
+                    let mut args = args.clone();
+                    args["create_new"] = Value::Bool(true);
+                    args
+                } else {
+                    with_resolved_paths(&tool_name, &args)
+                };
                 let run = note_run.clone();
                 let owner = todo_owner.clone();
                 let label = todo_label.clone();
@@ -963,7 +1027,17 @@ pub(super) async fn run_turn_inner<'a>(
             )?;
             *next_seq += 1;
 
+            let init_error = (exploring && is_error).then(|| format!("/init stopped: {result_str}"));
             history.push(ChatMessage::tool_result(call.id, result_str));
+            if let Some(message) = init_error {
+                observer.error(&message);
+                failure = Some(message);
+                break 'tool_round;
+            }
+            if init && !exploring && !is_error {
+                init_written = true;
+                observer.info("Created AGENTS.md from the explorer's findings.");
+            }
 
             // The image a `read_image` call just validated. It travels as a user
             // message rather than a tool part: that is the shape every supported
@@ -1004,6 +1078,9 @@ pub(super) async fn run_turn_inner<'a>(
                 *next_seq += 1;
             }
         }
+        if init_written {
+            break 'tool_round;
+        }
         // Loop again so the model sees the tool results.
     }
 
@@ -1037,6 +1114,7 @@ pub(super) async fn delegate(
     tool_names: &[String],
     cancel: &CancelToken,
     approval: ApprovalFlow<'_>,
+    require_findings: bool,
 ) -> Result<String, String> {
     let request =
         crate::subagent::SubagentRequest::parse(args).map_err(|error| format!("{:#}", error))?;
@@ -1053,6 +1131,15 @@ pub(super) async fn delegate(
             format!(": {}", request.task)
         }
     ));
+    // `/init` grants the explorer only repository inspection tools, even if
+    // the installed persona would normally be allowed to write.
+    let read_only;
+    let tool_names = if require_findings {
+        read_only = tool_names.iter().filter(|name| name.as_str() != "write_file").cloned().collect::<Vec<_>>();
+        &read_only
+    } else {
+        tool_names
+    };
     let report = crate::subagent::run_subagent(
         client,
         options,
@@ -1067,6 +1154,14 @@ pub(super) async fn delegate(
     )
     .await
     .map_err(|error| format!("{:#}", error))?;
+    if require_findings {
+        if let Some(reason) = report.stopped.as_deref() {
+            return Err(format!("explorer stopped: {reason}"));
+        }
+        if report.cancelled || report.answer.trim().is_empty() || report.steps == 0 {
+            return Err("explorer did not return repository findings".to_string());
+        }
+    }
     let text = report.to_tool_text();
     observer.info(&format!(
         "sub-agent {} finished ({} tool call(s), session {}). {}",

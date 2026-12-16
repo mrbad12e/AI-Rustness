@@ -29,13 +29,7 @@ impl ChatSession<'_> {
             Command::Clear => return Ok(CommandOutcome::Clear),
             Command::Memory(action) => return Ok(CommandOutcome::Memory(action)),
             Command::Rewind => self.open_rewind(),
-            Command::Init => match repl::init_project() {
-                Ok(path) => self.info(format!(
-                    "Project instructions initialized at {}. Edit that file to describe the project for coding agents.",
-                    path.display()
-                )),
-                Err(error) => self.error(format!("Could not initialize project: {}", error)),
-            },
+            Command::Init => return Ok(CommandOutcome::Init),
             Command::Doctor => return Ok(CommandOutcome::Doctor),
             Command::Embed(action) => return Ok(CommandOutcome::Embed(action)),
             Command::Export(request) => return Ok(CommandOutcome::Export(request)),
@@ -293,6 +287,7 @@ impl ChatSession<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CommandOutcome {
     None,
+    Init,
     Compact,
     /// Curate notes into memory; the caller owns the model request.
     Dream,

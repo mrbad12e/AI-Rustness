@@ -88,8 +88,8 @@ pub fn tools() -> &'static [ToolSpec] {
 			),
 			ToolSpec::new(
 				"write_file",
-				"Write UTF-8 text to a file, creating or replacing it.",
-				json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to write. A leading `~` is expanded to the home directory."},"content":{"type":"string","description":"Full file content."}},"required":["path","content"],"additionalProperties":false}),
+				"Write UTF-8 text to a file, creating or replacing it. Set create_new to refuse replacement.",
+				json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to write. A leading `~` is expanded to the home directory."},"content":{"type":"string","description":"Full file content."},"create_new":{"type":"boolean","description":"Only create a new file; fail if the destination already exists."}},"required":["path","content"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"list_dir",

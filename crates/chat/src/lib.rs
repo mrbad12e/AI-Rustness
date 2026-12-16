@@ -58,7 +58,7 @@ pub use subagent::{
     set_subagent_host,
 };
 pub use tools::SubagentScope;
-pub use turn::{ApprovalFlow, FallbackTarget, Steering, fallbacks, run_turn, run_turn_with, set_fallbacks};
+pub use turn::{ApprovalFlow, FallbackTarget, Steering, fallbacks, run_init_turn, run_turn, run_turn_with, set_fallbacks};
 
 #[cfg(test)]
 pub(crate) use stream::Assembled;
