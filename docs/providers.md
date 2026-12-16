@@ -96,14 +96,19 @@ must not make a session unusable.
 
 Then it is **stored on the session row** (`sessions.dialect`, migration `013`,
 `DEFAULT 'openai'`). Request paths read the row, never the config file. That matters
-for three cases:
+when switching models or resuming a session:
 
 - A **resume** after the provider entry was edited, renamed or removed — the row is
   the authority on what the conversation was talking to.
 - `/models`, `/new` and `/clear`, which stay on the same endpoint and therefore on
   the same protocol.
-- A **fallback** (`[[fallback]]` in `.agents/config.toml`), which is the one case
-  where the protocol genuinely changes mid-session: `FallbackTarget` carries a
+- `/models` and `/provider` keep the current session. If a model becomes unavailable,
+  switch and send `continue`. The next request includes the existing conversation,
+  tool calls and results, subject to normal context limits and compaction. Switching
+  does not automatically retry the failed request. **Changing providers sends this
+  context to the new provider on the next turn.** Use `/new` before switching if
+  you don't want to share the previous transcript.
+- A **fallback** (`[[fallback]]` in `.agents/config.toml`): `FallbackTarget` carries a
   `dialect`, and the turn loop writes it to the row with the new URL. A fallback to
   Gemini from an OpenAI-compatible primary is otherwise impossible.
 - A **retired `/chat/completions`** (see [Retired chat

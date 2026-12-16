@@ -28,9 +28,7 @@ fn permissions_round_trip_and_load_by_id() {
 	let loaded = store.load_session(&session.id).unwrap();
 	assert_eq!(loaded.session.permissions, rules);
 
-	store
-		.update_permissions(&session.id, &rules[..1])
-		.unwrap();
+	store.update_permissions(&session.id, &rules[..1]).unwrap();
 	let loaded = store.load_session(&session.id).unwrap();
 	assert_eq!(loaded.session.permissions, rules[..1].to_vec());
 
@@ -38,7 +36,6 @@ fn permissions_round_trip_and_load_by_id() {
 	let plain = new_session(&mut store, "model-b");
 	assert!(plain.permissions.is_empty());
 }
-
 
 #[test]
 fn sandbox_grants_round_trip_and_load_empty_by_default() {
@@ -69,6 +66,72 @@ fn sandbox_grants_round_trip_and_load_empty_by_default() {
 }
 
 #[test]
+fn switching_models_keeps_the_conversation_and_tool_results() {
+	let mut store = Store::open_in_memory().unwrap();
+	let mut session = new_session(&mut store, "model-a");
+	let id = session.id.clone();
+	let calls =
+		r#"[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}}]"#;
+	store
+		.append_message(&id, 1, &NewMessage::user("Inspect the file"))
+		.unwrap();
+	store
+		.append_message(&id, 2, &NewMessage::assistant(None, Some(calls), None))
+		.unwrap();
+	store
+		.append_message(
+			&id,
+			3,
+			&NewMessage::tool("c1", "read_file", "file contents", false),
+		)
+		.unwrap();
+
+	let original = session.clone();
+	store
+		.switch_model(
+			&mut session,
+			&original.provider,
+			&original.base_url,
+			"model-b",
+			&original.dialect,
+			Some(8192),
+		)
+		.unwrap();
+	assert_eq!(session.id, id);
+	assert_eq!(session.model, "model-b");
+	assert_eq!(
+		store.load_session(&id).unwrap().session.context_window,
+		8192
+	);
+
+	store
+		.switch_model(
+			&mut session,
+			"other",
+			"https://other.example",
+			"model-c",
+			"anthropic",
+			None,
+		)
+		.unwrap();
+	assert_eq!(session.id, id);
+	assert_eq!(session.context_window, 0);
+	store
+		.append_message(&session.id, 4, &NewMessage::user("continue"))
+		.unwrap();
+	let loaded = store.load_session(&id).unwrap();
+	assert_eq!(loaded.session.dialect, "anthropic");
+	assert_eq!(loaded.session.model, "model-c");
+	assert_eq!(loaded.session.context_window, 0);
+	let messages = loaded.messages;
+	assert_eq!(messages[1].content.as_deref(), Some("Inspect the file"));
+	assert_eq!(messages[2].tool_calls_json.as_deref(), Some(calls));
+	assert_eq!(messages[3].tool_call_id.as_deref(), Some("c1"));
+	assert_eq!(messages[3].content.as_deref(), Some("file contents"));
+	assert_eq!(messages[4].content.as_deref(), Some("continue"));
+}
+
+#[test]
 fn update_provider_switches_the_session_endpoint_and_model() {
 	let mut store = Store::open_in_memory().unwrap();
 	let session = store
@@ -93,6 +156,7 @@ fn update_provider_switches_the_session_endpoint_and_model() {
 			"https://api.anthropic.com",
 			"claude-3-5-sonnet",
 			"anthropic",
+			0,
 		)
 		.unwrap();
 
@@ -119,8 +183,6 @@ fn a_session_without_a_dialect_is_openai() {
 #[test]
 fn update_provider_on_a_missing_session_is_an_error() {
 	let mut store = Store::open_in_memory().unwrap();
-	let result = store.update_provider("nonexistent", "p", "http://x", "m", "openai");
+	let result = store.update_provider("nonexistent", "p", "http://x", "m", "openai", 0);
 	assert!(result.is_err());
 }
-
-

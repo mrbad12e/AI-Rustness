@@ -190,8 +190,7 @@ impl ChatSession<'_> {
         Ok(())
     }
 
-    /// Start a session on the provider and model the user picked, keeping this
-    /// session's prompt and tool policy.
+    /// Change the request target without resetting the transcript or session state.
     pub(super) fn adopt_provider_model(
         &mut self,
         provider: &str,
@@ -201,37 +200,22 @@ impl ChatSession<'_> {
         context_window: Option<usize>,
         api_key: String,
     ) -> Result<()> {
-        let (cwd, system_prompt, permissions) = (
-            self.session.cwd.clone(),
-            self.session.system_prompt.clone(),
-            self.session.permissions.clone(),
-        );
-        let options_json = self.options.to_json();
-        self.session = self.store.create_session(store::NewSession {
+        self.store.switch_model(
+            &mut self.session,
             provider,
             base_url,
             model,
-            // The row is the authority on the protocol: switching provider in the
-            // TUI has to switch the wire with it.
-            dialect: dialect.as_str(),
-            cwd: &cwd,
-            system_prompt: &system_prompt,
-            options_json: &options_json,
-            context_window: context_window.map_or(0, |window| window as i64),
-            // Keep the current tool policy across the switch.
-            permissions: &permissions,
-            ..store::NewSession::default()
-        })?;
+            dialect.as_str(),
+            context_window,
+        )?;
         self.api_key = api_key;
-        self.next_seq = 1;
         self.remember_active();
-        self.adopt_screen();
-        self.rebuild_history();
+        self.app.set_title(session_title(&self.session));
+        self.update_context_gauge();
         Ok(())
     }
 
-    /// Switches this session's model while staying on its provider. Follows the
-    /// same new-session-row rule [`Self::adopt_provider_model`] does.
+    /// Switches this session's model while staying on its provider.
     pub(super) fn switch_model(
         &mut self,
         model: &str,

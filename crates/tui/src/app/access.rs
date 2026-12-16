@@ -5,6 +5,10 @@ impl App {
         &self.title
     }
 
+    pub fn set_title(&mut self, title: impl Into<String>) {
+        self.title = title.into();
+    }
+
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }

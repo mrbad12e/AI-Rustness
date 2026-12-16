@@ -237,6 +237,7 @@ pub(super) async fn run_turn_inner<'a>(
                             &session.base_url,
                             &session.model,
                             &session.dialect,
+                            session.context_window,
                         ) {
                             observer.warning(&format!(
                                 "could not persist the switch to {}: {err:#}",
@@ -270,6 +271,7 @@ pub(super) async fn run_turn_inner<'a>(
                         session.provider = next.provider.clone();
                         session.base_url = next.base_url.clone();
                         session.model = next.model.clone();
+                        session.context_window = 0; // Fallback targets don't advertise a window.
                         // A fallback may be a different vendor, so the protocol
                         // switches with the endpoint. Persisted together, because a
                         // resumed session that kept the old dialect would send an
@@ -282,6 +284,7 @@ pub(super) async fn run_turn_inner<'a>(
                             &session.base_url,
                             &session.model,
                             &session.dialect,
+                            session.context_window,
                         ) {
                             observer.warning(&format!(
                                 "could not persist fallback switch: {err:#}"

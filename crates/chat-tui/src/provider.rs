@@ -196,11 +196,10 @@ impl ChatSession<'_> {
                     dialect,
                     &model,
                     context_window,
-                    key.clone(),
+                    key,
                 )?;
-                self.next_seq = 1;
                 self.info(format!(
-                    "Switched to provider '{}' ({}), model '{}' (new session {}).",
+                    "Switched to provider '{}' ({}), model '{}' (session {}).",
                     self.session.provider,
                     chat::Dialect::parse(&self.session.dialect).label(),
                     self.session.model,
@@ -215,7 +214,7 @@ impl ChatSession<'_> {
 /// Fetches a provider's models and starts the model-selection step.
 ///
 /// `dialect` is carried into the flow rather than re-derived later: the model step
-/// creates the session row, and that row is the authority on which protocol the
+/// updates the session row, and that row is the authority on which protocol the
 /// endpoint is spoken in.
 pub(super) async fn fetch_models_flow(
     client: &Client,
@@ -246,6 +245,7 @@ pub(super) async fn fetch_models_flow(
                 ));
                 models.push((model.id, window));
             }
+            text.push_str("\nThe next turn will share this conversation and tool results with the selected provider.");
             text.push_str("\nChoose model index to chat (default 0, 'cancel' to abort):");
             app.apply(Update::Info(text));
             Ok(Some(ProviderFlow::choose_model(

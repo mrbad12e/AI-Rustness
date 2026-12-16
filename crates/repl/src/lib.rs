@@ -1139,9 +1139,6 @@ impl<'a> ReplContext<'a> {
             self.client,
             self.session,
             self.api_key,
-            self.options,
-            self.history,
-            self.next_seq,
             self.store,
             &mut observer,
         )
@@ -1155,9 +1152,6 @@ impl<'a> ReplContext<'a> {
             self.client,
             self.session,
             self.api_key,
-            self.options,
-            self.history,
-            self.next_seq,
             self.store,
             &mut observer,
         )

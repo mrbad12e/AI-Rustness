@@ -322,12 +322,33 @@ impl Store {
 		Ok(())
 	}
 
-	/// Updates the session's provider, base URL, model and wire dialect, so a
-	/// fallback switch persists and a resumed session keeps the provider it ended
-	/// on — including the *protocol* that provider speaks, which is why the
-	/// dialect is written here rather than inferred on read: a fallback to a
-	/// different vendor is the one case where the endpoint's shape genuinely
-	/// changes mid-session. Returns an error if the session does not exist.
+	/// Switch the live session only after the entire selection is persisted.
+	/// History, compaction and the next message sequence belong to the session.
+	pub fn switch_model(
+		&mut self,
+		session: &mut Session,
+		provider: &str,
+		base_url: &str,
+		model: &str,
+		dialect: &str,
+		window: Option<usize>,
+	) -> Result<()> {
+		let context_window = i64::try_from(window.unwrap_or_default())?;
+		let dialect = if dialect.trim().is_empty() {
+			"openai"
+		} else {
+			dialect
+		};
+		self.update_provider(&session.id, provider, base_url, model, dialect, context_window)?;
+		session.provider = provider.into();
+		session.base_url = base_url.into();
+		session.model = model.into();
+		session.dialect = dialect.into();
+		session.context_window = context_window;
+		Ok(())
+	}
+
+	/// Persist the endpoint, protocol and model limits together for resume.
 	pub fn update_provider(
 		&mut self,
 		session_id: &str,
@@ -335,6 +356,7 @@ impl Store {
 		base_url: &str,
 		model: &str,
 		dialect: &str,
+		context_window: i64,
 	) -> Result<()> {
 		let dialect = if dialect.trim().is_empty() {
 			"openai"
@@ -343,10 +365,10 @@ impl Store {
 		};
 		let changed = self.conn.execute(
 			"UPDATE sessions
-			 SET provider = ?1, base_url = ?2, model = ?3, dialect = ?4,
+			 SET provider = ?1, base_url = ?2, model = ?3, dialect = ?4, context_window = ?5,
 			     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-			 WHERE id = ?5",
-			params![provider, base_url, model, dialect, session_id],
+			 WHERE id = ?6",
+			params![provider, base_url, model, dialect, context_window, session_id],
 		)?;
 		if changed == 0 {
 			bail!("session {} not found", session_id);

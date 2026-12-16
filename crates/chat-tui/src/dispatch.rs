@@ -46,13 +46,10 @@ pub(super) async fn run_submission(
         return Ok(SubmissionResult::Continue);
     }
     if let Some(flow) = state.provider_flow.take() {
-        let previous = chat.row().id.clone();
+        let previous_window = chat.row().context_window;
         state.provider_flow = chat.advance_provider_flow(flow, &text, client).await?;
-        if chat.row().id != previous {
-            // The chosen model may report a different context window, and the new
-            // session gets its own TODO list and jobs.
+        if chat.row().context_window != previous_window {
             *context_alert = context::ContextAlert::default();
-            chat.reset_session_scoped_state();
         }
         return Ok(SubmissionResult::Continue);
     }
