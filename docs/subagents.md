@@ -17,7 +17,7 @@ Companion documents: [`tools.md`](tools.md) (the `subagent` tool as a tool),
 | You want… | Look at |
 | --- | --- |
 | To delegate from a prompt | [`@<agent>` now means "delegate"](#the-user-facing-change-agent-means-delegate) |
-| To know why `@explorer` did not change the session | [It is one turn, not activation](#three-ways-to-reach-a-subagent) |
+| To know why `@explorer` did not change the session | [It is one turn, not activation](#how-to-reach-a-sub-agent) |
 | To know what the child may do | [The rules](#the-rules-a-child-runs-under) — this is the part to get right |
 | To run a sub-agent on another provider or model | [`agent` / `model` / `provider`](#choosing-provider-model-and-persona) |
 | To keep a web researcher out of the repository | [`scope`](#lanes-scope) |
@@ -57,7 +57,7 @@ Delegation is still **one turn**. It does not activate the agent, does not chang
 the session's prompt, and does not touch `sessions.permissions`. `/agents <name>`
 is still what activation means.
 
-## Three ways to reach a sub-agent
+## How to reach a sub-agent
 
 1. **`@<agent>` in a prompt** — the mention block tells the model to delegate to
    that agent. Works in the REPL, `--prompt`, and the TUI, because all three go
@@ -65,9 +65,10 @@ is still what activation means.
 2. **The model decides** — the system prompt says to use `subagent` when a request
    would otherwise mean reading many files, and to do the work directly when it is
    one edit. This is a heuristic, not a rule.
-3. **`agent` omitted or `general`** — no persona: the child gets the parent's tools
-   (minus the excluded ones) and a standalone sub-agent prompt. Useful for "summarize
-   this subsystem" without inventing an agent first.
+
+Both paths require an explicit `agent` from `list_subagents` or `/agents`.
+`general` is an ordinary name: it works only if installed. If no agents are
+installed, do the work directly or install an agent first.
 
 ## Choosing provider, model, and persona
 
@@ -334,7 +335,7 @@ already done in it:
 | Failure | Reported as |
 | --- | --- |
 | no `task` in the arguments | `'task' is required` |
-| unknown agent name | names `/agents`, and says to omit `agent` instead |
+| missing, blank, or unknown agent | asks for an installed name from `list_subagents`; no child starts |
 | provider not in `config.json` | names the provider and `/provider` |
 | already at the depth cap | "a sub-agent may not delegate to another one" |
 | no tools the child could use | says the delegation would have nothing to work with |

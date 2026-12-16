@@ -159,7 +159,7 @@ pub(super) fn tool_view(name: &str, arguments: &str) -> ToolView {
         "subagent" => parse_string_field(arguments, "task").map(|task| TypedView::Subagent {
             agent: parse_string_field(arguments, "agent")
                 .filter(|agent| !agent.trim().is_empty())
-                .unwrap_or_else(|| "general".to_string()),
+                .unwrap_or_else(|| "(unspecified)".to_string()),
             task: Command::new(task),
         }),
         _ => None,

@@ -41,7 +41,7 @@ fn compose_subagent_prompt_includes_established_notes_block() {
         skills: String::new(),
         permissions: vec![],
     };
-    let request = SubagentRequest::parse(&json!({"task": "find the parser"})).unwrap();
+    let request = SubagentRequest::parse(&json!({"agent": "explorer", "task": "find the parser"})).unwrap();
     let notes = vec![digest("src/parse.rs", "the tokenizer is hand-written")];
 
     let with_notes = compose_subagent_prompt(&parent, &target, &["grep"], &request, &notes, notes.len());
@@ -74,7 +74,7 @@ fn the_child_prompt_frames_the_run_and_names_its_tools() {
         skills: String::new(),
         permissions: vec![],
     };
-    let request = SubagentRequest::parse(&json!({"task": "find the parser"})).unwrap();
+    let request = SubagentRequest::parse(&json!({"agent": "explorer", "task": "find the parser"})).unwrap();
     let prompt = compose_subagent_prompt(&parent, &target, &["read_file", "grep"], &request, &[], 0);
 
     // The persona comes first, as the child's own instructions.
@@ -108,7 +108,7 @@ fn the_child_prompt_frames_the_run_and_names_its_tools() {
 
 
 #[test]
-fn a_persona_less_child_gets_a_standalone_prompt() {
+fn an_agent_with_empty_instructions_gets_a_standalone_prompt() {
     let parent = parent_session(vec![]);
     let target = SubagentTarget {
         provider: "test".to_string(),
@@ -116,12 +116,12 @@ fn a_persona_less_child_gets_a_standalone_prompt() {
         api_key: String::new(),
         model: "model-a".to_string(),
         dialect: chat_protocol::Dialect::OpenAi,
-        agent: String::new(),
+        agent: "explorer".to_string(),
         system_prompt: String::new(),
         skills: String::new(),
         permissions: vec![],
     };
-    let request = SubagentRequest::parse(&json!({"task": "t"})).unwrap();
+    let request = SubagentRequest::parse(&json!({"agent": "explorer", "task": "t"})).unwrap();
     let prompt = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[], 0);
     // Without an agent there is still an identity, not an empty system prompt.
     assert!(prompt.starts_with("You are a sub-agent"));
@@ -145,7 +145,7 @@ fn the_child_prompt_names_installed_skills_when_the_host_supplies_them() {
         skills: String::new(),
         permissions: vec![],
     };
-    let request = SubagentRequest::parse(&json!({"task": "t"})).unwrap();
+    let request = SubagentRequest::parse(&json!({"agent": "explorer", "task": "t"})).unwrap();
 
     // Nothing installed / not supplied: absent rather than an empty section.
     let plain = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[], 0);
@@ -166,7 +166,7 @@ fn a_missing_host_refuses_rather_than_granting_more() {
     // back to an unrestricted child would be worse than failing.
     let host = NoSubagentHost;
     let parent = parent_session(vec![]);
-    let request = SubagentRequest::parse(&json!({"task": "t"})).unwrap();
+    let request = SubagentRequest::parse(&json!({"agent": "explorer", "task": "t"})).unwrap();
     let error = host.resolve(&request, &parent).unwrap_err();
     assert!(format!("{error:#}").contains("delegation is not available"));
 }

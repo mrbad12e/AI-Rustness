@@ -51,13 +51,13 @@ impl HarnessSubagentHost {
     fn provider(
         &self,
         request: &SubagentRequest,
-        agent: Option<&agents::Agent>,
+        agent: &agents::Agent,
         parent: &Session,
     ) -> (String, String, chat::Dialect) {
         let name = request
             .provider
             .clone()
-            .or_else(|| agent.and_then(|agent| agent.provider.clone()))
+            .or_else(|| agent.provider.clone())
             .unwrap_or_else(|| parent.provider.clone());
 
         if name == parent.provider {
@@ -79,16 +79,11 @@ impl HarnessSubagentHost {
 
     /// The model a delegation should use: the request's choice, then the agent's
     /// preference, then the parent's.
-    fn model(
-        &self,
-        request: &SubagentRequest,
-        agent: Option<&agents::Agent>,
-        parent: &Session,
-    ) -> String {
+    fn model(&self, request: &SubagentRequest, agent: &agents::Agent, parent: &Session) -> String {
         request
             .model
             .clone()
-            .or_else(|| agent.and_then(|agent| agent.model.clone()))
+            .or_else(|| agent.model.clone())
             .unwrap_or_else(|| parent.model.clone())
     }
 }
@@ -102,20 +97,15 @@ pub use permissions::bounded_rules;
 
 impl SubagentHost for HarnessSubagentHost {
     fn resolve(&self, request: &SubagentRequest, parent: &Session) -> Result<SubagentTarget> {
-        let agent = if request.agent.is_empty() {
-            None
-        } else {
-            let store = agents::AgentStore::open().context("opening the agent directory")?;
-            Some(store.get(&request.agent)?.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no agent called '{}'; /agents lists the installed ones. Omit 'agent' to run \
-                     with the tools this session already has.",
-                    request.agent
-                )
-            })?)
-        };
+        let store = agents::AgentStore::open().context("opening the agent directory")?;
+        let agent = store.get(&request.agent)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "no agent called '{}'; use list_subagents or /agents to see installed agents",
+                request.agent
+            )
+        })?;
 
-        let (provider, base_url, dialect) = self.provider(request, agent.as_ref(), parent);
+        let (provider, base_url, dialect) = self.provider(request, &agent, parent);
         if base_url.trim().is_empty() {
             anyhow::bail!(
                 "provider '{provider}' is not in ~/.agents/config.json; add it with /provider or \
@@ -132,15 +122,8 @@ impl SubagentHost for HarnessSubagentHost {
                 .map(|provider| provider.key.clone())
                 .unwrap_or_default()
         };
-        let model = self.model(request, agent.as_ref(), parent);
-        let permissions = bounded_rules(
-            &parent.permissions,
-            agent
-                .as_ref()
-                .map(|agent| agent.permissions.as_slice())
-                .unwrap_or(&[]),
-            &parent.cwd,
-        );
+        let model = self.model(request, &agent, parent);
+        let permissions = bounded_rules(&parent.permissions, &agent.permissions, &parent.cwd);
 
         Ok(SubagentTarget {
             provider,
@@ -148,11 +131,8 @@ impl SubagentHost for HarnessSubagentHost {
             api_key,
             model,
             dialect,
-            agent: request.agent.clone(),
-            system_prompt: agent
-                .as_ref()
-                .map(|agent| agent.system_prompt.clone())
-                .unwrap_or_default(),
+            agent: agent.name,
+            system_prompt: agent.system_prompt,
             // A skill is readable by now (`skill_read_rules` in the scope below),
             // but its path is absolute and outside the child's cwd, so the prompt
             // has to name it. `None` when nothing is installed.

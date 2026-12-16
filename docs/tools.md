@@ -452,7 +452,7 @@ synthetic target.
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
-| `subagent` | `task` (required), `agent`, `model`, `provider` | Runs one task in its own session and returns the child's final message |
+| `subagent` | `task` and `agent` (required), `scope`, `effort`, `model`, `provider` | Runs one task in its own session and returns the child's final message |
 
 `subagent` is the one tool **not** executed by `execute_tool`: it needs to await a
 whole nested turn, and `execute_tool` is synchronous. `chat::run_turn` intercepts

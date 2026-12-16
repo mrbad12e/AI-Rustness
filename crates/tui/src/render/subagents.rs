@@ -40,10 +40,10 @@ impl SubagentStatus {
 }
 
 impl SubagentRow {
-    /// The child's persona, or `general` for a delegation that named none.
+    /// Older delegations may not have recorded an agent.
     pub(crate) fn persona(&self) -> &str {
         if self.agent.trim().is_empty() {
-            "general"
+            "(unspecified)"
         } else {
             self.agent.as_str()
         }

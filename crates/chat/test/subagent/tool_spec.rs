@@ -4,9 +4,7 @@ use super::*;
 fn the_tool_spec_is_the_one_the_parser_reads() {
     let spec = tool_spec().expect("subagent is a registered tool");
     assert_eq!(spec.name, "subagent");
-    let required = spec.parameters["required"].as_array().unwrap();
-    assert_eq!(required.len(), 1);
-    assert_eq!(required[0], "task");
+    assert_eq!(spec.parameters["required"], json!(["task", "agent"]));
     // The description has to say the two things that make the call work: a
     // self-contained task, and that the child cannot delegate.
     assert!(spec.description.contains("self-contained"));

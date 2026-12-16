@@ -41,10 +41,6 @@ use crate::turn::{ApprovalFlow, run_turn_with};
 /// nested turn runs on the same thread, so depth is stack depth too.
 pub const MAX_SUBAGENT_DEPTH: u8 = 1;
 
-/// The built-in agent name that means "no persona": run the same tools the parent
-/// has, with no instructions beyond the delegation framing.
-pub const GENERAL_AGENT: &str = "general";
-
 thread_local! {
     /// Delegation depth of the turn running on this thread.
     ///
@@ -94,7 +90,7 @@ pub struct SubagentTarget {
     /// host resolves it from the credentials file, so this crate still knows nothing
     /// about `~/.agents`.
     pub dialect: chat_protocol::Dialect,
-    /// The persona to record on the session row, empty for none.
+    /// The installed agent to record on the session row.
     pub agent: String,
     /// The instructions the sub-agent runs under.
     pub system_prompt: String,
@@ -156,7 +152,7 @@ fn subagent_host() -> &'static dyn SubagentHost {
 pub struct SubagentRequest {
     /// The self-contained prompt the child receives.
     pub task: String,
-    /// The agent to run as; empty for none.
+    /// The installed agent to run as, verified by the host.
     pub agent: String,
     /// Which lane the child may work in. Narrower than the parent's tool list.
     pub scope: tools::SubagentScope,
@@ -193,15 +189,9 @@ impl SubagentRequest {
         let task = field("task").ok_or_else(|| {
             anyhow::anyhow!("subagent: 'task' is required and must describe the whole job")
         })?;
-        let agent = field("agent").unwrap_or_default();
-        // `general` is spelled out in the description as "no persona"; treating it
-        // as a name would fail with "no agent called general" for a model that
-        // took that literally.
-        let agent = if agent.eq_ignore_ascii_case(GENERAL_AGENT) {
-            String::new()
-        } else {
-            agent
-        };
+        let agent = field("agent").ok_or_else(|| {
+            anyhow::anyhow!("subagent: 'agent' is required; choose a name from list_subagents")
+        })?;
         let scope = match args.get("scope").and_then(Value::as_str) {
             Some(raw) => tools::SubagentScope::parse(raw).ok_or_else(|| {
                 anyhow::anyhow!(
