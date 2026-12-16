@@ -437,14 +437,10 @@ pub async fn run_chat(
         // poll for it; `tick` reports whether reaping one changed the screen.
         dirty |= chat.app().tick();
 
-        // The shells panel draws each job's latest output line, and a running job
-        // appends to it with no update channel — so while one runs (or the panel is
-        // open) the panel is the only thing on screen that moves, and it must be
-        // repainted. An open agent form is likewise driven by its own key handling.
-        if chat.app().running_shells() > 0
-            || chat.app().shell_picker().is_some()
-            || chat.app().agent_form().is_some()
-        {
+        // Only the open shells panel needs periodic repaints: a running job
+        // can append output without sending an update. The shell count, form
+        // edits and form generation results are already covered above.
+        if chat.app().shell_picker().is_some() && chat.app().running_shells() > 0 {
             dirty = true;
         }
 

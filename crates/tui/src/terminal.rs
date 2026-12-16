@@ -1,16 +1,18 @@
 //! Terminal lifecycle: raw mode, alternate screen, and drawing.
 
-use std::io::{self, Stdout};
+use std::io::{self, BufWriter, Stdout, Write};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste};
+#[cfg(not(windows))]
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, size,
-};
 use crossterm::style::Print;
+use crossterm::terminal::{
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, size,
+};
 use crossterm::{execute, queue};
 
 use crate::app::App;
@@ -19,13 +21,15 @@ use crate::render;
 /// Owns the terminal for the lifetime of the TUI. Dropping it restores the
 /// previous screen and cooked input mode, including on `?`/panic unwinds.
 pub struct Terminal {
-    out: Stdout,
+    out: BufWriter<Stdout>,
 }
 
 impl Terminal {
     pub fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
-        let mut out = io::stdout();
+        // Stdout can flush mid-frame. Batch ANSI writes even when the terminal
+        // (or multiplexer) does not support synchronized updates.
+        let mut out = BufWriter::with_capacity(64 * 1024, io::stdout());
         if let Err(error) = execute!(
             out,
             EnterAlternateScreen,
@@ -51,12 +55,7 @@ impl Terminal {
 
     pub fn draw(&mut self, app: &mut App) -> io::Result<()> {
         let (width, height) = size()?;
-        queue!(self.out, Hide)?;
-        let cursor = render::draw(&mut self.out, app, width, height)?;
-        if cursor.visible {
-            queue!(self.out, MoveTo(cursor.x, cursor.y), Show)?;
-        }
-        io::Write::flush(&mut self.out)
+        draw_frame(&mut self.out, app, width, height)
     }
 
     /// Enables or disables terminal mouse reporting. Disabling it hands drag
@@ -98,6 +97,26 @@ impl Drop for Terminal {
     }
 }
 
+/// Keep the previous frame visible while the emulator processes the clear,
+/// repaint and cursor update. End the synchronized update even on a render error.
+pub(crate) fn draw_frame(
+    out: &mut impl Write,
+    app: &mut App,
+    width: u16,
+    height: u16,
+) -> io::Result<()> {
+    let frame = (|| {
+        queue!(out, BeginSynchronizedUpdate, Hide)?;
+        let cursor = render::draw(out, app, width, height)?;
+        if cursor.visible {
+            queue!(out, MoveTo(cursor.x, cursor.y), Show)?;
+        }
+        Ok(())
+    })();
+    let end = execute!(out, EndSynchronizedUpdate);
+    frame.and(end)
+}
+
 /// Mouse reporting modes, deliberately not crossterm's `EnableMouseCapture`:
 /// that also turns on `?1003h` any-motion tracking, and every motion event used
 /// to force a full transcript relayout.
@@ -119,6 +138,7 @@ pub(crate) fn restore_sequence(out: &mut impl io::Write) {
     let _ = execute!(out, PopKeyboardEnhancementFlags);
     let _ = execute!(
         out,
+        EndSynchronizedUpdate,
         DisableMouseCapture,
         DisableBracketedPaste,
         Show,

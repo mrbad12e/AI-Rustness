@@ -66,3 +66,9 @@ commands and mentions. Parse tool arguments once per update, not per frame.
 or collapse state must call `invalidate_layout()`; compare cached and uncached rendering
 in tests. Avoid enabling any-motion mouse tracking. Ctrl-G toggles mouse capture for
 native selection, Esc requests cancellation and Ctrl-B manages user background shells.
+
+`Terminal` buffers each repaint and brackets it with synchronized-update commands so
+supporting terminals present the finished frame, not the intermediate screen clear.
+Terminals that ignore the commands still receive the buffered repaint. Only poll for
+repaints when visible content can change without an input event or update, such as
+output from a running job in the open shells panel.

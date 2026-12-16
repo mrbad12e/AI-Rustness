@@ -1,4 +1,65 @@
 use super::*;
+use std::io::{self, Write};
+
+#[derive(Default)]
+struct FrameOutput {
+    bytes: Vec<u8>,
+    flushes: Vec<usize>,
+    fail_on_clear: bool,
+}
+
+impl Write for FrameOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.fail_on_clear && bytes == b"\x1b[2J" {
+            return Err(io::Error::other("clear failed"));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushes.push(self.bytes.len());
+        Ok(())
+    }
+}
+
+#[test]
+fn repaint_synchronizes_the_clear_contents_and_visible_cursor() {
+    use crate::terminal::draw_frame;
+
+    let mut app = App::new("test title");
+    let mut out = FrameOutput::default();
+    draw_frame(&mut out, &mut app, 80, 24).unwrap();
+    let screen = std::str::from_utf8(&out.bytes).unwrap();
+
+    assert!(screen.starts_with("\x1b[?2026h\x1b[?25l"), "{screen:?}");
+    assert!(screen.find("\x1b[2J").unwrap() < screen.find("test title").unwrap());
+    assert!(screen.ends_with("\x1b[24;3H\x1b[?25h\x1b[?2026l"), "{screen:?}");
+    assert_eq!(out.flushes, [out.bytes.len()]);
+
+    // At a small size the agent form has no editable field and hides the cursor.
+    app.start_agent_form();
+    let mut out = FrameOutput::default();
+    draw_frame(&mut out, &mut app, 16, 4).unwrap();
+    let screen = std::str::from_utf8(&out.bytes).unwrap();
+    assert!(screen.starts_with("\x1b[?2026h\x1b[?25l"));
+    assert!(screen.ends_with("\x1b[?2026l"));
+    assert!(!screen.contains("\x1b[?25h"));
+    assert_eq!(out.flushes, [out.bytes.len()]);
+}
+
+#[test]
+fn render_error_still_ends_and_flushes_the_synchronized_update() {
+    let mut app = App::new("test title");
+    let mut out = FrameOutput {
+        fail_on_clear: true,
+        ..FrameOutput::default()
+    };
+    let error = crate::terminal::draw_frame(&mut out, &mut app, 80, 24).unwrap_err();
+    assert_eq!(error.to_string(), "clear failed");
+    assert!(out.bytes.ends_with(b"\x1b[?2026l"));
+    assert_eq!(out.flushes, [out.bytes.len()]);
+}
 
 #[test]
 fn terminal_restore_disables_mouse_tracking() {
@@ -17,6 +78,10 @@ fn terminal_restore_disables_mouse_tracking() {
     assert!(
         sequence.contains("\x1b[?1049l"),
         "restore must leave the alternate screen: {sequence:?}"
+    );
+    assert!(
+        sequence.find("\x1b[?2026l").unwrap() < sequence.find("\x1b[?1049l").unwrap(),
+        "restore must end synchronization before leaving the alternate screen: {sequence:?}"
     );
     #[cfg(not(windows))]
     assert!(
