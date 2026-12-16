@@ -435,8 +435,9 @@ fn blocked_or_empty(parsed: &Value) -> Failure {
 fn usage_of(parsed: &Value) -> Option<TokenUsage> {
     let usage = parsed.get("usageMetadata")?;
     let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-    let reported = TokenUsage::new(count("promptTokenCount"), count("candidatesTokenCount"));
-    reported.is_reported().then_some(reported)
+    let mut reported = TokenUsage::new(count("promptTokenCount"), count("candidatesTokenCount"));
+    reported.reasoning = usage["thoughtsTokenCount"].as_u64();
+    (reported.is_reported() || reported.reasoning.is_some()).then_some(reported)
 }
 
 fn error_message(error: &Value) -> Option<String> {

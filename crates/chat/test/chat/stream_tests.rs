@@ -345,6 +345,7 @@ fn gemini_stream_appends_parts_and_keeps_whole_function_calls() {
     // Thoughts are billed on some tiers and not others, so they are left out: a
     // `/cost` that changed with the tier would be worse than one that is low.
     assert_eq!(usage.output, 9);
+    assert_eq!(usage.reasoning, Some(5));
 }
 
 #[test]

@@ -675,7 +675,13 @@ impl Assembled {
     /// why this replaces.
     pub(crate) fn push_usage(&mut self, usage: TokenUsage) {
         if usage.is_reported() {
-            self.usage = Some(usage);
+            let previous = self.usage.and_then(|counts| counts.reasoning);
+            self.usage = Some(TokenUsage {
+                reasoning: usage.reasoning.or(previous),
+                ..usage
+            });
+        } else if usage.reasoning.is_some() {
+            self.usage.get_or_insert_default().reasoning = usage.reasoning;
         }
     }
 

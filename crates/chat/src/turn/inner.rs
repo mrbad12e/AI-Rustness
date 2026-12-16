@@ -22,6 +22,7 @@ pub(super) async fn run_turn_inner<'a>(
     counter: Option<StepCounter>,
 ) -> Result<TurnReport> {
     let mut counter = counter;
+    let mut metrics = counter.as_ref().map(|_| crate::subagent::RequestMetrics::default());
     // The active API key: starts as the caller's key and is reassigned when a
     // fallback switch changes the provider. A local `String` rather than a
     // reborrow of the parameter, because the parameter is `&str` and the
@@ -312,6 +313,10 @@ pub(super) async fn run_turn_inner<'a>(
                     break 'tool_round;
                 }
             };
+
+        if let Some(metrics) = &mut metrics {
+            metrics.record(session, msg.reasoning_content.as_deref(), streamed.usage);
+        }
 
         // The provider's own numbers for this request, recorded before anything
         // else is done with the reply. Every tool round is another request, and a
@@ -1001,6 +1006,7 @@ pub(super) async fn run_turn_inner<'a>(
         .map(|counter| counter.steps())
         .unwrap_or(0);
     Ok(TurnReport {
+        metrics,
         steps,
         cancelled: cancel.is_cancelled(),
         failure,
@@ -1057,14 +1063,15 @@ pub(super) async fn delegate(
     .map_err(|error| format!("{:#}", error))?;
     let text = report.to_tool_text();
     observer.info(&format!(
-        "sub-agent {} finished ({} tool call(s), session {}).",
+        "sub-agent {} finished ({} tool call(s), session {}). {}",
         if report.agent.is_empty() {
             "run".to_string()
         } else {
             format!("'{}'", report.agent)
         },
         report.steps,
-        report.session_id
+        report.session_id,
+        report.diagnostics.lines().next().unwrap_or_default(),
     ));
     Ok(text)
 }

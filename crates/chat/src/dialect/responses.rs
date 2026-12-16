@@ -317,8 +317,9 @@ fn flatten_text(value: &Value) -> Option<String> {
 fn usage_of(parsed: &Value) -> Option<TokenUsage> {
     let usage = parsed.get("usage")?;
     let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-    let reported = TokenUsage::new(count("input_tokens"), count("output_tokens"));
-    reported.is_reported().then_some(reported)
+    let mut reported = TokenUsage::new(count("input_tokens"), count("output_tokens"));
+    reported.reasoning = usage["output_tokens_details"]["reasoning_tokens"].as_u64();
+    (reported.is_reported() || reported.reasoning.is_some()).then_some(reported)
 }
 
 fn error_message(error: &Value) -> Option<String> {

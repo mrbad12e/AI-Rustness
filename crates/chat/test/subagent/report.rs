@@ -1,8 +1,67 @@
 use super::*;
+use crate::subagent::RequestMetrics;
+use std::time::Duration;
+
+#[test]
+fn hidden_streamed_reasoning_counts_without_exposing_text() {
+    let mut session = parent_session(vec![]);
+    session.model = "nvidia/nemotron-3.5-super-vl-120b-a12b".into();
+    let mut options = SessionOptions::default();
+    options.set_effort("off").unwrap();
+    struct Hidden;
+    impl ChatObserver for Hidden {
+        fn thinking_delta(&mut self, _: &str) {
+            panic!("thinking off must suppress observer output");
+        }
+    }
+    let mut observer = Hidden;
+    let mut stream = crate::dialect::openai::wire().streamer(false, &mut observer);
+    stream.payload(r#"{"choices":[{"delta":{"reasoning":"ø🦀"}}]}"#).unwrap();
+    stream.payload(r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":7}}"#).unwrap();
+    stream.payload(r#"{"choices":[],"usage":{"completion_tokens_details":{"reasoning_tokens":3}}}"#).unwrap();
+    let (msg, streamed) = stream.finish();
+    assert!(!streamed.reasoning);
+    let mut metrics = RequestMetrics::default();
+    metrics.record(&session, msg.reasoning_content.as_deref(), streamed.usage);
+    session.model = "other".into();
+    metrics.record(&session, None, None);
+    let summary = metrics.summary(&options, Duration::from_millis(1500));
+    assert!(summary.contains("adapter: Nemotron35,Legacy; effort: off; duration: 1.50s"));
+    assert!(summary.contains("completed requests: 2; reasoning chars: 2"));
+    assert!(summary.contains("tokens in/out: 10/7 (1/2 replies); reasoning tokens: 3 (1/2 replies)"));
+    assert!(!summary.contains("ø🦀"));
+    assert!(metrics.unexpected_reasoning(&options));
+    options.set_effort("low").unwrap();
+    assert!(!metrics.unexpected_reasoning(&options));
+}
+
+#[test]
+fn reported_reasoning_is_independent_of_visible_text_and_billing() {
+    let session = parent_session(vec![]);
+    let mut options = SessionOptions::default();
+    options.set_effort("off").unwrap();
+    let mut metrics = RequestMetrics::default();
+    let empty = metrics.summary(&options, Duration::ZERO);
+    assert!(empty.contains("tokens in/out: N/A; reasoning tokens: N/A"));
+    for tokens in [0, 3] {
+        let body = json!({"choices":[{"message":{"role":"assistant","content":"ok"}}],
+            "usage":{"prompt_tokens":10,"completion_tokens":5,
+                "completion_tokens_details":{"reasoning_tokens":tokens}}});
+        let (_, usage) = crate::dialect::openai::decode(&body.to_string()).unwrap();
+        assert_eq!(usage.unwrap().total(), 15);
+        metrics.record(&session, None, usage);
+        assert_eq!(metrics.unexpected_reasoning(&options), tokens > 0);
+        assert!(metrics.summary(&options, Duration::ZERO).ends_with(&format!("reasoning tokens: {tokens}")));
+    }
+    let mut text_only = RequestMetrics::default();
+    text_only.record(&session, Some("x"), None);
+    assert!(text_only.unexpected_reasoning(&options));
+}
 
 #[test]
 fn a_report_names_the_session_and_carries_the_answer() {
     let report = SubagentReport {
+        diagnostics: "adapter: Legacy; effort: low".to_string(),
         session_id: "0199-abc".to_string(),
         agent: "explorer".to_string(),
         model: "model-b".to_string(),
@@ -21,6 +80,7 @@ fn a_report_names_the_session_and_carries_the_answer() {
     assert!(text.contains("other/model-b"));
     // The child's session is the evidence for the answer, so it is in the report.
     assert!(text.contains("0199-abc"));
+    assert!(text.contains("adapter: Legacy; effort: low"));
     assert!(text.ends_with("Found three call sites."));
 }
 
@@ -28,6 +88,7 @@ fn a_report_names_the_session_and_carries_the_answer() {
 #[test]
 fn an_empty_answer_says_so_instead_of_looking_blank() {
     let report = SubagentReport {
+        diagnostics: String::new(),
         session_id: "s".to_string(),
         agent: String::new(),
         model: "m".to_string(),
@@ -48,6 +109,7 @@ fn an_empty_answer_says_so_instead_of_looking_blank() {
 #[test]
 fn a_cancelled_run_reports_cancelled_before_the_answer() {
     let report = SubagentReport {
+        diagnostics: String::new(),
         session_id: "s".to_string(),
         agent: "explorer".to_string(),
         model: "m".to_string(),
@@ -70,6 +132,7 @@ fn a_cancelled_run_reports_cancelled_before_the_answer() {
 #[test]
 fn a_stopped_run_reports_its_caveat_before_the_answer() {
     let report = SubagentReport {
+        diagnostics: String::new(),
         session_id: "s".to_string(),
         agent: "explorer".to_string(),
         model: "m".to_string(),
@@ -99,6 +162,7 @@ fn a_stopped_run_reports_its_caveat_before_the_answer() {
 #[test]
 fn a_throttled_run_tells_the_parent_it_is_worth_another_attempt() {
     let report = SubagentReport {
+        diagnostics: String::new(),
         session_id: "s".to_string(),
         agent: "explorer".to_string(),
         model: "m".to_string(),
@@ -132,6 +196,7 @@ fn a_throttled_run_tells_the_parent_it_is_worth_another_attempt() {
 #[test]
 fn a_cancelled_run_never_invites_a_retry() {
     let report = SubagentReport {
+        diagnostics: String::new(),
         session_id: "s".to_string(),
         agent: "explorer".to_string(),
         model: "m".to_string(),

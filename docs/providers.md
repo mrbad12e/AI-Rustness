@@ -124,6 +124,28 @@ parent's row value rather than re-resolving.
 
 ## What each dialect translates
 
+### Chat Completions reasoning adapters
+
+`crates/chat/src/dialect/openai/reasoning.rs` translates the current session's
+thinking switch and optional effort on every request, including child sessions.
+Off overrides any saved effort. The adapter is selected automatically; it does
+not change the Responses API or the other dialects.
+
+| Model | Request controls |
+| --- | --- |
+| `nvidia/nemotron-3.5-super-vl-120b-a12b` and listed local variants | `chat_template_kwargs.enable_thinking`; low and medium set `medium_effort: true`, high sets it to false, default and off omit it |
+| Original hybrid `Qwen/Qwen3-*` IDs listed in the adapter | `chat_template_kwargs.enable_thinking` only |
+| `deepseek-ai/DeepSeek-V3.1` | `chat_template_kwargs.thinking` only |
+| `gpt-5.1`, `gpt-5.2`, `gpt-5.4` at `https://api.openai.com/v1` | `reasoning_effort` only; off sends `none`, default omits the field |
+| `gpt-4.1`, `gpt-4.1-mini`, `gpt-4.1-nano`, `gpt-4o`, `gpt-4o-mini` at that same URL | No reasoning fields |
+| Other combinations | Legacy `chat_template_kwargs.thinking` plus `reasoning_effort` only for an explicit enabled level |
+
+The [Nemotron template](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16/blob/main/chat_template.jinja)
+and [vLLM reasoning guide](https://docs.vllm.ai/en/latest/features/reasoning_outputs/)
+describe template controls, not guarantees that a gateway forwards them.
+Both streamed deltas and full messages accept `reasoning_content` and `reasoning`;
+nonempty `reasoning_content` takes precedence so duplicated text appears once.
+
 ### Anthropic Messages
 
 | Harness shape | Messages API |

@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn to_tool_text_appends_run_notes_digest() {
     let report = SubagentReport {
+        diagnostics: String::new(),
         session_id: "s".to_string(),
         agent: "explorer".to_string(),
         model: "m".to_string(),

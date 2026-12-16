@@ -122,8 +122,9 @@ Sub-agents inherit the current thinking switch and level, even when changing
 models. The `subagent` tool can override both for one delegation, for example
 `{"task":"Summarize the tests", "effort":"low"}`.
 
-OpenAI-compatible chat requests send `reasoning_effort` only for an explicit
-level. Anthropic and Gemini use thinking budgets of 1,024, 8,192 and 16,384
+OpenAI-compatible chat requests use [model-specific reasoning adapters](providers.md#chat-completions-reasoning-adapters).
+Some templates support only an on/off switch. Unknown models keep the legacy
+request format. Anthropic and Gemini use thinking budgets of 1,024, 8,192 and 16,384
 tokens respectively for low, medium and high. These are not time limits.
 Models may ignore or reject a level or require reasoning even when off. Use
 `default` if the endpoint does not accept the extra setting.

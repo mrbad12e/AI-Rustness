@@ -5,9 +5,10 @@
 //! the reference implementation: the other two normalize *into* the shapes this
 //! module produces.
 
-use chat_protocol::{
-    ChatMessage, ChatObserver, ContentPart, ThinkingKwargs, TokenUsage,
-};
+mod reasoning;
+pub(crate) use reasoning::adapter_name;
+
+use chat_protocol::{ChatMessage, ChatObserver, ContentPart, TokenUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tools::ToolSpec;
@@ -30,7 +31,6 @@ pub(crate) struct ChatRequest {
     /// the historical object and an image-bearing one is the parts array.
     pub messages: Vec<Value>,
     pub stream: bool,
-    pub chat_template_kwargs: ThinkingKwargs,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ApiTool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -52,6 +52,8 @@ pub(crate) struct OpenAiResponseMessage {
     pub refusal: Option<String>,
     pub role: String,
     pub reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Value,
 }
 
 #[derive(Deserialize)]
@@ -68,7 +70,7 @@ pub(crate) struct ChatResponse {
 
 /// The provider's `usage` object, in the OpenAI-compatible shape.
 ///
-/// Only the two numbers a bill is computed from are read. `total_tokens` is
+/// Reasoning counts are diagnostic only. `total_tokens` is
 /// deliberately ignored: providers disagree about whether it includes
 /// reasoning or cached tokens, and summing the two parts keeps `/cost`'s own
 /// arithmetic self-consistent.
@@ -78,14 +80,24 @@ pub(crate) struct UsageBody {
     pub prompt_tokens: Option<u64>,
     #[serde(default)]
     pub completion_tokens: Option<u64>,
+    completion_tokens_details: Option<CompletionDetails>,
+    reasoning_tokens: Option<u64>,
+}
+
+#[derive(Deserialize, Debug, Clone, Copy)]
+struct CompletionDetails {
+    reasoning_tokens: Option<u64>,
 }
 
 impl UsageBody {
-    pub(crate) fn to_usage(&self) -> chat_protocol::TokenUsage {
-        chat_protocol::TokenUsage::new(
-            self.prompt_tokens.unwrap_or(0),
-            self.completion_tokens.unwrap_or(0),
-        )
+    pub(crate) fn to_usage(&self) -> TokenUsage {
+        TokenUsage {
+            input: self.prompt_tokens.unwrap_or(0),
+            output: self.completion_tokens.unwrap_or(0),
+            reasoning: self.completion_tokens_details
+                .and_then(|details| details.reasoning_tokens)
+                .or(self.reasoning_tokens),
+        }
     }
 }
 
@@ -115,6 +127,8 @@ pub(crate) struct StreamDelta {
     pub content: Option<String>,
     #[serde(default)]
     pub reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Value,
     #[serde(default)]
     pub tool_calls: Vec<StreamToolCall>,
 }
@@ -196,9 +210,6 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
         model: request.model.to_string(),
         messages,
         stream: request.stream,
-        chat_template_kwargs: ThinkingKwargs {
-            thinking: request.thinking,
-        },
         tools: (!tools.is_empty()).then_some(tools),
         tool_choice: Some(request.tool_choice.to_string()),
         response_format: request.format.map(|format| {
@@ -218,9 +229,7 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
     })
     .map_err(|error| Failure::malformed(format!("could not build the request body: {error}")))?;
 
-    if let Some(effort) = request.effort {
-        body["reasoning_effort"] = json!(effort);
-    }
+    reasoning::apply(&mut body, &request);
     Ok(Box::new(OpenAiPlan {
         url: endpoint(request.base_url, request.model, request.stream),
         body,
@@ -261,6 +270,15 @@ fn openai_message(message: &ChatMessage) -> Result<Value, Failure> {
     Ok(value)
 }
 
+// New vLLM uses `reasoning`. Prefer nonempty legacy text when both are
+// present; unrelated structured reasoning metadata is not display text.
+fn reasoning_text(legacy: Option<String>, reasoning: Value) -> Option<String> {
+    match reasoning {
+        Value::String(text) => legacy.filter(|s| !s.is_empty()).or(Some(text)),
+        _ => legacy,
+    }
+}
+
 pub(crate) fn decode(body: &str) -> Result<(ChatResponseMessage, Option<TokenUsage>), Failure> {
     let parsed: ChatResponse = serde_json::from_str(body)
         .map_err(|error| Failure::malformed(format!("Failed to parse JSON response: {error}")))?;
@@ -275,7 +293,7 @@ pub(crate) fn decode(body: &str) -> Result<(ChatResponseMessage, Option<TokenUsa
             content: message.content,
             tool_calls: message.tool_calls,
             role: message.role,
-            reasoning_content: message.reasoning_content,
+            reasoning_content: reasoning_text(message.reasoning_content, message.reasoning),
         },
         parsed.usage.map(|usage| usage.to_usage()),
     ))
@@ -309,7 +327,7 @@ impl Streamer for OpenAiStream<'_> {
 
         for choice in chunk.choices {
             let delta = choice.delta;
-            if let Some(reasoning) = delta.reasoning_content {
+            if let Some(reasoning) = reasoning_text(delta.reasoning_content, delta.reasoning) {
                 let thinking = self.thinking;
                 self.assembled
                     .push_reasoning(&reasoning, thinking, self.observer);

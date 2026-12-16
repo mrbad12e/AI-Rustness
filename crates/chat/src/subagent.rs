@@ -215,9 +215,72 @@ impl SubagentRequest {
     }
 }
 
+/// Observed replies, not UI events: hidden reasoning still counts. No text is retained.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequestMetrics {
+    requests: u64,
+    chars: usize,
+    totals: chat_protocol::UsageTotals,
+    reasoning_reports: u64,
+    reasoning_tokens: u64,
+    adapters: Vec<String>,
+}
+
+impl RequestMetrics {
+    pub(crate) fn record(&mut self, session: &Session, text: Option<&str>, usage: Option<chat_protocol::TokenUsage>) {
+        let dialect = crate::Dialect::parse(&session.dialect);
+        let adapter = if dialect == crate::Dialect::OpenAi {
+            crate::dialect::openai::adapter_name(&session.base_url, &session.model)
+        } else {
+            dialect.as_str().to_owned()
+        };
+        if !self.adapters.contains(&adapter) {
+            self.adapters.push(adapter);
+        }
+        self.requests += 1;
+        self.chars += text.unwrap_or_default().chars().count();
+        if let Some(usage) = usage {
+            if usage.is_reported() {
+                self.totals.add(usage);
+            }
+            if let Some(tokens) = usage.reasoning {
+                self.reasoning_reports += 1;
+                self.reasoning_tokens = self.reasoning_tokens.saturating_add(tokens);
+            }
+        }
+    }
+
+    pub(crate) fn summary(&self, options: &SessionOptions, elapsed: std::time::Duration) -> String {
+        let effort = match (options.thinking, options.effort) {
+            (false, _) => "off".to_owned(),
+            (true, None) => "default".to_owned(),
+            (true, Some(level)) => format!("{level:?}").to_ascii_lowercase(),
+        };
+        let covered = |count, value: String| match count {
+            0 => "N/A".to_owned(),
+            n if n == self.requests => value,
+            n => format!("{value} ({n}/{} replies)", self.requests),
+        };
+        let adapter = if self.adapters.is_empty() { "N/A".to_owned() } else { self.adapters.join(",") };
+        format!(
+            "adapter: {adapter}; effort: {effort}; duration: {:.2}s; completed requests: {}; \
+             reasoning chars: {}; tokens in/out: {}; reasoning tokens: {}",
+            elapsed.as_secs_f64(), self.requests, self.chars,
+            covered(self.totals.requests, format!("{}/{}", self.totals.input, self.totals.output)),
+            covered(self.reasoning_reports, self.reasoning_tokens.to_string()),
+        )
+    }
+
+    pub(crate) fn unexpected_reasoning(&self, options: &SessionOptions) -> bool {
+        !options.thinking && (self.chars > 0 || self.reasoning_tokens > 0)
+    }
+}
+
 /// The result of one delegation, for the parent's `[tool result: …]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentReport {
+    /// Per-run counts and adapter information, never the reasoning itself.
+    pub diagnostics: String,
     pub session_id: String,
     pub agent: String,
     pub model: String,
@@ -256,6 +319,10 @@ impl SubagentReport {
             "{who} finished after {} tool call(s) using {}/{} (session {}).",
             self.steps, self.provider, self.model, self.session_id
         );
+        if !self.diagnostics.is_empty() {
+            out.push('\n');
+            out.push_str(&self.diagnostics);
+        }
         if self.cancelled {
             out.push_str(
                 "\n\n[stopped: cancelled by the user at the next tool boundary; every tool call \
@@ -456,6 +523,7 @@ pub async fn run_subagent(
     let mut deny = permissions::DenyApprover;
     let counter = StepCounter::default();
     let child_names: Vec<String> = tool_names.iter().map(|s| s.to_string()).collect();
+    let started = std::time::Instant::now();
     let outcome = deeper(|depth| {
         // A nested run has no user to ask, so a run that somehow starts at the cap
         // fails closed rather than inheriting the parent's approver.
@@ -485,6 +553,19 @@ pub async fn run_subagent(
     })
     .await;
     tools::sandbox::set_access_grants(parent_grants);
+    let elapsed = started.elapsed();
+    let diagnostics = match outcome.as_ref().ok().and_then(|report| report.metrics.as_ref()) {
+        Some(metrics) => {
+            let mut summary = metrics.summary(&options, elapsed);
+            if metrics.unexpected_reasoning(&options) {
+                let warning = "provider returned reasoning despite effort off";
+                child_observer.warning(&format!("{warning}: {summary}"));
+                summary.push_str(&format!("\n[warning: {warning}]"));
+            }
+            summary
+        }
+        None => format!("duration: {:.2}s; request metrics unavailable", elapsed.as_secs_f64()),
+    };
 
     // `run_turn_with` returns `Ok` for a failed model request — the reason is in
     // `TurnReport::failure` — so the report is built from whatever the child
@@ -520,6 +601,7 @@ pub async fn run_subagent(
     let run_note_total = run_note_hits.len();
     let run_notes: Vec<NoteDigest> = digests(&run_note_hits);
     let report = SubagentReport {
+        diagnostics,
         session_id: session.id.clone(),
         agent: target.agent,
         model: session.model.clone(),
@@ -536,6 +618,7 @@ pub async fn run_subagent(
 
 /// What one run of the tool loop produced.
 pub struct TurnReport {
+    pub(crate) metrics: Option<RequestMetrics>,
     pub steps: usize,
     /// `true` when the run stopped because the user cancelled it. The turn
     /// wrote a `[tool error: …] cancelled before this tool ran` result for

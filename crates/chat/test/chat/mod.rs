@@ -99,6 +99,7 @@ mod launch_dir;
 mod stream_tests;
 mod steering;
 mod responses_tests;
+mod reasoning;
 mod usage_tests;
 mod admin;
 mod grants;

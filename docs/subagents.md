@@ -287,9 +287,22 @@ The report itself is `SubagentReport::to_tool_text()`:
 
 ```
 sub-agent 'explorer' finished after 6 tool call(s) using aliyun/qwen3-max (session 0199ab…).
+adapter: Legacy; effort: low; duration: 12.50s; completed requests: 4; reasoning chars: 135; tokens in/out: 4200/531; reasoning tokens: N/A
 
 <the child's last assistant message>
 ```
+
+The completion notice and tool result summarize the child loop, including tool time.
+Completed requests count decoded chat replies, not HTTP retries or failed attempts.
+If fallback changes adapters, each appears once in order of first use. Effort is
+the child's requested setting, not a claim that the provider honored it.
+
+Reasoning characters count Unicode scalar values received even with display off.
+No reasoning text is included in the diagnostic. A positive character or reasoning
+token count with effort off raises a warning. Zero characters alone cannot rule out
+hidden reasoning. Token counts come from provider usage, not estimates: `N/A`
+means no reports, and partial totals show coverage. Reasoning tokens are a separate
+diagnostic, never added to `/cost`.
 
 A stopped run puts `[stopped: …]` **before** the answer, so the caveat cannot be
 skimmed past. An empty answer says so rather than looking blank — and if the run
