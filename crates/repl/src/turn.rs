@@ -115,9 +115,7 @@ impl StdinApprover {
 /// Reads a numbered choice from stdin for a `decision_ask` decision.
 ///
 /// Prints the question, the optional context, then a numbered list of the
-/// options, then `  choose [1-N] (Enter = let the agent decide): `. EOF is
-/// `None`; a number in range is `Some(index)`; anything else is `None` (the
-/// agent proceeds on its own).
+/// options. EOF or an empty line lets the agent decide instead of polling again.
 pub(super) struct StdinDecisionResponder;
 
 impl DecisionResponder for StdinDecisionResponder {
@@ -148,15 +146,15 @@ impl DecisionResponder for StdinDecisionResponder {
         let _ = io::stdout().flush();
         let mut answer = String::new();
         if io::stdin().read_line(&mut answer).unwrap_or(0) == 0 {
-            return None;
+            return Some(DecisionReply::Unavailable);
         }
         let trimmed = answer.trim();
         if trimmed.is_empty() {
-            return None;
+            return Some(DecisionReply::Unavailable);
         }
         if trimmed.starts_with('/') {
             // The prompt loop cannot get this line back, so the command would
-            // otherwise vanish and the turn would sit here until its timeout.
+            // otherwise vanish without an explanation.
             println!("  '{trimmed}' is a command, not an option; answer with a number, or press Enter to let the agent decide.");
             return None;
         }

@@ -395,6 +395,12 @@ parser. It is therefore fragile against DuckDuckGo layout changes and returns
 `resp.take(max_bytes)` so a huge body cannot exhaust memory, and appends
 `... truncated` when the cap was hit.
 
+### Decision prompts
+
+`decision_ask` waits without a time limit while you choose an option or type a
+reply. In unattended runs it returns immediately so the agent can continue.
+`multiple_ask` still accepts `timeout_secs` and defaults to five minutes.
+
 ### TODO
 
 | Tool | Arguments |

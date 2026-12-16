@@ -274,15 +274,16 @@ fn decision_ask_returns_the_answer_a_user_submits() {
 					&serde_json::json!({
 						"question": "which layout?",
 						"options": ["grid", "list", "carousel"],
-						"timeout_secs": 30
+						"timeout_secs": 1
 					}),
 				)
 			})
 		}
 	});
 
-	// Answer option 2 (1-based) as soon as the question is stored.
+	// Even an old caller supplying a timeout cannot cut off the user's reply.
 	assert!(wait_for_pending(&owner), "decision_ask never stored a decision");
+	std::thread::sleep(std::time::Duration::from_millis(1150));
 	let decided = decision_api_handle()
 		.answer_by_number(2)
 		.expect("the user's answer must be accepted");

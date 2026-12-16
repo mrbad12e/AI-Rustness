@@ -88,7 +88,7 @@ pub(super) fn decision_api_handle() -> &'static DecisionApi {
 	decision_api()
 }
 
-/// Default wait for a human answer: five minutes, matching `APPROVAL_TIMEOUT`.
+/// Only `multiple_ask` has a default timeout.
 const DEFAULT_WAIT_SECS: u64 = 300;
 
 /// The arguments both ask tools share, already validated.
@@ -175,7 +175,7 @@ impl AskArgs {
 			self.context.clone(),
 			owner.id,
 			owner.label,
-			Duration::from_secs(self.timeout_secs),
+			multiple.then(|| Duration::from_secs(self.timeout_secs)),
 			multiple,
 		);
 
@@ -231,10 +231,9 @@ impl AskArgs {
 	}
 }
 
-/// `decision_ask { question, options, context?, timeout_secs? }`.
+/// `decision_ask { question, options, context? }`.
 ///
-/// Builds and stores a decision (so a panel can render it), then waits up to
-/// `timeout_secs` (default 300 s) for a human. When nothing interactive is
+/// Waits without a deadline for a human. When nothing interactive is
 /// installed it returns a fail-open line immediately, so `--prompt`, schedules
 /// and sub-agents never hang.
 pub(super) fn decision_ask(args: &Value) -> Result<String, String> {

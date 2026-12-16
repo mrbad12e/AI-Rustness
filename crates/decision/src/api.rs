@@ -389,6 +389,7 @@ impl DecisionApi {
 	/// [`DecisionApi::ask_and_wait`] with `multiple` selecting the answer form:
 	/// checkboxes (a set) instead of one option. Free text still works and, per
 	/// the chosen rule, either the ticks or the text is submitted — never both.
+	/// Pass `None` for `timeout` to wait without a deadline.
 	#[allow(clippy::too_many_arguments)]
 	pub fn ask_and_wait_multi(
 		&self,
@@ -397,7 +398,7 @@ impl DecisionApi {
 		context: String,
 		owner: impl Into<String>,
 		label: impl Into<String>,
-		timeout: Duration,
+		timeout: impl Into<Option<Duration>>,
 		multiple: bool,
 	) -> Waited {
 		// 1. Store the decision so a panel can render it. `ask_owned` already
@@ -417,11 +418,10 @@ impl DecisionApi {
 		};
 
 		// 2. No responder and no listener ⇒ fail open immediately.
-		if !self.is_interactive() {
-			return Waited::Unavailable;
-		}
-
-		let deadline = Instant::now() + timeout;
+		// Keep this turn's responder: a cancelled wait must not prompt the next turn.
+		let responder = self.responder.lock().unwrap_or_else(|e| e.into_inner()).clone();
+		let timeout = timeout.into();
+		let started = Instant::now();
 		let request = DecisionRequest {
 			id: &decision.id.to_string(),
 			question: &question,
@@ -444,15 +444,11 @@ impl DecisionApi {
 				};
 			}
 
-			// 4. Ask the responder. The clone keeps the lock out of the call, so
-			//    a responder that touches the API (as the TUI's does) cannot
-			//    deadlock on it.
-			let responder = self
-				.responder
-				.lock()
-				.unwrap_or_else(|e| e.into_inner())
-				.clone();
-			if let Some(responder) = responder
+			// A listener-only wait also ends if the listener goes away.
+			if responder.is_none() && !self.is_interactive() {
+				return Waited::Unavailable;
+			}
+			if let Some(responder) = &responder
 				&& let Some(reply) = responder.respond(&request)
 			{
 				// A responder that answers out of range is a bug, not a choice:
@@ -460,12 +456,13 @@ impl DecisionApi {
 				let indices: Vec<usize> = match &reply {
 					DecisionReply::One(index) => vec![*index],
 					DecisionReply::Many(indices) => indices.clone(),
-					DecisionReply::Text(_) => Vec::new(),
+					DecisionReply::Text(_) | DecisionReply::Unavailable => Vec::new(),
 				};
 				if indices.iter().any(|index| *index >= options.len()) {
 					return Waited::Unavailable;
 				}
 				let recorded = match reply {
+					DecisionReply::Unavailable => return Waited::Unavailable,
 					DecisionReply::One(index) => self.answer(decision.id, index),
 					DecisionReply::Many(indices) => self.answer_many(decision.id, indices),
 					DecisionReply::Text(text) => self.answer_with_text(decision.id, text),
@@ -482,7 +479,7 @@ impl DecisionApi {
 				}
 			}
 
-			if Instant::now() >= deadline {
+			if let Some(timeout) = timeout.filter(|limit| started.elapsed() >= *limit) {
 				return Waited::TimedOut {
 					secs: timeout.as_secs(),
 				};

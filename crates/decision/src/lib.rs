@@ -118,6 +118,8 @@ pub struct DecisionRequest<'a> {
 /// multi-select out of the responder path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecisionReply {
+    /// The user declined to choose or the input channel closed. Stop polling.
+    Unavailable,
     /// The 0-based index of the single chosen option.
     One(usize),
     /// Several chosen options, 0-based. Empty is rejected by the store, so a

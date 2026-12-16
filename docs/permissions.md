@@ -457,6 +457,17 @@ via `update_permissions`. Two consequences:
 - An agent with an empty list does not restrict anything; it does not fall back
   to the default profile either.
 
+Activation bounds the agent's rules by the session's current rules through
+`bounded_rules`, the same way a delegated child is bounded: existing session
+denies stay in front, and the launch-directory, `/tmp` and installed-skills
+scope is placed before a blanket `/**` deny so relative patterns in the agent
+file still match the resolved absolute paths `run_turn` checks. Without that
+scope an installed persona with `deny_read("/**")`/`allow_read("**")` — or a
+relative-only rule such as `read src/**` — would refuse to read the project and
+the children it delegates to would inherit that refusal. A session saved by an
+older activation that has the blanket deny but no workspace grant is repaired
+from the default profile's scoped rules when the next agent is activated.
+
 Creating an agent through the TUI's `/agents add` form seeds a small allowlist,
 each rule toggleable between allow and deny:
 

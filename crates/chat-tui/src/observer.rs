@@ -369,8 +369,12 @@ impl decision::DecisionResponder for TuiDecisionResponder {
         }
 
         // A numbered option arrived first.
-        if let Ok(answer) = self.answers.lock().unwrap().try_recv() {
-            return Some(decision::DecisionReply::One(answer));
+        match self.answers.lock().unwrap().try_recv() {
+            Ok(answer) => return Some(decision::DecisionReply::One(answer)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Some(decision::DecisionReply::Unavailable);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
 
         // Free text typed on the input line while the modal was open. Returned
