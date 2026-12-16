@@ -153,8 +153,15 @@
       return;
     }
     const list = $("agent-list");
+    const agents = await response.json();
     list.textContent = "";
-    for (const agent of await response.json()) {
+    if (!agents.length) {
+      const item = document.createElement("li");
+      item.textContent = "(none)";
+      item.className = "empty";
+      list.appendChild(item);
+    }
+    for (const agent of agents) {
       const item = document.createElement("li");
       const button = document.createElement("button");
       button.type = "button";
