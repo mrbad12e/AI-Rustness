@@ -92,6 +92,48 @@ fn preserved_permissions(path: &Path) -> Vec<Rule> {
 		.collect()
 }
 
+/// Write one manifest file with an explicit narrowing rule set. Only `Deny` and
+/// `Ask` rules are kept; an `Allow` in a manifest is dropped so this writer can
+/// never introduce a grant into a repository-controlled file.
+pub fn write_manifest_rules(
+	mcp_dir: &Path,
+	name: &str,
+	command: &str,
+	args: &[String],
+	env: &BTreeMap<String, String>,
+	permissions: &[Rule],
+	force: bool,
+) -> Result<PathBuf, String> {
+	validate_server_name(name)?;
+	if command.trim().is_empty() {
+		return Err(format!("manifest '{name}': command must not be blank"));
+	}
+	fs::create_dir_all(mcp_dir)
+		.map_err(|error| format!("could not create {dir}: {error}", dir = mcp_dir.display()))?;
+	let path = mcp_dir.join(format!("{name}.json"));
+	if path.is_file() && !force {
+		return Err(format!(
+			"manifest '{name}' already exists at {path}; use --force to overwrite",
+			path = path.display()
+		));
+	}
+	let file = McpManifestFile {
+		command: command.to_string(),
+		args: args.to_vec(),
+		env: env.clone(),
+		permissions: permissions
+			.iter()
+			.filter(|rule| rule.decision != Decision::Allow)
+			.cloned()
+			.collect(),
+	};
+	let body = serde_json::to_string_pretty(&file)
+		.map_err(|error| format!("could not serialize manifest '{name}': {error}"))?;
+	fs::write(&path, format!("{body}\n"))
+		.map_err(|error| format!("could not write {path}: {error}", path = path.display()))?;
+	Ok(path)
+}
+
 /// Remove one manifest file: `<mcp_dir>/<name>.json`. Errors naming the path
 /// when absent.
 pub fn remove_manifest(mcp_dir: &Path, name: &str) -> Result<PathBuf, String> {

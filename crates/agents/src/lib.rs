@@ -38,6 +38,14 @@ pub struct Agent {
     /// predate this field, so it defaults to an empty (deny-by-default) list.
     #[serde(default)]
     pub permissions: Vec<Rule>,
+    /// Thinking override for sub-agents run as this agent: `Some(false)` turns
+    /// thinking off, `None` keeps the parent's setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<bool>,
+    /// Reasoning effort override for sub-agents: "low", "medium", or "high".
+    /// `None` keeps the parent's setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -53,6 +61,8 @@ impl Agent {
             provider: None,
             description: description.to_string(),
             permissions: Vec::new(),
+            thinking: None,
+            effort: None,
             created_at: now.clone(),
             updated_at: now,
         })
@@ -114,6 +124,12 @@ impl AgentStore {
         fs::create_dir_all(&dir)
             .with_context(|| format!("could not create agent directory {}", dir.display()))?;
         Ok(Self { dir })
+    }
+
+    /// Opens a store rooted at an explicit directory, without reading `$HOME`.
+    /// The directory is created on save, not here.
+    pub fn at(dir: PathBuf) -> Self {
+        Self { dir }
     }
 
     /// Returns the directory this store reads from and writes to.

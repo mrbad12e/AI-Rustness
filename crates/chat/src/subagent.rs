@@ -105,6 +105,11 @@ pub struct SubagentTarget {
     pub skills: String,
     /// The rules that bound what it may do, already combined with the parent's.
     pub permissions: Vec<Rule>,
+    /// Thinking override from the installed agent; `None` keeps the parent's.
+    pub thinking: Option<bool>,
+    /// Effort override from the installed agent; a per-call `effort` argument
+    /// wins over this.
+    pub effort: Option<String>,
 }
 
 /// What the binary answers when a model delegates.
@@ -517,7 +522,17 @@ pub async fn run_subagent(
 
     let note_block = render_run_notes(&established, established_total);
     let prompt = compose_subagent_prompt(parent, &target, &tool_names, request, &note_block);
-    let options = request.child_options(parent_options)?;
+    let mut options = request.child_options(parent_options)?;
+    // The agent definition may set thinking and effort. An explicit effort in
+    // the request wins; otherwise the agent's profile applies.
+    if let Some(thinking) = target.thinking {
+        options.thinking = thinking;
+    }
+    if request.effort.is_none()
+        && let Some(level) = &target.effort
+    {
+        options.set_effort(level).map_err(anyhow::Error::msg)?;
+    }
     let cwd = if parent.cwd.trim().is_empty() {
         crate::launch_dir()
     } else {
