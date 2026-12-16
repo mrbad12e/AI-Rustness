@@ -215,6 +215,43 @@ impl SubagentRequest {
     }
 }
 
+/// Numeric snapshot before appending the reply. Use the context gauge for
+/// messages and the same four-character heuristic for serialized schemas.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PromptSample {
+    system: usize,
+    notes: usize,
+    schemas: usize,
+    history: usize,
+}
+
+impl PromptSample {
+    pub(crate) fn measure(
+        messages: &[ChatMessage],
+        guidance: &str,
+        body: &Value,
+        note_chars: usize,
+    ) -> Self {
+        // with_prompt has already restored the original system message.
+        let (system, notes, history) = match messages.split_first() {
+            Some((first, rest)) if first.is_system() => {
+                let base = context::estimate_tokens(&messages[..1]);
+                let notes = (note_chars / 4).min(base);
+                (base - notes + guidance.chars().count() / 4, notes, rest)
+            }
+            _ => (0, 0, messages),
+        };
+        Self {
+            system,
+            notes,
+            schemas: body
+                .get("tools")
+                .map_or(0, |tools| tools.to_string().chars().count() / 4),
+            history: context::estimate_tokens(history),
+        }
+    }
+}
+
 /// Observed replies, not UI events: hidden reasoning still counts. No text is retained.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RequestMetrics {
@@ -224,10 +261,30 @@ pub(crate) struct RequestMetrics {
     reasoning_reports: u64,
     reasoning_tokens: u64,
     adapters: Vec<String>,
+    prompt_total: PromptSample,
+    history_first: usize,
+    history_last: usize,
+    calls_per_reply: Vec<usize>,
 }
 
 impl RequestMetrics {
-    pub(crate) fn record(&mut self, session: &Session, text: Option<&str>, usage: Option<chat_protocol::TokenUsage>) {
+    pub(crate) fn record(
+        &mut self,
+        session: &Session,
+        text: Option<&str>,
+        usage: Option<chat_protocol::TokenUsage>,
+        prompt: PromptSample,
+        calls: usize,
+    ) {
+        if self.requests == 0 {
+            self.history_first = prompt.history;
+        }
+        self.history_last = prompt.history;
+        self.prompt_total.system += prompt.system;
+        self.prompt_total.notes += prompt.notes;
+        self.prompt_total.schemas += prompt.schemas;
+        self.prompt_total.history += prompt.history;
+        self.calls_per_reply.push(calls);
         let dialect = crate::Dialect::parse(&session.dialect);
         let adapter = if dialect == crate::Dialect::OpenAi {
             crate::dialect::openai::adapter_name(&session.base_url, &session.model)
@@ -262,9 +319,20 @@ impl RequestMetrics {
             n => format!("{value} ({n}/{} replies)", self.requests),
         };
         let adapter = if self.adapters.is_empty() { "N/A".to_owned() } else { self.adapters.join(",") };
+        let detail = if self.requests == 0 {
+            "prompt token estimates: N/A; tool calls per reply: N/A".to_owned()
+        } else {
+            let prompt = &self.prompt_total;
+            format!(
+                "prompt token estimates (sum): instructions {}; notes {}; tool schemas {}; \
+                 history {} (first {} → last {}); tool calls per reply: {:?}",
+                prompt.system, prompt.notes, prompt.schemas, prompt.history,
+                self.history_first, self.history_last, self.calls_per_reply,
+            )
+        };
         format!(
             "adapter: {adapter}; effort: {effort}; duration: {:.2}s; completed requests: {}; \
-             reasoning chars: {}; tokens in/out: {}; reasoning tokens: {}",
+             reasoning chars: {}; tokens in/out: {}; reasoning tokens: {}\n{detail}",
             elapsed.as_secs_f64(), self.requests, self.chars,
             covered(self.totals.requests, format!("{}/{}", self.totals.input, self.totals.output)),
             covered(self.reasoning_reports, self.reasoning_tokens.to_string()),
@@ -438,14 +506,8 @@ pub async fn run_subagent(
     let established_total = established_hits.len();
     let established: Vec<NoteDigest> = digests(&established_hits);
 
-    let prompt = compose_subagent_prompt(
-        parent,
-        &target,
-        &tool_names,
-        request,
-        &established,
-        established_total,
-    );
+    let note_block = render_run_notes(&established, established_total);
+    let prompt = compose_subagent_prompt(parent, &target, &tool_names, request, &note_block);
     let options = request.child_options(parent_options)?;
     let cwd = if parent.cwd.trim().is_empty() {
         crate::launch_dir()
@@ -521,7 +583,10 @@ pub async fn run_subagent(
     // the directories the user approved.
     let parent_grants = tools::sandbox::access_grants();
     let mut deny = permissions::DenyApprover;
-    let counter = StepCounter::default();
+    let counter = StepCounter {
+        note_chars: if note_block.is_empty() { 0 } else { 2 + note_block.chars().count() },
+        ..StepCounter::default()
+    };
     let child_names: Vec<String> = tool_names.iter().map(|s| s.to_string()).collect();
     let started = std::time::Instant::now();
     let outcome = deeper(|depth| {
@@ -648,6 +713,7 @@ pub struct TurnReport {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StepCounter {
     steps: usize,
+    pub(crate) note_chars: usize,
 }
 
 impl StepCounter {
@@ -772,8 +838,7 @@ pub(crate) fn compose_subagent_prompt(
     target: &SubagentTarget,
     tool_names: &[&str],
     request: &SubagentRequest,
-    run_notes: &[NoteDigest],
-    run_note_total: usize,
+    note_block: &str,
 ) -> String {
     let mut prompt = target.system_prompt.trim().to_string();
     if prompt.is_empty() {
@@ -811,12 +876,16 @@ pub(crate) fn compose_subagent_prompt(
     }
     // What an earlier sub-agent (or the leader) already established for this run,
     // placed after the task restatement and before the tool list.
-    if !run_notes.is_empty() {
-        prompt.push_str(&format!(
-            "\n\n{}",
-            render_run_notes(run_notes, run_note_total)
-        ));
+    if !note_block.is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(note_block);
     }
+    prompt.push_str(
+        "\n\nGroup independent tool calls in the same reply when possible. Wait for results \
+         before issuing dependent calls, and follow any required ordering. If you must read \
+         project instructions first, wait for that result before choosing other calls. \
+         Each call is still subject to permission checks.",
+    );
     prompt.push_str(&format!(
         "\n\nYour lane: {}. {}",
         request.scope.description(),

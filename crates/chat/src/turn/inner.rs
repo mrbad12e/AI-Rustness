@@ -314,8 +314,14 @@ pub(super) async fn run_turn_inner<'a>(
                 }
             };
 
-        if let Some(metrics) = &mut metrics {
-            metrics.record(session, msg.reasoning_content.as_deref(), streamed.usage);
+        if let (Some(metrics), Some(counter)) = (&mut metrics, &counter) {
+            let prompt = crate::subagent::PromptSample::measure(
+                history, &extra, plan.body(), counter.note_chars,
+            );
+            metrics.record(
+                session, msg.reasoning_content.as_deref(), streamed.usage,
+                prompt, msg.tool_calls.len(),
+            );
         }
 
         // The provider's own numbers for this request, recorded before anything

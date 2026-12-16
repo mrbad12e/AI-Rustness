@@ -288,6 +288,7 @@ The report itself is `SubagentReport::to_tool_text()`:
 ```
 sub-agent 'explorer' finished after 6 tool call(s) using aliyun/qwen3-max (session 0199ab…).
 adapter: Legacy; effort: low; duration: 12.50s; completed requests: 4; reasoning chars: 135; tokens in/out: 4200/531; reasoning tokens: N/A
+prompt token estimates (sum): instructions 900; notes 160; tool schemas 1800; history 1000 (first 0 → last 650); tool calls per reply: [1, 3, 2, 0]
 
 <the child's last assistant message>
 ```
@@ -303,6 +304,32 @@ token count with effort off raises a warning. Zero characters alone cannot rule 
 hidden reasoning. Token counts come from provider usage, not estimates: `N/A`
 means no reports, and partial totals show coverage. Reasoning tokens are a separate
 diagnostic, never added to `/cost`.
+
+The second line estimates input size separately for instructions (including the
+child's task and request-time tool guidance), the rendered run-note digest,
+the provider-specific `tools` field, and the rest of the conversation. It sums each
+category across completed requests, so repeated input counts every time. First
+and last history estimates show how much the conversation grew. Message estimates
+use the context gauge; note text and serialized schemas use roughly four characters
+per token. These numbers are not provider tokenization, cache-hit counts, or billing
+and omit provider-specific framing. The diagnostic contains counts, not prompt text.
+
+`tool calls per reply` lists the number decoded in each reply, including a final
+`0` when the last reply contains no calls. It may include denied or cancelled calls,
+so it need not match the executed-call count at the top of the report. Children are
+encouraged to group independent calls in one reply, but the harness still executes
+them in order and checks each call's permissions. If project instructions must
+be read first, wait for that result before choosing the next calls. The same
+applies to any call whose arguments depend on an earlier result.
+
+To compare efforts, run the same task and agent/provider/model in fresh scratch
+sessions with the same tool scope, permissions and note state. Use tasks with a
+verifiable answer and independent reads after any required first read. Rotate the
+order across repetitions (`off, low, high`; `low, high, off`; `high, off, low`),
+and compare medians for duration, completed requests and reported input/output
+tokens. Check answer correctness and required ordering against the child transcript;
+compare batch sizes and prompt estimates to explain differences in request counts
+and repeated input. Do not treat failed runs or missing usage as zero.
 
 A stopped run puts `[stopped: …]` **before** the answer, so the caveat cannot be
 skimmed past. An empty answer says so rather than looking blank — and if the run

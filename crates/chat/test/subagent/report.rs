@@ -1,5 +1,5 @@
 use super::*;
-use crate::subagent::RequestMetrics;
+use crate::subagent::{PromptSample, RequestMetrics};
 use std::time::Duration;
 
 #[test]
@@ -22,9 +22,9 @@ fn hidden_streamed_reasoning_counts_without_exposing_text() {
     let (msg, streamed) = stream.finish();
     assert!(!streamed.reasoning);
     let mut metrics = RequestMetrics::default();
-    metrics.record(&session, msg.reasoning_content.as_deref(), streamed.usage);
+    metrics.record(&session, msg.reasoning_content.as_deref(), streamed.usage, PromptSample::default(), 0);
     session.model = "other".into();
-    metrics.record(&session, None, None);
+    metrics.record(&session, None, None, PromptSample::default(), 0);
     let summary = metrics.summary(&options, Duration::from_millis(1500));
     assert!(summary.contains("adapter: Nemotron35,Legacy; effort: off; duration: 1.50s"));
     assert!(summary.contains("completed requests: 2; reasoning chars: 2"));
@@ -49,13 +49,38 @@ fn reported_reasoning_is_independent_of_visible_text_and_billing() {
                 "completion_tokens_details":{"reasoning_tokens":tokens}}});
         let (_, usage) = crate::dialect::openai::decode(&body.to_string()).unwrap();
         assert_eq!(usage.unwrap().total(), 15);
-        metrics.record(&session, None, usage);
+        metrics.record(&session, None, usage, PromptSample::default(), 0);
         assert_eq!(metrics.unexpected_reasoning(&options), tokens > 0);
-        assert!(metrics.summary(&options, Duration::ZERO).ends_with(&format!("reasoning tokens: {tokens}")));
+        assert!(metrics.summary(&options, Duration::ZERO).contains(&format!("reasoning tokens: {tokens}\n")));
     }
     let mut text_only = RequestMetrics::default();
-    text_only.record(&session, Some("x"), None);
+    text_only.record(&session, Some("x"), None, PromptSample::default(), 0);
     assert!(text_only.unexpected_reasoning(&options));
+}
+
+#[test]
+fn prompt_estimates_sum_repeated_sections_and_track_history_growth() {
+    use chat_protocol::{ChatMessage, Role};
+    let session = parent_session(vec![]);
+    let mut messages = vec![
+        ChatMessage::new(Role::SYSTEM, "abcdefghNOTES123"),
+        ChatMessage::new(Role::USER, "task"),
+    ];
+    let body = json!({"tools":[{"name":"read_file"}]});
+    let schema_tokens = body["tools"].to_string().chars().count() / 4;
+    let mut metrics = RequestMetrics::default();
+    for (calls, result) in [(2, "abcd"), (0, "efgh")] {
+        let sample = PromptSample::measure(&messages, "more", &body, 8);
+        metrics.record(&session, None, None, sample, calls);
+        messages.push(ChatMessage::tool_result("id", result));
+    }
+    let summary = metrics.summary(&SessionOptions::default(), Duration::ZERO);
+    assert!(summary.contains(&format!(
+        "prompt token estimates (sum): instructions 14; notes 4; tool schemas {}; \
+         history 15 (first 5 → last 10); tool calls per reply: [2, 0]",
+        schema_tokens * 2,
+    )), "{summary}");
+    assert!(!summary.contains("NOTES123"));
 }
 
 #[test]

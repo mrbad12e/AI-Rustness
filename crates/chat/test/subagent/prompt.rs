@@ -45,7 +45,8 @@ fn compose_subagent_prompt_includes_established_notes_block() {
     let request = SubagentRequest::parse(&json!({"agent": "explorer", "task": "find the parser"})).unwrap();
     let notes = vec![digest("src/parse.rs", "the tokenizer is hand-written")];
 
-    let with_notes = compose_subagent_prompt(&parent, &target, &["grep"], &request, &notes, notes.len());
+    let block = render_run_notes(&notes, notes.len());
+    let with_notes = compose_subagent_prompt(&parent, &target, &["grep"], &request, &block);
     assert!(
         with_notes.contains("Already established this run:"),
         "a child must be told what the run already knows: {with_notes}"
@@ -54,7 +55,7 @@ fn compose_subagent_prompt_includes_established_notes_block() {
 
     // Nothing recorded: the section is absent rather than empty, so a first
     // child's prompt is not padded with a header for an empty list.
-    let without = compose_subagent_prompt(&parent, &target, &["grep"], &request, &[], 0);
+    let without = compose_subagent_prompt(&parent, &target, &["grep"], &request, "");
     assert!(!without.contains("Already established this run:"));
 }
 
@@ -76,7 +77,7 @@ fn the_child_prompt_frames_the_run_and_names_its_tools() {
         permissions: vec![],
     };
     let request = SubagentRequest::parse(&json!({"agent": "explorer", "task": "find the parser"})).unwrap();
-    let prompt = compose_subagent_prompt(&parent, &target, &["read_file", "grep"], &request, &[], 0);
+    let prompt = compose_subagent_prompt(&parent, &target, &["read_file", "grep"], &request, "");
 
     // The persona comes first, as the child's own instructions.
     assert!(prompt.starts_with("You explore code."));
@@ -105,6 +106,9 @@ fn the_child_prompt_frames_the_run_and_names_its_tools() {
     // burst tripped the provider's rate limit, killing the run.
     assert!(prompt.contains("Tool refusals are final"), "{prompt}");
     assert!(prompt.contains("do not call it again"), "{prompt}");
+    assert!(prompt.contains("Group independent tool calls"));
+    assert!(prompt.contains("follow any required ordering"));
+    assert!(prompt.contains("subject to permission checks"));
 }
 
 
@@ -123,7 +127,7 @@ fn an_agent_with_empty_instructions_gets_a_standalone_prompt() {
         permissions: vec![],
     };
     let request = SubagentRequest::parse(&json!({"agent": "explorer", "task": "t"})).unwrap();
-    let prompt = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[], 0);
+    let prompt = compose_subagent_prompt(&parent, &target, &["read_file"], &request, "");
     // Without an agent there is still an identity, not an empty system prompt.
     assert!(prompt.starts_with("You are a sub-agent"));
 }
@@ -149,12 +153,12 @@ fn the_child_prompt_names_installed_skills_when_the_host_supplies_them() {
     let request = SubagentRequest::parse(&json!({"agent": "explorer", "task": "t"})).unwrap();
 
     // Nothing installed / not supplied: absent rather than an empty section.
-    let plain = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[], 0);
+    let plain = compose_subagent_prompt(&parent, &target, &["read_file"], &request, "");
     assert!(!plain.contains("Installed skills"), "{plain}");
 
     target.skills = "Installed skills live in `/home/x/.agents/skills` as `<name>/SKILL.md`."
         .to_string();
-    let with_skills = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[], 0);
+    let with_skills = compose_subagent_prompt(&parent, &target, &["read_file"], &request, "");
     assert!(with_skills.contains("/home/x/.agents/skills"), "{with_skills}");
 }
 
