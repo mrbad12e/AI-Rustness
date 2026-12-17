@@ -30,6 +30,9 @@ pub struct Finished {
     pub task_ids: Vec<String>,
     /// One entry per task ID, including empty output or a failure reason.
     pub reports: Vec<String>,
+    /// The synthesized final answer from the decision layer, when one was produced.
+    /// Empty on the legacy path and for runs that did not reach synthesis.
+    pub answer: String,
 }
 
 /// Drives a run to its end, starting with a recovery pass.
@@ -84,6 +87,7 @@ pub async fn drive(
                 outcome: RunOutcome::Cancelled,
                 reports,
                 task_ids,
+                answer: String::new(),
             });
         }
         let decision = decide(store, run_id, limits).context("deciding the next step")?;
@@ -104,6 +108,7 @@ pub async fn drive(
                 &start.task,
                 &start.worker.id,
                 &start.attempt.id,
+                None,
                 None,
                 limits,
                 observer,
@@ -152,6 +157,7 @@ pub async fn drive(
                 &wake.worker.id,
                 &wake.attempt.id,
                 Some(&wake.reason),
+                None,
                 limits,
                 observer,
                 cancel,
@@ -183,6 +189,7 @@ pub async fn drive(
                 outcome,
                 reports,
                 task_ids,
+                answer: String::new(),
             });
         }
         if !had_starts && !had_wakes {
@@ -197,6 +204,7 @@ pub async fn drive(
                     outcome: RunOutcome::Waiting,
                     reports,
                     task_ids,
+                    answer: String::new(),
                 });
             }
             let blocked: Vec<String> = decision

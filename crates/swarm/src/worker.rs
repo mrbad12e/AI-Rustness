@@ -125,14 +125,19 @@ You are one worker of a swarm run. You were given one task, and you run it with 
 - Stay inside your write scope. A write outside it is refused, and a refusal costs you
   a tool call from a bounded budget.";
 
-/// The task as the worker reads it, plus what a wake adds.
-fn task_message(task: &SwarmTask, wake_reason: Option<&str>) -> String {
+/// The task as the worker reads it, plus what a wake and accepted dependency
+/// evidence add.
+fn task_message(task: &SwarmTask, wake_reason: Option<&str>, handoff: Option<&str>) -> String {
     let mut out = format!("# Task: {}\n\n{}", task.title, task.brief);
     if !task.acceptance.is_empty() {
         out.push_str("\n\nAcceptance criteria:\n");
         for criterion in &task.acceptance {
             out.push_str(&format!("- {criterion}\n"));
         }
+    }
+    if let Some(handoff) = handoff.filter(|text| !text.trim().is_empty()) {
+        out.push_str("\n\n");
+        out.push_str(handoff.trim());
     }
     if !task.write_scopes.is_empty() {
         out.push_str(&format!(
@@ -174,6 +179,7 @@ pub async fn run_attempt(
     worker_id: &str,
     attempt_id: &str,
     wake_reason: Option<&str>,
+    handoff: Option<&str>,
     limits: &Limits,
     observer: &mut dyn ChatObserver,
     cancel: &chat::CancelToken,
@@ -299,7 +305,7 @@ pub async fn run_attempt(
     // already hold an earlier task's assistant message, which must not be mistaken
     // for this one's report.
     let first_seq = next_seq;
-    let message = task_message(task, wake_reason);
+    let message = task_message(task, wake_reason, handoff);
     store
         .append_message(&session.id, next_seq, &store::NewMessage::user(&message))
         .context("recording the worker's task message")?;

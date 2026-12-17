@@ -3,6 +3,9 @@ use anyhow::{Context, Result, ensure};
 use chat::{CancelToken, ChatObserver};
 use store::Store;
 
+use crate::decision::{
+    DecisionEndpointResolver, DecisionLayer, DecisionSettings, drive_decided, installed,
+};
 use crate::{Candidates, Limits, coordinator, drive};
 
 #[derive(Debug, Clone)]
@@ -18,6 +21,8 @@ pub struct ReviewResult {
     pub run_id: String,
     pub outcome: String,
     pub tasks: Vec<TaskReport>,
+    /// The decision layer's synthesized final answer, or empty on the legacy path.
+    pub answer: String,
 }
 
 /// Confirm the validated plan before admitting any worker. A negative response
@@ -27,6 +32,10 @@ pub struct ReviewResult {
 /// may name, already filtered to providers this machine has saved. The orchestrator's
 /// own provider is always offered, with any of its models, so a missing roster costs
 /// the per-task model choice and not the run.
+///
+/// When the host installed a decision layer (see [`crate::decision::install`]),
+/// the run uses it for planning, result review and synthesis. Otherwise the legacy
+/// static driver runs unchanged.
 #[allow(clippy::too_many_arguments)]
 pub async fn review(
     client: &reqwest::Client,
@@ -40,10 +49,124 @@ pub async fn review(
     cancel: &CancelToken,
     confirm: impl AsyncFnOnce(String) -> bool,
 ) -> Result<ReviewResult> {
+    match installed() {
+        Some(layer) => {
+            review_with_decision(
+                client,
+                store,
+                session,
+                api_key,
+                project_root,
+                goal,
+                models,
+                observer,
+                cancel,
+                &layer.settings,
+                layer.resolver.as_ref(),
+                confirm,
+            )
+            .await
+        }
+        None => {
+            review_inner(
+                client, store, session, api_key, project_root, goal, models, observer, cancel,
+                None, confirm,
+            )
+            .await
+        }
+    }
+}
+
+/// Run a review with an explicit decision layer, without installing one globally.
+#[allow(clippy::too_many_arguments)]
+pub async fn review_with_decision(
+    client: &reqwest::Client,
+    store: &mut Store,
+    session: &store::Session,
+    api_key: &str,
+    project_root: &str,
+    goal: &str,
+    models: &std::collections::BTreeMap<String, Vec<String>>,
+    observer: &mut dyn ChatObserver,
+    cancel: &CancelToken,
+    settings: &DecisionSettings,
+    resolver: &dyn DecisionEndpointResolver,
+    confirm: impl AsyncFnOnce(String) -> bool,
+) -> Result<ReviewResult> {
+    review_inner(
+        client,
+        store,
+        session,
+        api_key,
+        project_root,
+        goal,
+        models,
+        observer,
+        cancel,
+        Some((settings, resolver)),
+        confirm,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn review_inner(
+    client: &reqwest::Client,
+    store: &mut Store,
+    session: &store::Session,
+    api_key: &str,
+    project_root: &str,
+    goal: &str,
+    models: &std::collections::BTreeMap<String, Vec<String>>,
+    observer: &mut dyn ChatObserver,
+    cancel: &CancelToken,
+    layer: Option<(&DecisionSettings, &dyn DecisionEndpointResolver)>,
+    confirm: impl AsyncFnOnce(String) -> bool,
+) -> Result<ReviewResult> {
     ensure!(session.parent_id.is_empty(), "review requires a root session");
     ensure!(!goal.trim().is_empty(), "usage: @swarm-god <goal>");
     ensure!(!project_root.trim().is_empty(), "a review needs a project root");
     let limits = Limits::default();
+
+    // In decision mode the selected endpoint plans, reviews and synthesizes. It
+    // gets its own orchestrator session so the user's chat session never changes.
+    let (orchestrator, plan_key) = if let Some((settings, resolver)) = layer {
+        settings.validate().context("validating decision settings")?;
+        let selection = settings
+            .selection(session)
+            .context("selecting the decision endpoint")?;
+        let resolved = resolver
+            .resolve(&selection)
+            .context("resolving the decision endpoint")?;
+        ensure!(
+            resolved.session.provider == selection.provider
+                && resolved.session.model == selection.model,
+            "resolver changed the configured decision endpoint"
+        );
+        ensure!(
+            !resolved.api_key.is_empty(),
+            "decision endpoint has no credential"
+        );
+        let created = store
+            .create_session(store::NewSession {
+                provider: &selection.provider,
+                base_url: &resolved.session.base_url,
+                model: &selection.model,
+                dialect: &resolved.session.dialect,
+                cwd: project_root,
+                system_prompt: "swarm decision orchestrator",
+                options_json: "{}",
+                context_window: 0,
+                permissions: &[],
+                parent_id: "",
+                agent: "swarm-decision",
+            })
+            .context("creating the decision orchestrator session")?;
+        (created, resolved.api_key)
+    } else {
+        (session.clone(), api_key.to_string())
+    };
+
     let mut providers: Vec<String> = models
         .keys()
         .filter(|provider| !provider.is_empty())
@@ -62,8 +185,8 @@ pub async fn review(
         // the rules `~/.agents/agents/<name>.json` carries. The roster's providers
         // and models are what let a plan choose a per-task endpoint at all.
         candidates: Candidates::new(providers, installed_agents()).with_models(models.clone()),
-        orchestrator: session.clone(),
-        api_key: api_key.to_string(),
+        orchestrator,
+        api_key: plan_key,
     };
     let started = coordinator::start_with_policy(client, store, request, cancel, false)
         .await.context("planning swarm review")?;
@@ -72,9 +195,28 @@ pub async fn review(
     let summary = format!("{} read-only task(s): {}", titles.len(), titles.join("; "));
     observer.info(&summary);
     let mut reports = std::collections::HashMap::new();
+    let mut answer = String::new();
     let outcome = if cancel.is_cancelled() || !confirm(summary).await || cancel.is_cancelled() {
         crate::run::cancel_run(store, &run_id)?;
         crate::scheduler::RunOutcome::Cancelled
+    } else if let Some((settings, resolver)) = layer {
+        let finished = drive_decided(
+            client,
+            store,
+            &DecisionLayer { settings, resolver },
+            session,
+            &run_id,
+            project_root,
+            goal,
+            &limits,
+            observer,
+            cancel,
+        )
+        .await
+        .with_context(|| format!("driving decided run {run_id}"))?;
+        answer = finished.answer;
+        reports.extend(finished.task_ids.into_iter().zip(finished.reports));
+        finished.outcome
     } else {
         let finished = drive(client, store, &run_id, project_root, &limits, observer, cancel)
             .await.with_context(|| format!("driving run {run_id}"))?;
@@ -91,7 +233,7 @@ pub async fn review(
             report: reports.remove(&task.id).unwrap_or_default(),
         });
     }
-    Ok(ReviewResult { run_id, outcome: outcome.as_str().to_string(), tasks })
+    Ok(ReviewResult { run_id, outcome: outcome.as_str().to_string(), tasks, answer })
 }
 
 /// The installed agent names a plan may name, or none when the directory cannot be
@@ -106,6 +248,13 @@ fn installed_agents() -> Vec<String> {
 
 pub fn render(result: &ReviewResult) -> String {
     let mut out = format!("swarm review {}: {}\n", result.run_id, result.outcome);
+    if !result.answer.is_empty() {
+        out.push_str("\n## Answer\n");
+        out.push_str(&result.answer);
+        if !result.answer.ends_with('\n') {
+            out.push('\n');
+        }
+    }
     for task in &result.tasks {
         out.push_str(&format!("\n## {}\nstatus: {}\n", task.title, task.status));
         if task.report.is_empty() {

@@ -144,6 +144,93 @@ pub struct ProjectConfig {
     /// off. The key lives in `credential/config.json` under `provider`, never here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedding: Option<EmbeddingSetting>,
+    /// Host-selected model settings for the native swarm decision layer.
+    ///
+    /// The default pair selects NVIDIA Nemotron Decision 8B. Credentials and the
+    /// endpoint URL remain in `credential/config.json`; this section never stores a key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<SwarmSetting>,
+}
+
+/// The `[swarm]` configuration section.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SwarmSetting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<SwarmDecisionSetting>,
+}
+
+/// The `[swarm.decision]` configuration section.
+///
+/// Optional fields allow a project to override only one limit. The provider/model
+/// pair is validated together by [`SwarmDecisionSetting::validate`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwarmDecisionSetting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<chat_protocol::ThinkingEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rounds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_replans: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries_per_task: Option<u32>,
+}
+
+impl Default for SwarmDecisionSetting {
+    fn default() -> Self {
+        Self {
+            provider: Some("nvidia".into()),
+            model: Some("nvidia/nemotron-3.5-decision-8b".into()),
+            effort: None,
+            max_rounds: Some(20),
+            max_replans: Some(2),
+            max_retries_per_task: Some(2),
+        }
+    }
+}
+
+impl SwarmDecisionSetting {
+    /// Overlay fields this configuration names onto an inherited setting.
+    fn overlay(&mut self, other: Self) {
+        if other.provider.is_some() { self.provider = other.provider; }
+        if other.model.is_some() { self.model = other.model; }
+        if other.effort.is_some() { self.effort = other.effort; }
+        if other.max_rounds.is_some() { self.max_rounds = other.max_rounds; }
+        if other.max_replans.is_some() { self.max_replans = other.max_replans; }
+        if other.max_retries_per_task.is_some() {
+            self.max_retries_per_task = other.max_retries_per_task;
+        }
+    }
+
+    /// Reject incomplete endpoints and limits outside the engine's hard envelope.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.provider.is_some() != self.model.is_some() {
+            return Err("swarm.decision provider and model must be configured together".into());
+        }
+        if self.provider.as_deref().is_some_and(str::is_empty)
+            || self.model.as_deref().is_some_and(str::is_empty)
+        {
+            return Err("swarm.decision provider and model must not be empty".into());
+        }
+        for (name, value, max) in [
+            ("max_rounds", self.max_rounds, 100),
+            ("max_replans", self.max_replans, 10),
+            ("max_retries_per_task", self.max_retries_per_task, 10),
+        ] {
+            if value.is_some_and(|value| value == 0 || value > max) {
+                return Err(format!("swarm.decision.{name} must be between 1 and {max}"));
+            }
+        }
+        if let (Some(rounds), Some(replans)) = (self.max_rounds, self.max_replans)
+            && replans >= rounds
+        {
+            return Err("swarm.decision.max_replans must be below max_rounds".into());
+        }
+        Ok(())
+    }
 }
 
 /// The `[embedding]` section: which endpoint produces vectors, and with which model.
@@ -353,6 +440,15 @@ impl ProjectConfig {
         }
         if other.embedding.is_some() {
             self.embedding = other.embedding;
+        }
+        if let Some(other_swarm) = other.swarm {
+            let current = self.swarm.get_or_insert_with(SwarmSetting::default);
+            if let Some(other_decision) = other_swarm.decision {
+                match &mut current.decision {
+                    Some(decision) => decision.overlay(other_decision),
+                    None => current.decision = Some(other_decision),
+                }
+            }
         }
         if other.compaction.is_some() {
             self.compaction = other.compaction;

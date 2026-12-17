@@ -114,7 +114,7 @@ impl Drop for Scratch {
 
 #[tokio::test]
 async fn writable_review_is_rejected_before_confirmation() {
-    let _lock = HERMETIC.lock().unwrap();
+    let _lock = HERMETIC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let scratch = Scratch::new("refused");
     let (mut store, seed, provider) = setup(&scratch).await;
     let owner = store.get_run(&seed).unwrap().unwrap().orchestrator_session_id;
@@ -135,7 +135,7 @@ async fn writable_review_is_rejected_before_confirmation() {
 
 #[tokio::test]
 async fn review_drives_only_the_confirmed_run() {
-    let _lock = HERMETIC.lock().unwrap();
+    let _lock = HERMETIC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     for accept in [false, true] {
         let scratch = Scratch::new("review");
         let (mut store, seed, provider) = setup(&scratch).await;
@@ -328,7 +328,7 @@ fn bind_worker_for_test(store: &mut Store, run_id: &str, role: &str) {
 
 #[tokio::test]
 async fn a_run_executes_in_order_reuses_a_workers_session_and_finishes() {
-    let _lock = HERMETIC.lock().unwrap();
+    let _lock = HERMETIC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let scratch = Scratch::new("run");
 
     let (mut store, run_id, provider) = setup(&scratch).await;
@@ -378,7 +378,11 @@ async fn a_run_executes_in_order_reuses_a_workers_session_and_finishes() {
         }
         let result = requests[index + 1]["messages"].as_array().unwrap().last().unwrap();
         assert_eq!(result["role"], "tool");
-        assert!(result["content"].as_str().unwrap().contains("denied"), "{result}");
+        let content = result["content"].as_str().unwrap();
+        assert!(
+            content.contains("this tool was not offered for this turn"),
+            "{content}"
+        );
     }
 
     // Every task completed, in dependency order.
@@ -457,7 +461,7 @@ async fn a_run_executes_in_order_reuses_a_workers_session_and_finishes() {
 
 #[tokio::test]
 async fn a_reused_worker_reports_this_attempt_not_the_previous_one() {
-    let _lock = HERMETIC.lock().unwrap();
+    let _lock = HERMETIC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let scratch = Scratch::new("report-isolation");
 
     let (mut store, run_id, _provider) = setup(&scratch).await;
@@ -567,7 +571,7 @@ impl chat_protocol::ChatObserver for RecordingObserver {
 
 #[tokio::test]
 async fn every_attempt_is_labelled_with_its_plan_position() {
-    let _lock = HERMETIC.lock().unwrap();
+    let _lock = HERMETIC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let scratch = Scratch::new("progress");
 
     let (mut store, run_id, _provider) = setup(&scratch).await;
@@ -613,4 +617,380 @@ async fn every_attempt_is_labelled_with_its_plan_position() {
             "{tool} ran with no task attribution: {owner:?}"
         );
     }
+}
+
+// --- Decision layer loopback fixture -----------------------------------------
+
+use crate::decision::endpoint::session_for;
+use crate::decision::{
+    DecisionEndpointResolver, DecisionSettings, EndpointSelection, ResolvedEndpoint,
+};
+
+struct ScriptedDecisionResolver {
+    url: String,
+}
+
+impl DecisionEndpointResolver for ScriptedDecisionResolver {
+    fn resolve(
+        &self,
+        selection: &EndpointSelection,
+    ) -> anyhow::Result<ResolvedEndpoint> {
+        Ok(ResolvedEndpoint {
+            session: session_for(selection, &self.url, "openai", "/tmp/project"),
+            api_key: "fake-decision-key".to_string(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct DecisionScript {
+    t1_reviews: usize,
+    accepted: Vec<String>,
+}
+
+async fn decision_provider() -> (String, Requests, Arc<Mutex<DecisionScript>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let requests = Requests::default();
+    let script = Arc::new(Mutex::new(DecisionScript::default()));
+    tokio::spawn(serve_decision(
+        listener,
+        Arc::clone(&requests),
+        Arc::clone(&script),
+    ));
+    (format!("http://{addr}"), requests, script)
+}
+
+async fn serve_decision(
+    listener: tokio::net::TcpListener,
+    requests: Requests,
+    script: Arc<Mutex<DecisionScript>>,
+) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let requests = Arc::clone(&requests);
+        let script = Arc::clone(&script);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let mut expected = None;
+            loop {
+                let read = match socket.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => read,
+                };
+                buffer.extend_from_slice(&chunk[..read]);
+                if expected.is_none() {
+                    if let Some(head) = find_headers_end(&buffer) {
+                        let head_text = String::from_utf8_lossy(&buffer[..head]).to_lowercase();
+                        let length = head_text
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        expected = Some(head + 4 + length);
+                    }
+                }
+                if expected.is_some_and(|expected| buffer.len() >= expected) {
+                    break;
+                }
+            }
+            let start = find_headers_end(&buffer).unwrap() + 4;
+            let request: serde_json::Value = serde_json::from_slice(&buffer[start..]).unwrap();
+            let format_name = request["response_format"]["json_schema"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let content = {
+                let mut log = requests.lock().unwrap();
+                log.push(request.clone());
+                log.len()
+            };
+            let _ = content;
+            let reply_text = if format_name == "swarm_plan" {
+                serde_json::json!({
+                    "tasks": [
+                        {"title": "Inspect", "brief": "Read the parser", "acceptance": ["Report findings"], "role": "builder"},
+                        {"title": "Verify", "brief": "Verify the findings", "acceptance": ["Confirm findings"], "role": "docs", "depends_on": [0]}
+                    ]
+                })
+                .to_string()
+            } else if format_name == "swarm_decision_v1" {
+                let messages = request["messages"].as_array().unwrap();
+                let snapshot_text = messages
+                    .iter()
+                    .filter_map(|message| message["content"].as_str())
+                    .find(|text| text.starts_with("Snapshot "))
+                    .unwrap_or("");
+                let json_start = snapshot_text.find('{').unwrap();
+                let snapshot: serde_json::Value =
+                    serde_json::from_str(&snapshot_text[json_start..]).unwrap();
+                let snapshot_id = snapshot["snapshot_id"].as_str().unwrap().to_string();
+                let trigger = snapshot["trigger"].as_str().unwrap_or("");
+                let focus = snapshot["focus_task"].as_str().unwrap_or("");
+                let task = snapshot["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|task| task["id"] == focus)
+                    .cloned()
+                    .unwrap_or_else(|| snapshot["tasks"][0].clone());
+                let task_id = task["id"].as_str().unwrap_or("");
+                let attempt_id = task["latest_attempt_id"].as_str().unwrap_or("");
+                let action = if trigger == "finish" {
+                    let mut ids = Vec::new();
+                    for entry in snapshot["evidence"].as_array().unwrap() {
+                        if entry["accepted"] == true && entry["superseded"] == false {
+                            ids.push(entry["id"].as_str().unwrap().to_string());
+                        }
+                    }
+                    script.lock().unwrap().accepted = ids.clone();
+                    serde_json::json!({
+                        "type": "finish",
+                        "answer": "T1 and T2 accepted",
+                        "evidence_ids": ids,
+                        "limitations": []
+                    })
+                } else if task_id == "t1" {
+                    let mut state = script.lock().unwrap();
+                    state.t1_reviews += 1;
+                    if state.t1_reviews == 1 {
+                        serde_json::json!({
+                            "type": "request_revision",
+                            "task_id": "t1",
+                            "attempt_id": attempt_id,
+                            "instructions": "Identify a failing input."
+                        })
+                    } else {
+                        let evidence_id = task["evidence_ids"][0].as_str().unwrap().to_string();
+                        state.accepted.push(evidence_id.clone());
+                        serde_json::json!({
+                            "type": "accept_result",
+                            "task_id": "t1",
+                            "attempt_id": attempt_id,
+                            "evidence_ids": [evidence_id]
+                        })
+                    }
+                } else {
+                    let evidence_id = task["evidence_ids"][0].as_str().unwrap().to_string();
+                    script.lock().unwrap().accepted.push(evidence_id.clone());
+                    serde_json::json!({
+                        "type": "accept_result",
+                        "task_id": task_id,
+                        "attempt_id": attempt_id,
+                        "evidence_ids": [evidence_id]
+                    })
+                };
+                serde_json::json!({
+                    "version": 1,
+                    "snapshot_id": snapshot_id,
+                    "reason": "scripted decision",
+                    "action": action
+                })
+                .to_string()
+            } else {
+                let task_message = request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|message| message["content"].as_str())
+                    .find(|text| text.starts_with("# Task:"))
+                    .unwrap_or("")
+                    .to_string();
+                if task_message.contains("Verify") {
+                    "report t2: depends on t1".to_string()
+                } else {
+                    "report t1: parser findings".to_string()
+                }
+            };
+            let message = serde_json::json!({"role": "assistant", "content": reply_text});
+            let body = serde_json::json!({
+                "choices": [{"message": message}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+        });
+    }
+}
+
+#[tokio::test]
+async fn decision_layer_blocks_dependents_until_revision_is_accepted() {
+    let _lock = HERMETIC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let scratch = Scratch::new("decision");
+    let (url, requests, _script) = decision_provider().await;
+    point_host_at(&url);
+    install_host();
+    let mut store = Store::open(scratch.db()).expect("opening the database");
+    let root = store
+        .create_session(store::NewSession {
+            provider: "fake",
+            base_url: &url,
+            model: "root-model",
+            dialect: "openai",
+            cwd: "/tmp/project",
+            system_prompt: "",
+            options_json: "{}",
+            context_window: 128_000,
+            permissions: &[],
+            parent_id: "",
+            agent: "",
+        })
+        .expect("creating the root session");
+    let resolver = ScriptedDecisionResolver { url: url.clone() };
+    let settings = DecisionSettings::default();
+    let models = std::collections::BTreeMap::new();
+    let mut observer = chat::PrintObserver::default();
+    let result = crate::review_with_decision(
+        &reqwest::Client::new(),
+        &mut store,
+        &root,
+        "root-key",
+        "/tmp/project",
+        "Review the parser",
+        &models,
+        &mut observer,
+        &chat::CancelToken::default(),
+        &settings,
+        &resolver,
+        async |_summary| true,
+    )
+    .await
+    .expect("the decided review should finish");
+
+    assert_eq!(result.outcome, "completed", "{:?}", result.tasks);
+    assert_eq!(result.answer, "T1 and T2 accepted");
+    assert!(
+        result.tasks.iter().all(|task| task.status == "completed"),
+        "{:?}",
+        result.tasks
+    );
+
+    // The decision endpoint planned, reviewed and synthesized; workers stayed on
+    // their own endpoint.
+    let logged = requests.lock().unwrap();
+    let mut seen_verify = false;
+    let mut t1_accept_seen = false;
+    for request in logged.iter() {
+        let format_name = request["response_format"]["json_schema"]["name"]
+            .as_str()
+            .unwrap_or_default();
+        if format_name == "swarm_plan" || format_name == "swarm_decision_v1" {
+            assert_eq!(
+                request["model"].as_str(),
+                Some("nvidia/nemotron-3.5-decision-8b")
+            );
+        }
+        let task_msg = request["messages"]
+            .as_array()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter_map(|message| message["content"].as_str())
+                    .find(|text| text.starts_with("# Task:"))
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .unwrap_or_default();
+        if task_msg.contains("Verify") {
+            seen_verify = true;
+            assert!(
+                task_msg.contains("Accepted dependency evidence"),
+                "t2 must receive accepted t1 evidence: {task_msg}"
+            );
+            assert!(
+                task_msg.contains("parser findings"),
+                "t2 must see the accepted report: {task_msg}"
+            );
+            assert!(
+                t1_accept_seen,
+                "t2 started before t1 was accepted"
+            );
+        }
+        if format_name == "swarm_decision_v1" {
+            let snapshot_text = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|message| message["content"].as_str())
+                .find(|text| text.starts_with("Snapshot "))
+                .unwrap_or("");
+            if let Some(start) = snapshot_text.find('{') {
+                if let Ok(snapshot) =
+                    serde_json::from_str::<serde_json::Value>(&snapshot_text[start..])
+                {
+                    let reason = request["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|message| message["content"].as_str())
+                        .find(|text| text.starts_with("Snapshot "))
+                        .unwrap_or("");
+                    let _ = reason;
+                    if let Some(action) = snapshot.pointer("/tasks/0") {
+                        let _ = action;
+                    }
+                    // Track the model's request_revision/accept sequence from the
+                    // returned script: the second t1 review accepted it.
+                    let _ = snapshot;
+                }
+            }
+            // The scripted resolver only produces accept after revision; mark the
+            // acceptance when the decision snapshot has an active t1 evidence.
+            if let Some(text) = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|message| message["content"].as_str())
+                .find(|text| text.starts_with("Snapshot "))
+            {
+                if let Some(start) = text.find('{') {
+                    if let Ok(snapshot) =
+                        serde_json::from_str::<serde_json::Value>(&text[start..])
+                    {
+                        let t1_active = snapshot["tasks"][0]["evidence_ids"]
+                            .as_array()
+                            .map(|ids| !ids.is_empty())
+                            .unwrap_or(false);
+                        let first = snapshot["tasks"][0]["retries_used"].as_u64().unwrap_or(0);
+                        if snapshot["trigger"] == "result_review"
+                            && t1_active
+                            && first >= 1
+                            && snapshot["focus_task"] == "t1"
+                        {
+                            t1_accept_seen = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(seen_verify, "t2 never ran");
+    assert!(t1_accept_seen, "t1 was never accepted");
+
+    let run = store.get_run(&result.run_id).unwrap().unwrap();
+    assert_ne!(run.orchestrator_session_id, root.id, "decision session is distinct");
+    let decisions = store.list_decisions(&result.run_id).unwrap();
+    assert_eq!(decisions.len(), 4, "{decisions:?}");
+    assert_eq!(decisions[0].applied_event, "request_revision");
+    assert_eq!(decisions[1].applied_event, "accept_result");
+    assert_eq!(decisions[2].applied_event, "accept_result");
+    assert_eq!(decisions[3].applied_event, "finish");
+    assert!(decisions.iter().all(|decision| decision.model == "nvidia/nemotron-3.5-decision-8b"));
+    let evidence = store.list_evidence(&result.run_id).unwrap();
+    assert_eq!(evidence.len(), 3, "one superseded revision, two accepted results");
+    let accepted: Vec<_> = evidence.iter().filter(|entry| entry.accepted).collect();
+    assert_eq!(accepted.len(), 2);
+    assert_eq!(accepted.iter().map(|entry| entry.task_id.as_str()).collect::<Vec<_>>(), vec!["t1", "t2"]);
+    let superseded = evidence.iter().find(|entry| entry.superseded).unwrap();
+    assert_eq!(superseded.task_id, "t1");
 }

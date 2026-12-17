@@ -23,6 +23,7 @@
 pub mod budget;
 pub mod candidates;
 pub mod coordinator;
+pub mod decision;
 pub mod format;
 pub mod limits;
 pub mod plan;
@@ -40,7 +41,7 @@ pub use candidates::Candidates;
 pub use format::{extract_json, plan_format};
 pub use limits::Limits;
 pub use plan::{Capability, ProposedPlan, ProposedTask, WorkspaceMode};
-pub use review::{render, review, ReviewResult, TaskReport};
+pub use review::{render, review, review_with_decision, ReviewResult, TaskReport};
 pub use scope::{Compiled, Scope, ScopeError, compile as compile_scope};
 pub use recover::{Recovery, recover};
 pub use run::{Finished, drive};
@@ -49,6 +50,7 @@ pub use worker::{
     AttemptOutcome, NoWorkerHost, WorkerHost, WorkerSpec, WorkerTarget, run_attempt,
     set_worker_host, worker_host,
 };
+pub use decision::{DecisionAction, DecisionReply, DecisionSettings};
 pub use validate::{
     AcceptedPlan, AcceptedTask, Context, Refused, Rejection, parse_plan, validate_plan,
 };

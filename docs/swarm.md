@@ -21,6 +21,39 @@ whole plan, so it is a position the user can count against rather than a running
 tally.
 For ordinary delegation, see [Sub-agents](subagents.md).
 
+## Decision model and review
+
+The library review path (`swarm::review`) uses a host-selected decision model when one
+is installed (the binary installs it at startup from `[swarm.decision]` in
+`~/.agents/config.toml` or the project overlay). The default pair is NVIDIA Nemotron
+3.5 Decision 8B:
+
+```toml
+[swarm.decision]
+provider = "nvidia"
+model = "nvidia/nemotron-3.5-decision-8b"
+effort = "high"
+max_rounds = 20
+max_replans = 2
+max_retries_per_task = 2
+```
+
+The provider name must match an entry in `~/.agents/credential/config.json`. A
+missing provider or key refuses the decision run before any worker starts; there is
+no silent fallback to another provider. Invalid settings disable the layer.
+
+The decision endpoint plans, reviews worker results and synthesizes the final answer
+in a separate orchestrator session, so the user's chat session is unchanged. A
+successful worker attempt moves its task to `awaiting_review`, not `completed`.
+Dependents start only after the decision model accepts the result, and they receive
+the accepted dependency evidence in their task message. `request_revision` queues a
+new attempt under the same task with bounded feedback; `fail` stops the run with an
+explicit reason; `finish` is accepted only when every task is completed with accepted
+evidence. Decisions, evidence, usage and rejections are stored in the ledger, and a
+stale snapshot reply is rejected. This path is opt-in for API callers today; the
+`@swarm-god` interactive entry point still activates the persona as an ordinary turn
+until phase 7 of the plan.
+
 ## Choosing a provider and model
 
 The planner may name a provider/model per task. To let it choose, write a roster at

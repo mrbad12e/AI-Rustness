@@ -382,7 +382,7 @@ fn tasks_payload(plan: &AcceptedPlan) -> serde_json::Value {
 ///
 /// The ids and the order are the accepted plan's, not the proposal's: a scheduler that
 /// re-derived either would be the second writer this slice forbids.
-fn store_plan(store: &mut Store, run_id: &str, plan: &AcceptedPlan) -> Result<()> {
+pub(crate) fn store_plan(store: &mut Store, run_id: &str, plan: &AcceptedPlan) -> Result<()> {
     for (position, task) in plan.tasks.iter().enumerate() {
         store
             .create_task(store::NewSwarmTask {
