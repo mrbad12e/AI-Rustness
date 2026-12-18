@@ -100,25 +100,10 @@ fn palette_keeps_the_description_visible_with_a_long_argument_hint() {
 
 
 #[test]
-fn the_mouse_command_is_offered_by_the_palette_and_runs_on_enter() {
+fn mouse_command_is_not_offered_by_the_palette() {
     let mut app = commands_app();
     app.set_input("/mou");
-    let menu = app.command_menu().expect("the palette should match /mouse");
-    assert_eq!(menu.items[menu.selected].name, "/mouse");
-    assert_eq!(menu.items[menu.selected].arguments, "[on|off]");
-
-    // The argument hint is optional, so Enter runs the command instead of
-    // completing it with a trailing space — the user can then add `off`.
-    assert_eq!(
-        app.handle_key(key(KeyCode::Enter)),
-        Some(Action::Submit("/mouse".to_string()))
-    );
-    // Typing the argument is preserved and submitted as-is.
-    app.set_input("/mouse off");
-    assert_eq!(
-        app.handle_key(key(KeyCode::Enter)),
-        Some(Action::Submit("/mouse off".to_string()))
-    );
+    assert!(app.command_menu().is_none());
 }
 
 

@@ -74,11 +74,6 @@ fn commands_app() -> App {
             arguments: "[<name>|add|remove|show|edit]".to_string(),
             description: "manage and switch assistant agents".to_string(),
         },
-        CommandEntry {
-            name: "/mouse".to_string(),
-            arguments: "[on|off]".to_string(),
-            description: "toggle terminal mouse capture".to_string(),
-        },
     ]);
     app
 }

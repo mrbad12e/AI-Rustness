@@ -146,10 +146,6 @@ impl App {
         if (key.code == KeyCode::Char('c') && control) || key.code == KeyCode::Char('\u{3}') {
             return Some(Action::Quit);
         }
-        if key.code == KeyCode::Char('g') && control {
-            self.mouse_capture = !self.mouse_capture;
-            return Some(Action::ToggleMouseCapture);
-        }
         if self.decision_prompt.is_some() {
             // The prompt owns the keyboard until the model gets an answer, so Esc
             // is ignored: dismissing it strands the tool until its timeout. Only

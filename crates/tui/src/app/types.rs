@@ -1281,9 +1281,6 @@ pub enum Action {
     /// The agent creation form reached Done and the user pressed a key to
     /// confirm saving. The caller saves the agent and clears the form.
     AgentFormDone,
-    /// Release (or re-acquire) mouse capture so the terminal's own drag-select
-    /// and copy shortcuts work instead of being consumed by the TUI.
-    ToggleMouseCapture,
     /// Answer an open permission prompt.
     Permission(Approval),
     /// Answer an open administrative request with the key the user pressed.

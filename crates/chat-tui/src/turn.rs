@@ -9,7 +9,6 @@ pub(super) struct Polled {
     /// Text this call removed from the shared steering queue (the turn ended
     /// before reading it), so the caller owns it again.
     pub(super) steer_drained: Vec<String>,
-    pub(super) toggle_mouse_capture: bool,
     pub(super) pick_session: Option<String>,
     pub(super) pick_model: Option<String>,
     pub(super) rewind: Option<i64>,
@@ -59,10 +58,6 @@ pub(super) fn poll_ui(
                     Some(Action::Steer(text)) => polled.steer = Some(text),
                     Some(Action::Quit) => {
                         polled.quit = true;
-                        break;
-                    }
-                    Some(Action::ToggleMouseCapture) => {
-                        polled.toggle_mouse_capture = true;
                         break;
                     }
                     Some(Action::Interrupt) => {

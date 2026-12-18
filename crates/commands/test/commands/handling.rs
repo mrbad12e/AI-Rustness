@@ -35,22 +35,6 @@ fn doctor_export_and_import_are_deferred_to_the_front_end() {
 }
 
 #[test]
-fn mouse_command_is_tui_only_in_the_repl() {
-    let mut cx = HandleCtx::new();
-
-    // The REPL hands the mouse to the terminal for its whole lifetime, so the
-    // command must explain itself rather than pretend to toggle anything.
-    for input in ["/mouse", "/mouse off", "/mouse on"] {
-        assert_eq!(
-            cx.handle(input),
-            Handled::Done,
-            "{input} should be a no-op in the REPL"
-        );
-    }
-}
-
-
-#[test]
 fn identifies_commands_and_quit() {
     assert!(is_command("/history"));
     assert!(!is_command("history"));

@@ -154,7 +154,7 @@ impl ChatSession<'_> {
             }
             Command::Help => {
                 self.info(format!(
-                    "{}\n\nTUI: Enter send · Shift-Enter newline · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-C quit · type / for commands\nMouse: /mouse off (or Ctrl-G) releases capture so drag selects and copies; Shift+drag always bypasses capture, including inside tmux",
+                    "{}\n\nTUI: Enter send · Shift-Enter newline · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-C quit · type / for commands\nDrag to select and copy text from the main transcript; the side pane and scrollbar are excluded.",
                     help_text()
                 ));
             }
@@ -169,7 +169,6 @@ impl ChatSession<'_> {
                 self.app().set_thinking(true);
                 self.info(format!("Thinking effort: {level}."));
             }
-            Command::Mouse(request) => self.set_mouse_capture(request),
             Command::Provider => return Ok(CommandOutcome::Provider),
             Command::Models => return Ok(CommandOutcome::Models),
             Command::Mcp(action) => return Ok(CommandOutcome::Mcp(action)),
@@ -224,48 +223,6 @@ impl ChatSession<'_> {
                 Ok(None)
             }
         }
-    }
-
-    /// Reconciles the terminal's mouse reporting with the app's flag and says
-    /// what changed.
-    ///
-    /// Ctrl-G and `/mouse` both end up here, so the app flag, the terminal mode
-    /// and the message can never disagree: the flag is the single source of truth
-    /// and the terminal is only ever told what the app already believes.
-    pub(super) fn apply_mouse_capture(&mut self) {
-        let enabled = self.app.mouse_capture();
-        match self.terminal.set_mouse_capture(enabled) {
-            Ok(()) => self.info(if enabled {
-                "Mouse capture ON: wheel scroll and click-to-collapse work; Ctrl-G or /mouse off releases the mouse for text selection."
-            } else {
-                // The bypass matters: most terminals select natively while a
-                // modifier is held, which never collides with an editor binding.
-                // Inside tmux the harness's requests are proxied and tmux keeps
-                // the drag for its own copy-mode, so Shift is required there.
-                "Mouse capture OFF: drag to select and copy with the terminal; inside tmux hold Shift (tmux keeps the drag). /mouse on or Ctrl-G restores wheel/click handling."
-            }),
-            Err(error) => {
-                // Keep the UI flag in step with a terminal that refused the change.
-                self.app.set_mouse_capture(!enabled);
-                self.error(format!("Could not change mouse capture: {}", error));
-            }
-        }
-    }
-
-    /// Resolves a `/mouse [on|off]` argument against the current state and
-    /// applies it.
-    pub(super) fn set_mouse_capture(&mut self, request: ToggleArg) {
-        let desired = match request {
-            ToggleArg::Toggle => !self.app.mouse_capture(),
-            ToggleArg::On => true,
-            ToggleArg::Off => false,
-            ToggleArg::Invalid(value) => {
-                self.error(format!("Unknown value '{}'. Usage: /mouse [on|off]", value));
-                return;
-            }
-        };
-        self.app.set_mouse_capture(desired);
-        self.apply_mouse_capture();
     }
 
     fn toggle_stream(&mut self, request: ToggleArg) -> Result<CommandOutcome> {

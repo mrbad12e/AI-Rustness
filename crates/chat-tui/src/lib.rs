@@ -338,13 +338,6 @@ pub async fn run_chat(
             dirty = true;
         }
 
-        if polled.toggle_mouse_capture {
-            // Ctrl-G already flipped `App::mouse_capture`; this keeps the terminal
-            // and the status line in step with it.
-            chat.apply_mouse_capture();
-            dirty = true;
-        }
-
         if let Some(index) = polled.toggle_collapse {
             chat.app().toggle_collapse(index);
             dirty = true;

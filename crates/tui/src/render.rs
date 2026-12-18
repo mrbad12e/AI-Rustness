@@ -56,7 +56,6 @@ const SECTION_TITLE: usize = 1;
 /// The least a sub-agent section is worth showing: header plus one detail row.
 const SUBAGENT_MIN_ROWS: usize = 3;
 
-const SCROLLBAR_MIN_WIDTH: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
@@ -139,7 +138,6 @@ struct Screen {
     pane_visible: bool,
     pane_width: usize,
     text_width: usize,
-    scrollbar_width: usize,
 }
 
 impl Screen {
@@ -204,8 +202,7 @@ impl Screen {
         let body_width = width.saturating_sub(pane_width + usize::from(pane_visible));
 
         // Reserved up front, so the wrap cache is keyed by a steady width.
-        let scrollbar_width = usize::from(body_width >= SCROLLBAR_MIN_WIDTH);
-        let text_width = body_width.saturating_sub(scrollbar_width).max(1);
+        let text_width = body_width.max(1);
 
         let menu_rows = command_rows.max(mention_rows).max(prompt_rows).max(permission_rows);
         let status_y = height.saturating_sub(input_rows + 1 + menu_rows);
@@ -224,7 +221,6 @@ impl Screen {
             pane_visible,
             pane_width,
             text_width,
-            scrollbar_width,
         }
     }
 
@@ -278,19 +274,6 @@ impl Screen {
         app.row_to_entry = entry_indices[start..end].to_vec();
         for (row, line) in lines[start..end].iter().enumerate() {
             draw_spans(out, 1 + row, self.text_width, &line.spans)?;
-        }
-        if self.scrollbar_width > 0 {
-            draw_scrollbar(
-                out,
-                self.text_width,
-                1,
-                end - start,
-                lines.len(),
-                scroll,
-                // The column stays reserved either way, so releasing the mouse
-                // does not reflow the transcript; it only stops being painted.
-                app.mouse_capture(),
-            )?;
         }
         Ok(())
     }
@@ -615,54 +598,6 @@ fn draw_text(
     draw_spans(out, row, width, &[Span::new(text, style)])
 }
 
-/// The thumb's `(start, height)` inside a `rows`-tall track, or `None` when the
-/// content fits. `scroll` is measured from the bottom.
-pub(crate) fn scrollbar_thumb(
-    total: usize,
-    rows: usize,
-    scroll: usize,
-) -> Option<(usize, usize)> {
-    if rows == 0 || total <= rows {
-        return None;
-    }
-    let max_scroll = total - rows;
-    let height = (rows * rows / total).clamp(1, rows);
-    let travel = rows - height;
-    let top = max_scroll.saturating_sub(scroll.min(max_scroll));
-    let start = top * travel / max_scroll;
-    Some((start, height))
-}
-
-/// Draws the transcript's scrollbar thumb in its reserved column.
-///
-/// Only the thumb is painted: a full-height track put a `│` on every row of a
-/// copied command, and a terminal's selection copies every character in the
-/// dragged rectangle. Nothing is painted while mouse capture is released, since
-/// `/mouse off` is the documented copy path.
-fn draw_scrollbar(
-    out: &mut impl Write,
-    x: usize,
-    top: usize,
-    rows: usize,
-    total: usize,
-    scroll: usize,
-    visible: bool,
-) -> io::Result<()> {
-    if !visible {
-        return Ok(());
-    }
-    let Some((thumb_start, thumb_height)) = scrollbar_thumb(total, rows, scroll) else {
-        return Ok(());
-    };
-    let thumb = Style::fg(Color::Cyan);
-    for row in 0..rows {
-        if row >= thumb_start && row < thumb_start + thumb_height {
-            draw_text_at(out, x, top + row, 1, thumb, "┃")?;
-        }
-    }
-    Ok(())
-}
-
 /// Draws text at a column, clipped to `width`, without touching other columns.
 pub(super) fn draw_text_at(
     out: &mut impl Write,
@@ -829,9 +764,6 @@ impl<'a> StatusBar<'a> {
                 "hidden"
             }
         );
-        if !self.app.mouse_capture() {
-            modes.push_str("  mouse:off");
-        }
         let running = self.app.running_shells();
         if running > 0 {
             modes.push_str(&format!("  {running} {} running", if running == 1 { "shell" } else { "shells" }));
@@ -857,11 +789,7 @@ impl<'a> StatusBar<'a> {
                 "  Enter steer"
             }));
         } else {
-            self.spans.push(self.dim(if self.app.mouse_capture() {
-                "  /mouse select  Ctrl-B shells"
-            } else {
-                "  /mouse on  Shift+drag copy"
-            }));
+            self.spans.push(self.dim("  Ctrl-B shells"));
         }
         if self.app.scroll() > 0 {
             self.spans.push(self.dim("  ↑ scrolled (Ctrl-End bottom)"));

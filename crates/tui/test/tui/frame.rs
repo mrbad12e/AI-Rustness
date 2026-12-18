@@ -11,16 +11,17 @@ fn pointer_motion_and_key_release_do_not_repaint() {
     released.kind = KeyEventKind::Release;
     assert!(!app.event_changes_screen(&Event::Key(released)));
 
-    // Real presses, wheel scrolling, typing, and resizes still repaint.
+    // Mouse presses and wheel events continue to reach the TUI while text remains
+    // selectable because mouse reporting is not enabled at the terminal level.
     assert!(app.event_changes_screen(&mouse(MouseEventKind::Down(MouseButton::Left), 5)));
     assert!(app.event_changes_screen(&mouse(MouseEventKind::ScrollUp, 5)));
     assert!(app.event_changes_screen(&Event::Key(key(KeyCode::Char('a')))));
     assert!(app.event_changes_screen(&Event::Resize(80, 24)));
 
-    // With capture released the terminal owns the mouse, so its events are moot.
+    // Ctrl-G is no longer a capture toggle.
     app.handle_key(ctrl(KeyCode::Char('g')));
-    assert!(!app.mouse_capture());
-    assert!(!app.event_changes_screen(&mouse(MouseEventKind::Down(MouseButton::Left), 5)));
+    assert!(app.mouse_capture());
+    assert!(app.event_changes_screen(&mouse(MouseEventKind::Down(MouseButton::Left), 5)));
 }
 
 
@@ -105,32 +106,6 @@ fn huge_tool_arguments_are_summarized_not_dumped() {
         arguments: r#"{"path":"x"}"#.to_string(),
     });
     assert_eq!(app.entries()[0].text, r#"read_file({"path":"x"})"#);
-}
-
-
-#[test]
-fn mouse_capture_enable_and_disable_are_symmetric() {
-    // The enable path no longer comes from crossterm's `EnableMouseCapture`, so
-    // pin that the modes it turns on are exactly the modes `restore_sequence`
-    // and `mouse_capture_sequence(_, false)` turn back off. A mode left enabled
-    // leaks mouse reports into the cooked shell after the TUI exits.
-    let mut enable = Vec::new();
-    crate::terminal::mouse_capture_sequence(&mut enable, true).unwrap();
-    let enable = String::from_utf8_lossy(&enable).to_string();
-
-    let mut disable = Vec::new();
-    crate::terminal::mouse_capture_sequence(&mut disable, false).unwrap();
-    let disable = String::from_utf8_lossy(&disable).to_string();
-
-    let mut restore = Vec::new();
-    crate::terminal::restore_sequence(&mut restore);
-    let restore = String::from_utf8_lossy(&restore).to_string();
-
-    for mode in ["1000", "1002", "1006"] {
-        assert!(enable.contains(&format!("\x1b[?{mode}h")), "{enable:?}");
-        assert!(disable.contains(&format!("\x1b[?{mode}l")), "{disable:?}");
-        assert!(restore.contains(&format!("\x1b[?{mode}l")), "{restore:?}");
-    }
 }
 
 

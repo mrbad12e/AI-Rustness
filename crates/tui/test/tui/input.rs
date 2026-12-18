@@ -246,64 +246,26 @@ fn scrolling_moves_away_from_and_back_to_bottom() {
     app.scroll_down(10);
     assert_eq!(app.scroll(), 0);
 }
-
-
 #[test]
-fn scrollbar_thumb_tracks_the_visible_window() {
-    // Content that fits has no scrollbar at all.
-    assert_eq!(crate::render::scrollbar_thumb(5, 10, 0), None);
-    // A long transcript has a minimal thumb at the bottom while following, and
-    // at the top once scrolled all the way up.
-    assert_eq!(crate::render::scrollbar_thumb(100, 10, 0), Some((9, 1)));
-    assert_eq!(crate::render::scrollbar_thumb(100, 10, 90), Some((0, 1)));
-    // A thumb is never shorter than one row even when the viewport is small.
-    assert_eq!(crate::render::scrollbar_thumb(11, 10, 0), Some((1, 9)));
-}
-
-
-#[test]
-fn transcript_draws_a_scrollbar_only_when_it_overflows() {
+fn transcript_does_not_draw_a_scrollbar_that_would_be_copied() {
     let mut app = App::new("t");
     for index in 0..40 {
         app.push(Role::Info, format!("row {index}"));
     }
     let screen = draw_screen(&mut app, 60, 12);
-    assert!(screen.contains('┃'), "a long transcript must show a thumb: {screen}");
-
-    let mut short = App::new("t");
-    short.push(Role::Info, "only row");
-    let screen = draw_screen(&mut short, 60, 12);
-    assert!(
-        !screen.contains('┃'),
-        "content that fits must not draw a thumb: {screen}"
-    );
+    assert!(!screen.contains('┃'), "the scrollbar must stay out of selections: {screen}");
 }
 
 
 #[test]
 fn the_scrollbar_leaves_nothing_to_copy() {
-    // A terminal selection copies every character it drags over, so a
-    // full-height `│` track put a box glyph on every row of a copied command or
-    // URL. Only the thumb is painted now.
     let mut app = App::new("t");
     for index in 0..40 {
         app.push(Role::Info, format!("row {index}"));
     }
     let screen = draw_screen(&mut app, 60, 12);
-    assert!(screen.contains('┃'), "a long transcript must show a thumb: {screen}");
-    assert!(
-        !screen.contains('│'),
-        "the track must not be drawn into the copied text: {screen}"
-    );
-
-    // Releasing capture (Ctrl-G, `/mouse off`) is the documented copy path: a
-    // scrollbar nothing can click must not be in the selection either.
-    app.set_mouse_capture(false);
-    let screen = draw_screen(&mut app, 60, 12);
-    assert!(
-        !screen.contains('┃'),
-        "no thumb while the mouse is released: {screen}"
-    );
+    assert!(!screen.contains('┃'), "the scrollbar must stay out of selections: {screen}");
+    assert!(!screen.contains('│'), "the track must stay out of selections: {screen}");
 }
 
 /// Starts a shell through the same path `Ctrl-B` uses.

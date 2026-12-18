@@ -73,11 +73,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "toggle thinking or set reasoning effort",
     },
     CommandSpec {
-        name: "/mouse",
-        arguments: "[on|off]",
-        description: "toggle terminal mouse capture (off = drag to select and copy)",
-    },
-    CommandSpec {
         name: "/history",
         arguments: "",
         description: "show recent turns",
@@ -952,9 +947,6 @@ pub enum Command {
     Stream(ToggleArg),
     Thinking(ToggleArg),
     Effort(String),
-    /// Release or re-acquire terminal mouse capture. The terminal itself owns
-    /// the state, so `commands` only parses the request.
-    Mouse(ToggleArg),
     History,
     Sessions,
     Skill(SkillSubcommand),
@@ -1146,7 +1138,6 @@ impl Command {
                 Some(level @ ("low" | "medium" | "high" | "default")) => Command::Effort(level.into()),
                 arg => Command::Thinking(ToggleArg::parse(arg)),
             },
-            "/mouse" => Command::Mouse(ToggleArg::parse(parts.next())),
             "/history" => Command::History,
             "/sessions" => Command::Sessions,
             n if n == "/skill" || n.starts_with("/skill:") => {
@@ -2108,16 +2099,6 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
         }
         Some(Command::Thinking(arg)) => {
             cx.toggle_thinking(arg)?;
-            Ok(Handled::Done)
-        }
-        // The REPL owns the mouse for its whole lifetime, so there is nothing to
-        // toggle here; saying so beats silently doing nothing.
-        Some(Command::Mouse(ToggleArg::Invalid(value))) => {
-            println!("Unknown value '{}'. Usage: /mouse [on|off]", value);
-            Ok(Handled::Done)
-        }
-        Some(Command::Mouse(_)) => {
-            println!("Mouse capture is only meaningful in the full-screen UI.");
             Ok(Handled::Done)
         }
         Some(Command::History) => {

@@ -21,7 +21,7 @@ fn help_text_lists_every_command() {
 fn new_commands_appear_in_help_and_the_palette() {
     // `COMMANDS` feeds both `/help` and the TUI palette, so a spec that is missing
     // means a command nobody can discover.
-    for name in ["/memory", "/dream", "/mouse", "/loop", "/thinking", "/workflow"] {
+    for name in ["/memory", "/dream", "/loop", "/thinking", "/workflow"] {
         assert!(
             COMMANDS.iter().any(|spec| spec.name == name),
             "{name} is missing from COMMANDS"

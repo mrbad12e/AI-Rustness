@@ -266,28 +266,6 @@ fn parses_known_commands_and_toggle_values() {
         Command::parse("/thinking maybe"),
         Some(Command::Thinking(ToggleArg::Invalid("maybe".to_string())))
     );
-    // `/mouse` mirrors `/stream`: it shares `parse_toggle`, so every accepted
-    // spelling is the same for both.
-    assert_eq!(
-        Command::parse("/mouse"),
-        Some(Command::Mouse(ToggleArg::Toggle))
-    );
-    for value in ["on", "true", "1"] {
-        assert_eq!(
-            Command::parse(&format!("/mouse {}", value)),
-            Some(Command::Mouse(ToggleArg::On))
-        );
-    }
-    for value in ["off", "false", "0"] {
-        assert_eq!(
-            Command::parse(&format!("/mouse {}", value)),
-            Some(Command::Mouse(ToggleArg::Off))
-        );
-    }
-    assert_eq!(
-        Command::parse("/mouse maybe"),
-        Some(Command::Mouse(ToggleArg::Invalid("maybe".to_string())))
-    );
     assert_eq!(
         Command::parse("/nope"),
         Some(Command::Unknown("/nope".to_string()))

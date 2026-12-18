@@ -43,7 +43,7 @@ pub struct App {
     answer_started: bool,
     thinking: bool,
     stream: bool,
-    /// Whether the terminal reports mouse events; Ctrl-G releases it for copy.
+    /// Whether the TUI listens for mouse events.
     mouse_capture: bool,
     /// `None` until the first usage update; the status line then omits the gauge.
     context_usage: Option<ContextUsage>,
