@@ -42,7 +42,10 @@ impl App {
             return;
         };
         match entry.role {
-            Role::Thinking => entry.collapsed = !entry.collapsed,
+            Role::Thinking => {
+                entry.collapsed = !entry.collapsed;
+                self.collapse_thinking = entry.collapsed;
+            }
             Role::ToolCall | Role::Tool if entry.tool_preview_name().is_some() => {
                 entry.expanded = !entry.expanded;
             }

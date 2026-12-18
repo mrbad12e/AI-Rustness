@@ -43,6 +43,10 @@ pub struct App {
     answer_started: bool,
     thinking: bool,
     stream: bool,
+    /// User's thinking-section preference for the current turn. New reasoning
+    /// blocks created after a steer should preserve the choice made on an earlier
+    /// streamed block instead of unexpectedly reopening.
+    collapse_thinking: bool,
     /// Whether the TUI listens for mouse events.
     mouse_capture: bool,
     /// `None` until the first usage update; the status line then omits the gauge.
@@ -127,6 +131,7 @@ impl App {
             answer_started: false,
             thinking: true,
             stream: true,
+            collapse_thinking: false,
             mouse_capture: true,
             context_usage: None,
             show_tool_output: false,

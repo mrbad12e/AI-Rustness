@@ -64,8 +64,14 @@ commands and mentions. Parse tool arguments once per update, not per frame.
 
 `Entry::layout` caches wrapped text by width and output visibility. Changes to content
 or collapse state must call `invalidate_layout()`; compare cached and uncached rendering
-in tests. Avoid enabling any-motion mouse tracking. Ctrl-G toggles mouse capture for
-native selection, Esc requests cancellation and Ctrl-B manages user background shells.
+in tests. A thinking-section collapse/expand choice is carried forward to later reasoning
+blocks in the same conversation, including blocks created after steering. Avoid enabling
+any-motion mouse tracking. Ctrl-G toggles mouse capture for native selection, Esc requests
+cancellation and Ctrl-B manages user background shells.
+
+Esc cancellation is cooperative while a model request or tool is running: the UI gives the
+turn a bounded grace period to finish at a safe boundary before dropping it. It is not a
+hard abort of an in-flight provider request or tool.
 
 `Terminal` buffers each repaint and brackets it with synchronized-update commands so
 supporting terminals present the finished frame, not the intermediate screen clear.

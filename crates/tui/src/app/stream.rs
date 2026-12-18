@@ -7,6 +7,9 @@ impl App {
 
     pub(super) fn push_entry(&mut self, mut entry: Entry) {
         let routed = self.route_child.is_some();
+        if entry.role == Role::Thinking && self.collapse_thinking {
+            entry.collapsed = true;
+        }
         entry.owner = if routed { None } else { self.current_owner.clone() };
         {
             let entries = self.target_entries();
