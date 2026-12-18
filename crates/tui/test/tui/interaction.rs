@@ -74,7 +74,7 @@ fn a_compacted_entry_renders_a_placeholder_and_expands_to_the_summary() {
 
     let drawn = rendered(&app);
     assert!(
-        drawn.contains("12 messages compacted — click to expand"),
+        drawn.contains("12 messages compacted — Ctrl-] expand"),
         "placeholder missing: {drawn}"
     );
     assert!(!drawn.contains("Summary of the compacted context"), "{drawn}");
@@ -84,7 +84,7 @@ fn a_compacted_entry_renders_a_placeholder_and_expands_to_the_summary() {
 
     let drawn = rendered(&app);
     assert!(
-        !drawn.contains("12 messages compacted — click to expand"),
+        !drawn.contains("12 messages compacted — Ctrl-] expand"),
         "placeholder still visible after expand: {drawn}"
     );
     assert!(drawn.contains("Summary of the compacted context"), "{drawn}");

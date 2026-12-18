@@ -429,6 +429,7 @@ impl App {
             }
             KeyCode::Char('b') if control => self.background(),
             KeyCode::Char('o') if control => self.toggle_tool_output(),
+            KeyCode::Char(']') if control => self.toggle_last_collapse(),
             KeyCode::Char('a') if control => self.move_home(),
             KeyCode::Char('e') if control => self.move_end(),
             KeyCode::Char('u') if control => self.clear_input(),

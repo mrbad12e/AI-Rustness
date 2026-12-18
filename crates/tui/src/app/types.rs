@@ -312,6 +312,7 @@ impl Entry {
                 Some(tool.name.as_str())
             }
             (ToolView::Result { name }, Role::Tool) if name == "bash" => Some(name.as_str()),
+            (ToolView::Result { name }, Role::Error) if name == "bash" => Some(name.as_str()),
             _ => None,
         }
     }
@@ -328,7 +329,7 @@ impl Entry {
         if self.role == Role::Thinking && self.collapsed {
             return Some(RenderedLine {
                 spans: vec![Span::new(
-                    "\u{2502} (thinking collapsed \u{2014} click to expand)".to_string(),
+                    "\u{2502} (thinking collapsed \u{2014} Ctrl-] expand)".to_string(),
                     Style::fg(Color::DarkGrey).merge(Style {
                         italic: true,
                         ..Style::default()
@@ -340,7 +341,7 @@ impl Entry {
             let rows = self.compacted.as_ref().map_or(0, |span| span.rows);
             return Some(RenderedLine {
                 spans: vec![Span::new(
-                    format!("\u{2502} ({rows} messages compacted \u{2014} click to expand)"),
+                    format!("\u{2502} ({rows} messages compacted \u{2014} Ctrl-] expand)"),
                     Style::fg(Color::DarkCyan),
                 )],
             });
@@ -367,11 +368,12 @@ impl Entry {
                 self.expanded,
                 out,
             ),
-            Role::Tool => self.tool.as_ref()?.view.draw_result(
+            Role::Tool | Role::Error if self.tool_preview_name().is_some() => self.tool.as_ref()?.view.draw_result(
                 width,
                 show_tool_output,
                 self.expanded,
                 &self.text,
+                self.role == Role::Error,
                 out,
             ),
             _ => None,
@@ -432,6 +434,7 @@ impl ToolView {
         show_tool_output: bool,
         expanded: bool,
         text: &str,
+        is_error: bool,
         out: &mut Vec<RenderedLine>,
     ) -> Option<()> {
         let name = match self {
@@ -463,10 +466,11 @@ impl ToolView {
 
         let hidden = lines.len().saturating_sub(shown);
         if hidden > 0 {
-            ToolNote::new(&format!("  ▸ {hidden} more lines · click to expand"))
+            ToolNote::new(&format!("  {} {hidden} more lines · Ctrl-] expand", if is_error { "!" } else { "▸" }))
                 .push(width, out);
         } else if expanded && lines.len() > TOOL_PREVIEW_LINES {
-            ToolNote::new("  ▾ click to collapse").push(width, out);
+            ToolNote::new(&format!("  {} Ctrl-] collapse", if is_error { "!" } else { "▾" }))
+                .push(width, out);
         }
         Some(())
     }
@@ -495,12 +499,12 @@ impl Command {
             if clipped {
                 if expanded {
                     HardLines::new(&[self.first.clone()], "│ ", Color::DarkGrey).draw(width, out);
-                    ToolNote::new("  ▾ click to collapse").push(width, out);
+                    ToolNote::new("  Ctrl-] collapse").push(width, out);
                 } else {
                     ToolNote::new(&format!(
-                        "  ▸ {} chars · click to expand",
-                        format_count(self.total_chars)
-                    ))
+                    "  ▸ {} chars · Ctrl-] expand",
+                    format_count(self.total_chars)
+                ))
                     .push(width, out);
                 }
             }
@@ -521,13 +525,13 @@ impl Command {
         let undrawn = self.line_count.saturating_sub(1 + shown);
         if expanded {
             if undrawn > 0 {
-                ToolNote::new(&format!("  ▾ click to collapse · {undrawn} lines not stored"))
+                ToolNote::new(&format!("  {undrawn} more lines · Ctrl-] expand"))
                     .push(width, out);
             } else {
-                ToolNote::new("  ▾ click to collapse").push(width, out);
+                ToolNote::new("  Ctrl-] collapse").push(width, out);
             }
         } else if undrawn > 0 {
-            ToolNote::new(&format!("  ▸ {undrawn} more lines · click to expand"))
+            ToolNote::new(&format!("  ▸ {undrawn} more lines · Ctrl-] expand"))
                 .push(width, out);
         }
     }

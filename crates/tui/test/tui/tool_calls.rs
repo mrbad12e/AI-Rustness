@@ -69,7 +69,7 @@ fn short_multiline_bash_tool_call_previews_its_body() {
 
 
 #[test]
-fn long_bash_tool_call_previews_four_lines_then_click_expands() {
+fn long_bash_tool_call_previews_four_lines_then_ctrl_bracket_expands() {
     let mut app = App::new("t");
     let command = (0..10)
         .map(|index| format!("echo step-{index}"))
@@ -86,10 +86,10 @@ fn long_bash_tool_call_previews_four_lines_then_click_expands() {
     assert!(text.contains("│ echo step-1"), "{}", text);
     assert!(text.contains("│ echo step-3"), "{}", text);
     assert!(!text.contains("│ echo step-4"), "{}", text);
-    assert!(text.contains("6 more lines · click to expand"), "{}", text);
+    assert!(text.contains("6 more lines · Ctrl-] expand"), "{}", text);
 
     let screen = draw_screen(&mut app, 60, 24);
-    assert!(screen.contains("click to expand"), "{screen}");
+    assert!(screen.contains("Ctrl-] expand"), "{screen}");
     let (row, entry) = (0..app.row_to_entry.len())
         .find_map(|row| {
             let entry = app.row_to_entry[row];
@@ -107,7 +107,7 @@ fn long_bash_tool_call_previews_four_lines_then_click_expands() {
 
     let text = rendered(&app);
     assert!(text.contains("│ echo step-9"), "{}", text);
-    assert!(text.contains("click to collapse"), "{}", text);
+    assert!(text.contains("Ctrl-] collapse"), "{}", text);
 
     // Clicking again returns to the four-line preview.
     app.toggle_collapse(entry);
@@ -116,7 +116,7 @@ fn long_bash_tool_call_previews_four_lines_then_click_expands() {
 
 
 #[test]
-fn bash_result_previews_four_lines_then_click_expands() {
+fn bash_result_previews_four_lines_then_ctrl_bracket_expands() {
     let mut app = App::new("t");
     app.apply(Update::ToolCall {
         name: "bash".to_string(),
@@ -137,7 +137,7 @@ fn bash_result_previews_four_lines_then_click_expands() {
     assert!(text.contains("│ build line 0"), "{}", text);
     assert!(text.contains("│ build line 3"), "{}", text);
     assert!(!text.contains("build line 4"), "{}", text);
-    assert!(text.contains("4 more lines · click to expand"), "{}", text);
+    assert!(text.contains("4 more lines · Ctrl-] expand"), "{}", text);
     assert!(!text.contains("[tool result:"), "{}", text);
 
     let screen = draw_screen(&mut app, 60, 24);
@@ -149,7 +149,56 @@ fn bash_result_previews_four_lines_then_click_expands() {
 
     let text = rendered(&app);
     assert!(text.contains("│ build line 7"), "{}", text);
-    assert!(text.contains("click to collapse"), "{}", text);
+    assert!(text.contains("Ctrl-] collapse"), "{}", text);
+}
+
+
+#[test]
+fn bash_error_output_previews_four_lines_then_ctrl_bracket_expands() {
+    let mut app = App::new("t");
+    let output = (0..8)
+        .map(|index| format!("test failure detail {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.apply(Update::Tool {
+        name: "bash".to_string(),
+        text: format!("[tool error: bash]\n{output}"),
+        is_error: true,
+    });
+
+    let text = rendered(&app);
+    assert!(text.contains("test failure detail 0"), "{text}");
+    assert!(text.contains("test failure detail 2"), "{text}");
+    assert!(!text.contains("test failure detail 3"), "{text}");
+    assert!(text.contains("5 more lines · Ctrl-] expand"), "{text}");
+
+    let entry = (0..app.entries().len())
+        .find(|index| app.entries()[*index].role == Role::Error)
+        .expect("the error result row must exist");
+    app.toggle_collapse(entry);
+    let text = rendered(&app);
+    assert!(text.contains("test failure detail 7"), "{text}");
+    assert!(text.contains("Ctrl-] collapse"), "{text}");
+}
+
+
+#[test]
+fn ctrl_bracket_toggles_the_latest_collapsible_bash_row() {
+    let mut app = App::new("t");
+    let output = (0..8)
+        .map(|index| format!("failure {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.apply(Update::Tool {
+        name: "bash".to_string(),
+        text: format!("[tool error: bash]\n{output}"),
+        is_error: true,
+    });
+
+    app.handle_key(ctrl(KeyCode::Char(']')));
+    assert!(rendered(&app).contains("failure 7"));
+    app.handle_key(ctrl(KeyCode::Char(']')));
+    assert!(!rendered(&app).contains("failure 7"));
 }
 
 
@@ -192,7 +241,7 @@ fn long_single_line_bash_expands_below_the_header() {
     });
 
     let text = rendered(&app);
-    assert!(text.contains("click to expand"), "{}", text);
+    assert!(text.contains("Ctrl-] expand"), "{}", text);
     let wrapped = |text: &str| {
         text.lines()
             .filter(|line| line.starts_with("│ ") && line.contains('x'))
@@ -203,7 +252,7 @@ fn long_single_line_bash_expands_below_the_header() {
     app.toggle_collapse(0);
     let text = rendered(&app);
     assert!(wrapped(&text) >= 3, "{text}");
-    assert!(text.contains("click to collapse"), "{}", text);
+    assert!(text.contains("Ctrl-] collapse"), "{}", text);
 }
 
 

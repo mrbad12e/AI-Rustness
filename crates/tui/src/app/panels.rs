@@ -46,7 +46,7 @@ impl App {
                 entry.collapsed = !entry.collapsed;
                 self.collapse_thinking = entry.collapsed;
             }
-            Role::ToolCall | Role::Tool if entry.tool_preview_name().is_some() => {
+            Role::ToolCall | Role::Tool | Role::Error if entry.tool_preview_name().is_some() => {
                 entry.expanded = !entry.expanded;
             }
             Role::Info if entry.compacted.is_some() => {
@@ -55,6 +55,18 @@ impl App {
             _ => return,
         }
         entry.invalidate_layout();
+    }
+
+    /// Toggles the most recent collapsible entry in the transcript currently on screen.
+    /// Used by the keyboard-only collapse shortcut when mouse reporting is disabled.
+    pub fn toggle_last_collapse(&mut self) {
+        let index = self
+            .transcript_entries_mut()
+            .iter()
+            .rposition(Entry::collapse_toggleable);
+        if let Some(index) = index {
+            self.toggle_collapse(index);
+        }
     }
 
     /// Clears the transcript for a session switch.

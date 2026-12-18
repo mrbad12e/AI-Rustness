@@ -66,8 +66,8 @@ commands and mentions. Parse tool arguments once per update, not per frame.
 or collapse state must call `invalidate_layout()`; compare cached and uncached rendering
 in tests. A thinking-section collapse/expand choice is carried forward to later reasoning
 blocks in the same conversation, including blocks created after steering. Avoid enabling
-any-motion mouse tracking. Ctrl-G toggles mouse capture for native selection, Esc requests
-cancellation and Ctrl-B manages user background shells.
+any-motion mouse tracking. Ctrl-] toggles the most recent collapsible transcript entry;
+Ctrl-O shows or hides tool output. Esc requests cancellation and Ctrl-B manages user background shells.
 
 Esc cancellation is cooperative while a model request or tool is running: the UI gives the
 turn a bounded grace period to finish at a safe boundary before dropping it. It is not a
