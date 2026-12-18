@@ -1,5 +1,7 @@
 //! The run-level ceilings a proposal is measured against.
 
+use anyhow::{Result, ensure};
+
 /// Hard limits for one run.
 ///
 /// These are *code* limits, not prompt text: the orchestrator is told them so it can
@@ -15,7 +17,7 @@ pub struct Limits {
     pub max_plans: u32,
     /// Model requests one task attempt may ask for.
     pub max_requests_per_task: u32,
-    /// Model requests the whole run may ask for, summed over tasks.
+    /// Model requests the whole run may ask for, summed over tasks and coordinator turns.
     pub max_requests_total: u32,
     /// Tool calls the whole run may make, summed over tasks.
     pub max_tool_calls_total: u32,
@@ -68,6 +70,52 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// Validate decision settings against this run's hard envelope.
+    ///
+    /// Planning consumes at least one request, and replanning is in addition to
+    /// the initial plan. The final synthesis is also reserved, so decision rounds
+    /// cannot consume the whole request ceiling. These checks are intentionally
+    /// independent of provider usage: they reject impossible settings before I/O.
+    pub fn validate_decision_settings(
+        &self,
+        max_rounds: u32,
+        max_replans: u32,
+        max_retries_per_task: u32,
+    ) -> Result<()> {
+        ensure!(self.max_plans > 0, "max_plans must be at least 1");
+        ensure!(
+            self.max_requests_total > 0,
+            "max_requests_total must be at least 1"
+        );
+        ensure!(max_rounds > 0, "decision max_rounds must be at least 1");
+        ensure!(
+            max_replans <= self.max_plans.saturating_sub(1),
+            "decision max_replans ({max_replans}) exceeds the {} replanning round(s) remaining after the initial plan",
+            self.max_plans.saturating_sub(1)
+        );
+        ensure!(
+            max_retries_per_task < self.max_requests_per_task,
+            "decision max_retries_per_task ({max_retries_per_task}) must leave a request for the initial task attempt"
+        );
+        ensure!(
+            max_rounds.saturating_add(self.max_plans) < self.max_requests_total,
+            "decision rounds plus planning rounds must leave one request reserved for synthesis"
+        );
+        Ok(())
+    }
+
+    /// Whether a request can be charged while retaining `reserve` requests.
+    pub fn can_charge_requests(&self, used: u32, amount: u32, reserve: u32) -> bool {
+        used.saturating_add(amount).saturating_add(reserve) <= self.max_requests_total
+    }
+
+    /// Remaining requests after retaining a final-answer reserve.
+    pub fn remaining_requests(&self, used: u32, reserve: u32) -> u32 {
+        self.max_requests_total
+            .saturating_sub(used)
+            .saturating_sub(reserve)
+    }
+
     /// The limits appended to the orchestrator prompt, one per line.
     ///
     /// Rendered from the value rather than written into the prompt's prose: the prose
@@ -78,7 +126,7 @@ impl Limits {
             format!("- at most {} task(s) in one plan", self.max_tasks),
             format!("- at most {} plan(s) per run", self.max_plans),
             format!(
-                "- at most {} model request(s) per task, {} for the run",
+                "- at most {} model request(s) per task, {} for the run (including planning, review, corrections and synthesis)",
                 self.max_requests_per_task, self.max_requests_total
             ),
             format!(

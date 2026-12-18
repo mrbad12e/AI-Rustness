@@ -70,8 +70,17 @@ pub async fn review(
         }
         None => {
             review_inner(
-                client, store, session, api_key, project_root, goal, models, observer, cancel,
-                None, confirm,
+                client,
+                store,
+                session,
+                api_key,
+                project_root,
+                goal,
+                models,
+                observer,
+                cancel,
+                None,
+                confirm,
             )
             .await
         }
@@ -124,9 +133,15 @@ async fn review_inner(
     layer: Option<(&DecisionSettings, &dyn DecisionEndpointResolver)>,
     confirm: impl AsyncFnOnce(String) -> bool,
 ) -> Result<ReviewResult> {
-    ensure!(session.parent_id.is_empty(), "review requires a root session");
+    ensure!(
+        session.parent_id.is_empty(),
+        "review requires a root session"
+    );
     ensure!(!goal.trim().is_empty(), "usage: @swarm-god <goal>");
-    ensure!(!project_root.trim().is_empty(), "a review needs a project root");
+    ensure!(
+        !project_root.trim().is_empty(),
+        "a review needs a project root"
+    );
     let limits = Limits::default();
 
     // In decision mode the selected endpoint reviews and synthesizes, and gets
@@ -134,7 +149,16 @@ async fn review_inner(
     // classifier on the decisions wire cannot plan: planning uses the chat
     // session's endpoint, while decision turns still use the host-selected one.
     let (orchestrator, plan_key) = if let Some((settings, resolver)) = layer {
-        settings.validate().context("validating decision settings")?;
+        settings
+            .validate()
+            .context("validating decision settings")?;
+        limits
+            .validate_decision_settings(
+                settings.max_rounds,
+                settings.max_replans,
+                settings.max_retries_per_task,
+            )
+            .context("validating decision limits")?;
         let selection = settings
             .selection(session)
             .context("selecting the decision endpoint")?;
@@ -193,7 +217,10 @@ async fn review_inner(
         .filter(|provider| !provider.is_empty())
         .cloned()
         .collect();
-    if !providers.iter().any(|provider| provider == &session.provider) {
+    if !providers
+        .iter()
+        .any(|provider| provider == &session.provider)
+    {
         providers.push(session.provider.clone());
     }
     let request = coordinator::RunRequest {
@@ -210,9 +237,15 @@ async fn review_inner(
         api_key: plan_key,
     };
     let started = coordinator::start_with_policy(client, store, request, cancel, false)
-        .await.context("planning swarm review")?;
+        .await
+        .context("planning swarm review")?;
     let run_id = started.id;
-    let titles = started.plan.tasks.iter().map(|task| task.title.as_str()).collect::<Vec<_>>();
+    let titles = started
+        .plan
+        .tasks
+        .iter()
+        .map(|task| task.title.as_str())
+        .collect::<Vec<_>>();
     let summary = format!("{} read-only task(s): {}", titles.len(), titles.join("; "));
     observer.info(&summary);
     let mut reports = std::collections::HashMap::new();
@@ -239,14 +272,25 @@ async fn review_inner(
         reports.extend(finished.task_ids.into_iter().zip(finished.reports));
         finished.outcome
     } else {
-        let finished = drive(client, store, &run_id, project_root, &limits, observer, cancel)
-            .await.with_context(|| format!("driving run {run_id}"))?;
+        let finished = drive(
+            client,
+            store,
+            &run_id,
+            project_root,
+            &limits,
+            observer,
+            cancel,
+        )
+        .await
+        .with_context(|| format!("driving run {run_id}"))?;
         reports.extend(finished.task_ids.into_iter().zip(finished.reports));
         finished.outcome
     };
     let mut tasks = Vec::new();
     for task in &started.plan.tasks {
-        let row = store.get_task(&run_id, &task.id)?.context("missing planned task")?;
+        let row = store
+            .get_task(&run_id, &task.id)?
+            .context("missing planned task")?;
         tasks.push(TaskReport {
             id: task.id.clone(),
             title: task.title.clone(),
@@ -254,7 +298,12 @@ async fn review_inner(
             report: reports.remove(&task.id).unwrap_or_default(),
         });
     }
-    Ok(ReviewResult { run_id, outcome: outcome.as_str().to_string(), tasks, answer })
+    Ok(ReviewResult {
+        run_id,
+        outcome: outcome.as_str().to_string(),
+        tasks,
+        answer,
+    })
 }
 
 /// The installed agent names a plan may name, or none when the directory cannot be

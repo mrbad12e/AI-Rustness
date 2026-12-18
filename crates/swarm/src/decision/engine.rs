@@ -6,7 +6,7 @@
 //! revision, fail the run or finish it with a synthesized answer. Dependents are
 //! released only after acceptance.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Context, Result};
 use chat::ChatObserver;
@@ -24,6 +24,7 @@ use super::context;
 use super::endpoint::DecisionEndpointResolver;
 use super::model;
 use super::settings::DecisionSettings;
+use super::trigger::{self, TriggerCandidate, TriggerKind};
 
 /// Hard bound on correction turns for one decision point.
 const MAX_CORRECTIONS: u32 = 2;
@@ -70,6 +71,13 @@ pub async fn drive_decided(
         .settings
         .validate()
         .context("validating decision settings")?;
+    limits
+        .validate_decision_settings(
+            layer.settings.max_rounds,
+            layer.settings.max_replans,
+            layer.settings.max_retries_per_task,
+        )
+        .context("validating decision limits")?;
     let selection = layer
         .settings
         .selection(root)
@@ -79,8 +87,7 @@ pub async fn drive_decided(
         .resolver
         .resolve(&selection)
         .context("resolving the decision endpoint")?;
-    if resolved.session.provider != selection.provider
-        || resolved.session.model != selection.model
+    if resolved.session.provider != selection.provider || resolved.session.model != selection.model
     {
         anyhow::bail!("resolver changed the configured decision endpoint");
     }
@@ -106,6 +113,7 @@ pub async fn drive_decided(
     let mut task_ids: Vec<String> = Vec::new();
     let mut feedback: HashMap<String, String> = HashMap::new();
     let mut decisions_used: u32 = 0;
+    let mut seen_triggers: BTreeSet<(String, i64)> = BTreeSet::new();
 
     for _ in 0..10_000 {
         if cancel.is_cancelled() {
@@ -136,7 +144,9 @@ pub async fn drive_decided(
 
         for start in decision.starts {
             did_work = true;
-            if !task_ids.contains(&start.task.id) { task_ids.push(start.task.id.clone()); }
+            if !task_ids.contains(&start.task.id) {
+                task_ids.push(start.task.id.clone());
+            }
             let label = label_for(&plan, &start.task.id, &start.task.title);
             begin_task(observer, &label);
             let resume = feedback.remove(&start.task.id);
@@ -164,7 +174,14 @@ pub async fn drive_decided(
                 outcome.report.clone()
             };
             reports.insert(start.task.id.clone(), report);
-            record_factual(store, run_id, &start.task.id, &start.worker.id, &start.attempt.id, &outcome)?;
+            record_factual(
+                store,
+                run_id,
+                &start.task.id,
+                &start.worker.id,
+                &start.attempt.id,
+                &outcome,
+            )?;
             if outcome.status == AttemptStatus::Cancelled || cancel.is_cancelled() {
                 cancel_run(store, run_id)?;
                 return Ok(Finished {
@@ -178,11 +195,25 @@ pub async fn drive_decided(
                 continue;
             }
             let trigger = if outcome.status == AttemptStatus::Completed {
-                "result_review"
+                TriggerKind::ResultReview
             } else {
-                "failure_review"
+                TriggerKind::FailureReview
             };
             decisions_used += 1;
+            let event_id = format!("attempt:{}", start.attempt.id);
+            if trigger::select(
+                [TriggerCandidate {
+                    kind: trigger,
+                    event_id,
+                    revision: store.run_revision(run_id).unwrap_or_default(),
+                    task_id: Some(start.task.id.clone()),
+                }],
+                &mut seen_triggers,
+            )
+            .is_none()
+            {
+                continue;
+            }
             let outcome = decide_turn(
                 client,
                 store,
@@ -192,7 +223,7 @@ pub async fn drive_decided(
                 run_id,
                 goal,
                 limits,
-                trigger,
+                trigger.as_str(),
                 Some(&start.task.id),
                 &selection,
                 cancel,
@@ -200,7 +231,10 @@ pub async fn drive_decided(
             .await;
             match outcome {
                 ActionOutcome::Accepted => {}
-                ActionOutcome::Revision { task_id, instructions } => {
+                ActionOutcome::Revision {
+                    task_id,
+                    instructions,
+                } => {
                     feedback.insert(task_id, instructions);
                 }
                 ActionOutcome::Fail { explanation } => {
@@ -235,7 +269,9 @@ pub async fn drive_decided(
 
         for wake in decision.wakes {
             did_work = true;
-            if !task_ids.contains(&wake.task.id) { task_ids.push(wake.task.id.clone()); }
+            if !task_ids.contains(&wake.task.id) {
+                task_ids.push(wake.task.id.clone());
+            }
             let label = format!(
                 "{} (resuming: {})",
                 label_for(&plan, &wake.task.id, &wake.task.title),
@@ -266,7 +302,14 @@ pub async fn drive_decided(
                 outcome.report.clone()
             };
             reports.insert(wake.task.id.clone(), report);
-            record_factual(store, run_id, &wake.task.id, &wake.worker.id, &wake.attempt.id, &outcome)?;
+            record_factual(
+                store,
+                run_id,
+                &wake.task.id,
+                &wake.worker.id,
+                &wake.attempt.id,
+                &outcome,
+            )?;
             if outcome.status == AttemptStatus::Cancelled || cancel.is_cancelled() {
                 cancel_run(store, run_id)?;
                 return Ok(Finished {
@@ -280,11 +323,25 @@ pub async fn drive_decided(
                 continue;
             }
             let trigger = if outcome.status == AttemptStatus::Completed {
-                "result_review"
+                TriggerKind::ResultReview
             } else {
-                "failure_review"
+                TriggerKind::FailureReview
             };
             decisions_used += 1;
+            let event_id = format!("attempt:{}", wake.attempt.id);
+            if trigger::select(
+                [TriggerCandidate {
+                    kind: trigger,
+                    event_id,
+                    revision: store.run_revision(run_id).unwrap_or_default(),
+                    task_id: Some(wake.task.id.clone()),
+                }],
+                &mut seen_triggers,
+            )
+            .is_none()
+            {
+                continue;
+            }
             let result = decide_turn(
                 client,
                 store,
@@ -294,7 +351,7 @@ pub async fn drive_decided(
                 run_id,
                 goal,
                 limits,
-                trigger,
+                trigger.as_str(),
                 Some(&wake.task.id),
                 &selection,
                 cancel,
@@ -302,7 +359,10 @@ pub async fn drive_decided(
             .await;
             match result {
                 ActionOutcome::Accepted => {}
-                ActionOutcome::Revision { task_id, instructions } => {
+                ActionOutcome::Revision {
+                    task_id,
+                    instructions,
+                } => {
                     feedback.insert(task_id, instructions);
                 }
                 ActionOutcome::Fail { explanation } => {
@@ -338,6 +398,22 @@ pub async fn drive_decided(
         if let Some(outcome) = decision.finished {
             if outcome == RunOutcome::Completed && !did_work {
                 // Synthesis: the decision endpoint signs off the final answer.
+                let trigger = TriggerKind::Synthesis;
+                let event_id = "plan-exhaustion".to_string();
+                let revision = store.run_revision(run_id).unwrap_or_default();
+                if trigger::select(
+                    [TriggerCandidate {
+                        kind: trigger,
+                        event_id,
+                        revision,
+                        task_id: None,
+                    }],
+                    &mut seen_triggers,
+                )
+                .is_none()
+                {
+                    continue;
+                }
                 let result = decide_turn(
                     client,
                     store,
@@ -347,7 +423,7 @@ pub async fn drive_decided(
                     run_id,
                     goal,
                     limits,
-                    "finish",
+                    trigger.as_str(),
                     None,
                     &selection,
                     cancel,
@@ -388,6 +464,22 @@ pub async fn drive_decided(
                 .find(|task| task.status == TaskStatus::AwaitingReview);
             if let Some(task) = pending {
                 decisions_used += 1;
+                let trigger = TriggerKind::ResultReview;
+                let event_id = format!("pending-review:{}", task.id);
+                let revision = store.run_revision(run_id).unwrap_or_default();
+                if trigger::select(
+                    [TriggerCandidate {
+                        kind: trigger,
+                        event_id,
+                        revision,
+                        task_id: Some(task.id.clone()),
+                    }],
+                    &mut seen_triggers,
+                )
+                .is_none()
+                {
+                    continue;
+                }
                 let result = decide_turn(
                     client,
                     store,
@@ -397,7 +489,7 @@ pub async fn drive_decided(
                     run_id,
                     goal,
                     limits,
-                    "result_review",
+                    trigger.as_str(),
                     Some(&task.id),
                     &selection,
                     cancel,
@@ -405,7 +497,10 @@ pub async fn drive_decided(
                 .await;
                 match result {
                     ActionOutcome::Accepted => continue,
-                    ActionOutcome::Revision { task_id, instructions } => {
+                    ActionOutcome::Revision {
+                        task_id,
+                        instructions,
+                    } => {
                         feedback.insert(task_id, instructions);
                         continue;
                     }
@@ -589,16 +684,14 @@ async fn decide_turn(
             .iter()
             .map(|(task, attempt)| (task.as_str(), attempt.as_str()))
             .collect();
-        let evidence_ids: Vec<&str> = snapshot
-            .evidence_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let validation = validate_action(store, run_id, &reply, focus_task, layer.settings, trigger)
-            .and_then(|()| {
-                validate_run_references(&reply, &pairs, &evidence_ids)
-                    .map_err(|error| format!("{error:#}"))
-            });
+        let evidence_ids: Vec<&str> = snapshot.evidence_ids.iter().map(String::as_str).collect();
+        let validation =
+            validate_action(store, run_id, &reply, focus_task, layer.settings, trigger).and_then(
+                |()| {
+                    validate_run_references(&reply, &pairs, &evidence_ids)
+                        .map_err(|error| format!("{error:#}"))
+                },
+            );
         if let Err(reason) = validation {
             let _ = store.record_decision_verdict(run_id, round, "rejected", &reason, "");
             append_decision_event(store, run_id, round, trigger, "decision_rejected", &reason);
@@ -643,17 +736,16 @@ fn validate_action(
     settings: &DecisionSettings,
     trigger: &str,
 ) -> std::result::Result<(), String> {
-    let latest_attempt =
-        |task_id: &str| -> std::result::Result<String, String> {
-            store
-                .list_attempts(run_id)
-                .map_err(|error| format!("{error:#}"))?
-                .into_iter()
-                .rev()
-                .find(|attempt| attempt.task_id == task_id)
-                .map(|attempt| attempt.id)
-                .ok_or_else(|| format!("task {task_id} has no attempt"))
-        };
+    let latest_attempt = |task_id: &str| -> std::result::Result<String, String> {
+        store
+            .list_attempts(run_id)
+            .map_err(|error| format!("{error:#}"))?
+            .into_iter()
+            .rev()
+            .find(|attempt| attempt.task_id == task_id)
+            .map(|attempt| attempt.id)
+            .ok_or_else(|| format!("task {task_id} has no attempt"))
+    };
     let retries_used = |task_id: &str| -> std::result::Result<u32, String> {
         let count = store
             .list_attempts(run_id)
@@ -732,10 +824,7 @@ fn validate_action(
                 .get_task(run_id, task_id)
                 .map_err(|error| format!("{error:#}"))?
                 .ok_or_else(|| format!("decision references unknown task {task_id}"))?;
-            if !matches!(
-                task.status,
-                TaskStatus::AwaitingReview | TaskStatus::Failed
-            ) {
+            if !matches!(task.status, TaskStatus::AwaitingReview | TaskStatus::Failed) {
                 return Err(format!(
                     "request_revision requires a task awaiting review or failed, {task_id} is {}",
                     task.status
@@ -857,7 +946,13 @@ fn apply_action(
         } => {
             store.supersede_task_evidence(run_id, task_id)?;
             store.set_task_status(run_id, task_id, TaskStatus::Ready)?;
-            store.record_decision_verdict(run_id, round, "accepted", &reason, "request_revision")?;
+            store.record_decision_verdict(
+                run_id,
+                round,
+                "accepted",
+                &reason,
+                "request_revision",
+            )?;
             append_action_event(
                 store,
                 run_id,
@@ -1044,12 +1139,7 @@ fn record_usage(
     }
 }
 
-fn finish_run(
-    store: &mut Store,
-    run_id: &str,
-    outcome: RunOutcome,
-    answer: &str,
-) -> Result<()> {
+fn finish_run(store: &mut Store, run_id: &str, outcome: RunOutcome, answer: &str) -> Result<()> {
     for worker in store.list_workers(run_id)? {
         if !worker.status.is_terminal() {
             store.set_worker_status(&worker.id, WorkerStatus::Done, "")?;
