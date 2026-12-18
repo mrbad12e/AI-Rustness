@@ -11,8 +11,8 @@ fn pointer_motion_and_key_release_do_not_repaint() {
     released.kind = KeyEventKind::Release;
     assert!(!app.event_changes_screen(&Event::Key(released)));
 
-    // Mouse presses and wheel events continue to reach the TUI while text remains
-    // selectable because mouse reporting is not enabled at the terminal level.
+    // Mouse presses and wheel events reach the TUI. Shift-drag remains
+    // available for terminal text selection while mouse reporting is enabled.
     assert!(app.event_changes_screen(&mouse(MouseEventKind::Down(MouseButton::Left), 5)));
     assert!(app.event_changes_screen(&mouse(MouseEventKind::ScrollUp, 5)));
     assert!(app.event_changes_screen(&Event::Key(key(KeyCode::Char('a')))));

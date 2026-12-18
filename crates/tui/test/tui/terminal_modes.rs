@@ -58,6 +58,17 @@ fn render_error_still_ends_and_flushes_the_synchronized_update() {
 }
 
 #[test]
+fn terminal_setup_enables_mouse_reporting_for_clicks() {
+    let mut buffer = Vec::new();
+    crate::terminal::activate_sequence(&mut buffer).unwrap();
+    let sequence = String::from_utf8_lossy(&buffer);
+    for mode in ["1000", "1006"] {
+        assert!(sequence.contains(&format!("\x1b[?{mode}h")), "{sequence:?}");
+    }
+    assert!(sequence.contains("\x1b[?1049h"));
+}
+
+#[test]
 fn terminal_restore_disables_mouse_tracking() {
     let mut buffer = Vec::new();
     crate::terminal::restore_sequence(&mut buffer);

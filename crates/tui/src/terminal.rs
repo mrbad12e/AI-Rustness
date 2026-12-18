@@ -3,7 +3,9 @@
 use std::io::{self, BufWriter, Stdout, Write};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
 #[cfg(not(windows))]
 use crossterm::event::{
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
@@ -27,7 +29,7 @@ impl Terminal {
     pub fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut out = BufWriter::with_capacity(64 * 1024, io::stdout());
-        if let Err(error) = execute!(out, EnterAlternateScreen, EnableBracketedPaste) {
+        if let Err(error) = activate_sequence(&mut out) {
             restore_sequence(&mut out);
             let _ = disable_raw_mode();
             return Err(error);
@@ -55,7 +57,7 @@ impl Terminal {
         let success = command.status().map(|status| status.success());
 
         enable_raw_mode()?;
-        execute!(self.out, EnterAlternateScreen, EnableBracketedPaste)?;
+        activate_sequence(&mut self.out)?;
         #[cfg(not(windows))]
         {
             let _ = execute!(
@@ -92,8 +94,14 @@ pub(crate) fn draw_frame(
     frame.and(end)
 }
 
-/// Undoes the terminal setup. Mouse reporting stays disabled so drag-selection
-/// belongs to the terminal emulator throughout the chat UI.
+/// Enters the alternate screen and enables input modes for the TUI.
+pub(crate) fn activate_sequence(out: &mut impl Write) -> io::Result<()> {
+    execute!(out, EnterAlternateScreen, EnableBracketedPaste, EnableMouseCapture)
+}
+
+/// Undoes the terminal setup. Mouse reporting is enabled while the TUI is active
+/// so clicks can toggle transcript sections; terminal emulators conventionally
+/// reserve Shift-drag for text selection while mouse reporting is enabled.
 pub(crate) fn restore_sequence(out: &mut impl Write) {
     #[cfg(not(windows))]
     let _ = execute!(out, PopKeyboardEnhancementFlags);
