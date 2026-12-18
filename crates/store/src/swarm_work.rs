@@ -103,6 +103,9 @@ pub enum TaskStatus {
     Pending,
     Ready,
     Running,
+    /// A worker attempt completed and waits for the decision layer before its
+    /// result is accepted and dependents are released.
+    AwaitingReview,
     Completed,
     Failed,
     Cancelled,
@@ -114,6 +117,7 @@ impl TaskStatus {
             Self::Pending => "pending",
             Self::Ready => "ready",
             Self::Running => "running",
+            Self::AwaitingReview => "awaiting_review",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -130,9 +134,13 @@ impl TaskStatus {
             Self::Ready => matches!(next, Self::Running | Self::Cancelled),
             Self::Running => matches!(
                 next,
-                Self::Completed | Self::Failed | Self::Cancelled
+                Self::AwaitingReview | Self::Completed | Self::Failed | Self::Cancelled
             ),
-            Self::Completed | Self::Failed | Self::Cancelled => false,
+            Self::AwaitingReview => {
+                matches!(next, Self::Completed | Self::Ready | Self::Failed | Self::Cancelled)
+            }
+            Self::Failed => matches!(next, Self::Ready | Self::Cancelled),
+            Self::Completed | Self::Cancelled => false,
         }
     }
 }
@@ -145,6 +153,7 @@ impl std::str::FromStr for TaskStatus {
             "pending" => Self::Pending,
             "ready" => Self::Ready,
             "running" => Self::Running,
+            "awaiting_review" => Self::AwaitingReview,
             "completed" => Self::Completed,
             "failed" => Self::Failed,
             "cancelled" => Self::Cancelled,

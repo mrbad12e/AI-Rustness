@@ -33,6 +33,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
 	(19, include_str!("migrations/019_swarm_workers.sql")),
 	(20, include_str!("migrations/020_swarm_task_agent.sql")),
 	(21, include_str!("migrations/021_swarm_task_endpoint.sql")),
+	(22, include_str!("migrations/022_swarm_decision.sql")),
 ];
 
 /// The newest version in [`MIGRATIONS`], as an integer literal.
@@ -40,7 +41,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
 /// A `const` cannot read the slice, so the number is written here beside it and
 /// `the_published_version_is_the_newest_migration` fails when the two drift — which
 /// is the only way a new migration goes unexercised by the existing test.
-const LATEST: i64 = 21;
+const LATEST: i64 = 22;
 
 #[cfg(test)]
 mod latest_check {

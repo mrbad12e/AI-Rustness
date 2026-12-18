@@ -633,6 +633,83 @@ fn install_swarm_worker_host() {
     let _ = swarm::set_worker_host(Box::new(SwarmWorkerHost));
 }
 
+/// Resolves the decision endpoint from saved credentials. The model or a project
+/// roster never picks it; only the host configuration does.
+struct HostDecisionResolver;
+
+impl swarm::decision::DecisionEndpointResolver for HostDecisionResolver {
+    fn resolve(
+        &self,
+        selection: &swarm::decision::EndpointSelection,
+    ) -> Result<swarm::decision::ResolvedEndpoint, anyhow::Error> {
+        let config = load_config()
+            .map_err(|error| anyhow::anyhow!("loading decision providers: {error}"))?;
+        let provider = config.get(&selection.provider).ok_or_else(|| {
+            anyhow::anyhow!(
+                "provider '{}' is not in ~/.agents/credential/config.json; the swarm \
+                 decision layer needs a saved endpoint",
+                selection.provider
+            )
+        })?;
+        if provider.key.is_empty() {
+            anyhow::bail!(
+                "provider '{}' has no API key in ~/.agents/credential/config.json",
+                selection.provider
+            );
+        }
+        let session = swarm::decision::endpoint::session_for(
+            selection,
+            &provider.base_url,
+            provider.dialect().as_str(),
+            &chat::launch_dir(),
+        );
+        Ok(swarm::decision::ResolvedEndpoint {
+            session,
+            api_key: provider.key.clone(),
+        })
+    }
+}
+
+/// Installs the host-selected decision layer from `[swarm.decision]` (default:
+/// NVIDIA Nemotron 3.5 Decision 8B). Invalid settings disable the layer with a
+/// warning rather than guessing another endpoint.
+fn install_swarm_decision(project: &app::project::ProjectConfig) {
+    let setting = project.swarm.as_ref().and_then(|swarm| swarm.decision.as_ref());
+    if let Some(setting) = setting {
+        if let Err(error) = setting.validate() {
+            eprintln!("! swarm.decision: {error}; the decision layer is disabled");
+            return;
+        }
+    }
+    let defaults = swarm::DecisionSettings::default();
+    let settings = match setting {
+        Some(setting) => swarm::DecisionSettings {
+            provider: setting.provider.clone(),
+            model: setting.model.clone(),
+            effort: setting.effort,
+            wire: match setting.wire.as_deref() {
+                Some("chat") => Some(swarm::DecisionWire::Chat),
+                Some("decisions") => Some(swarm::DecisionWire::Decisions),
+                _ => None,
+            },
+            max_rounds: setting.max_rounds.unwrap_or(defaults.max_rounds),
+            max_replans: setting.max_replans.unwrap_or(defaults.max_replans),
+            max_retries_per_task: setting
+                .max_retries_per_task
+                .unwrap_or(defaults.max_retries_per_task),
+        },
+        None => defaults,
+    };
+    match swarm::decision::install(settings.clone(), Box::new(HostDecisionResolver)) {
+        Ok(()) => eprintln!(
+            "config: swarm decision via {} / {}",
+            settings.provider.as_deref().unwrap_or("(root)"),
+            settings.model.as_deref().unwrap_or("(root)")
+        ),
+        Err(error) => eprintln!("! swarm decision layer not installed: {error}"),
+    }
+}
+
 /// The key for whichever provider the last session used.
 fn active_api_key() -> Result<String, Box<dyn Error>> {
     let active = config::load_active()
@@ -982,6 +1059,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // has to be in place before the first turn builds its tool list, and the rest of
     // it (prices, model preference, retry budgets) is read where it is needed.
     let project_config = install_project_config();
+    install_swarm_decision(&project_config.config);
     // Built *after* the config, because the identity it carries is part of it:
     // `chat::http` installs the `User-Agent` above, and a client built before that
     // would go out with the default for the whole run.
