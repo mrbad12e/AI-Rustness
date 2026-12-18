@@ -49,6 +49,10 @@ All endpoints use JSON. Errors have the shape `{ "error": "...", "detail": "..."
   - `PUT /api/workflows/{name}` creates or updates one (body: `description`
     and `steps`, a list of command strings).
   - `DELETE /api/workflows/{name}` deletes one (returns 204).
+- Providers and models
+  - `GET /api/providers` lists configured provider names and base URLs (never keys).
+  - `GET /api/providers/{name}/models` fetches available models from that provider.
+    The agent editor uses these endpoints to populate its provider and model selections.
 - MCP manifests
   - `GET /api/mcp` lists servers from the project and global trees.
   - `GET /api/mcp/{name}` returns the manifest. Env values with secret-like

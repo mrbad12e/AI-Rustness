@@ -1,5 +1,6 @@
 mod agents;
 mod mcp;
+mod providers;
 mod workflows;
 
 use axum::Router;
@@ -10,6 +11,8 @@ use crate::AppState;
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/agents", get(agents::list))
+        .route("/providers", get(providers::list))
+        .route("/providers/{name}/models", get(providers::models))
         .route(
             "/agents/{name}",
             get(agents::get_one).put(agents::put_one).delete(agents::delete_one),

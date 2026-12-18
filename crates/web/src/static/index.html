@@ -29,11 +29,11 @@
         <label>Description
           <input id="agent-description" name="description" type="text">
         </label>
-        <label>Model
-          <input id="agent-model" name="model" type="text">
-        </label>
         <label>Provider
-          <input id="agent-provider" name="provider" type="text">
+          <select id="agent-provider"><option value="">Select a provider</option></select>
+        </label>
+        <label>Model
+          <select id="agent-model" disabled><option value="">Select a provider first</option></select>
         </label>
         <label>System prompt
           <textarea id="agent-system-prompt" name="system_prompt" rows="8"></textarea>

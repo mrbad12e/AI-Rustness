@@ -6,6 +6,7 @@
   let selectedAgent = null;
   let selectedWorkflow = null;
   let selectedMcp = null;
+  let providers = [];
 
   const KINDS = [
     { value: "ReadFile", label: "Read file" },
@@ -48,6 +49,65 @@
     } catch (_) {
       return "HTTP " + response.status;
     }
+  }
+
+  async function loadProviders() {
+    const response = await api("/api/providers");
+    if (!response.ok) {
+      setStatus(await errorMessage(response), true);
+      return;
+    }
+    providers = await response.json();
+    const select = $("agent-provider");
+    select.textContent = "";
+    const blank = document.createElement("option");
+    blank.value = "";
+    blank.textContent = providers.length ? "Select a provider" : "No providers configured";
+    select.appendChild(blank);
+    for (const provider of providers) {
+      const option = document.createElement("option");
+      option.value = provider.name;
+      option.textContent = provider.name;
+      select.appendChild(option);
+    }
+    updateModelChoices("");
+  }
+
+  async function updateModelChoices(selected) {
+    const select = $("agent-model");
+    const provider = $("agent-provider").value;
+    select.textContent = "";
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = provider ? "Loading models…" : "Select a provider first";
+    select.appendChild(placeholder);
+    select.disabled = !provider;
+    if (!provider) return;
+    const response = await api("/api/providers/" + encodeURIComponent(provider) + "/models");
+    if (!response.ok) {
+      select.options[0].textContent = await errorMessage(response);
+      return;
+    }
+    const models = await response.json();
+    select.textContent = "";
+    const choose = document.createElement("option");
+    choose.value = "";
+    choose.textContent = models.length ? "Select a model" : "No models available";
+    select.appendChild(choose);
+    for (const model of models) {
+      const option = document.createElement("option");
+      option.value = model.id;
+      option.textContent = model.id;
+      select.appendChild(option);
+    }
+    if (selected && !models.some((model) => model.id === selected)) {
+      const option = document.createElement("option");
+      option.value = selected;
+      option.textContent = selected + " (not currently listed)";
+      select.appendChild(option);
+    }
+    select.value = selected || "";
+    select.disabled = false;
   }
 
   // ---------------------------------------------------------------- editors
@@ -178,6 +238,8 @@
     $("agent-title").textContent = "New agent";
     $("agent-form").reset();
     $("agent-name").readOnly = false;
+    $("agent-model").value = "";
+    updateModelChoices("");
     $("agent-thinking").value = "";
     $("agent-effort").value = "";
     fillRules("agent-rules", [], false);
@@ -198,6 +260,7 @@
     $("agent-description").value = agent.description || "";
     $("agent-model").value = agent.model || "";
     $("agent-provider").value = agent.provider || "";
+    await updateModelChoices(agent.model || "");
     $("agent-system-prompt").value = agent.system_prompt || "";
     $("agent-thinking").value =
       agent.thinking === true ? "true" : agent.thinking === false ? "false" : "";
@@ -490,6 +553,7 @@
     $("agent-name").focus();
     setStatus("");
   });
+  $("agent-provider").addEventListener("change", () => updateModelChoices(""));
   $("agent-form").addEventListener("submit", saveAgent);
   $("delete-agent").addEventListener("click", deleteAgent);
   $("add-agent-rule").addEventListener("click", () => addRuleRow("agent-rules", null, false));
@@ -512,7 +576,7 @@
   $("add-mcp-rule").addEventListener("click", () => addRuleRow("mcp-rules", null, true));
 
   clearAgentForm();
-  Promise.all([loadAgents(), loadWorkflows(), loadMcp()]).catch((error) =>
+  Promise.all([loadProviders(), loadAgents(), loadWorkflows(), loadMcp()]).catch((error) =>
     setStatus(String(error), true)
   );
 })();
