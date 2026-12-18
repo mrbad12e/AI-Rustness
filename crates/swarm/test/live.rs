@@ -199,3 +199,141 @@ async fn a_run_that_never_plans_is_failed_with_the_last_audit() {
         .expect("the failed run is still in the ledger");
     assert_eq!(run.status, SwarmStatus::Failed);
 }
+
+// --- Live full review over the decisions wire --------------------------------
+
+struct LiveNvidiaHost {
+    base_url: String,
+    api_key: String,
+}
+
+impl crate::WorkerHost for LiveNvidiaHost {
+    fn resolve(&self, spec: &crate::WorkerSpec) -> Result<crate::WorkerTarget, String> {
+        Ok(crate::WorkerTarget {
+            provider: "nvidia".to_string(),
+            base_url: self.base_url.clone(),
+            model: "nvidia/nemotron-3.5-super-vl-120b-a12b".to_string(),
+            dialect: "openai".to_string(),
+            api_key: self.api_key.clone(),
+            agent: spec.agent.clone(),
+            persona: String::new(),
+            permissions: Vec::new(),
+        })
+    }
+}
+
+struct LiveResolver {
+    base_url: String,
+    api_key: String,
+}
+
+impl crate::decision::DecisionEndpointResolver for LiveResolver {
+    fn resolve(
+        &self,
+        selection: &crate::decision::EndpointSelection,
+    ) -> anyhow::Result<crate::decision::ResolvedEndpoint> {
+        Ok(crate::decision::ResolvedEndpoint {
+            session: crate::decision::endpoint::session_for(
+                selection,
+                &self.base_url,
+                "openai",
+                "/tmp/swarm-live",
+            ),
+            api_key: self.api_key.clone(),
+        })
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a saved nvidia credential and network access"]
+async fn live_review_plans_with_chat_and_decides_with_decisions_endpoint() {
+    let Ok(home) = std::env::var("HOME") else {
+        return;
+    };
+    let path = std::path::Path::new(&home).join(".agents/credential/config.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        eprintln!("skipping live review: no saved credential file");
+        return;
+    };
+    let config: serde_json::Value = serde_json::from_str(&text).expect("credential config is JSON");
+    let Some(nvidia) = config.get("nvidia") else {
+        eprintln!("skipping live review: no saved nvidia provider");
+        return;
+    };
+    let Some(api_key) = nvidia["key"].as_str().map(str::to_string) else {
+        eprintln!("skipping live review: no nvidia key");
+        return;
+    };
+    let Some(base_url) = nvidia["base_url"].as_str().map(str::to_string) else {
+        eprintln!("skipping live review: no nvidia base_url");
+        return;
+    };
+
+    let scratch = Scratch::new("live-review");
+    let project = scratch.0.join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("src/main.rs"),
+        "fn divide(a: i32, b: i32) -> i32 {\n    a / b\n}\n\nfn main() {\n    println!(\"{}\", divide(10, 0));\n}\n",
+    )
+    .unwrap();
+    let project_root = project.to_string_lossy().to_string();
+
+    let mut store = Store::open(scratch.db()).unwrap();
+    let root = store
+        .create_session(store::NewSession {
+            provider: "nvidia",
+            base_url: &base_url,
+            model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            dialect: "openai",
+            cwd: &project_root,
+            system_prompt: "",
+            options_json: "{}",
+            context_window: 128_000,
+            permissions: &[],
+            parent_id: "",
+            agent: "",
+        })
+        .expect("creating the root session");
+
+    let _ = crate::set_worker_host(Box::new(LiveNvidiaHost {
+        base_url: base_url.clone(),
+        api_key: api_key.clone(),
+    }));
+    let resolver = LiveResolver {
+        base_url: base_url.clone(),
+        api_key: api_key.clone(),
+    };
+    let settings = crate::DecisionSettings::default();
+    let mut models = std::collections::BTreeMap::new();
+    models.insert(
+        "nvidia".to_string(),
+        vec!["nvidia/nemotron-3.5-super-vl-120b-a12b".to_string()],
+    );
+    let mut observer = chat::PrintObserver::default();
+    let result = crate::review_with_decision(
+        &reqwest::Client::new(),
+        &mut store,
+        &root,
+        &api_key,
+        &project_root,
+        "Review src/main.rs for bugs. Report the bug with file and line.",
+        &models,
+        &mut observer,
+        &chat::CancelToken::default(),
+        &settings,
+        &resolver,
+        async |_summary| true,
+    )
+    .await
+    .expect("live review should finish");
+    eprintln!(
+        "live review {} outcome={} tasks={:?} answer={:.300}",
+        result.run_id, result.outcome, result.tasks, result.answer
+    );
+    let decisions = store.list_decisions(&result.run_id).unwrap();
+    eprintln!("decisions: {:?}", decisions.iter().map(|d| &d.applied_event).collect::<Vec<_>>());
+    assert!(!decisions.is_empty(), "at least one decision turn");
+    assert_eq!(result.outcome, "completed", "review outcome: {result:?}");
+    assert!(!result.answer.trim().is_empty(), "synthesized answer");
+}

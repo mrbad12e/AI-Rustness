@@ -14,4 +14,4 @@ pub use context::Snapshot;
 pub use endpoint::{DecisionEndpointResolver, EndpointSelection, ResolvedEndpoint};
 pub use engine::{DecisionLayer, drive_decided};
 pub use model::DecisionResponse;
-pub use settings::{DecisionSettings, InstalledDecision, install, installed};
+pub use settings::{DecisionSettings, DecisionWire, InstalledDecision, install, installed};

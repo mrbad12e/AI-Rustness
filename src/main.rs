@@ -646,6 +646,11 @@ fn install_swarm_decision(project: &app::project::ProjectConfig) {
             provider: setting.provider.clone(),
             model: setting.model.clone(),
             effort: setting.effort,
+            wire: match setting.wire.as_deref() {
+                Some("chat") => Some(swarm::DecisionWire::Chat),
+                Some("decisions") => Some(swarm::DecisionWire::Decisions),
+                _ => None,
+            },
             max_rounds: setting.max_rounds.unwrap_or(defaults.max_rounds),
             max_replans: setting.max_replans.unwrap_or(defaults.max_replans),
             max_retries_per_task: setting

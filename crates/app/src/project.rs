@@ -171,6 +171,10 @@ pub struct SwarmDecisionSetting {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<chat_protocol::ThinkingEffort>,
+    /// Decision HTTP shape: `chat` or `decisions`. Omitted means the model
+    /// default (the decisions endpoint for Nemotron Decision 8B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rounds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,6 +189,7 @@ impl Default for SwarmDecisionSetting {
             provider: Some("nvidia".into()),
             model: Some("nvidia/nemotron-3.5-decision-8b".into()),
             effort: None,
+            wire: None,
             max_rounds: Some(20),
             max_replans: Some(2),
             max_retries_per_task: Some(2),
@@ -198,6 +203,7 @@ impl SwarmDecisionSetting {
         if other.provider.is_some() { self.provider = other.provider; }
         if other.model.is_some() { self.model = other.model; }
         if other.effort.is_some() { self.effort = other.effort; }
+        if other.wire.is_some() { self.wire = other.wire; }
         if other.max_rounds.is_some() { self.max_rounds = other.max_rounds; }
         if other.max_replans.is_some() { self.max_replans = other.max_replans; }
         if other.max_retries_per_task.is_some() {
@@ -214,6 +220,11 @@ impl SwarmDecisionSetting {
             || self.model.as_deref().is_some_and(str::is_empty)
         {
             return Err("swarm.decision provider and model must not be empty".into());
+        }
+        if let Some(wire) = self.wire.as_deref()
+            && !matches!(wire, "chat" | "decisions")
+        {
+            return Err("swarm.decision.wire must be 'chat' or 'decisions'".into());
         }
         for (name, value, max) in [
             ("max_rounds", self.max_rounds, 100),

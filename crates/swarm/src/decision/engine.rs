@@ -533,6 +533,7 @@ async fn decide_turn(
             &snapshot.id,
             &snapshot.json,
             correction.as_deref(),
+            layer.settings.wire(&selection.model),
             cancel,
         )
         .await;

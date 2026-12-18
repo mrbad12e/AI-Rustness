@@ -455,6 +455,11 @@ fn swarm_decision_settings_load_overlay_and_validate_endpoint_pair() {
     assert!(incomplete.validate().is_err());
     let zero: SwarmDecisionSetting = toml::from_str("max_rounds = 0").unwrap();
     assert!(zero.validate().is_err());
+    let decisions: SwarmDecisionSetting = toml::from_str("wire = \"decisions\"").unwrap();
+    assert_eq!(decisions.wire.as_deref(), Some("decisions"));
+    decisions.validate().unwrap();
+    let bad_wire: SwarmDecisionSetting = toml::from_str("wire = \"grpc\"").unwrap();
+    assert!(bad_wire.validate().is_err());
 }
 
 #[test]

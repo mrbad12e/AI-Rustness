@@ -8,12 +8,23 @@ use std::sync::OnceLock;
 
 use anyhow::{Result, ensure};
 use chat_protocol::ThinkingEffort;
+use serde::{Deserialize, Serialize};
 use store::Session;
 
 use super::endpoint::{DecisionEndpointResolver, EndpointSelection, select_endpoint};
 
 pub const DEFAULT_PROVIDER: &str = "nvidia";
 pub const DEFAULT_MODEL: &str = "nvidia/nemotron-3.5-decision-8b";
+
+/// Which HTTP shape the decision turn uses. `Chat` sends `/v1/chat/completions`
+/// with a JSON schema. `Decisions` sends `/v1/decisions` with typed choices and
+/// maps the selected choice back to a coordinator action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionWire {
+    Chat,
+    Decisions,
+}
 
 /// Typed decision-engine settings. User settings may tighten, never raise, the
 /// hard envelopes in [`DecisionSettings::validate`].
@@ -22,6 +33,7 @@ pub struct DecisionSettings {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<ThinkingEffort>,
+    pub wire: Option<DecisionWire>,
     pub max_rounds: u32,
     pub max_replans: u32,
     pub max_retries_per_task: u32,
@@ -33,6 +45,7 @@ impl Default for DecisionSettings {
             provider: Some(DEFAULT_PROVIDER.to_string()),
             model: Some(DEFAULT_MODEL.to_string()),
             effort: None,
+            wire: None,
             max_rounds: 20,
             max_replans: 2,
             max_retries_per_task: 2,
@@ -80,6 +93,19 @@ impl DecisionSettings {
             root,
         )
     }
+
+    /// Which HTTP shape the decision turns use for `model`. An explicit `wire`
+    /// setting wins; otherwise the Nemotron Decision default uses the decisions
+    /// endpoint and every other model keeps the chat-completions path.
+    pub fn wire(&self, model: &str) -> DecisionWire {
+        self.wire.unwrap_or_else(|| {
+            if model == DEFAULT_MODEL {
+                DecisionWire::Decisions
+            } else {
+                DecisionWire::Chat
+            }
+        })
+    }
 }
 
 /// The host-installed decision layer: settings plus the only credential access
@@ -118,6 +144,13 @@ mod tests {
         settings.validate().unwrap();
         assert_eq!(settings.provider.as_deref(), Some("nvidia"));
         assert_eq!(settings.model.as_deref(), Some(DEFAULT_MODEL));
+        assert_eq!(settings.wire(DEFAULT_MODEL), DecisionWire::Decisions);
+        assert_eq!(settings.wire("nvidia/nemotron-3.5-bolt-e4b"), DecisionWire::Chat);
+        let forced_chat = DecisionSettings {
+            wire: Some(DecisionWire::Chat),
+            ..settings.clone()
+        };
+        assert_eq!(forced_chat.wire(DEFAULT_MODEL), DecisionWire::Chat);
 
         let incomplete = DecisionSettings {
             provider: Some("nvidia".into()),

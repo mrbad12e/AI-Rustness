@@ -4,7 +4,8 @@ use chat::{CancelToken, ChatObserver};
 use store::Store;
 
 use crate::decision::{
-    DecisionEndpointResolver, DecisionLayer, DecisionSettings, drive_decided, installed,
+    DecisionEndpointResolver, DecisionLayer, DecisionSettings, DecisionWire, drive_decided,
+    installed,
 };
 use crate::{Candidates, Limits, coordinator, drive};
 
@@ -128,8 +129,10 @@ async fn review_inner(
     ensure!(!project_root.trim().is_empty(), "a review needs a project root");
     let limits = Limits::default();
 
-    // In decision mode the selected endpoint plans, reviews and synthesizes. It
-    // gets its own orchestrator session so the user's chat session never changes.
+    // In decision mode the selected endpoint reviews and synthesizes, and gets
+    // its own orchestrator session so the user's chat session never changes. A
+    // classifier on the decisions wire cannot plan: planning uses the chat
+    // session's endpoint, while decision turns still use the host-selected one.
     let (orchestrator, plan_key) = if let Some((settings, resolver)) = layer {
         settings.validate().context("validating decision settings")?;
         let selection = settings
@@ -147,12 +150,30 @@ async fn review_inner(
             !resolved.api_key.is_empty(),
             "decision endpoint has no credential"
         );
+        let planning_chat = settings.wire(&selection.model) == DecisionWire::Decisions;
+        let (provider, base_url, model, dialect, owner_key) = if planning_chat {
+            (
+                session.provider.as_str(),
+                session.base_url.as_str(),
+                session.model.as_str(),
+                session.dialect.as_str(),
+                api_key,
+            )
+        } else {
+            (
+                selection.provider.as_str(),
+                resolved.session.base_url.as_str(),
+                selection.model.as_str(),
+                resolved.session.dialect.as_str(),
+                resolved.api_key.as_str(),
+            )
+        };
         let created = store
             .create_session(store::NewSession {
-                provider: &selection.provider,
-                base_url: &resolved.session.base_url,
-                model: &selection.model,
-                dialect: &resolved.session.dialect,
+                provider,
+                base_url,
+                model,
+                dialect,
                 cwd: project_root,
                 system_prompt: "swarm decision orchestrator",
                 options_json: "{}",
@@ -162,7 +183,7 @@ async fn review_inner(
                 agent: "swarm-decision",
             })
             .context("creating the decision orchestrator session")?;
-        (created, resolved.api_key)
+        (created, owner_key.to_string())
     } else {
         (session.clone(), api_key.to_string())
     };

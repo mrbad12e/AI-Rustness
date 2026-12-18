@@ -50,7 +50,7 @@ pub use worker::{
     AttemptOutcome, NoWorkerHost, WorkerHost, WorkerSpec, WorkerTarget, run_attempt,
     set_worker_host, worker_host,
 };
-pub use decision::{DecisionAction, DecisionReply, DecisionSettings};
+pub use decision::{DecisionAction, DecisionReply, DecisionSettings, DecisionWire};
 pub use validate::{
     AcceptedPlan, AcceptedTask, Context, Refused, Rejection, parse_plan, validate_plan,
 };

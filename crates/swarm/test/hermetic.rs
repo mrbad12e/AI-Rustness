@@ -623,7 +623,7 @@ async fn every_attempt_is_labelled_with_its_plan_position() {
 
 use crate::decision::endpoint::session_for;
 use crate::decision::{
-    DecisionEndpointResolver, DecisionSettings, EndpointSelection, ResolvedEndpoint,
+    DecisionEndpointResolver, DecisionSettings, DecisionWire, EndpointSelection, ResolvedEndpoint,
 };
 
 struct ScriptedDecisionResolver {
@@ -847,7 +847,9 @@ async fn decision_layer_blocks_dependents_until_revision_is_accepted() {
         })
         .expect("creating the root session");
     let resolver = ScriptedDecisionResolver { url: url.clone() };
-    let settings = DecisionSettings::default();
+    // This fixture serves the chat-completions decision shape.
+    let mut settings = DecisionSettings::default();
+    settings.wire = Some(DecisionWire::Chat);
     let models = std::collections::BTreeMap::new();
     let mut observer = chat::PrintObserver::default();
     let result = crate::review_with_decision(
@@ -993,4 +995,360 @@ async fn decision_layer_blocks_dependents_until_revision_is_accepted() {
     assert_eq!(accepted.iter().map(|entry| entry.task_id.as_str()).collect::<Vec<_>>(), vec!["t1", "t2"]);
     let superseded = evidence.iter().find(|entry| entry.superseded).unwrap();
     assert_eq!(superseded.task_id, "t1");
+}
+
+// --- `/v1/decisions` wire fixture ---------------------------------------------
+
+async fn decisions_wire_provider() -> (String, Requests, Arc<Mutex<DecisionScript>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let requests = Requests::default();
+    let script = Arc::new(Mutex::new(DecisionScript::default()));
+    tokio::spawn(serve_decisions_wire(
+        listener,
+        Arc::clone(&requests),
+        Arc::clone(&script),
+    ));
+    (format!("http://{addr}"), requests, script)
+}
+
+async fn serve_decisions_wire(
+    listener: tokio::net::TcpListener,
+    requests: Requests,
+    script: Arc<Mutex<DecisionScript>>,
+) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let requests = Arc::clone(&requests);
+        let script = Arc::clone(&script);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let mut expected = None;
+            loop {
+                let read = match socket.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => read,
+                };
+                buffer.extend_from_slice(&chunk[..read]);
+                if expected.is_none() {
+                    if let Some(head) = find_headers_end(&buffer) {
+                        let head_text = String::from_utf8_lossy(&buffer[..head]).to_lowercase();
+                        let length = head_text
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        expected = Some(head + 4 + length);
+                    }
+                }
+                if expected.is_some_and(|expected| buffer.len() >= expected) {
+                    break;
+                }
+            }
+            let head_end = find_headers_end(&buffer).unwrap();
+            let head_text = String::from_utf8_lossy(&buffer[..head_end]).to_lowercase();
+            let path = head_text
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_string();
+            let request: serde_json::Value =
+                serde_json::from_slice(&buffer[head_end + 4..]).unwrap();
+            let format_name = request["response_format"]["json_schema"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            requests.lock().unwrap().push(request.clone());
+
+            let body = if path.ends_with("/decisions") {
+                let input = request["input"].as_str().unwrap_or("");
+                let json_start = input.find('{').unwrap();
+                let snapshot: serde_json::Value =
+                    serde_json::from_str(&input[json_start..]).unwrap();
+                let trigger = snapshot["trigger"].as_str().unwrap_or("");
+                let focus = snapshot["focus_task"].as_str().unwrap_or("");
+                let task = snapshot["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|task| task["id"] == focus)
+                    .cloned()
+                    .unwrap_or_else(|| snapshot["tasks"][0].clone());
+                let task_id = task["id"].as_str().unwrap_or("");
+                let attempt_id = task["latest_attempt_id"].as_str().unwrap_or("");
+                let choice = if trigger == "finish" {
+                    let ids: Vec<String> = snapshot["evidence"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|entry| {
+                            entry["accepted"] == true && entry["superseded"] == false
+                        })
+                        .map(|entry| entry["id"].as_str().unwrap().to_string())
+                        .collect();
+                    script.lock().unwrap().accepted = ids;
+                    "finish".to_string()
+                } else if task_id == "t1" {
+                    let mut state = script.lock().unwrap();
+                    state.t1_reviews += 1;
+                    if state.t1_reviews == 1 {
+                        format!("request_revision|t1|{attempt_id}")
+                    } else {
+                        let evidence_id = task["evidence_ids"][0].as_str().unwrap().to_string();
+                        state.accepted.push(evidence_id.clone());
+                        format!("accept_result|t1|{attempt_id}|{evidence_id}")
+                    }
+                } else {
+                    let evidence_id = task["evidence_ids"][0].as_str().unwrap().to_string();
+                    script.lock().unwrap().accepted.push(evidence_id.clone());
+                    format!("accept_result|{task_id}|{attempt_id}|{evidence_id}")
+                };
+                serde_json::json!({
+                    "model": request["model"],
+                    "answers": [{
+                        "type": "choice",
+                        "name": "action",
+                        "choice": choice,
+                        "probabilities": [{"value": choice, "probability": 0.95}],
+                        "confidence": 0.95
+                    }],
+                    "usage": {"input_tokens": 135, "output_tokens": 1, "total_tokens": 136}
+                })
+                .to_string()
+            } else if format_name == "swarm_plan" {
+                let content = serde_json::json!({
+                    "tasks": [
+                        {"title": "Inspect", "brief": "Read the parser", "acceptance": ["Report findings"], "role": "builder"},
+                        {"title": "Verify", "brief": "Verify the findings", "acceptance": ["Confirm findings"], "role": "docs", "depends_on": [0]}
+                    ]
+                })
+                .to_string();
+                serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": content}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                })
+                .to_string()
+            } else {
+                let task_message = request["messages"]
+                    .as_array()
+                    .map(|messages| {
+                        messages
+                            .iter()
+                            .filter_map(|message| message["content"].as_str())
+                            .find(|text| text.starts_with("# Task:"))
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let content = if task_message.contains("Verify") {
+                    "report t2: depends on t1".to_string()
+                } else {
+                    "report t1: parser findings".to_string()
+                };
+                serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": content}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                })
+                .to_string()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+        });
+    }
+}
+
+#[tokio::test]
+async fn decisions_wire_selects_candidates_and_maps_them_to_actions() {
+    let _lock = HERMETIC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let scratch = Scratch::new("decisions-wire");
+    let (url, requests, _script) = decisions_wire_provider().await;
+    point_host_at(&url);
+    install_host();
+    let mut store = Store::open(scratch.db()).expect("opening the database");
+    let root = store
+        .create_session(store::NewSession {
+            provider: "fake",
+            base_url: &url,
+            model: "root-model",
+            dialect: "openai",
+            cwd: "/tmp/project",
+            system_prompt: "",
+            options_json: "{}",
+            context_window: 128_000,
+            permissions: &[],
+            parent_id: "",
+            agent: "",
+        })
+        .expect("creating the root session");
+    let resolver = ScriptedDecisionResolver { url: url.clone() };
+    let mut settings = DecisionSettings::default();
+    settings.wire = Some(DecisionWire::Decisions);
+    let models = std::collections::BTreeMap::new();
+    let mut observer = chat::PrintObserver::default();
+    let result = crate::review_with_decision(
+        &reqwest::Client::new(),
+        &mut store,
+        &root,
+        "root-key",
+        "/tmp/project",
+        "Review the parser",
+        &models,
+        &mut observer,
+        &chat::CancelToken::default(),
+        &settings,
+        &resolver,
+        async |_summary| true,
+    )
+    .await
+    .expect("the decided review should finish");
+
+    assert_eq!(result.outcome, "completed", "{:?}", result.tasks);
+    assert!(result.answer.contains("parser findings"), "{}", result.answer);
+
+    let logged = requests.lock().unwrap();
+    let mut decision_requests = 0;
+    let mut chat_decision_requests = 0;
+    let mut planning_requests = 0;
+    for request in logged.iter() {
+        if request.get("questions").is_some() {
+            decision_requests += 1;
+            assert_eq!(
+                request["model"].as_str(),
+                Some("nvidia/nemotron-3.5-decision-8b")
+            );
+            assert!(request.get("messages").is_none(), "decisions wire must not send messages");
+            assert!(request["input"].as_str().is_some_and(|text| text.contains("Snapshot ")));
+            let questions = request["questions"].as_array().unwrap();
+            assert_eq!(questions.len(), 1);
+            assert_eq!(questions[0]["type"], "choice");
+            assert_eq!(questions[0]["name"], "action");
+            let choices = questions[0]["choices"].as_array().unwrap();
+            assert!(!choices.is_empty());
+            assert!(choices.iter().all(|choice| choice["value"].is_string()));
+        }
+        let format_name = request["response_format"]["json_schema"]["name"]
+            .as_str()
+            .unwrap_or_default();
+        if format_name == "swarm_plan" {
+            planning_requests += 1;
+            assert_eq!(request["model"].as_str(), Some("root-model"));
+        }
+        if format_name == "swarm_decision_v1" {
+            chat_decision_requests += 1;
+        }
+    }
+    assert_eq!(planning_requests, 1, "planning uses the chat session endpoint");
+    assert_eq!(decision_requests, 4, "revision, two accepts and finish");
+    assert_eq!(chat_decision_requests, 0, "no chat-completions decision turns");
+    let decisions = store.list_decisions(&result.run_id).unwrap();
+    assert_eq!(decisions.len(), 4, "{decisions:?}");
+    assert_eq!(decisions[0].applied_event, "request_revision");
+    assert_eq!(decisions[1].applied_event, "accept_result");
+    assert_eq!(decisions[2].applied_event, "accept_result");
+    assert_eq!(decisions[3].applied_event, "finish");
+}
+
+// --- Live `/v1/decisions` check ----------------------------------------------
+// Ignored: needs a saved `nvidia` credential in `~/.agents/credential/config.json`.
+// It never prints the key.
+
+struct LiveCredentialResolver {
+    base_url: String,
+    api_key: String,
+}
+
+impl DecisionEndpointResolver for LiveCredentialResolver {
+    fn resolve(
+        &self,
+        selection: &EndpointSelection,
+    ) -> anyhow::Result<ResolvedEndpoint> {
+        Ok(ResolvedEndpoint {
+            session: session_for(selection, &self.base_url, "openai", "/tmp/project"),
+            api_key: self.api_key.clone(),
+        })
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a saved nvidia credential and network access"]
+async fn live_decisions_endpoint_maps_a_choice_to_an_action() {
+    let home = std::env::var("HOME").expect("HOME set");
+    let path = std::path::Path::new(&home).join(".agents/credential/config.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        eprintln!("skipping live decisions check: no saved credential file");
+        return;
+    };
+    let config: serde_json::Value =
+        serde_json::from_str(&text).expect("credential config is JSON");
+    let Some(nvidia) = config.get("nvidia") else {
+        eprintln!("skipping live decisions check: no saved nvidia provider");
+        return;
+    };
+    let Some(api_key) = nvidia["key"].as_str().map(str::to_string) else {
+        eprintln!("skipping live decisions check: no nvidia key");
+        return;
+    };
+    let Some(base_url) = nvidia["base_url"].as_str().map(str::to_string) else {
+        eprintln!("skipping live decisions check: no nvidia base_url");
+        return;
+    };
+    let resolver = LiveCredentialResolver { base_url, api_key };
+    let selection = EndpointSelection {
+        provider: "nvidia".to_string(),
+        model: crate::decision::settings::DEFAULT_MODEL.to_string(),
+        effort: None,
+    };
+    let snapshot = serde_json::json!({
+        "snapshot_id": "live-r1-d1",
+        "run_revision": 1,
+        "goal": "Review the parser",
+        "trigger": "result_review",
+        "focus_task": "t1",
+        "tasks": [{
+            "id": "t1", "title": "Inspect", "brief": "Read the parser",
+            "acceptance": ["Report findings"], "depends_on": [],
+            "status": "awaiting_review", "latest_attempt_id": "a1",
+            "evidence_ids": ["e-t1-a1"], "retries_used": 0, "retries_remaining": 2
+        }],
+        "evidence": [{
+            "id": "e-t1-a1", "task_id": "t1", "attempt_id": "a1",
+            "status": "completed", "accepted": false, "superseded": false,
+            "excerpt": "The parser reads tokens from stdin.", "truncation": null
+        }],
+        "actions": ["accept_result", "request_revision", "fail", "finish"]
+    })
+    .to_string();
+    let response = crate::decision::model::propose(
+        &reqwest::Client::new(),
+        &resolver,
+        &selection,
+        "live-r1-d1",
+        &snapshot,
+        None,
+        DecisionWire::Decisions,
+        &chat::CancelToken::default(),
+    )
+    .await
+    .expect("live decisions request");
+    eprintln!("usage: {:?}", response.usage);
+    let reply = response.reply.expect("mapped decision reply");
+    eprintln!("snapshot={} reason={} action={:?}", reply.snapshot_id, reply.reason, reply.action);
+    assert_eq!(reply.snapshot_id, "live-r1-d1");
+    assert!(!reply.reason.is_empty());
+    assert!(matches!(
+        reply.action,
+        crate::DecisionAction::AcceptResult { .. }
+            | crate::DecisionAction::RequestRevision { .. }
+            | crate::DecisionAction::Fail { .. }
+    ));
 }
