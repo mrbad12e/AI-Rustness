@@ -891,6 +891,25 @@ fn a_disabled_chat_endpoint_is_recognised_and_nothing_else_is() {
     );
     assert!(crate::dialect::chat_completions_disabled(&not_found));
 
+    // jarvis.ai: `404 unsupported_endpoint`, with the reason only in the prose.
+    let unsupported_endpoint = Failure::from_status(
+        reqwest::StatusCode::NOT_FOUND,
+        r#"{"error":{"message":"本站只支持 Responses 接口（Codex CLI / Codex Desktop），不支持 Chat Completions。请在 ~/.codex/config.toml 的 provider 里设置 base_url = \"https://jarvisai.to/v1\"、wire_api = \"responses\"。This service only supports the Responses API (wire_api = \"responses\").","type":"invalid_request_error","code":"unsupported_endpoint"}}"#
+            .to_string(),
+        None,
+    );
+    assert!(crate::dialect::chat_completions_disabled(
+        &unsupported_endpoint
+    ));
+
+    // An unrelated 404 that happens to say "unsupported" is not a retired route.
+    let unrelated_404 = Failure::from_status(
+        reqwest::StatusCode::NOT_FOUND,
+        r#"{"error":{"code":"unsupported_endpoint","message":"model not found"}}"#.to_string(),
+        None,
+    );
+    assert!(!crate::dialect::chat_completions_disabled(&unrelated_404));
+
     // A plain bad request stays a bad request.
     let other = Failure::from_status(
         reqwest::StatusCode::BAD_REQUEST,
@@ -928,6 +947,35 @@ async fn a_retired_chat_endpoint_switches_the_turn_to_responses() {
 
     assert!(report.failure.is_none(), "{:?}", report.failure);
     // Persisted: a resumed session would otherwise re-send the same 400.
+    let reloaded = store.load_session(&session.id).unwrap();
+    assert_eq!(reloaded.session.dialect, "responses");
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, "/chat/completions");
+    assert_eq!(requests[1].path, "/responses");
+}
+
+/// A `404 unsupported_endpoint` refusal whose prose names the Responses API also
+/// switches the session to `/responses` and persists it, like the `400` spelling.
+#[tokio::test]
+async fn an_unsupported_endpoint_404_switches_the_turn_to_responses() {
+    let refusal = r#"{"error":{"message":"This service only supports the Responses API (wire_api = \"responses\").","type":"invalid_request_error","code":"unsupported_endpoint"}}"#;
+    let ok = r#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"switched"}]}]}"#;
+    let (base_url, captured) = serve_statuses(
+        vec![
+            ("404 Not Found", refusal.to_string()),
+            ("200 OK", ok.to_string()),
+        ],
+        "application/json",
+    );
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let (mut store, mut session, _cleanup) =
+        session_on(chat_protocol::Dialect::OpenAi, &base_url, &options);
+    let (report, _messages) = turn(&mut session, &options, &mut store, &base_url).await;
+
+    assert!(report.failure.is_none(), "{:?}", report.failure);
     let reloaded = store.load_session(&session.id).unwrap();
     assert_eq!(reloaded.session.dialect, "responses");
 

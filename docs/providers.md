@@ -246,6 +246,12 @@ Traps, all found by driving a real request through a loopback server:
 
 #### Retired chat endpoints
 
+The refusal is not always spelled `chat_completions_disabled`: some gateways return a
+generic `404 unsupported_endpoint` and put the reason only in prose ("This service only
+supports the Responses API", "does not support Chat Completions"). The detector accepts
+that when the body names chat completions or the Responses API and says the endpoint is
+unsupported/disabled; an unrelated 404 still stays an ordinary 404.
+
 When a session on `openai` gets that refusal, `run_turn` changes the session's stored
 `dialect` to `responses` (`store.update_provider`, so a resume keeps it) and retries
 the same turn. The one-shot paths (`complete`, `complete_responses`) do the same

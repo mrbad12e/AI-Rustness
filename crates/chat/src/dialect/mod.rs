@@ -236,8 +236,24 @@ pub(crate) fn chat_completions_disabled(failure: &Failure) -> bool {
     {
         return true;
     }
+    let mentions_chat = body.contains("chat/completions") || body.contains("chat completions");
+    // Some gateways refuse with a generic `404 unsupported_endpoint` and spell
+    // the reason only in prose ("This service only supports the Responses API",
+    // "does not support Chat Completions"). Match that together with the chat
+    // endpoint or its Responses replacement so an unrelated 404 is still not
+    // mistaken for a retired route.
+    let mentions_replacement = mentions_chat || body.contains("responses");
+    let unsupported = body.contains("unsupported_endpoint")
+        || body.contains("unsupported")
+        || body.contains("does not support")
+        || body.contains("not supported")
+        || body.contains("only supports")
+        || body.contains("不支持");
+    if mentions_replacement && unsupported {
+        return true;
+    }
     status == 404
-        && (body.contains("chat/completions") || body.contains("chat completions"))
+        && mentions_chat
         && (body.contains("not found") || body.contains("no such") || body.contains("disabled"))
 }
 
