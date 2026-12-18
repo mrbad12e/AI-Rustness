@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Harness dashboard</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>Harness dashboard</h1>
+    <span id="status" role="status"></span>
+  </header>
+  <main>
+    <section id="agents-panel" aria-label="Agents">
+      <div class="panel-head">
+        <h2>Agents</h2>
+        <button id="new-agent" type="button">New</button>
+      </div>
+      <ul id="agent-list"></ul>
+    </section>
+
+    <section id="editor-panel" aria-label="Editor">
+      <form id="agent-form" class="editor">
+        <h2 id="agent-title">New agent</h2>
+        <label>Name
+          <input id="agent-name" name="name" type="text" required>
+        </label>
+        <label>Description
+          <input id="agent-description" name="description" type="text">
+        </label>
+        <label>Model
+          <input id="agent-model" name="model" type="text">
+        </label>
+        <label>Provider
+          <input id="agent-provider" name="provider" type="text">
+        </label>
+        <label>System prompt
+          <textarea id="agent-system-prompt" name="system_prompt" rows="8"></textarea>
+        </label>
+        <div class="row">
+          <label>Thinking
+            <select id="agent-thinking">
+              <option value="">Inherit from parent</option>
+              <option value="true">On</option>
+              <option value="false">Off</option>
+            </select>
+          </label>
+          <label>Thinking effort
+            <select id="agent-effort">
+              <option value="">Inherit from parent</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+            </select>
+          </label>
+        </div>
+        <fieldset>
+          <legend>Permissions</legend>
+          <p class="hint">Each rule matches an action kind and a glob pattern. First match wins.
+            No rules means no restriction.</p>
+          <div id="agent-rules"></div>
+          <button id="add-agent-rule" type="button">Add rule</button>
+        </fieldset>
+        <div class="buttons">
+          <button id="save-agent" type="submit">Save</button>
+          <button id="delete-agent" type="button" class="danger">Delete</button>
+        </div>
+      </form>
+
+      <form id="workflow-form" class="editor" hidden>
+        <h2 id="workflow-title">New workflow</h2>
+        <label>Name
+          <input id="workflow-name" type="text" required>
+        </label>
+        <label>Description
+          <input id="workflow-description" type="text">
+        </label>
+        <label>Steps (one command per line)
+          <textarea id="workflow-steps" rows="10"></textarea>
+        </label>
+        <div class="buttons">
+          <button type="submit">Save</button>
+          <button id="delete-workflow" type="button" class="danger">Delete</button>
+        </div>
+      </form>
+
+      <form id="mcp-form" class="editor" hidden>
+        <h2 id="mcp-title">New MCP server</h2>
+        <div class="row">
+          <label>Name
+            <input id="mcp-name" type="text" required>
+          </label>
+          <label>Scope
+            <select id="mcp-scope">
+              <option value="project">Project (.agents/mcp)</option>
+              <option value="global">Global (~/.agents/mcp)</option>
+            </select>
+          </label>
+        </div>
+        <label>Command
+          <input id="mcp-command" type="text" required>
+        </label>
+        <label>Arguments (one per line)
+          <textarea id="mcp-args" rows="4"></textarea>
+        </label>
+        <label>Environment (one KEY=VALUE per line; *** keeps the stored value)
+          <textarea id="mcp-env" rows="5"></textarea>
+        </label>
+        <fieldset>
+          <legend>Permissions (a manifest may only deny or ask)</legend>
+          <div id="mcp-rules"></div>
+          <button id="add-mcp-rule" type="button">Add rule</button>
+        </fieldset>
+        <div class="buttons">
+          <button type="submit">Save</button>
+          <button id="delete-mcp" type="button" class="danger">Delete</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="side-panel" aria-label="Workflows and MCP servers">
+      <div class="panel-head">
+        <h2>Workflows</h2>
+        <button id="new-workflow" type="button">New</button>
+      </div>
+      <ul id="workflow-list"></ul>
+      <div class="panel-head">
+        <h2>MCP servers</h2>
+        <button id="new-mcp" type="button">New</button>
+      </div>
+      <ul id="mcp-list"></ul>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

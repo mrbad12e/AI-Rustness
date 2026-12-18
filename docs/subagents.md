@@ -347,12 +347,17 @@ crashed server, and a prompt the child ignored were indistinguishable. The
 `[stopped: HTTP error 429 Too Many Requests: …]` caveat the parent reads comes from
 `TurnReport::failure`.
 
-Note what is **not** retried: nothing about a *stream*. A `429`, a `5xx`, and a
-connection failure are retried (five attempts by default over ~15s, `Retry-After`
-honoured and clamped to 15s, otherwise 1s → 2s → 4s → 8s), because those can be
-re-issued safely — but once a response has started streaming, a failure is
-reported instead of retried, since its deltas were already forwarded to the
-observer and a second attempt would duplicate them. The budget is not persisted
+Note what is **not** retried: nothing after output has reached the user. A `429`,
+a `5xx`, a connection failure, and a stream that died **before its first delta**
+are retried (five attempts by default over ~15s, `Retry-After` honoured and
+clamped to 15s, otherwise 1s → 2s → 4s → 8s), because those can be re-issued
+safely — but once a delta has been forwarded to the observer, a failure is
+reported instead of retried, since a second attempt would duplicate what is
+already in the transcript. The `started()` flag is that line, and it is the same
+line `payload_failure` draws for an in-stream provider error. Before it existed,
+whether a reset recovered depended on which side of the response headers it fell
+on: the identical `Connection reset by peer` during `send()` was a
+`Failure::Connection` and was retried. The budget is not persisted
 with the session (it describes the network the running binary sees, not the
 conversation), and the wait is interruptible by a cancel, so a wide budget cannot
 leave Esc dead. A child issues one request per tool-loop step, so a
@@ -360,8 +365,9 @@ quota-constrained provider used to fail it mid-run while the parent kept working
 the `[stopped: …]` caveat is now the *last* resort rather than the first.
 
 When the budget *is* spent, the report does not leave the parent guessing: a stop
-that looks transient (a rate limit, a server error, a dropped connection —
-`chat::retry::is_retryable_failure`) adds a `[retryable: …]` line to
+that looks transient (a rate limit, a server error, a dropped connection, or a
+stream that died before any output — `chat::retry::is_retryable_failure`) adds a
+`[retryable: …]` line to
 `to_tool_text` telling the model to re-issue the same `subagent` call with the
 same task. A `401`/`404` gets no such line, and neither does a cancellation —
 a user's Esc is a decision, not a transient failure.

@@ -127,7 +127,28 @@ pub(super) async fn handle_provider_command(
     let Some(models) =
         fetch_provider_models(client, &provider, &base_url, &new_key, observer).await
     else {
-        return Ok(());
+        // Some gateways serve chat completions but refuse or omit `/models`
+        // (a free-tier key can get `402 quota exhausted` there while chat still
+        // works). Let the user name a model directly instead of dead-ending the
+        // provider switch.
+        observer.info("Enter a model ID manually, or leave blank to cancel.");
+        let model = prompt("\nModel ID: ")?;
+        let model = model.trim();
+        if model.is_empty() {
+            return Ok(());
+        }
+        return switch_to_model(
+            session,
+            api_key,
+            store,
+            &provider,
+            &base_url,
+            dialect,
+            model,
+            None,
+            new_key,
+            observer,
+        );
     };
 
     observer.info(&format!("Available models for provider '{}':", provider));

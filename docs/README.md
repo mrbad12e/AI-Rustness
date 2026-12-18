@@ -27,6 +27,7 @@
 - [Shell sandbox](sandbox.md) — platform backends, limits and filesystem access
 - [Administration](administration.md) — user-only settings, approvals and audit history
 - [MCP](mcp.md) — configure and activate external tool servers
+- [Web dashboard](web.md) — local page to manage agents, workflows and MCP manifests
 
 ## Implementation status and design notes
 

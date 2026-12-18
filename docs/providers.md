@@ -54,7 +54,7 @@ ignored `Retry-After`.
 2. `crates/chat/src/dialect/<name>.rs`: a plan, a JSON decoder, a `Streamer`.
    A `StreamReader`-shaped accumulation is already provided
    (`stream::Assembled`) — reuse it, or you will re-derive `started()` wrongly and a
-   half-streamed reply will be retried.
+   half-streamed reply will be retried, or an empty one will not.
 3. `wire_for` in `dialect/mod.rs`: one arm. The compiler points at it.
 4. The `Authorization` variant, if the credential is not a bearer token.
 5. If the provider spells structured output some other way, `Request::format` is
@@ -419,6 +419,7 @@ the one-shots are not cheaper non-streamed calls.
 | `crates/app/test/config_dialect.rs` | the credential-file rules: legacy constant, explicit type, missing field, typo |
 | `crates/app/test/knowledge/schema.rs` | the dream schema's fields versus the parser that reads the reply |
 | `crates/store/test/store/migrations.rs` | an older database gains the column as `openai` |
+| `crates/chat/test/cancel/retry_tests.rs` | the retry policy end to end: a `429` recovers, a `Retry-After` past the clamp stops, a `401` is not retried, and a connection reset **before any delta** is re-issued |
 
 `crates/chat/test/cancel/dialects.rs` is the one to extend when a provider misbehaves:
 it asserts on the **request the server received**, which is the only way to prove
@@ -435,6 +436,9 @@ answer enough to know which protocol to speak. A gateway that only serves
 `/responses` will still be guessed as `openai` (its URL says nothing), but the first
 turn's `400 chat_completions_disabled` switches the session automatically and
 persists `"responses"`, so a manual edit is only needed to skip one round trip.
+If the provider's `/models` request fails or lists nothing (some gateways refuse
+`/models` while serving chat completions), `/provider` asks for a model ID directly
+instead of ending the switch.
 
 By hand, in `~/.agents/credential/config.json`:
 

@@ -22,7 +22,7 @@ mod server;
 pub use activate::{already_active, is_useful, summary as activation_summary, tool_narrowings, Activation};
 pub use config::{load, InstallScope, LoadedServers, McpServerConfig, Origin, validate_server_name};
 pub use convert::{alias, call_result_text, split_alias, tool_spec};
-pub use manifest::{remove_manifest, validate_env_value, write_manifest};
+pub use manifest::{remove_manifest, validate_env_value, write_manifest, write_manifest_rules};
 pub use registry::{McpHub, Route};
 pub use registry_api::{Class, EnvVar, Package, Remote, RegistryServer, classify, local_name, parse_detail, parse_list};
 pub use server::{JsonRpcPeer, McpServer};

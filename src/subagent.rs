@@ -141,6 +141,8 @@ impl SubagentHost for HarnessSubagentHost {
                 .and_then(|skills| skills.hint())
                 .unwrap_or_default(),
             permissions,
+            thinking: agent.thinking,
+            effort: agent.effort.clone(),
         })
     }
 }

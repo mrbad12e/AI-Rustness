@@ -13,6 +13,7 @@ use app::prompt::prompt;
 use app::{clip, prompt_parts, remember_active, short_session_id};
 use agents::AgentStore;
 use chat::{SessionOptions, history_from_session, initial_history, system_prompt};
+use commands::WorkflowStore;
 use repl::{run_chat, run_once};
 use reqwest::Client;
 use store::{NewSession, Store};
@@ -49,7 +50,13 @@ struct Cli {
     /// `--run-schedules` executes whatever is due, then exits. The intended caller
     /// is an external scheduler (cron, systemd timer, launchd).
     run_schedules: bool,
+    /// `--web` starts the local web dashboard instead of a chat session.
+    web: bool,
+    web_port: Option<u16>,
+    web_allow_remote: bool,
 }
+
+const DEFAULT_WEB_PORT: u16 = 8787;
 
 fn usage() -> &'static str {
     "Usage: my-rust-harness [OPTIONS]
@@ -83,7 +90,17 @@ Options:
       --schedule-task <TEXT>  Task for --schedule-add (default: the dream pass)
       --schedule-enable <NAME> / --schedule-disable <NAME> / --schedule-delete <NAME>
       --run-schedules         Run every due job and exit (for cron/systemd)
-  -h, --help                  Show this help"
+      --web                   Start the local web dashboard and exit (Ctrl-C stops)
+      --web-port <PORT>       Port for --web (default 8787)
+      --web-allow-remote      Bind 0.0.0.0 instead of 127.0.0.1. Remote access sends
+                              local files over the network
+  -h, --help                  Show this help
+
+Environment:
+  HARNESS_WEB_TOKEN           Token required in the Authorization header for
+                              every /api request to the dashboard. If unset, no
+                              token is checked. A token is recommended on shared
+                              machines."
 }
 
 fn parse_args() -> Result<Cli, String> {
@@ -127,6 +144,16 @@ fn parse_args() -> Result<Cli, String> {
                     })?);
             }
             "--run-schedules" => cli.run_schedules = true,
+            "--web" => cli.web = true,
+            "--web-allow-remote" => cli.web_allow_remote = true,
+            "--web-port" => {
+                cli.web_port = Some(
+                    args.next()
+                        .ok_or_else(|| "--web-port requires a port number".to_string())?
+                        .parse()
+                        .map_err(|_| "--web-port must be a number".to_string())?,
+                );
+            }
             "--schedule-add" => {
                 cli.schedule_add =
                     Some(args.next().ok_or_else(|| {
@@ -214,6 +241,13 @@ fn parse_args() -> Result<Cli, String> {
             _ if arg.starts_with("--prompt=") => {
                 cli.prompt = Some(arg["--prompt=".len()..].to_string());
             }
+            _ if arg.starts_with("--web-port=") => {
+                cli.web_port = Some(
+                    arg["--web-port=".len()..]
+                        .parse()
+                        .map_err(|_| "--web-port must be a number".to_string())?,
+                );
+            }
             other => return Err(format!("unknown argument: {}", other)),
         }
     }
@@ -226,14 +260,19 @@ fn parse_args() -> Result<Cli, String> {
         cli.resume.is_some() || cli.continue_session,
         cli.rename.is_some(),
         cli.delete.is_some(),
+        cli.web,
     ]
     .into_iter()
     .filter(|active| *active)
     .count();
     if actions > 1 {
         return Err(
-            "choose only one of --list, --resume/--continue, --rename, --delete".to_string()
+            "choose only one of --list, --resume/--continue, --rename, --delete, --web"
+                .to_string(),
         );
+    }
+    if !cli.web && (cli.web_port.is_some() || cli.web_allow_remote) {
+        return Err("--web-port and --web-allow-remote require --web".to_string());
     }
     if (cli.resume.is_some() || cli.continue_session) && (cli.provider.is_some() || cli.choose) {
         return Err(
@@ -241,8 +280,10 @@ fn parse_args() -> Result<Cli, String> {
                 .to_string(),
         );
     }
-    if cli.prompt.is_some() && (cli.list || cli.rename.is_some() || cli.delete.is_some()) {
-        return Err("--prompt cannot be combined with --list, --rename, or --delete".to_string());
+    if cli.prompt.is_some()
+        && (cli.list || cli.rename.is_some() || cli.delete.is_some() || cli.web)
+    {
+        return Err("--prompt cannot be combined with --list, --rename, --delete, or --web".to_string());
     }
     if cli.provider.as_deref().is_some_and(str::is_empty) {
         return Err("--provider must not be empty".to_string());
@@ -853,6 +894,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
             process::exit(2);
         }
     };
+
+    if cli.web {
+        // The dashboard needs only file-backed stores. It does not touch the
+        // database, create a session, or call a provider.
+        let config = web::Config {
+            agents: AgentStore::open()?,
+            workflows: WorkflowStore::default()?,
+            project_dir: PathBuf::from(chat::launch_dir()),
+            home: home_dir().ok(),
+            port: cli.web_port.unwrap_or(DEFAULT_WEB_PORT),
+            allow_remote: cli.web_allow_remote,
+            token: env::var("HARNESS_WEB_TOKEN")
+                .ok()
+                .filter(|token| !token.is_empty()),
+            open_browser: true,
+        };
+        web::run(config).await?;
+        return Ok(());
+    }
 
     let db_path = database_path(&cli)?;
     let mut store = Store::open(&db_path)?;

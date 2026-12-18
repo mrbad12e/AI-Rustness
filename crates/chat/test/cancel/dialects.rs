@@ -160,6 +160,8 @@ async fn init_runs_read_only_explorer_before_prompting_the_writer() {
                 system_prompt: "Explore the repository.".to_owned(),
                 skills: String::new(),
                 permissions: Vec::new(),
+                thinking: None,
+                effort: None,
             })
         }
     }

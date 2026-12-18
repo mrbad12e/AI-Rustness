@@ -41,6 +41,8 @@ fn compose_subagent_prompt_includes_established_notes_block() {
         system_prompt: "You explore code.".to_string(),
         skills: String::new(),
         permissions: vec![],
+        thinking: None,
+        effort: None,
     };
     let request = SubagentRequest::parse(&json!({"agent": "explorer", "task": "find the parser"})).unwrap();
     let notes = vec![digest("src/parse.rs", "the tokenizer is hand-written")];
@@ -75,6 +77,8 @@ fn the_child_prompt_frames_the_run_and_names_its_tools() {
         system_prompt: "You explore code.".to_string(),
         skills: String::new(),
         permissions: vec![],
+        thinking: None,
+        effort: None,
     };
     let request = SubagentRequest::parse(&json!({"agent": "explorer", "task": "find the parser"})).unwrap();
     let prompt = compose_subagent_prompt(&parent, &target, &["read_file", "grep"], &request, "");
@@ -125,6 +129,8 @@ fn an_agent_with_empty_instructions_gets_a_standalone_prompt() {
         system_prompt: String::new(),
         skills: String::new(),
         permissions: vec![],
+        thinking: None,
+        effort: None,
     };
     let request = SubagentRequest::parse(&json!({"agent": "explorer", "task": "t"})).unwrap();
     let prompt = compose_subagent_prompt(&parent, &target, &["read_file"], &request, "");
@@ -149,6 +155,8 @@ fn the_child_prompt_names_installed_skills_when_the_host_supplies_them() {
         system_prompt: "You explore code.".to_string(),
         skills: String::new(),
         permissions: vec![],
+        thinking: None,
+        effort: None,
     };
     let request = SubagentRequest::parse(&json!({"agent": "explorer", "task": "t"})).unwrap();
 

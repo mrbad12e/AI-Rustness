@@ -151,6 +151,8 @@ fn save_rejects_invalid_names() -> Result<()> {
         provider: None,
         description: String::new(),
         permissions: Vec::new(),
+        thinking: None,
+        effort: None,
         created_at: "0".to_string(),
         updated_at: "0".to_string(),
     };
