@@ -19,7 +19,9 @@ use store::{LoadedSession, Session, Store};
 use tui::{App, CommandEntry, Event, SessionChoice, Terminal, Todos, Update};
 
 use crate::provider::show_models_picker;
-use crate::turn::{Submission, TurnOutcome, run_ui_compact, run_ui_loop, run_ui_review, run_ui_turn};
+use crate::turn::{
+    Submission, TurnOutcome, run_ui_compact, run_ui_loop, run_ui_review, run_ui_turn,
+};
 
 /// The conversation a front end owns: the row it is talking to, everything that
 /// changes with it, and the screen that shows it.
@@ -60,7 +62,6 @@ impl<'a> ChatSession<'a> {
             terminal,
         }
     }
-
 }
 
 impl ChatSession<'_> {
@@ -587,7 +588,6 @@ impl ChatSession<'_> {
     }
 }
 
-
 /// Registers the installed skill names with the input palette so `/skill:<name>`
 /// can be completed instead of typed from a long list of long names.
 pub(super) fn set_skill_entries(app: &mut App) {
@@ -620,16 +620,26 @@ pub(super) fn session_title(session: &Session) -> String {
     )
 }
 
-/// Give the TODO pane a fresh owner for `session` and drop the previous
-/// session's plan.
-///
-/// TODO items are in-memory process state, so a `/new`, a session switch, or a
-/// provider switch would otherwise keep showing the old session's groups. The
-/// tools are already scoped by session id; this is the display half.
+/// Load the TODO plan belonging to `session` (or start empty for a new session).
 pub(super) fn reset_todos_for(session: &Session, app: &mut App) {
-    todo::todo_api().clear();
     todo::todo_api().set_ui_owner(Some(session.id.clone()));
-    app.set_todos(Todos::default());
+    if let Some(path) = todo_path(&session.id) {
+        if let Err(error) = todo::todo_api().load_persisted(path) {
+            eprintln!(
+                "warning: could not load TODO list for session {}: {error}",
+                session.id
+            );
+            todo::todo_api().clear();
+        }
+    } else {
+        todo::todo_api().clear();
+    }
+    app.set_todos(Todos::from_json(&todo::todo_api().snapshot_json()).unwrap_or_default());
+}
+
+/// Point the TODO pane at `session` and restore its saved list at startup.
+pub(super) fn adopt_todos_for(session: &Session, app: &mut App) {
+    reset_todos_for(session, app);
 }
 
 /// Drop the previous session's background jobs, scoped the same way as the TODO
@@ -639,14 +649,18 @@ pub(super) fn reset_background_jobs_for(session: &Session) {
     tools::clear_background_session(&session.id);
 }
 
-/// Point the TODO pane at `session` without clearing (startup, or an agent that
-/// updated the current session instead of creating a new one).
-pub(super) fn adopt_todos_for(session: &Session, app: &mut App) {
-    todo::todo_api().set_ui_owner(Some(session.id.clone()));
-    app.set_todos(
-        Todos::from_json(&todo::todo_api().snapshot_json()).unwrap_or_default(),
-    );
+/// TODO state is session data, kept independently of the SQLite transcript so
+/// existing databases need no schema migration.
+fn todo_path(session_id: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        std::path::PathBuf::from(home)
+            .join(".agents/todos")
+            .join(format!("{session_id}.json")),
+    )
 }
+
+/// Point the TODO pane at `session` and refresh its saved list.
 
 pub(super) fn seed_history(app: &mut App, history: &[ChatMessage]) {
     for message in history {

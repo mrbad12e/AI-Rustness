@@ -6,6 +6,7 @@
 //! crate (the TUI renders plain rows) can still show exactly what the tools
 //! produced rather than re-deriving it from the model's prose.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -88,6 +89,7 @@ pub struct TodoApi {
     /// The session the UI is showing, so a snapshot can mark which group is the
     /// main list. Set by the front end; tools never read it.
     ui_owner: Arc<Mutex<Option<String>>>,
+    persistence_path: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl TodoApi {
@@ -96,6 +98,7 @@ impl TodoApi {
             store: Arc::new(MemoryTodoStore::new()),
             listener: Arc::new(Mutex::new(None)),
             ui_owner: Arc::new(Mutex::new(None)),
+            persistence_path: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -124,6 +127,38 @@ impl TodoApi {
         }
     }
 
+    /// Load this session's saved TODO list and persist subsequent mutations.
+    /// Invalid/missing files are treated as an empty list; filesystem failures
+    /// while writing are returned to the caller.
+    pub fn load_persisted(&self, path: PathBuf) -> Result<()> {
+        *self.persistence_path.lock().unwrap() = Some(path.clone());
+        self.store.clear();
+        let todos = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<Vec<Todo>>(&bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error.into()),
+        };
+        self.store.replace_all(todos);
+        *self.persistence_path.lock().unwrap() = Some(path);
+        self.emit();
+        Ok(())
+    }
+
+    fn persist(&self) -> Result<()> {
+        let path = self.persistence_path.lock().unwrap().clone();
+        let Some(path) = path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = serde_json::to_vec(&self.store.all())?;
+        let temporary = path.with_extension("json.tmp");
+        std::fs::write(&temporary, bytes)?;
+        std::fs::rename(temporary, path)?;
+        Ok(())
+    }
+
     fn snapshot(&self) -> TodoSnapshot {
         let mut snapshot = TodoSnapshot::store_snapshot(self.store.as_ref());
         snapshot.main_owner = self.ui_owner.lock().unwrap().clone();
@@ -142,24 +177,28 @@ impl TodoApi {
         label: impl Into<String>,
     ) -> Result<Todo> {
         let todo = self.store.add(NewTodo::owned(title, owner, label))?;
+        self.persist()?;
         self.emit();
         Ok(todo)
     }
 
     pub fn toggle(&self, id: TodoId, completed: bool) -> Result<Todo> {
         let todo = self.store.toggle(id, completed)?;
+        self.persist()?;
         self.emit();
         Ok(todo)
     }
 
     pub fn rename(&self, id: TodoId, title: String) -> Result<Todo> {
         let todo = self.store.rename(id, title)?;
+        self.persist()?;
         self.emit();
         Ok(todo)
     }
 
     pub fn remove(&self, id: TodoId) -> Result<()> {
         self.store.remove(id)?;
+        self.persist()?;
         self.emit();
         Ok(())
     }
@@ -288,6 +327,31 @@ mod todo_api_tests {
     use serde_json::Value;
 
     #[test]
+    fn persisted_todos_survive_api_recreation_and_mutations() {
+        let path = std::env::temp_dir().join(format!("todo-{}.json", uuid::Uuid::now_v7()));
+        let first = TodoApi::new();
+        first.load_persisted(path.clone()).unwrap();
+        let todo = first
+            .add_owned("persist me".to_string(), "session-1", "leader")
+            .unwrap();
+        first.toggle(todo.id, true).unwrap();
+
+        let resumed = TodoApi::new();
+        resumed.load_persisted(path.clone()).unwrap();
+        let restored = resumed.list_for(Some("session-1"), TodoFilter::All);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].title, "persist me");
+        assert!(restored[0].completed);
+        assert_eq!(restored[0].owner_label, "leader");
+
+        resumed.remove(todo.id).unwrap();
+        let empty = TodoApi::new();
+        empty.load_persisted(path.clone()).unwrap();
+        assert!(empty.list(TodoFilter::All).is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn snapshot_orders_newest_first_and_counts() {
         let api = TodoApi::new();
         let a = api.add("first".to_string()).unwrap();
@@ -299,7 +363,10 @@ mod todo_api_tests {
         assert_eq!(snapshot.items[0].title, "second");
         assert!(snapshot.items[0].completed);
         assert_eq!(snapshot.items[1].title, "first");
-        assert_eq!((snapshot.total, snapshot.active, snapshot.completed), (2, 1, 1));
+        assert_eq!(
+            (snapshot.total, snapshot.active, snapshot.completed),
+            (2, 1, 1)
+        );
 
         // Ids in the snapshot are the short handles the tools print.
         assert_eq!(snapshot.items[0].id, b.id.short());
@@ -341,7 +408,12 @@ mod todo_api_tests {
     #[test]
     fn resolve_rejects_empty_missing_and_ambiguous_ids() {
         let api = TodoApi::new();
-        assert!(api.resolve("").unwrap_err().to_string().contains("empty TODO id"));
+        assert!(
+            api.resolve("")
+                .unwrap_err()
+                .to_string()
+                .contains("empty TODO id")
+        );
 
         api.add("one".to_string()).unwrap();
         api.add("two".to_string()).unwrap();
@@ -366,18 +438,20 @@ mod todo_api_tests {
             .find(|(_, handles)| handles.len() >= 2)
             .map(|(first, _)| *first)
             .expect("32 handles over 16 first characters must collide");
-        let error = api
-            .resolve(&shared.to_string())
-            .unwrap_err()
-            .to_string();
+        let error = api.resolve(&shared.to_string()).unwrap_err().to_string();
         assert!(error.contains("ambiguous"), "{error}");
         assert!(error.contains(&shared.to_string()), "{error}");
 
-        assert!(api.resolve("zzzzzzzz").unwrap_err().to_string().contains("no TODO matches"));
+        assert!(
+            api.resolve("zzzzzzzz")
+                .unwrap_err()
+                .to_string()
+                .contains("no TODO matches")
+        );
     }
 
     #[test]
-fn short_handles_stay_unique_within_a_burst() {
+    fn short_handles_stay_unique_within_a_burst() {
         let api = TodoApi::new();
         let mut ids = std::collections::HashSet::new();
         for i in 0..200 {
@@ -439,7 +513,8 @@ fn short_handles_stay_unique_within_a_burst() {
             .unwrap_err();
         assert!(error.to_string().contains("another session"), "{error}");
         assert_eq!(
-            api.resolve_for(Some("sess-leader"), &leader.id.short()).unwrap(),
+            api.resolve_for(Some("sess-leader"), &leader.id.short())
+                .unwrap(),
             leader.id
         );
 
@@ -449,13 +524,19 @@ fn short_handles_stay_unique_within_a_burst() {
         assert_eq!(parsed["total"], 2);
         assert_eq!(parsed["main_owner"], "sess-leader");
         let items = parsed["items"].as_array().expect("items");
-        assert!(items.iter().any(|item| item["owner"] == "sess-explorer"
-            && item["owner_label"] == "explorer"));
+        assert!(
+            items
+                .iter()
+                .any(|item| item["owner"] == "sess-explorer" && item["owner_label"] == "explorer")
+        );
 
         // Clearing drops every owner's list (the `/new` path).
         api.clear();
         assert_eq!(api.stats().total, 0);
-        assert!(api.list_for(Some("sess-leader"), TodoFilter::All).is_empty());
+        assert!(
+            api.list_for(Some("sess-leader"), TodoFilter::All)
+                .is_empty()
+        );
     }
 
     #[test]
