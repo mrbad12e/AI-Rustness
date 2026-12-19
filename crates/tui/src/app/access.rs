@@ -56,6 +56,10 @@ impl App {
         self.thinking
     }
 
+    pub fn effort_status(&self) -> Option<&str> {
+        self.effort_status.as_deref()
+    }
+
     pub fn stream(&self) -> bool {
         self.stream
     }

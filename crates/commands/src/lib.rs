@@ -72,8 +72,13 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/thinking",
-        arguments: "[on|off|none|minimal|low|medium|high|xhigh|max|default]",
-        description: "toggle thinking or set reasoning effort",
+        arguments: "[on|off]",
+        description: "turn reasoning on or off",
+    },
+    CommandSpec {
+        name: "/effort",
+        arguments: "[none|minimal|low|medium|high|xhigh|max|default]",
+        description: "set reasoning effort level",
     },
     CommandSpec {
         name: "/history",
@@ -1143,14 +1148,8 @@ impl Command {
             "/review" => Command::Review(parts.next().map(|p| p.to_string())),
             "/loop" => Command::Loop(LoopRequest::parse(input[name.len()..].trim_start())),
             "/stream" => Command::Stream(ToggleArg::parse(parts.next())),
-            "/thinking" => match parts.next() {
-                Some(level) if level == "default" || ThinkingEffort::parse(level).is_some() => {
-                    Command::Effort(level.into())
-                }
-                Some("on") => Command::Thinking(ToggleArg::On),
-                Some("off") => Command::Thinking(ToggleArg::Off),
-                arg => Command::Thinking(ToggleArg::parse(arg)),
-            },
+            "/thinking" => Command::Thinking(ToggleArg::parse(parts.next())),
+            "/effort" => Command::Effort(parts.next().unwrap_or_default().to_string()),
             "/history" => Command::History,
             "/sessions" => Command::Sessions,
             n if n == "/skill" || n.starts_with("/skill:") => {
@@ -2018,7 +2017,21 @@ impl<'a> CommandContext<'a> {
         set(self.options);
         self.store
             .update_options(&self.session.id, &self.options.to_json())?;
-        println!("{} mode {}.", label, if desired { "ON" } else { "OFF" });
+        println!(
+            "{}",
+            if label == "Thinking" {
+                match (desired, self.options.effort) {
+                    (true, Some(level)) => format!("Thinking mode ON at {level}."),
+                    (true, None) => "Thinking mode ON (provider default effort).".to_string(),
+                    (false, Some(level)) => format!(
+                        "Thinking mode OFF; saved effort {level} will be restored when turned on."
+                    ),
+                    (false, None) => "Thinking mode OFF.".to_string(),
+                }
+            } else {
+                format!("{} mode {}.", label, if desired { "ON" } else { "OFF" })
+            }
+        );
         Ok(())
     }
 
@@ -2055,17 +2068,25 @@ impl<'a> CommandContext<'a> {
                 self.set_option(&|options| options.thinking = false, "Thinking", false)
             }
             ToggleArg::Invalid(value) => {
-                println!(
-                    "Unknown value '{}'. Usage: /thinking [on|off|{}|default]",
-                    value,
-                    ThinkingEffort::ALL
-                        .iter()
-                        .map(|level| level.as_str())
-                        .collect::<Vec<_>>()
-                        .join("|")
-                );
+                println!("Unknown value '{}'. Usage: /thinking [on|off]", value);
                 Ok(())
             }
+        }
+    }
+}
+
+pub fn effort_confirmation(requested: &str, thinking: bool, note: Option<&str>) -> String {
+    match requested {
+        "default" => "Thinking effort reset to provider default.".to_string(),
+        _ => {
+            let mut message = format!("Thinking effort set to {requested}.");
+            if !thinking {
+                message.push_str(" Thinking is OFF.");
+            }
+            if let Some(note) = note {
+                message.push_str(&format!(" {note}."));
+            }
+            message
         }
     }
 }
@@ -2123,14 +2144,22 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
             Ok(Handled::Done)
         }
         Some(Command::Effort(level)) => {
+            if level.is_empty() {
+                println!(
+                    "Effort: {} (thinking {}).",
+                    cx.options.effort.map_or_else(
+                        || "provider default".to_string(),
+                        |effort| effort.to_string()
+                    ),
+                    if cx.options.thinking { "ON" } else { "OFF" }
+                );
+                return Ok(Handled::Done);
+            }
             let mut options = cx.options.clone();
             options.set_effort(&level).map_err(anyhow::Error::msg)?;
             cx.store
                 .update_options(&cx.session.id, &options.to_json())?;
             *cx.options = options;
-            // The effective level, not the requested one: a provider with no
-            // `xhigh` sends `high`, and echoing `xhigh` would make the next
-            // request look like it ignored the command.
             let note = chat::effective_effort_note(
                 Dialect::parse(&cx.session.dialect),
                 &cx.session.base_url,
@@ -2138,10 +2167,14 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
                 cx.options.reasoning_adapter,
                 cx.options,
             );
-            println!("Thinking effort: {level}.");
-            if let Some(note) = note {
-                println!("  {note}");
-            }
+            println!(
+                "{}",
+                effort_confirmation(
+                    &level.to_ascii_lowercase(),
+                    cx.options.thinking,
+                    note.as_deref()
+                )
+            );
             Ok(Handled::Done)
         }
         Some(Command::Thinking(arg)) => {

@@ -796,8 +796,12 @@ impl<'a> StatusBar<'a> {
 
     fn push_modes(&mut self) {
         let mut modes = format!(
-            "thinking:{}  stream:{}  tools:{}",
+            "thinking:{}{}  stream:{}  tools:{}",
             if self.app.thinking() { "ON" } else { "OFF" },
+            self.app
+                .effort_status()
+                .map(|effort| format!(" ({effort})"))
+                .unwrap_or_default(),
             if self.app.stream() { "ON" } else { "OFF" },
             if self.app.shows_tool_output() {
                 "shown"

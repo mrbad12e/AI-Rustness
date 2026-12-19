@@ -116,16 +116,7 @@ overrides config or saved session settings, including on `--resume`.
 disables thinking while retaining the selected level for `/thinking on`.
 Settings persist.
 
-In the REPL or TUI, `/thinking` accepts any canonical level (`none`, `minimal`,
-`low`, `medium`, `high`, `xhigh`, `max`), plus `default`, `on` and `off`. The
-level names are a common vocabulary; each provider adapter maps them to the
-subset and spelling its selected model accepts, and the command reports the
-**effective** level when the request is not sent verbatim, e.g.
-`Thinking effort: xhigh.` followed by `  sent as high: accepts low/high/max`.
-A level the endpoint cannot express is rounded to the nearest one it does
-accept, a tie going to the cheaper level. `none` is a level that asks for no
-reasoning where supported; `off` is the independent kill switch, and it keeps
-the saved level so `/thinking on` restores it.
+In the REPL or TUI, `/thinking` is the on/off switch; `/thinking` with no value toggles it, and `/thinking on|off` sets it explicitly. `/effort` reports the current selection; `/effort <level>` selects a level from `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`; `/effort default` restores the provider's default. Selecting a named level enables thinking. The level names are a common vocabulary; each provider adapter maps them to the subset and spelling its selected model accepts. The TUI status line shows the saved level next to the thinking switch (`thinking:ON (high)`); a mapped level is shown as requested→effective (`xhigh→high`). While thinking is OFF, it is labelled as saved rather than active. Command feedback distinguishes setting a level, resetting to provider default, and toggling the switch. A level the endpoint cannot express is rounded to the nearest one it does accept, a tie going to the cheaper level. `none` asks for no reasoning where supported; `/thinking off` is the independent kill switch.
 
 Sub-agents inherit the current thinking switch and level, even when changing
 models. The `subagent` tool can override both for one delegation, for example

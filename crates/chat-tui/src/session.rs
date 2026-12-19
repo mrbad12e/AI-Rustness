@@ -212,6 +212,7 @@ impl ChatSession<'_> {
         self.api_key = api_key;
         self.remember_active();
         self.app.set_title(session_title(&self.session));
+        self.sync_effort_status();
         self.update_context_gauge();
         Ok(())
     }
@@ -270,6 +271,34 @@ impl ChatSession<'_> {
             SessionOptions::from_json(&self.session.options_json).with_retry_overrides_from_env();
         self.app.set_thinking(self.options.thinking);
         self.app.set_stream(self.options.stream);
+        self.sync_effort_status();
+    }
+
+    /// Refreshes the compact status label for the saved level and this endpoint.
+    pub(super) fn sync_effort_status(&mut self) {
+        let label = self.options.effort.map(|level| {
+            if !self.options.thinking {
+                return format!("saved {level}");
+            }
+            let note = chat::effective_effort_note(
+                chat::Dialect::parse(&self.session.dialect),
+                &self.session.base_url,
+                &self.session.model,
+                self.options.reasoning_adapter,
+                &self.options,
+            );
+            match note {
+                Some(note) => {
+                    let effective = note
+                        .strip_prefix("sent as ")
+                        .and_then(|rest| rest.split(':').next())
+                        .unwrap_or(&note);
+                    format!("{level}→{effective}")
+                }
+                None => level.to_string(),
+            }
+        });
+        self.app.set_effort_status(label);
     }
 
     /// Rebuild the screen for whichever session this now is.
@@ -281,6 +310,7 @@ impl ChatSession<'_> {
         self.app.reset(session_title(&self.session));
         self.app.set_thinking(self.options.thinking);
         self.app.set_stream(self.options.stream);
+        self.sync_effort_status();
         reset_todos_for(&self.session, &mut self.app);
         reset_background_jobs_for(&self.session);
         // The working directory may differ between sessions, so the `@` palette's

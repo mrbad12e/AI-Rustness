@@ -160,29 +160,40 @@ impl ChatSession<'_> {
             }
             Command::Stream(request) => return self.toggle_stream(request),
             Command::Thinking(request) => return self.toggle_thinking(request),
-                Command::Effort(level) => {
-                    let mut options = self.options.clone();
-                    options.set_effort(&level).map_err(anyhow::Error::msg)?;
-                    let id = self.session.id.clone();
-                    self.store().update_options(&id, &options.to_json())?;
-                    self.options = options;
-                    let thinking = self.options.thinking;
-                    self.app().set_thinking(thinking);
-                    // The effective level, not the requested one: a provider
-                    // without `xhigh` sends `high`, and the status line is where
-                    // that difference is allowed to show.
-                    let note = chat::effective_effort_note(
-                        chat::Dialect::parse(&self.session.dialect),
-                        &self.session.base_url,
-                        &self.session.model,
-                        self.options.reasoning_adapter,
-                        &self.options,
+            Command::Effort(level) => {
+                if level.is_empty() {
+                    let note = self.options.effort.map_or_else(
+                        || "provider default".to_string(),
+                        |effort| effort.to_string(),
                     );
-                    self.info(match note {
-                        Some(note) => format!("Thinking effort: {level} ({note})."),
-                        None => format!("Thinking effort: {level}."),
-                    });
+                    self.info(format!(
+                        "Effort: {note} (thinking {}).",
+                        if self.options.thinking { "ON" } else { "OFF" }
+                    ));
+                    return Ok(CommandOutcome::None);
                 }
+
+                let mut options = self.options.clone();
+                options.set_effort(&level).map_err(anyhow::Error::msg)?;
+                let id = self.session.id.clone();
+                self.store().update_options(&id, &options.to_json())?;
+                self.options = options;
+                let thinking = self.options.thinking;
+                self.app().set_thinking(thinking);
+                self.sync_effort_status();
+                let note = chat::effective_effort_note(
+                    chat::Dialect::parse(&self.session.dialect),
+                    &self.session.base_url,
+                    &self.session.model,
+                    self.options.reasoning_adapter,
+                    &self.options,
+                );
+                self.info(commands::effort_confirmation(
+                    level.to_ascii_lowercase().as_str(),
+                    thinking,
+                    note.as_deref(),
+                ));
+            }
             Command::Provider => return Ok(CommandOutcome::Provider),
             Command::Models => return Ok(CommandOutcome::Models),
             Command::Mcp(action) => return Ok(CommandOutcome::Mcp(action)),
@@ -210,14 +221,30 @@ impl ChatSession<'_> {
         self.store().update_options(&id, &json)?;
         if thinking {
             self.app().set_thinking(desired);
+            self.sync_effort_status();
         } else {
             self.app().set_stream(desired);
         }
-        let (name, mode) = (
-            if thinking { "Thinking" } else { "Streaming" },
-            if desired { "ON" } else { "OFF" },
-        );
-        self.info(format!("{} mode {}.", name, mode));
+        if !thinking {
+            self.info(format!(
+                "Streaming mode {}.",
+                if desired { "ON" } else { "OFF" }
+            ));
+            return Ok(());
+        }
+        let note = if desired {
+            self.options.effort.map(|level| format!(" at {level}"))
+        } else {
+            None
+        };
+        self.info(match (desired, note) {
+            (true, Some(note)) => format!("Thinking mode ON{}.", note),
+            (true, None) => "Thinking mode ON (provider default effort).".to_string(),
+            (false, Some(note)) => {
+                format!("Thinking mode OFF; saved effort{note} will be restored when turned on.")
+            }
+            (false, None) => "Thinking mode OFF.".to_string(),
+        });
         Ok(())
     }
 

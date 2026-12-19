@@ -43,6 +43,8 @@ pub struct App {
     /// Whether the current turn has started writing its answer.
     answer_started: bool,
     thinking: bool,
+    /// Selected effort label, including endpoint mapping when it differs.
+    effort_status: Option<String>,
     stream: bool,
     /// User's thinking-section preference for the current turn. New reasoning
     /// blocks created after a steer should preserve the choice made on an earlier
@@ -137,6 +139,7 @@ impl App {
             pending_new: false,
             answer_started: false,
             thinking: true,
+            effort_status: None,
             stream: true,
             collapse_thinking: false,
             mouse_capture: true,

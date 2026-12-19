@@ -12,7 +12,8 @@ fn help_text_lists_every_command() {
         );
     }
     assert!(help.contains("/init"));
-    assert!(help.contains("/stream [on|off]"));
+    assert!(help.contains("/thinking [on|off]"));
+    assert!(help.contains("/effort [none|minimal|low|medium|high|xhigh|max|default]"));
     assert!(help.starts_with("Commands:\n  "));
     assert_eq!(help.lines().count(), COMMANDS.len() + 1);
     assert!(help.lines().any(|line| {
@@ -25,7 +26,14 @@ fn help_text_lists_every_command() {
 fn new_commands_appear_in_help_and_the_palette() {
     // `COMMANDS` feeds both `/help` and the TUI palette, so a spec that is missing
     // means a command nobody can discover.
-    for name in ["/memory", "/dream", "/loop", "/thinking", "/workflow"] {
+    for name in [
+        "/memory",
+        "/dream",
+        "/loop",
+        "/thinking",
+        "/effort",
+        "/workflow",
+    ] {
         assert!(
             COMMANDS.iter().any(|spec| spec.name == name),
             "{name} is missing from COMMANDS"

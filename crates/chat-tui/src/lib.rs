@@ -295,6 +295,7 @@ pub async fn run_chat(
     let mut chat = ChatSession::new(
         store, session, api_key, options, history, next_seq, app, terminal,
     );
+    chat.sync_effort_status();
     let mut state = LoopState::default();
     let mut context_alert = context::ContextAlert::default();
 

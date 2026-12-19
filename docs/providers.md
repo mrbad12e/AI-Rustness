@@ -128,9 +128,8 @@ parent's row value rather than re-resolving.
 
 `crates/chat/src/dialect/openai/reasoning.rs` translates the current session's
 thinking switch and optional effort on every request, including child sessions.
-Off overrides any saved effort. The adapter is selected automatically unless a
-provider explicitly sets `reasoning_adapter` in the persisted session options.
-OpenAI `reasoning_effort` levels and other vendor vocabularies remain model-dependent;
+Thinking is off, but the TUI displays the saved effort beside the switch and marks provider mapping as `requested→effective`; when thinking is off, the level is explicitly labelled saved rather than active. OpenAI
+`reasoning_effort` levels and other vendor vocabularies remain model-dependent;
 the harness's level names are a union, not a promise that every model supports them.
 
 | Model | Request controls |

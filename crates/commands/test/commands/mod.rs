@@ -76,6 +76,7 @@ fn remove_db(path: &std::path::Path) {
 
 mod agent_commands;
 mod cost_commands;
+mod effort_feedback;
 mod embed_command;
 mod handling;
 mod help;

@@ -25,6 +25,11 @@ impl App {
         self.thinking = thinking;
     }
 
+    /// Shows the selected effort and, when relevant, how this endpoint maps it.
+    pub fn set_effort_status(&mut self, effort: Option<String>) {
+        self.effort_status = effort;
+    }
+
     pub fn set_stream(&mut self, stream: bool) {
         self.stream = stream;
     }

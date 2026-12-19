@@ -124,6 +124,7 @@ fn code_blocks_do_not_apply_inline_markdown() {
 fn draw_writes_content_and_positions_cursor() {
     let mut app = App::new("harness");
     app.set_thinking(true);
+    app.set_effort_status(Some("xhigh→high".to_string()));
     app.apply(Update::User("hello".to_string()));
     app.apply(Update::Assistant("hi there".to_string()));
     app.set_input("next");
@@ -139,7 +140,7 @@ fn draw_writes_content_and_positions_cursor() {
     assert!(rendered.contains("hi there"));
     assert!(!rendered.contains("You: "));
     assert!(!rendered.contains("Assistant: "));
-    assert!(rendered.contains("thinking:ON"));
+    assert!(rendered.contains("thinking:ON (xhigh→high)"));
     assert!(rendered.contains("next"));
     assert_eq!(
         cursor,
@@ -149,6 +150,18 @@ fn draw_writes_content_and_positions_cursor() {
             visible: true
         }
     );
+}
+
+#[test]
+fn status_line_distinguishes_saved_effort_when_thinking_is_off() {
+    let mut app = App::new("t");
+    app.set_thinking(false);
+    app.set_effort_status(Some("saved high".to_string()));
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 100, 10).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    assert!(rendered.contains("thinking:OFF (saved high)"));
 }
 
 #[test]

@@ -253,7 +253,19 @@ fn parses_known_commands_and_toggle_values() {
     );
     assert_eq!(
         Command::parse("/thinking low"),
+        Some(Command::Thinking(ToggleArg::Invalid("low".into())))
+    );
+    assert_eq!(
+        Command::parse("/effort low"),
         Some(Command::Effort("low".into()))
+    );
+    assert_eq!(
+        Command::parse("/effort"),
+        Some(Command::Effort(String::new()))
+    );
+    assert_eq!(
+        Command::parse("/effort default"),
+        Some(Command::Effort("default".into()))
     );
     assert_eq!(
         Command::parse("/thinking"),
@@ -262,6 +274,10 @@ fn parses_known_commands_and_toggle_values() {
     assert_eq!(
         Command::parse("/thinking on"),
         Some(Command::Thinking(ToggleArg::On))
+    );
+    assert_eq!(
+        Command::parse("/thinking off"),
+        Some(Command::Thinking(ToggleArg::Off))
     );
     for value in ["on", "true", "1"] {
         assert_eq!(
