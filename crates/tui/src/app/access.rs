@@ -70,6 +70,12 @@ impl App {
         self.mouse_capture = enabled;
     }
 
+    /// Text selected by the most recent completed drag, if any.
+    #[cfg(test)]
+    pub(crate) fn selection(&self) -> Option<&str> {
+        self.transcript_snapshot.selection.as_deref()
+    }
+
     pub fn context_usage(&self) -> Option<&ContextUsage> {
         self.context_usage.as_ref()
     }

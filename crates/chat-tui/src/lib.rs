@@ -320,6 +320,13 @@ pub async fn run_chat(
         }
         dirty |= polled.changed;
 
+        if let Some(text) = polled.copy.take() {
+            if let Err(error) = chat.terminal().copy_text(&text) {
+                chat.warning(format!("Could not copy selection: {error}"));
+            }
+            dirty = true;
+        }
+
         if let Some(text) = state.prefill_drained(std::mem::take(&mut polled.steer_drained), chat.app()) {
             state.steer_queue.push(text);
         }

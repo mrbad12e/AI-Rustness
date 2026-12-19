@@ -23,6 +23,9 @@ pub(super) struct Panel<'a> {
     empty: &'a str,
     width: usize,
     bottom_row: usize,
+    /// Optional cap used by pickers whose list should leave the transcript
+    /// visible even when the provider returns a large number of entries.
+    max_rows: Option<usize>,
 }
 
 impl<'a> Panel<'a> {
@@ -41,7 +44,16 @@ impl<'a> Panel<'a> {
             empty,
             width,
             bottom_row,
+            max_rows: None,
         }
+    }
+
+    /// Caps the number of rows shown without changing the picker navigation
+    /// list. This keeps large provider lists from turning into a full-screen
+    /// overlay; the selection still scrolls through every item.
+    pub(super) fn with_max_rows(mut self, max_rows: usize) -> Self {
+        self.max_rows = Some(max_rows.max(1));
+        self
     }
 
     /// Draws nothing when the area is too small for a box.
@@ -120,8 +132,14 @@ impl<'a> Panel<'a> {
     }
 
     fn visible(&self) -> usize {
+        let max_rows = self.max_rows.unwrap_or(self.rows.len());
         self.area()
-            .map(|area| area.saturating_sub(2).max(1).min(self.rows.len()))
+            .map(|area| {
+                area.saturating_sub(2)
+                    .max(1)
+                    .min(max_rows)
+                    .min(self.rows.len())
+            })
             .unwrap_or(0)
     }
 
@@ -141,7 +159,9 @@ impl<'a> Panel<'a> {
     fn scroll_start(&self, visible: usize) -> usize {
         let selected = self.selected.min(self.rows.len().saturating_sub(1));
         if self.rows.len() > visible {
-            selected.saturating_sub(visible / 2).min(self.rows.len() - visible)
+            selected
+                .saturating_sub(visible / 2)
+                .min(self.rows.len() - visible)
         } else {
             0
         }

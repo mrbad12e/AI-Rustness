@@ -1264,6 +1264,8 @@ pub enum Action {
     /// The user pressed Enter while a turn was running. The input has been
     /// cleared and the text should be handed to the running turn.
     Steer(String),
+    /// Copy a completed transcript selection to the terminal clipboard.
+    Copy(String),
     Quit,
     /// Interrupt an in-progress model turn (ESC while busy).
     Interrupt,

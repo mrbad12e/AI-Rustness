@@ -24,6 +24,72 @@ fn pointer_motion_and_key_release_do_not_repaint() {
     assert!(app.event_changes_screen(&mouse(MouseEventKind::Down(MouseButton::Left), 5)));
 }
 
+#[test]
+fn a_plain_drag_selects_and_copies_on_release() {
+    let mut app = App::new("t");
+    app.apply(Update::Assistant("hello from the assistant".to_string()));
+    let screen = draw_screen(&mut app, 60, 12);
+    assert!(screen.contains("hello from the assistant"), "{screen}");
+
+    // Row 1 is the first transcript row, and "hello" starts at column 0.
+    app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row: 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: 4,
+        row: 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let action = app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: 4,
+        row: 1,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(action, Some(Action::Copy("hello".to_string())));
+}
+
+#[test]
+fn shift_drag_is_left_to_terminal_native_selection() {
+    let mut app = App::new("t");
+    app.apply(Update::Assistant("hello".to_string()));
+    draw_screen(&mut app, 60, 12);
+
+    let shift = KeyModifiers::SHIFT;
+    assert_eq!(
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 1,
+            modifiers: shift,
+        })),
+        None
+    );
+    assert_eq!(
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 4,
+            row: 1,
+            modifiers: shift,
+        })),
+        None
+    );
+    assert_eq!(
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 4,
+            row: 1,
+            modifiers: shift,
+        })),
+        None,
+        "Shift-drag must not produce an OSC 52 copy"
+    );
+}
+
 
 #[test]
 fn cached_layout_matches_uncached_rendering() {

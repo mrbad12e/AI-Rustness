@@ -19,12 +19,14 @@ mod access;
 mod input;
 mod keys;
 mod panels;
+mod selection;
 mod stream;
 mod transcript_view;
 mod types;
 mod util;
 
 pub use types::*;
+pub(crate) use selection::highlight_line;
 use transcript_view::TranscriptView;
 use util::*;
 
@@ -49,6 +51,12 @@ pub struct App {
     collapse_thinking: bool,
     /// Whether the TUI listens for mouse events.
     mouse_capture: bool,
+    /// Last drawn transcript, used for hit testing and frozen during a drag.
+    pub(crate) transcript_snapshot: selection::TranscriptSnapshot,
+    pub(crate) transcript_drag: Option<selection::TranscriptDrag>,
+    /// The entry index of each snapshot row, kept so a drag can preserve click
+    /// accounting while the screen is frozen.
+    pub(crate) snapshot_row_to_entry: Vec<usize>,
     /// `None` until the first usage update; the status line then omits the gauge.
     context_usage: Option<ContextUsage>,
     /// Whether successful tool output is drawn under its request row.
@@ -133,6 +141,9 @@ impl App {
             stream: true,
             collapse_thinking: false,
             mouse_capture: true,
+            transcript_snapshot: selection::TranscriptSnapshot::default(),
+            transcript_drag: None,
+            snapshot_row_to_entry: Vec::new(),
             context_usage: None,
             show_tool_output: false,
             shells: Shells::new(),

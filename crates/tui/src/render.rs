@@ -271,7 +271,28 @@ impl Screen {
         let end = lines.len().saturating_sub(scroll);
         let start = end.saturating_sub(transcript_rows);
         debug_assert_eq!(entry_indices.len(), lines.len());
+
+        // While a drag is active, keep painting the exact frame it began on.
+        // New streamed lines must not move the row under the pointer or change
+        // the text that will be copied; the snapshot supplies both the lines
+        // and their screen rows for the duration of the drag.
+        if app.transcript_drag_active() {
+            app.row_to_entry = app.snapshot_row_to_entry.clone();
+            let snapshot = app.transcript_snapshot_lines().to_vec();
+            for (row, line) in snapshot.iter().enumerate() {
+                if let Some((from, to)) = app.transcript_row_selection(1 + row) {
+                    let highlighted = crate::app::highlight_line(line, from, to);
+                    draw_spans(out, 1 + row, self.text_width, &highlighted.spans)?;
+                } else {
+                    draw_spans(out, 1 + row, self.text_width, &line.spans)?;
+                }
+            }
+            return Ok(());
+        }
+
         app.row_to_entry = entry_indices[start..end].to_vec();
+        app.set_transcript_snapshot(1, &lines[start..end]);
+        app.snapshot_row_to_entry = entry_indices[start..end].to_vec();
         for (row, line) in lines[start..end].iter().enumerate() {
             draw_spans(out, 1 + row, self.text_width, &line.spans)?;
         }
@@ -794,6 +815,7 @@ impl<'a> StatusBar<'a> {
         if self.app.scroll() > 0 {
             self.spans.push(self.dim("  ↑ scrolled (Ctrl-End bottom)"));
         }
+        self.spans.push(self.dim("  drag selects/copies"));
     }
 
     fn dim(&self, text: &str) -> Span {

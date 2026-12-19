@@ -49,6 +49,14 @@ impl Terminal {
         draw_frame(&mut self.out, app, width, height)
     }
 
+    /// Copy selected text to the terminal emulator clipboard using OSC 52.
+    /// This works in common local terminals and over SSH/tmux when clipboard
+    /// forwarding is enabled, and avoids invoking any shell command.
+    pub fn copy_text(&mut self, text: &str) -> io::Result<()> {
+        write_clipboard(&mut self.out, text)?;
+        self.out.flush()
+    }
+
     pub fn run_external(&mut self, command: &mut std::process::Command) -> io::Result<bool> {
         restore_sequence(&mut self.out);
         io::Write::flush(&mut self.out)?;
@@ -92,6 +100,13 @@ pub(crate) fn draw_frame(
     })();
     let end = execute!(out, EndSynchronizedUpdate);
     frame.and(end)
+}
+
+/// Writes the OSC 52 clipboard escape sequence to `out`.
+pub(crate) fn write_clipboard(out: &mut impl Write, text: &str) -> io::Result<()> {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    queue!(out, crossterm::style::Print(format!("\x1b]52;c;{encoded}\x07")))
 }
 
 /// Enters the alternate screen and enables input modes for the TUI.

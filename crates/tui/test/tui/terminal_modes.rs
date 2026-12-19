@@ -69,6 +69,16 @@ fn terminal_setup_enables_mouse_reporting_for_clicks() {
 }
 
 #[test]
+fn terminal_copy_uses_osc_52() {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode("hello");
+    let mut buffer = Vec::new();
+    crate::terminal::write_clipboard(&mut buffer, "hello").unwrap();
+    let sequence = String::from_utf8_lossy(&buffer);
+    assert_eq!(sequence, format!("\x1b]52;c;{encoded}\x07"));
+}
+
+#[test]
 fn terminal_restore_disables_mouse_tracking() {
     let mut buffer = Vec::new();
     crate::terminal::restore_sequence(&mut buffer);
@@ -81,6 +91,22 @@ fn terminal_restore_disables_mouse_tracking() {
     #[cfg(not(windows))]
     assert!(sequence.contains("\x1b[<1u"));
 }
+
+#[test]
+fn ctrl_shift_c_is_not_quit() {
+    let mut app = App::new("test");
+    assert_eq!(app.handle_key(key(KeyCode::Char('c'))), None);
+    assert_eq!(
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )),
+        None,
+        "Ctrl+Shift+C must never be interpreted as Ctrl-C quit"
+    );
+    assert_eq!(app.handle_key(ctrl(KeyCode::Char('c'))), Some(Action::Quit));
+}
+
 
 #[test]
 fn ctrl_g_is_not_a_mouse_toggle() {

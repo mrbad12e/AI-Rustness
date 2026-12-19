@@ -3,6 +3,8 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Polled {
     pub(super) submit: Option<String>,
+    /// Transcript text selected on the last mouse release.
+    pub(super) copy: Option<String>,
     /// Text the user submitted while a turn was running; it has already been
     /// cleared from the input. Delivered to the turn that is running.
     pub(super) steer: Option<String>,
@@ -54,6 +56,10 @@ pub(super) fn poll_ui(
                 // transcript for nothing.
                 polled.changed |= app.event_changes_screen(&event);
                 match app.handle_event(event) {
+                    Some(Action::Copy(text)) => {
+                        polled.copy = Some(text);
+                        break;
+                    }
                     Some(Action::Submit(text)) => polled.submit = Some(text),
                     Some(Action::Steer(text)) => polled.steer = Some(text),
                     Some(Action::Quit) => {
@@ -88,7 +94,6 @@ pub(super) fn poll_ui(
                         polled.agent_form_done = true;
                         break;
                     }
-                    // No turn is running here, so there is nothing to answer.
                     Some(Action::Permission(_)) | Some(Action::Admin(_)) => {}
                     // A decision modal only exists while a turn is running; if it
                     // is somehow open now, ignore it until a turn picks it up.
@@ -321,6 +326,14 @@ pub(super) async fn run_ui_turn(
                             // but not for one that provably cannot.
                             dirty |= app.event_changes_screen(&event);
                             match app.handle_event(event) {
+                                Some(Action::Copy(text)) => {
+                                    if let Err(error) = terminal.copy_text(&text) {
+                                        app.apply(Update::Warning(format!(
+                                            "Could not copy selection: {error}"
+                                        )));
+                                    }
+                                    dirty = true;
+                                }
                                 Some(Action::Quit) => {
                                     app.apply(Update::Busy(false));
                                     return Ok(TurnOutcome::Quit);
@@ -648,6 +661,14 @@ pub(super) async fn run_ui_compact(
                         Ok(event) => {
                             dirty |= app.event_changes_screen(&event);
                             match app.handle_event(event) {
+                                Some(Action::Copy(text)) => {
+                                    if let Err(error) = terminal.copy_text(&text) {
+                                        app.apply(Update::Warning(format!(
+                                            "Could not copy selection: {error}"
+                                        )));
+                                    }
+                                    dirty = true;
+                                }
                                 Some(Action::Quit) => {
                                     quit = true;
                                     break;
@@ -786,6 +807,14 @@ pub(super) async fn run_ui_review(
                         Ok(event) => {
                             dirty |= app.event_changes_screen(&event);
                             match app.handle_event(event) {
+                                Some(Action::Copy(text)) => {
+                                    if let Err(error) = terminal.copy_text(&text) {
+                                        app.apply(Update::Warning(format!(
+                                            "Could not copy selection: {error}"
+                                        )));
+                                    }
+                                    dirty = true;
+                                }
                                 Some(Action::Quit) => {
                                     quit = true;
                                     break;

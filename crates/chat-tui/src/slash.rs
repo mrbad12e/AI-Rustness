@@ -154,7 +154,7 @@ impl ChatSession<'_> {
             }
             Command::Help => {
                 self.info(format!(
-                    "{}\n\nTUI: Enter send · Shift-Enter newline · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-C quit · type / for commands\nDrag to select and copy text from the main transcript; the side pane and scrollbar are excluded.",
+                    "{}\n\nTUI: Enter send · Shift-Enter newline · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-C quit · type / for commands\nDrag the main transcript to select and copy on release (OSC 52); Shift-drag keeps the terminal's native selection, and the side pane and scrollbar are excluded.",
                     help_text()
                 ));
             }

@@ -6,11 +6,23 @@ use crate::app::{Picker, PickerKind};
 
 use super::panel::Panel;
 
+/// Keep the model catalog useful without hiding the conversation behind it.
+const MAX_VISIBLE_MODELS: usize = 8;
+
 impl Picker {
     /// Draws the list. `title`/`detail` are already formatted by the binary, so
     /// the UI crate stays ignorant of the store.
-    pub(super) fn draw(&self, out: &mut impl Write, width: usize, bottom_row: usize) -> io::Result<()> {
-        let rows: Vec<String> = self.items.iter().map(|choice| self.row_text(choice)).collect();
+    pub(super) fn draw(
+        &self,
+        out: &mut impl Write,
+        width: usize,
+        bottom_row: usize,
+    ) -> io::Result<()> {
+        let rows: Vec<String> = self
+            .items
+            .iter()
+            .map(|choice| self.row_text(choice))
+            .collect();
         let name = match self.kind {
             PickerKind::Sessions => "Sessions",
             PickerKind::Rewind => "Rewind",
@@ -27,15 +39,19 @@ impl Picker {
             format!(" {name} {}/{} ", self.selected + 1, self.items.len())
         };
 
-        Panel::new(
-            &title,
-            &rows,
-            self.selected,
-            empty,
-            width,
-            bottom_row,
-        )
-        .draw(out)
+        let panel = Panel::new(&title, &rows, self.selected, empty, width, bottom_row);
+        let panel = if matches!(self.kind, PickerKind::Models) {
+            // Provider model catalogs can be very large. Keep this overlay
+            // compact and let Panel scroll around the selected item instead
+            // of hiding most of the transcript behind it.
+            // Count the two borders in a budget of half the transcript area,
+            // so a short terminal still leaves conversation rows visible.
+            let max_rows = (bottom_row.saturating_sub(1) / 2).saturating_sub(2).max(1);
+            panel.with_max_rows(MAX_VISIBLE_MODELS.min(max_rows))
+        } else {
+            panel
+        };
+        panel.draw(out)
     }
 
     fn row_text(&self, choice: &crate::app::SessionChoice) -> String {
