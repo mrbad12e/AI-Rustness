@@ -2157,11 +2157,35 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
             }
             let mut options = cx.options.clone();
             options.set_effort(&level).map_err(anyhow::Error::msg)?;
+            let supported = chat::supported_efforts(
+                Dialect::parse(&cx.session.dialect),
+                &cx.session.provider,
+                &cx.session.base_url,
+                &cx.session.model,
+                options.reasoning_adapter,
+            );
+            if let Some(level) = options.effort
+                && options.thinking
+                && !supported.contains(&level)
+            {
+                anyhow::bail!(
+                    "effort '{}' is not configured for provider '{}' model '{}'; choose from {} or use the TUI effort picker",
+                    level,
+                    cx.session.provider,
+                    cx.session.model,
+                    supported
+                        .iter()
+                        .map(|item| item.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
             cx.store
                 .update_options(&cx.session.id, &options.to_json())?;
             *cx.options = options;
             let note = chat::effective_effort_note(
                 Dialect::parse(&cx.session.dialect),
+                &cx.session.provider,
                 &cx.session.base_url,
                 &cx.session.model,
                 cx.options.reasoning_adapter,

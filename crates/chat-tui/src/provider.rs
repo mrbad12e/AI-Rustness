@@ -17,9 +17,14 @@ pub(super) enum ProviderFlow {
     AddBaseUrl {
         name: String,
     },
+    AddDialect {
+        name: String,
+        base_url: String,
+    },
     AddKey {
         name: String,
         base_url: String,
+        dialect: chat::Dialect,
     },
     /// Choose a model from the selected provider's `/models` response.
     ChooseModel {
@@ -152,17 +157,43 @@ impl ChatSession<'_> {
             }
             ProviderFlow::AddBaseUrl { name } => {
                 self.info(format!(
+                    "Adapter for '{}' (0 OpenAI-compatible, 1 OpenAI Responses, 2 Anthropic, 3 Gemini):",
+                    name
+                ));
+                Ok(Some(ProviderFlow::AddDialect {
+                    name,
+                    base_url: text.to_string(),
+                }))
+            }
+            ProviderFlow::AddDialect { name, base_url } => {
+                let dialect = match text {
+                    "0" => chat::Dialect::OpenAi,
+                    "1" => chat::Dialect::Responses,
+                    "2" => chat::Dialect::Anthropic,
+                    "3" => chat::Dialect::Gemini,
+                    _ => {
+                        self.error("Invalid adapter choice; enter 0, 1, 2 or 3.".to_string());
+                        self.info("Adapter (0 OpenAI-compatible, 1 OpenAI Responses, 2 Anthropic, 3 Gemini):".to_string());
+                        return Ok(Some(ProviderFlow::AddDialect { name, base_url }));
+                    }
+                };
+                self.info(format!(
                     "API key for provider '{}' ('-' for none, 'cancel' to abort):",
                     name
                 ));
                 Ok(Some(ProviderFlow::AddKey {
                     name,
-                    base_url: text.to_string(),
+                    base_url,
+                    dialect,
                 }))
             }
-            ProviderFlow::AddKey { name, base_url } => {
+            ProviderFlow::AddKey {
+                name,
+                base_url,
+                dialect,
+            } => {
                 let key = if text == "-" { "" } else { text };
-                match crate::config::save_provider_config(&name, &base_url, key) {
+                match crate::config::save_provider_config_as(&name, &base_url, key, Some(dialect)) {
                     Ok(path) => {
                         self.info(format!("Saved provider '{}' to {}.", name, path.display()))
                     }

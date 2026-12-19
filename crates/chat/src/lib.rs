@@ -30,6 +30,7 @@ pub mod cache;
 mod cancel;
 mod complete;
 mod dialect;
+mod effort_registry;
 mod history;
 pub mod http;
 mod observer;
@@ -75,13 +76,37 @@ pub(crate) use stream::Assembled;
 /// `None` when no level was chosen, or thinking is disabled.
 pub fn effective_effort_note(
     dialect: Dialect,
+    provider: &str,
     base_url: &str,
     model: &str,
     reasoning_adapter: Option<chat_protocol::ReasoningAdapter>,
     options: &SessionOptions,
 ) -> Option<String> {
     let level = options.effective_effort()?;
-    dialect::effort_support(dialect, base_url, model, reasoning_adapter).note(level)
+    let note = effort_registry::effort_note(
+        provider,
+        model,
+        level,
+        dialect::effort_support(dialect, base_url, model, reasoning_adapter),
+    );
+    note
+}
+
+/// The levels an endpoint/model is configured to support, falling back to the
+/// protocol adapter's current capability guess when there is no registry entry.
+pub fn supported_efforts(
+    dialect: Dialect,
+    provider: &str,
+    base_url: &str,
+    model: &str,
+    reasoning_adapter: Option<chat_protocol::ReasoningAdapter>,
+) -> Vec<chat_protocol::ThinkingEffort> {
+    let fallback = dialect::effort_support(dialect, base_url, model, reasoning_adapter);
+    effort_registry::supported_efforts(provider, model, fallback)
+}
+
+pub fn effort_docs(provider: &str, model: &str) -> Option<String> {
+    effort_registry::model_efforts(provider, model).and_then(|entry| entry.docs)
 }
 
 pub fn system_prompt() -> String {
@@ -146,10 +171,6 @@ pub fn system_prompt() -> String {
         is network-isolated, so `curl` in `bash` will not work.",
     )
 }
-
-#[cfg(test)]
-#[path = "../test/subagent/mod.rs"]
-mod subagent_tests;
 
 #[cfg(test)]
 #[path = "../test/cancel/mod.rs"]

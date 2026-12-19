@@ -440,15 +440,14 @@ request the provider would reject.
 
 ## Adding a provider
 
-Interactive: `/provider` → `N`. The prompt asks for a name, a base URL and a key, and
-writes `"type"` from the URL's guess (`save_provider_config`): `api.anthropic.com` is
-answer enough to know which protocol to speak. A gateway that only serves
-`/responses` will still be guessed as `openai` (its URL says nothing), but the first
-turn's `400 chat_completions_disabled` switches the session automatically and
-persists `"responses"`, so a manual edit is only needed to skip one round trip.
-If the provider's `/models` request fails or lists nothing (some gateways refuse
-`/models` while serving chat completions), `/provider` asks for a model ID directly
-instead of ending the switch.
+Interactive: `/provider` → `N`. The prompt asks for a name, a base URL, an adapter
+(OpenAI-compatible, OpenAI Responses API, Anthropic Messages, or Gemini) and a key.
+The selected adapter is saved as the provider's explicit `"type"`; it is not inferred
+from the URL. This matters for custom domains and gateways, where a base URL cannot
+reliably identify the wire protocol. Choose the adapter the endpoint speaks, not the
+vendor whose model it hosts. If the provider's `/models` request fails or lists
+nothing (some gateways refuse `/models` while serving chat), `/provider` asks for a
+model ID directly instead of ending the switch.
 
 By hand, in `~/.agents/credential/config.json`:
 
@@ -482,6 +481,35 @@ out because an explicit `openai` is how a proxy in front of a vendor-hosted mode
 keeps its own protocol. `"type": "responses"` is the spelling for a gateway whose
 `/chat/completions` is gone or unhelpful; it cannot be inferred from a URL, so it has
 to be explicit or discovered by the automatic switch.
+
+## Per-model thinking levels
+
+Optional capability metadata can be kept in `~/.agents/efforts.json` and
+`<project>/.agents/efforts.json`; project entries override matching user entries.
+Provider keys use the name from `~/.agents/credential/config.json`; model keys match
+IDs returned by `/models` or entered manually.
+
+```json
+{
+  "providers": {
+    "nvidia": {
+      "models": {
+        "nvidia/nemotron-3.5-super-vl-120b-a12b": {
+          "efforts": ["low", "medium", "high"],
+          "docs": "https://build.nvidia.com/nvidia/nemotron-3.5-super-vl-120b-a12b"
+        }
+      }
+    }
+  }
+}
+```
+
+Valid levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. The
+registry controls TUI picker choices and status descriptions; wire translation remains
+adapter-specific. Missing entries use built-in behavior. Public catalogs such as
+[models.dev](https://models.dev/api.json) and [OpenRouter's model catalog](https://openrouter.ai/api/v1/models)
+expose reasoning metadata, but their IDs and vocabularies may not match a configured
+endpoint. Check the linked provider/model documentation before adding entries.
 
 `/doctor` reports the sandbox, the provider config, the database, MCP manifests and
 model reachability; a provider whose base URL is not `http(s)` is a failed check, and

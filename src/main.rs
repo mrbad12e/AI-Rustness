@@ -66,11 +66,17 @@ fn print_effort_note_for(
     dialect: chat::Dialect,
     base_url: &str,
     model: &str,
+    provider: &str,
     options: &SessionOptions,
 ) {
-    if let Some(note) =
-        chat::effective_effort_note(dialect, base_url, model, options.reasoning_adapter, options)
-    {
+    if let Some(note) = chat::effective_effort_note(
+        dialect,
+        provider,
+        base_url,
+        model,
+        options.reasoning_adapter,
+        options,
+    ) {
         eprintln!("effort: {note}");
     }
 }
@@ -1234,6 +1240,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 chat::Dialect::parse(&loaded.session.dialect),
                 &loaded.session.base_url,
                 &loaded.session.model,
+                &loaded.session.provider,
                 &options,
             );
             options_changed = true;
@@ -1356,7 +1363,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     if let Some(level) = &cli.effort {
         options.set_effort(level)?;
-        print_effort_note_for(target.dialect, &target.base_url, &target.model, &options);
+        print_effort_note_for(
+            target.dialect,
+            &target.base_url,
+            &target.model,
+            &target.provider,
+            &options,
+        );
     }
     if let Some(thinking) = cli.thinking {
         options.thinking = thinking;

@@ -3,8 +3,15 @@ use chat_protocol::ThinkingEffort;
 use tui::SessionChoice;
 
 pub(super) fn open_effort_picker(chat: &mut ChatSession<'_>) {
+    let supported = chat::supported_efforts(
+        chat::Dialect::parse(&chat.session.dialect),
+        &chat.session.provider,
+        &chat.session.base_url,
+        &chat.session.model,
+        chat.options.reasoning_adapter,
+    );
     let selected = chat.options.effort.map(|level| level.as_str());
-    let mut items = Vec::with_capacity(ThinkingEffort::ALL.len() + 2);
+    let mut items = Vec::with_capacity(supported.len() + 2);
     items.push(SessionChoice {
         id: "default".into(),
         title: format!(
@@ -13,12 +20,14 @@ pub(super) fn open_effort_picker(chat: &mut ChatSession<'_>) {
         ),
         detail: "Use the provider's default reasoning setting".into(),
     });
-    for effort in ThinkingEffort::ALL {
+    for effort in &supported {
+        let effort = *effort;
         let mut options = chat.options.clone();
         options.effort = Some(effort);
         options.thinking = true;
         let detail = match chat::effective_effort_note(
             chat::Dialect::parse(&chat.session.dialect),
+            &chat.session.provider,
             &chat.session.base_url,
             &chat.session.model,
             chat.options.reasoning_adapter,
@@ -27,6 +36,7 @@ pub(super) fn open_effort_picker(chat: &mut ChatSession<'_>) {
             Some(note) => note,
             None if chat::effective_effort_note(
                 chat::Dialect::parse(&chat.session.dialect),
+                &chat.session.provider,
                 &chat.session.base_url,
                 &chat.session.model,
                 chat.options.reasoning_adapter,
@@ -72,11 +82,7 @@ pub(super) fn open_effort_picker(chat: &mut ChatSession<'_>) {
         items.len() - 1
     } else {
         selected
-            .and_then(|level| {
-                ThinkingEffort::ALL
-                    .iter()
-                    .position(|effort| effort.as_str() == level)
-            })
+            .and_then(|level| supported.iter().position(|effort| effort.as_str() == level))
             .map(|index| index + 1)
             .unwrap_or(0)
     };
@@ -102,6 +108,7 @@ pub(super) fn set_effort(chat: &mut ChatSession<'_>, level: &str) -> Result<()> 
     chat.sync_effort_status();
     let note = chat::effective_effort_note(
         chat::Dialect::parse(&chat.session.dialect),
+        &chat.session.provider,
         &chat.session.base_url,
         &chat.session.model,
         chat.options.reasoning_adapter,

@@ -293,6 +293,7 @@ impl ChatSession<'_> {
             }
             let note = chat::effective_effort_note(
                 chat::Dialect::parse(&self.session.dialect),
+                &self.session.provider,
                 &self.session.base_url,
                 &self.session.model,
                 self.options.reasoning_adapter,
@@ -309,7 +310,7 @@ impl ChatSession<'_> {
                         .unwrap_or(&note);
                     format!("{level}→{effective}")
                 }
-                Some(_) => format!("{level} (unsupported)"),
+                Some(_) => level.to_string(),
                 None => level.to_string(),
             }
         });
