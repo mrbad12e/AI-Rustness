@@ -4,6 +4,7 @@ use agents::{Agent, validate_name};
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use chat_protocol::ThinkingEffort;
 use permissions::Rule;
 use serde::{Deserialize, Serialize};
 
@@ -48,7 +49,9 @@ fn check_name(name: &str) -> Result<(), ApiError> {
     validate_name(name).map_err(|error| ApiError::bad_request(format!("{error:#}")))
 }
 
-pub(crate) async fn list(State(state): State<AppState>) -> Result<Json<Vec<AgentSummary>>, ApiError> {
+pub(crate) async fn list(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<AgentSummary>>, ApiError> {
     let agents = state
         .config
         .agents
@@ -104,12 +107,18 @@ pub(crate) async fn put_one(
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty());
     if let Some(level) = &effort
-        && !matches!(level.as_str(), "low" | "medium" | "high")
+        && ThinkingEffort::parse(level).is_none()
     {
-        return Err(ApiError::bad_request(
-            "effort must be low, medium, high, or empty to inherit",
-        ));
+        return Err(ApiError::bad_request(format!(
+            "effort must be one of {}, or empty to inherit",
+            ThinkingEffort::ALL
+                .iter()
+                .map(|level| level.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
     }
+    let effort = effort.map(|level| ThinkingEffort::parse(&level).expect("validated effort"));
     let agent = Agent {
         name: name.clone(),
         system_prompt: input.system_prompt,

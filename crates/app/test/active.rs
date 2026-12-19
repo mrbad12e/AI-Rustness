@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::{load_active_at, save_active_at, ActiveModel};
+use crate::config::{ActiveModel, load_active_at, save_active_at};
 
 fn scratch_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(

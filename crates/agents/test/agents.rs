@@ -10,11 +10,8 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "my-rust-harness-agents-{}-{}",
-            tag,
-            Uuid::now_v7()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("my-rust-harness-agents-{}-{}", tag, Uuid::now_v7()));
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -47,7 +44,11 @@ fn validate_name_rejects_bad_names() {
 fn store_roundtrips_agents() -> Result<()> {
     let temp = TempDir::new("roundtrip");
     let store = temp.store();
-    let agent = Agent::new("reviewer", "Review code carefully.", "Code review assistant")?;
+    let agent = Agent::new(
+        "reviewer",
+        "Review code carefully.",
+        "Code review assistant",
+    )?;
     store.save(&agent)?;
 
     let loaded = store.get("reviewer")?;

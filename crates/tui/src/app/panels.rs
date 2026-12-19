@@ -285,7 +285,8 @@ impl App {
                 KeyCode::Down | KeyCode::Char('j') => {
                     let form = self.agent_form.as_mut()?;
                     let len = form.permissions.len();
-                    form.permission_selected = (form.permission_selected + 1).min(len.saturating_sub(1));
+                    form.permission_selected =
+                        (form.permission_selected + 1).min(len.saturating_sub(1));
                     None
                 }
                 KeyCode::Char(' ') => {
@@ -376,14 +377,22 @@ impl App {
                     }
                     AgentFormStep::Model => {
                         let form = self.agent_form.as_mut().unwrap();
-                        form.model = if text.is_empty() { None } else { Some(text.clone()) };
+                        form.model = if text.is_empty() {
+                            None
+                        } else {
+                            Some(text.clone())
+                        };
                         form.step = AgentFormStep::Provider;
                         form.error = None;
                         self.clear_input();
                     }
                     AgentFormStep::Provider => {
                         let form = self.agent_form.as_mut().unwrap();
-                        form.provider = if text.is_empty() { None } else { Some(text.clone()) };
+                        form.provider = if text.is_empty() {
+                            None
+                        } else {
+                            Some(text.clone())
+                        };
                         form.step = AgentFormStep::Generate;
                         form.generating = true;
                         form.error = None;
@@ -430,7 +439,9 @@ impl App {
                 false
             }
             KeyCode::Char(ch)
-                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 self.insert_char(ch);
                 false
@@ -498,5 +509,4 @@ impl App {
             .any(|(shell, was_running)| (shell.state() == State::Running) != *was_running);
         changed
     }
-
 }

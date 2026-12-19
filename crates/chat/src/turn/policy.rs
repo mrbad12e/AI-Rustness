@@ -38,9 +38,7 @@ pub(crate) fn action_for_tool(tool_name: &str, args: &Value, resolve: bool) -> O
         }
     };
     match tool_name {
-        "read_file" | "read_lines" | "read_image" => {
-            Some(Action::read_file(path("path", "")))
-        }
+        "read_file" | "read_lines" | "read_image" => Some(Action::read_file(path("path", ""))),
         "list_dir" | "grep" => Some(Action::read_file(path("path", "."))),
         "find_files" => Some(Action::read_file(path("base", "."))),
         "write_file" | "str_replace" => Some(Action::write_file(path("path", ""))),
@@ -48,9 +46,7 @@ pub(crate) fn action_for_tool(tool_name: &str, args: &Value, resolve: bool) -> O
         // the configured directory, which this layer cannot know, so the tool-axis
         // `ask_tool("generate_image")` is the whole decision — naming a path here
         // is what lets a project's write rules apply to the file it creates.
-        "generate_image" => {
-            (!arg("path").is_empty()).then(|| Action::write_file(path("path", "")))
-        }
+        "generate_image" => (!arg("path").is_empty()).then(|| Action::write_file(path("path", ""))),
         "bash" => Some(Action::run_command(arg("command"))),
         // A background job runs the same command line through the same sandbox,
         // so it is checked against the same program rules. Omitting this arm
@@ -79,11 +75,7 @@ pub(crate) fn action_for_tool(tool_name: &str, args: &Value, resolve: bool) -> O
         // may make goes to the configured embedding endpoint — a destination this
         // layer cannot name without duplicating `app`'s config reading, so the tool
         // axis is the whole decision.
-        "recall"
-        | "note_add"
-        | "note_search"
-        | "memory_add"
-        | "memory_search"
+        "recall" | "note_add" | "note_search" | "memory_add" | "memory_search"
         | "semantic_search" => None,
         // A decision is answered in-process, not against a file or command: the
         // tool axis governs it.
@@ -268,13 +260,13 @@ pub(crate) fn turn_grants(session: &Session) -> Vec<AccessGrant> {
 }
 
 /// Merges two grant lists by path, widening `write` and preserving order.
-pub(crate) fn merge_grants(
-    session: &[AccessGrant],
-    project: &[AccessGrant],
-) -> Vec<AccessGrant> {
+pub(crate) fn merge_grants(session: &[AccessGrant], project: &[AccessGrant]) -> Vec<AccessGrant> {
     let mut grants = session.to_vec();
     for grant in project {
-        match grants.iter_mut().find(|existing| existing.path == grant.path) {
+        match grants
+            .iter_mut()
+            .find(|existing| existing.path == grant.path)
+        {
             Some(existing) => existing.write |= grant.write,
             None => grants.push(grant.clone()),
         }
@@ -290,11 +282,7 @@ pub(crate) fn project_settings(session: &Session) -> permissions::Settings {
 /// The project settings and the user's approvals, in that order.
 fn settings_for(cwd: &str) -> (permissions::Settings, permissions::Settings) {
     let cache = settings_cache();
-    if let Some(cached) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(cwd)
-    {
+    if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(cwd) {
         return (cached.project.clone(), cached.user.clone());
     }
     // Read outside the lock: the files touch the filesystem, and the cache must
@@ -330,15 +318,15 @@ fn settings_cache() -> &'static Mutex<HashMap<String, Arc<CachedSettings>>> {
 /// malformed or the path does not exist. The tool reports those cases itself,
 /// so they must not produce a permission prompt.
 pub(crate) fn access_grant_for_args(args: &Value) -> Option<AccessGrant> {
-    if args.get("network").and_then(Value::as_bool).unwrap_or(false) {
+    if args
+        .get("network")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         return Some(AccessGrant::network());
     }
     let path = args.get("path").and_then(Value::as_str)?;
-    let write = match args
-        .get("access")
-        .and_then(Value::as_str)
-        .unwrap_or("read")
-    {
+    let write = match args.get("access").and_then(Value::as_str).unwrap_or("read") {
         "read" => false,
         "write" => true,
         _ => return None,
@@ -376,8 +364,7 @@ pub(crate) fn cancellation_result(tool_name: &str) -> String {
 
 /// Appended to every refusal so the model cannot mistake a decision for a
 /// transient error and spend a request discovering it is still refused.
-pub(crate) const NOT_RETRYABLE_HINT: &str =
-    "This is a policy decision, not a transient failure: retrying it in this turn \
+pub(crate) const NOT_RETRYABLE_HINT: &str = "This is a policy decision, not a transient failure: retrying it in this turn \
      cannot succeed and only wastes a request.";
 
 /// A refusal whose cause is worth naming: a reason plus the shared hint.

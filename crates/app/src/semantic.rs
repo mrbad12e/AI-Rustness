@@ -94,7 +94,10 @@ impl EmbeddingConfig {
 ///
 /// Split from the caller so `/doctor` can report the *reason* a semantic search is
 /// unavailable instead of a bare "not configured", and so no test needs `$HOME`.
-pub fn config_from(setting: &crate::project::EmbeddingSetting, providers: &config::AgentsConfig) -> Result<EmbeddingConfig> {
+pub fn config_from(
+    setting: &crate::project::EmbeddingSetting,
+    providers: &config::AgentsConfig,
+) -> Result<EmbeddingConfig> {
     let Some(provider) = providers.get(&setting.provider) else {
         anyhow::bail!(
             "no provider named '{}' in ~/.agents/credential/config.json; \
@@ -285,7 +288,10 @@ async fn embed_batch(
 /// - **A count mismatch is an error, not a truncation.** Silently keeping the first
 ///   *n* pairs would leave the remaining rows looking indexed while holding no
 ///   vector, and `embedding_stats` would report them as current.
-pub(crate) fn align_embeddings(data: Vec<EmbeddingDatum>, expected: usize) -> Result<Vec<Vec<f32>>> {
+pub(crate) fn align_embeddings(
+    data: Vec<EmbeddingDatum>,
+    expected: usize,
+) -> Result<Vec<Vec<f32>>> {
     if data.is_empty() && expected == 0 {
         return Ok(Vec::new());
     }
@@ -390,9 +396,12 @@ pub async fn index_kind(
     report.deferred = candidates.len() - take;
     let batch = &candidates[..take];
     // Filter ids and texts together: a blank row must not shift later vectors.
-    let (ids, texts): (Vec<_>, Vec<_>) = batch.iter().filter_map(|candidate| {
-        embeddable_text(&candidate.text).map(|text| (candidate.row_id.clone(), text))
-    }).unzip();
+    let (ids, texts): (Vec<_>, Vec<_>) = batch
+        .iter()
+        .filter_map(|candidate| {
+            embeddable_text(&candidate.text).map(|text| (candidate.row_id.clone(), text))
+        })
+        .unzip();
     report.skipped = batch.len() - texts.len();
     if texts.is_empty() {
         return Ok(report);

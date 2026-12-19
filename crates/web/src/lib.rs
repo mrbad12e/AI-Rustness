@@ -11,12 +11,12 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 use agents::AgentStore;
+use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header::AUTHORIZATION};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
 use commands::WorkflowStore;
 
 #[cfg(test)]
@@ -70,8 +70,7 @@ pub fn router(config: Config) -> Router {
     let state = AppState {
         config: config.clone(),
     };
-    let api = api::router()
-        .layer(middleware::from_fn_with_state(state.clone(), require_token));
+    let api = api::router().layer(middleware::from_fn_with_state(state.clone(), require_token));
     Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
@@ -92,10 +91,7 @@ async fn app_js() -> impl IntoResponse {
 }
 
 async fn style_css() -> impl IntoResponse {
-    (
-        [(axum::http::header::CONTENT_TYPE, "text/css")],
-        STYLE_CSS,
-    )
+    ([(axum::http::header::CONTENT_TYPE, "text/css")], STYLE_CSS)
 }
 
 /// Checks `HARNESS_WEB_TOKEN` on every `/api` request. Both the bare token and
@@ -109,7 +105,10 @@ async fn require_token(State(state): State<AppState>, request: Request, next: Ne
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
     let allowed = supplied.is_some_and(|value| {
-        value == token || value.strip_prefix("Bearer ").is_some_and(|rest| rest == token)
+        value == token
+            || value
+                .strip_prefix("Bearer ")
+                .is_some_and(|rest| rest == token)
     });
     if allowed {
         next.run(request).await

@@ -7,11 +7,11 @@ use std::path::PathBuf;
 use std::process;
 use std::time::Duration;
 
+use agents::AgentStore;
 use app::config::{self, AgentsConfig, load_active, load_config, save_provider_config};
 use app::models::fetch_models;
 use app::prompt::prompt;
 use app::{clip, prompt_parts, remember_active, short_session_id};
-use agents::AgentStore;
 use chat::{SessionOptions, history_from_session, initial_history, system_prompt};
 use commands::WorkflowStore;
 use repl::{run_chat, run_once};
@@ -68,7 +68,8 @@ Options:
   -c, --continue              Continue the newest session started in this directory
       --rename <ID> <TITLE>   Rename a session and exit
       --delete <ID>           Delete a session (and its messages) and exit
-      --effort LEVEL          Reasoning: low, medium, high, default or off
+      --effort LEVEL          Reasoning: none, minimal, low, medium, high, xhigh,
+                              max, default or off
       --thinking              Enable extended thinking (the default)
       --no-thinking           Disable extended thinking for this session
       --stream                Stream responses (default for new sessions)
@@ -126,22 +127,22 @@ fn parse_args() -> Result<Cli, String> {
             "--gc-assets" => cli.gc_assets = true,
             "--schedules" => cli.schedules = true,
             "--schedule-enable" => {
-                cli.schedule_enable =
-                    Some(args.next().ok_or_else(|| {
-                        "--schedule-enable requires a name".to_string()
-                    })?);
+                cli.schedule_enable = Some(
+                    args.next()
+                        .ok_or_else(|| "--schedule-enable requires a name".to_string())?,
+                );
             }
             "--schedule-disable" => {
-                cli.schedule_disable =
-                    Some(args.next().ok_or_else(|| {
-                        "--schedule-disable requires a name".to_string()
-                    })?);
+                cli.schedule_disable = Some(
+                    args.next()
+                        .ok_or_else(|| "--schedule-disable requires a name".to_string())?,
+                );
             }
             "--schedule-delete" => {
-                cli.schedule_delete =
-                    Some(args.next().ok_or_else(|| {
-                        "--schedule-delete requires a name".to_string()
-                    })?);
+                cli.schedule_delete = Some(
+                    args.next()
+                        .ok_or_else(|| "--schedule-delete requires a name".to_string())?,
+                );
             }
             "--run-schedules" => cli.run_schedules = true,
             "--web" => cli.web = true,
@@ -155,15 +156,16 @@ fn parse_args() -> Result<Cli, String> {
                 );
             }
             "--schedule-add" => {
-                cli.schedule_add =
-                    Some(args.next().ok_or_else(|| {
-                        "--schedule-add requires a name".to_string()
-                    })?);
+                cli.schedule_add = Some(
+                    args.next()
+                        .ok_or_else(|| "--schedule-add requires a name".to_string())?,
+                );
             }
             "--schedule-mode" => {
-                cli.schedule_mode = Some(args.next().ok_or_else(|| {
-                    "--schedule-mode requires 'propose' or 'apply'".to_string()
-                })?);
+                cli.schedule_mode =
+                    Some(args.next().ok_or_else(|| {
+                        "--schedule-mode requires 'propose' or 'apply'".to_string()
+                    })?);
             }
             "--schedule-every" => {
                 cli.schedule_every = Some(
@@ -174,15 +176,16 @@ fn parse_args() -> Result<Cli, String> {
                 );
             }
             "--schedule-rules" => {
-                cli.schedule_rules = Some(PathBuf::from(
-                    args.next()
-                        .ok_or_else(|| "--schedule-rules requires a path".to_string())?,
-                ));
+                cli.schedule_rules =
+                    Some(PathBuf::from(args.next().ok_or_else(|| {
+                        "--schedule-rules requires a path".to_string()
+                    })?));
             }
             "--schedule-task" => {
-                cli.schedule_task = Some(args.next().ok_or_else(|| {
-                    "--schedule-task requires text".to_string()
-                })?);
+                cli.schedule_task = Some(
+                    args.next()
+                        .ok_or_else(|| "--schedule-task requires text".to_string())?,
+                );
             }
             "--effort" => {
                 let value = args.next().ok_or("--effort requires a level")?;
@@ -267,8 +270,7 @@ fn parse_args() -> Result<Cli, String> {
     .count();
     if actions > 1 {
         return Err(
-            "choose only one of --list, --resume/--continue, --rename, --delete, --web"
-                .to_string(),
+            "choose only one of --list, --resume/--continue, --rename, --delete, --web".to_string(),
         );
     }
     if !cli.web && (cli.web_port.is_some() || cli.web_allow_remote) {
@@ -280,10 +282,11 @@ fn parse_args() -> Result<Cli, String> {
                 .to_string(),
         );
     }
-    if cli.prompt.is_some()
-        && (cli.list || cli.rename.is_some() || cli.delete.is_some() || cli.web)
+    if cli.prompt.is_some() && (cli.list || cli.rename.is_some() || cli.delete.is_some() || cli.web)
     {
-        return Err("--prompt cannot be combined with --list, --rename, --delete, or --web".to_string());
+        return Err(
+            "--prompt cannot be combined with --list, --rename, --delete, or --web".to_string(),
+        );
     }
     if cli.provider.as_deref().is_some_and(str::is_empty) {
         return Err("--provider must not be empty".to_string());
@@ -449,7 +452,9 @@ fn install_project_config() -> app::project::Loaded {
     // a session.
     match app::semantic::install(
         std::path::Path::new(&chat::launch_dir()),
-        std::env::var_os("HOME").map(std::path::PathBuf::from).as_deref(),
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .as_deref(),
     ) {
         Ok(Some(config)) => eprintln!("config: semantic search via {}", config.describe()),
         Ok(None) => {}
@@ -586,15 +591,13 @@ impl WorkerHost for SwarmWorkerHost {
     fn resolve(&self, spec: &swarm::WorkerSpec) -> Result<swarm::WorkerTarget, String> {
         // Providers may be migrated or added after startup.
         let config = load_config().map_err(|error| format!("loading swarm providers: {error}"))?;
-        let provider = config
-            .get(&spec.provider)
-            .ok_or_else(|| {
-                format!(
-                    "provider '{}' is not in ~/.agents/credential/config.json; a swarm worker \
+        let provider = config.get(&spec.provider).ok_or_else(|| {
+            format!(
+                "provider '{}' is not in ~/.agents/credential/config.json; a swarm worker \
                      needs a saved endpoint",
-                    spec.provider
-                )
-            })?;
+                spec.provider
+            )
+        })?;
 
         let dialect = provider.dialect();
         let base_url = provider.base_url.clone();
@@ -674,7 +677,10 @@ impl swarm::decision::DecisionEndpointResolver for HostDecisionResolver {
 /// NVIDIA Nemotron 3.5 Decision 8B). Invalid settings disable the layer with a
 /// warning rather than guessing another endpoint.
 fn install_swarm_decision(project: &app::project::ProjectConfig) {
-    let setting = project.swarm.as_ref().and_then(|swarm| swarm.decision.as_ref());
+    let setting = project
+        .swarm
+        .as_ref()
+        .and_then(|swarm| swarm.decision.as_ref());
     if let Some(setting) = setting {
         if let Err(error) = setting.validate() {
             eprintln!("! swarm.decision: {error}; the decision layer is disabled");
@@ -998,9 +1004,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // credential is touched.
     if let Some(text) = &cli.prompt {
         if app::mentions::swarm_god_goal(text).is_some() {
-            eprintln!(
-                "`@swarm-god` refused: --prompt is unattended; use the interactive session."
-            );
+            eprintln!("`@swarm-god` refused: --prompt is unattended; use the interactive session.");
             process::exit(2);
         }
     }
@@ -1012,7 +1016,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if cli.continue_session {
         let cwd = env::current_dir()?.canonicalize()?.display().to_string();
         let id = store.latest_root_session_in(&cwd)?.ok_or_else(|| {
-            format!("no saved session to continue in {} (start one, or use --resume <id>)", cwd)
+            format!(
+                "no saved session to continue in {} (start one, or use --resume <id>)",
+                cwd
+            )
         })?;
         cli.resume = Some(id);
     }
@@ -1109,9 +1116,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             schedule.next_run_at
         );
         if !schedule.is_safe_unattended() {
-            println!(
-                "warning: this job can change the working tree and has no permission rules."
-            );
+            println!("warning: this job can change the working tree and has no permission rules.");
         }
         return Ok(());
     }
@@ -1350,9 +1355,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // A model whose provider reports no context window gets one from the config, if
     // it names that model: without it the gauge and the compaction thresholds have
     // only the conservative 512k fallback to work from.
-    let context_window = target
-        .context_window
-        .or_else(|| app::project::context_windows(project).get(&target.model).copied());
+    let context_window = target.context_window.or_else(|| {
+        app::project::context_windows(project)
+            .get(&target.model)
+            .copied()
+    });
     // The project's rules are prepended to the default profile, so a project's deny
     // is checked first — the ordering a first-match-wins policy requires.
     let project_rules = app::project::permission_rules(project)?;
@@ -1402,33 +1409,33 @@ async fn main() -> Result<(), Box<dyn Error>> {
             )
             .await?;
         }
-                    None => {
-                if std::io::stdin().is_terminal() {
-                    chat_tui::run_chat(
-                        &client,
-                        &session,
-                        &target.api_key,
-                        &cfg,
-                        &mut store,
-                        options,
-                        history,
-                        next_seq,
-                    )
-                    .await?;
-                } else {
-                    run_chat(
-                        &client,
-                        &session,
-                        &mut target.api_key,
-                        &cfg,
-                        &mut store,
-                        options,
-                        history,
-                        next_seq,
-                    )
-                    .await?;
-                }
+        None => {
+            if std::io::stdin().is_terminal() {
+                chat_tui::run_chat(
+                    &client,
+                    &session,
+                    &target.api_key,
+                    &cfg,
+                    &mut store,
+                    options,
+                    history,
+                    next_seq,
+                )
+                .await?;
+            } else {
+                run_chat(
+                    &client,
+                    &session,
+                    &mut target.api_key,
+                    &cfg,
+                    &mut store,
+                    options,
+                    history,
+                    next_seq,
+                )
+                .await?;
             }
+        }
     }
 
     Ok(())

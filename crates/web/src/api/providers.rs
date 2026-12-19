@@ -50,5 +50,11 @@ pub(crate) async fn models(
     let models = app::models::fetch_models_timeout(&client, &provider.base_url, &provider.key)
         .await
         .map_err(|error| ApiError::bad_request(format!("could not fetch models: {error}")))?;
-    Ok(Json(models.data.into_iter().map(|model| ModelSummary { id: model.id }).collect()))
+    Ok(Json(
+        models
+            .data
+            .into_iter()
+            .map(|model| ModelSummary { id: model.id })
+            .collect(),
+    ))
 }

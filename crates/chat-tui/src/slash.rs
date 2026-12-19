@@ -160,15 +160,16 @@ impl ChatSession<'_> {
             }
             Command::Stream(request) => return self.toggle_stream(request),
             Command::Thinking(request) => return self.toggle_thinking(request),
-            Command::Effort(level) => {
-                let mut options = self.options.clone();
-                options.set_effort(&level).map_err(anyhow::Error::msg)?;
-                let id = self.session.id.clone();
-                self.store().update_options(&id, &options.to_json())?;
-                self.options = options;
-                self.app().set_thinking(true);
-                self.info(format!("Thinking effort: {level}."));
-            }
+                Command::Effort(level) => {
+                    let mut options = self.options.clone();
+                    options.set_effort(&level).map_err(anyhow::Error::msg)?;
+                    let id = self.session.id.clone();
+                    self.store().update_options(&id, &options.to_json())?;
+                    self.options = options;
+                    let thinking = self.options.thinking;
+                    self.app().set_thinking(thinking);
+                    self.info(format!("Thinking effort: {level}."));
+                }
             Command::Provider => return Ok(CommandOutcome::Provider),
             Command::Models => return Ok(CommandOutcome::Models),
             Command::Mcp(action) => return Ok(CommandOutcome::Mcp(action)),
@@ -209,7 +210,12 @@ impl ChatSession<'_> {
 
     /// Resolve a `[on|off]` toggle argument against the current flag, refusing an
     /// unknown value rather than silently ignoring it.
-    fn resolve_toggle(&mut self, request: ToggleArg, thinking: bool, usage: &str) -> Result<Option<bool>> {
+    fn resolve_toggle(
+        &mut self,
+        request: ToggleArg,
+        thinking: bool,
+        usage: &str,
+    ) -> Result<Option<bool>> {
         match request {
             ToggleArg::Toggle => Ok(Some(if thinking {
                 !self.options().thinking
@@ -233,7 +239,11 @@ impl ChatSession<'_> {
     }
 
     fn toggle_thinking(&mut self, request: ToggleArg) -> Result<CommandOutcome> {
-        if let Some(desired) = self.resolve_toggle(request, true, "/thinking [on|off|low|medium|high|default]")? {
+        if let Some(desired) = self.resolve_toggle(
+            request,
+            true,
+            "/thinking [on|off|none|minimal|low|medium|high|xhigh|max|default]",
+        )? {
             self.set_flag(desired, true)?;
         }
         Ok(CommandOutcome::None)
@@ -284,7 +294,10 @@ pub(super) enum CommandOutcome {
     SkillEdit(String),
     /// `/workflow add` proposed a draft; the caller shows the review and takes
     /// the confirmation from the input line.
-    WorkflowDraft { name: String, draft: commands::WorkflowDraft },
+    WorkflowDraft {
+        name: String,
+        draft: commands::WorkflowDraft,
+    },
     /// `/workflow edit` wants `$EDITOR` on the saved TOML; the caller owns the
     /// terminal release.
     WorkflowEdit(commands::Workflow),
@@ -311,4 +324,3 @@ pub(super) enum CommandOutcome {
     /// `decision::decision_api().answer_by_number(n)`.
     Decide(usize),
 }
-

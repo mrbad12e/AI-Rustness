@@ -311,7 +311,7 @@ impl App {
     /// Scrolls one docked section by `delta` rows, clamped to its content.
     pub(crate) fn scroll_panel_section(&mut self, section: PanelSection, delta: isize) {
         let max = match section {
-                    PanelSection::Todos => self.todos_section.max_scroll,
+            PanelSection::Todos => self.todos_section.max_scroll,
             PanelSection::Subagents => self.subagents.len().saturating_mul(2),
             PanelSection::Decisions => {
                 let count = self
@@ -409,7 +409,8 @@ impl App {
         if form.step != AgentFormStep::Done {
             return None;
         }
-        let mut agent = match agents::Agent::new(&form.name, &form.system_prompt, &form.description) {
+        let mut agent = match agents::Agent::new(&form.name, &form.system_prompt, &form.description)
+        {
             Ok(agent) => agent,
             Err(_) => {
                 // Unreachable: the name is validated before the form advances.
@@ -610,7 +611,11 @@ impl App {
     /// installed skill names so the user can pick instead of typing them; after
     /// `/mcp ` it switches to that command's verbs for the same reason.
     pub fn command_menu(&self) -> Option<CommandMenu<'_>> {
-        if self.command_dismissed || self.picker.is_some() || self.shells_panel.is_some() || self.agent_form.is_some() {
+        if self.command_dismissed
+            || self.picker.is_some()
+            || self.shells_panel.is_some()
+            || self.agent_form.is_some()
+        {
             return None;
         }
         if let Some(query) = self.skill_query() {
@@ -630,10 +635,7 @@ impl App {
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let items: Vec<&CommandEntry> = scored
-            .into_iter()
-            .map(|(_, _, entry)| entry)
-            .collect();
+        let items: Vec<&CommandEntry> = scored.into_iter().map(|(_, _, entry)| entry).collect();
         if items.is_empty() {
             return None;
         }
@@ -653,10 +655,7 @@ impl App {
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let items: Vec<&CommandEntry> = scored
-            .into_iter()
-            .map(|(_, _, entry)| entry)
-            .collect();
+        let items: Vec<&CommandEntry> = scored.into_iter().map(|(_, _, entry)| entry).collect();
         if items.is_empty() {
             return None;
         }
@@ -676,10 +675,7 @@ impl App {
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let items: Vec<&CommandEntry> = scored
-            .into_iter()
-            .map(|(_, _, entry)| entry)
-            .collect();
+        let items: Vec<&CommandEntry> = scored.into_iter().map(|(_, _, entry)| entry).collect();
         if items.is_empty() {
             return None;
         }
@@ -796,5 +792,4 @@ impl App {
         self.mention_selected = 0;
         self.mention_dismissed = false;
     }
-
 }

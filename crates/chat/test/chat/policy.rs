@@ -11,10 +11,16 @@ fn tool_calls_map_to_permission_actions() {
     // Read-only tools resolve to the file/directory they touch.
     let path = json!({"path": "src/main.rs"});
     assert_eq!(action("read_file", &path), Action::read_file("src/main.rs"));
-    assert_eq!(action("read_lines", &path), Action::read_file("src/main.rs"));
+    assert_eq!(
+        action("read_lines", &path),
+        Action::read_file("src/main.rs")
+    );
     // A picture is a read of that file; leaving the arm out would let the tool
     // axis's allow carry a path the read rules never saw.
-    assert_eq!(action("read_image", &path), Action::read_file("src/main.rs"));
+    assert_eq!(
+        action("read_image", &path),
+        Action::read_file("src/main.rs")
+    );
     // Generation is a write only when the call names a path; otherwise it writes
     // into the configured directory, which this layer cannot know.
     assert_eq!(
@@ -25,8 +31,14 @@ fn tool_calls_map_to_permission_actions() {
         action_for_tool("generate_image", &json!({"prompt": "x"}), false),
         None
     );
-    assert_eq!(action("write_file", &path), Action::write_file("src/main.rs"));
-    assert_eq!(action("str_replace", &path), Action::write_file("src/main.rs"));
+    assert_eq!(
+        action("write_file", &path),
+        Action::write_file("src/main.rs")
+    );
+    assert_eq!(
+        action("str_replace", &path),
+        Action::write_file("src/main.rs")
+    );
 
     // Path-based search/list tools fall back to the working directory.
     assert_eq!(action("list_dir", &json!({})), Action::read_file("."));
@@ -76,7 +88,13 @@ fn tool_calls_map_to_permission_actions() {
     }
 
     // Tools with no target axis are governed by the tool axis alone.
-    for name in ["recall", "note_add", "note_search", "memory_add", "memory_search"] {
+    for name in [
+        "recall",
+        "note_add",
+        "note_search",
+        "memory_add",
+        "memory_search",
+    ] {
         assert_eq!(action_for_tool(name, &json!({}), false), None, "{name}");
     }
     assert_eq!(action_for_tool("future_tool", &json!({}), false), None);
@@ -88,7 +106,6 @@ fn tool_calls_map_to_permission_actions() {
     );
     assert_eq!(command_for_tool("read_file", &path), None);
 }
-
 
 /// A background job runs the same command line through the same sandbox, so the
 /// shell policy must see it exactly as it sees `bash`. If `command_for_tool` or
@@ -128,10 +145,13 @@ fn background_exec_is_checked_as_a_command_like_bash() {
     for tool in ["bash", "background_exec"] {
         let line = command_for_tool(tool, &args).expect("a command");
         let result = policy.allows_bash(&line).expect("a parsable command");
-        assert_eq!(result.verdict, Verdict::Denied, "{tool} slipped past deny_command");
+        assert_eq!(
+            result.verdict,
+            Verdict::Denied,
+            "{tool} slipped past deny_command"
+        );
     }
 }
-
 
 #[test]
 fn default_session_policy_permits_builtins_and_gates_shell() {
@@ -147,7 +167,10 @@ fn default_session_policy_permits_builtins_and_gates_shell() {
         ("list_dir", json!({})),
         ("grep", json!({"pattern": "permission"})),
         ("find_files", json!({"pattern": "**/*.rs"})),
-        ("read_file", json!({"path": "crates/permissions/src/lib.rs"})),
+        (
+            "read_file",
+            json!({"path": "crates/permissions/src/lib.rs"}),
+        ),
         ("read_file", json!({"path": "src/main.rs"})),
     ] {
         assert_eq!(
@@ -226,9 +249,7 @@ fn default_session_policy_permits_builtins_and_gates_shell() {
 
     // TODO mutations are allowed; their target is not a real file.
     assert_eq!(
-        policy
-            .allows(&Action::tool("todo_add"))
-            .unwrap(),
+        policy.allows(&Action::tool("todo_add")).unwrap(),
         Verdict::Allowed
     );
     assert_eq!(
@@ -250,5 +271,3 @@ fn default_session_policy_permits_builtins_and_gates_shell() {
         Verdict::Allowed
     );
 }
-
-

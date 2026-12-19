@@ -8,7 +8,7 @@
 
 use std::future::Future;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use chat_protocol::{ChatMessage, Role, ToolCall};
 
 /// Messages kept verbatim after a compaction; everything older becomes summary.
@@ -285,9 +285,7 @@ pub fn split_index(history: &[ChatMessage], keep_recent: usize) -> Option<usize>
         return None;
     }
     let candidate = body.len().saturating_sub(keep_recent.max(1));
-    let split = (0..=candidate)
-        .rev()
-        .find(|&index| body[index].is_user())?;
+    let split = (0..=candidate).rev().find(|&index| body[index].is_user())?;
     let split = start + split;
     (split > start).then_some(split)
 }
@@ -312,7 +310,8 @@ pub const SUMMARY_MAX_CHARS: usize = 32_000;
 
 /// Opening line of the summary message. Kept as a constant because a later
 /// compaction has to recognise the previous summary by its shape.
-pub const SUMMARY_PREFIX: &str = "Summary of the conversation so far (older messages were compacted):";
+pub const SUMMARY_PREFIX: &str =
+    "Summary of the conversation so far (older messages were compacted):";
 
 /// Canonical summary message inserted into history (and replayed on resume).
 pub fn summary_message(summary: &str) -> ChatMessage {
@@ -468,11 +467,7 @@ fn render_message(
             };
             if let Some(calls) = &message.tool_calls {
                 for call in calls {
-                    rendered.push_str(&format!(
-                        "\n- {}: {}",
-                        call.function.name,
-                        tool_label(call)
-                    ));
+                    rendered.push_str(&format!("\n- {}: {}", call.function.name, tool_label(call)));
                     if let Some(result) = results.get(call.id.as_str()) {
                         let result = result.trim();
                         if !result.is_empty() {
@@ -640,7 +635,11 @@ fn carried_facts(previous: &str) -> (Vec<String>, Vec<String>) {
     for line in previous.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("FILES TOUCHED: ") {
-            for path in rest.split(',').map(str::trim).filter(|path| !path.is_empty()) {
+            for path in rest
+                .split(',')
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+            {
                 push_unique(&mut files, path.to_string(), MAX_FILES);
             }
         } else if let Some(rest) = line.strip_prefix("COMMANDS RUN: ") {
@@ -740,7 +739,9 @@ where
     // prompt, so the transcript budget must leave room for it: a full summary
     // plus a full chunk would otherwise overflow the window itself.
     let overhead = SUMMARY_SYSTEM_PROMPT.chars().count() + previous_text.chars().count() + 512;
-    let budget = SUMMARY_INPUT_CHARS.saturating_sub(overhead).max(MESSAGE_CHARS);
+    let budget = SUMMARY_INPUT_CHARS
+        .saturating_sub(overhead)
+        .max(MESSAGE_CHARS);
 
     let mut carried: Option<String> = previous;
     for chunk in chunks(&history[..split], budget) {
@@ -752,7 +753,11 @@ where
         }
         // The facts accumulate across chunks: the last chunk only knows the
         // files it saw, but the summary has to cover the whole span.
-        carried = Some(with_prior_facts(&summary, &history[..split], &previous_text));
+        carried = Some(with_prior_facts(
+            &summary,
+            &history[..split],
+            &previous_text,
+        ));
     }
     let summary = carried.ok_or_else(|| anyhow!("nothing to summarize"))?;
 

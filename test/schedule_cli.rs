@@ -96,7 +96,9 @@ fn an_unknown_mode_is_rejected_before_anything_is_stored() {
     let store = temp_store();
     let mut cli = cli();
     cli.schedule_mode = Some("yolo".to_string());
-    let error = crate::create_schedule(&store, &cli, "x").unwrap_err().to_string();
+    let error = crate::create_schedule(&store, &cli, "x")
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("unknown mode"), "{error}");
     assert!(store.list_schedules().unwrap().is_empty());
 }
@@ -217,7 +219,10 @@ fn an_invalid_rule_file_explains_the_expected_shape() {
     let store = temp_store();
     let mut cli = cli();
     cli.schedule_mode = Some("apply".to_string());
-    let rules_file = rule_file("bad.json", r#"[{"kind":"read","pattern":"**","allow":true}]"#);
+    let rules_file = rule_file(
+        "bad.json",
+        r#"[{"kind":"read","pattern":"**","allow":true}]"#,
+    );
     cli.schedule_rules = Some(rules_file.to_path_buf());
     let error = crate::create_schedule(&store, &cli, "typo")
         .unwrap_err()
@@ -283,4 +288,3 @@ fn the_cli_listing_is_the_one_the_slash_command_prints() {
     assert!(lines[0].contains("--schedule-add"), "{lines:?}");
     assert!(lines[0].contains("/schedule add"), "{lines:?}");
 }
-

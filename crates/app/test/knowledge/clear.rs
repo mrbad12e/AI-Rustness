@@ -9,10 +9,12 @@ fn prepare_seeds_the_template_only_once() {
     assert!(first.contains("## Goal"), "{first}");
 
     let (second, seeded_again) = crate::handoff::clear_prepare(&launch).unwrap();
-    assert!(!seeded_again, "a second run must not overwrite real content");
+    assert!(
+        !seeded_again,
+        "a second run must not overwrite real content"
+    );
     assert_eq!(first, second);
 }
-
 
 #[test]
 fn finish_refuses_an_unwritten_handoff_and_keeps_the_session() {
@@ -27,7 +29,6 @@ fn finish_refuses_an_unwritten_handoff_and_keeps_the_session() {
     assert!(error.contains("not a usable handoff"), "{error}");
     assert!(error.contains("(fill in)"), "{error}");
 }
-
 
 #[test]
 fn finish_appends_the_facts_and_reports_the_size() {
@@ -52,13 +53,13 @@ fn finish_appends_the_facts_and_reports_the_size() {
             r#"{"command":"cargo build -p store"}"#,
         )],
     )];
-    let outcome = crate::handoff::clear_finish(&launch, &crate::handoff::fact_sections(&history)).unwrap();
+    let outcome =
+        crate::handoff::clear_finish(&launch, &crate::handoff::fact_sections(&history)).unwrap();
     assert!(outcome.facts_appended);
     assert!(outcome.chars > 0);
     let on_disk = handoff::read(&launch);
     assert!(on_disk.contains("cargo build -p store"), "{on_disk}");
 }
-
 
 #[test]
 fn an_unwritten_handoff_is_not_read_back_as_a_handoff() {
@@ -74,7 +75,6 @@ fn an_unwritten_handoff_is_not_read_back_as_a_handoff() {
     );
 }
 
-
 #[test]
 fn discarding_an_unwritten_handoff_leaves_nothing_to_inject() {
     let dir = project();
@@ -85,7 +85,6 @@ fn discarding_an_unwritten_handoff_leaves_nothing_to_inject() {
     // Nothing left to discard a second time.
     assert!(!handoff::discard_unwritten(&launch).unwrap());
 }
-
 
 #[test]
 fn discarding_never_removes_a_handoff_that_was_written() {
@@ -102,7 +101,6 @@ fn discarding_never_removes_a_handoff_that_was_written() {
     assert!(handoff::read(&launch).contains("real content"));
 }
 
-
 #[test]
 fn a_leftover_template_is_still_a_file_to_edit_rather_than_reseeded() {
     // After a failed `/clear` the skeleton is already on disk, so a second attempt
@@ -118,7 +116,6 @@ fn a_leftover_template_is_still_a_file_to_edit_rather_than_reseeded() {
     assert!(handoff::read(&launch).is_empty());
 }
 
-
 #[test]
 fn only_an_unwritten_body_is_called_unwritten() {
     let dir = project();
@@ -133,5 +130,3 @@ fn only_an_unwritten_body_is_called_unwritten() {
 }
 
 // ----------------------------------------------------------------- the memory
-
-

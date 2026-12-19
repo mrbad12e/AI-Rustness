@@ -10,7 +10,7 @@ pub(crate) use reasoning::adapter_name;
 
 use chat_protocol::{ChatMessage, ChatObserver, ContentPart, TokenUsage};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tools::ToolSpec;
 
 use super::{Authorization, Plan, Request, Wire};
@@ -94,7 +94,8 @@ impl UsageBody {
         TokenUsage {
             input: self.prompt_tokens.unwrap_or(0),
             output: self.completion_tokens.unwrap_or(0),
-            reasoning: self.completion_tokens_details
+            reasoning: self
+                .completion_tokens_details
                 .and_then(|details| details.reasoning_tokens)
                 .or(self.reasoning_tokens),
         }
@@ -245,8 +246,9 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
 /// becomes the parts array, which is the only form that carries them.
 fn openai_message(message: &ChatMessage) -> Result<Value, Failure> {
     if message.parts.is_empty() {
-        return serde_json::to_value(message)
-            .map_err(|error| Failure::malformed(format!("could not serialize a message: {error}")));
+        return serde_json::to_value(message).map_err(|error| {
+            Failure::malformed(format!("could not serialize a message: {error}"))
+        });
     }
     let mut parts: Vec<Value> = Vec::with_capacity(message.parts.len() + 1);
     if let Some(text) = message.content.as_ref().filter(|text| !text.is_empty()) {

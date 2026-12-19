@@ -11,8 +11,8 @@
 //! already started runs to completion (a `bash` command is already bounded by
 //! its own timeout).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A cancellation request shared between a UI event loop and a running turn.
 ///

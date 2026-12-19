@@ -42,9 +42,9 @@ mod inner;
 mod policy;
 mod state;
 
-pub use state::*;
-pub(crate) use policy::*;
 use inner::*;
+pub(crate) use policy::*;
+pub use state::*;
 
 /// A resolved fallback target: a provider endpoint, model, and API key to
 /// switch to when the primary provider fails after exhausting its retries.
@@ -193,18 +193,39 @@ pub async fn run_init_turn(
     cancel: &CancelToken,
 ) -> Result<TurnReport> {
     let available: Vec<String> = [
-        "subagent", "write_file", "read_file", "read_lines", "list_dir", "find_files", "grep",
+        "subagent",
+        "write_file",
+        "read_file",
+        "read_lines",
+        "list_dir",
+        "find_files",
+        "grep",
     ]
     .into_iter()
     .filter(|name| !tools::is_tool_disabled(name))
     .map(str::to_owned)
     .collect();
     for name in ["subagent", "write_file"] {
-        anyhow::ensure!(available.iter().any(|tool| tool == name), "/init requires {name}, but it is disabled");
+        anyhow::ensure!(
+            available.iter().any(|tool| tool == name),
+            "/init requires {name}, but it is disabled"
+        );
     }
     run_turn_inner(
-        client, session, api_key, options, history, next_seq, store, observer,
-        approver, &Steering::default(), cancel, &available, None, true,
+        client,
+        session,
+        api_key,
+        options,
+        history,
+        next_seq,
+        store,
+        observer,
+        approver,
+        &Steering::default(),
+        cancel,
+        &available,
+        None,
+        true,
     )
     .await
 }
@@ -257,4 +278,3 @@ pub async fn run_turn_with<'a>(
     ))
     .await
 }
-

@@ -22,8 +22,17 @@ async fn init_stops_before_the_writer_when_delegation_is_denied() {
     .await
     .unwrap();
 
-    assert!(report.failure.unwrap().contains("permission denied: tool subagent"));
+    assert!(
+        report
+            .failure
+            .unwrap()
+            .contains("permission denied: tool subagent")
+    );
     let loaded = store.load_session(&session.id).unwrap();
-    let roles: Vec<_> = loaded.messages.iter().map(|message| message.role.as_str()).collect();
+    let roles: Vec<_> = loaded
+        .messages
+        .iter()
+        .map(|message| message.role.as_str())
+        .collect();
     assert_eq!(roles, ["system", "assistant", "tool"]);
 }

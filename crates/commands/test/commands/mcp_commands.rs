@@ -59,7 +59,6 @@ fn mcp_subcommands_parse_to_the_right_actions() {
     );
 }
 
-
 #[test]
 fn the_mcp_palette_offers_exactly_the_verbs_the_parser_accepts() {
     let names: Vec<&str> = subcommands("/mcp").iter().map(|verb| verb.name).collect();
@@ -73,14 +72,16 @@ fn the_mcp_palette_offers_exactly_the_verbs_the_parser_accepts() {
             format!("/mcp {} placeholder", verb.name)
         };
         assert!(
-            !matches!(Command::parse(&line), Some(Command::Mcp(McpAction::Unknown(_)))),
+            !matches!(
+                Command::parse(&line),
+                Some(Command::Mcp(McpAction::Unknown(_)))
+            ),
             "{line} is offered by the palette but rejected by the parser"
         );
     }
     // A command whose arguments are free-form has no verb list to complete.
     assert!(subcommands("/agents").is_empty());
 }
-
 
 #[test]
 fn bare_mcp_is_a_usage_error_not_a_prompt() {
@@ -115,7 +116,6 @@ fn bare_mcp_is_a_usage_error_not_a_prompt() {
     );
 }
 
-
 #[test]
 fn mcp_appears_in_commands_and_help() {
     assert!(
@@ -126,5 +126,3 @@ fn mcp_appears_in_commands_and_help() {
     assert!(help.contains("/mcp"), "/mcp missing from /help: {help}");
     assert!(help.contains("search|inspect|add|list|remove"), "{help}");
 }
-
-

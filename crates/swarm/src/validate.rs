@@ -163,8 +163,12 @@ impl AcceptedPlan {
 /// right shape, and "I could not read that" is a different answer from "I read it and
 /// it is wrong".
 pub fn parse_plan(json: &str) -> Result<ProposedPlan, Refused> {
-    serde_json::from_str(json)
-        .map_err(|error| Refused::one("malformed-plan", format!("the plan could not be read: {error}")))
+    serde_json::from_str(json).map_err(|error| {
+        Refused::one(
+            "malformed-plan",
+            format!("the plan could not be read: {error}"),
+        )
+    })
 }
 
 fn task_id(index: usize) -> String {
@@ -207,7 +211,11 @@ pub fn validate_plan(plan: &ProposedPlan, context: &Context) -> Result<AcceptedP
 
         let title = task.title.trim();
         if title.is_empty() {
-            reject(&mut refused, "bad-title", format!("{id} has an empty title"));
+            reject(
+                &mut refused,
+                "bad-title",
+                format!("{id} has an empty title"),
+            );
         } else if title.chars().count() > limits.max_title_chars {
             reject(
                 &mut refused,
@@ -232,7 +240,11 @@ pub fn validate_plan(plan: &ProposedPlan, context: &Context) -> Result<AcceptedP
 
         let brief = task.brief.trim();
         if brief.is_empty() {
-            reject(&mut refused, "bad-brief", format!("{id} has an empty brief"));
+            reject(
+                &mut refused,
+                "bad-brief",
+                format!("{id} has an empty brief"),
+            );
         } else if brief.chars().count() > limits.max_brief_chars {
             reject(
                 &mut refused,
@@ -338,7 +350,9 @@ pub fn validate_plan(plan: &ProposedPlan, context: &Context) -> Result<AcceptedP
             reject(
                 &mut refused,
                 "model-without-provider",
-                format!("{id} names a model but no provider, so its endpoint and dialect are unknown"),
+                format!(
+                    "{id} names a model but no provider, so its endpoint and dialect are unknown"
+                ),
             );
         }
         if let Some(provider) = provider {
@@ -395,9 +409,7 @@ pub fn validate_plan(plan: &ProposedPlan, context: &Context) -> Result<AcceptedP
             reject(
                 &mut refused,
                 "write-not-enabled",
-                format!(
-                    "{id} asks to edit files (`repo_write`), which this run does not allow"
-                ),
+                format!("{id} asks to edit files (`repo_write`), which this run does not allow"),
             );
         }
         // One value, two surfaces: the compile here is the same one the runtime
@@ -405,11 +417,8 @@ pub fn validate_plan(plan: &ProposedPlan, context: &Context) -> Result<AcceptedP
         // mount. It also refuses an empty scope list for `repo_write`.
         let mut scopes: Vec<String> = Vec::new();
         if context.allow_writes {
-            match crate::scope::compile(
-                task.capability_profile,
-                &task.write_scopes,
-                &context.root,
-            ) {
+            match crate::scope::compile(task.capability_profile, &task.write_scopes, &context.root)
+            {
                 Ok(compiled) => {
                     scopes = compiled.scopes.iter().map(|s| s.pattern.clone()).collect();
                 }
@@ -420,9 +429,7 @@ pub fn validate_plan(plan: &ProposedPlan, context: &Context) -> Result<AcceptedP
             reject(
                 &mut refused,
                 "workspace-not-enabled",
-                format!(
-                    "{id} asks for an isolated worktree, which this build does not create"
-                ),
+                format!("{id} asks for an isolated worktree, which this build does not create"),
             );
         }
 
@@ -440,7 +447,11 @@ pub fn validate_plan(plan: &ProposedPlan, context: &Context) -> Result<AcceptedP
             ),
             Some(path) => match resolve_workspace(path, &context.root) {
                 Ok(resolved) => workspace = Some(resolved),
-                Err(rejection) => reject(&mut refused, rejection.code, format!("{id} {}", rejection.detail)),
+                Err(rejection) => reject(
+                    &mut refused,
+                    rejection.code,
+                    format!("{id} {}", rejection.detail),
+                ),
             },
         }
 
@@ -500,7 +511,11 @@ pub fn validate_plan(plan: &ProposedPlan, context: &Context) -> Result<AcceptedP
                 write_scopes: scopes,
                 exclusive: task.exclusive,
                 workspace,
-                acceptance: task.acceptance.iter().map(|item| item.trim().to_string()).collect(),
+                acceptance: task
+                    .acceptance
+                    .iter()
+                    .map(|item| item.trim().to_string())
+                    .collect(),
                 budget: task.budget,
             })
         });
@@ -651,7 +666,9 @@ fn resolve_workspace(path: &str, root: &Path) -> Result<PathBuf, Rejection> {
     if candidate.is_absolute() {
         return Err(Rejection {
             code: "absolute-workspace",
-            detail: format!("names workspace {path:?}, which is absolute; it must be relative to the project root"),
+            detail: format!(
+                "names workspace {path:?}, which is absolute; it must be relative to the project root"
+            ),
         });
     }
     if candidate.components().any(|component| {

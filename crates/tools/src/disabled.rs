@@ -8,21 +8,21 @@ use super::*;
 struct DisabledTools(Vec<String>);
 
 impl DisabledTools {
-	fn contains(&self, name: &str) -> bool {
-		self.0.iter().any(|disabled| disabled == name)
-	}
+    fn contains(&self, name: &str) -> bool {
+        self.0.iter().any(|disabled| disabled == name)
+    }
 
-	/// The names as configured, trimmed and emptied ones dropped. An unknown
-	/// name is harmless: the config loader already warned about it.
-	fn new(names: impl IntoIterator<Item = String>) -> Self {
-		Self(
-			names
-				.into_iter()
-				.map(|name| name.trim().to_string())
-				.filter(|name| !name.is_empty())
-				.collect(),
-		)
-	}
+    /// The names as configured, trimmed and emptied ones dropped. An unknown
+    /// name is harmless: the config loader already warned about it.
+    fn new(names: impl IntoIterator<Item = String>) -> Self {
+        Self(
+            names
+                .into_iter()
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect(),
+        )
+    }
 }
 
 static DISABLED: OnceLock<DisabledTools> = OnceLock::new();
@@ -31,31 +31,36 @@ static DISABLED: OnceLock<DisabledTools> = OnceLock::new();
 /// has an effect, following the `OnceLock` pattern the knowledge roots use: the
 /// `execute_tool` signature stays stable and one test cannot redirect another.
 pub fn set_disabled_tools(names: impl IntoIterator<Item = String>) -> bool {
-	DISABLED.set(DisabledTools::new(names)).is_ok()
+    DISABLED.set(DisabledTools::new(names)).is_ok()
 }
 
 /// Whether the config switched this tool off.
 pub fn is_tool_disabled(name: &str) -> bool {
-	DISABLED.get().is_some_and(|disabled| disabled.contains(name))
+    DISABLED
+        .get()
+        .is_some_and(|disabled| disabled.contains(name))
 }
 
 /// The names in effect, for `/doctor` and a startup warning.
 pub fn disabled_tools() -> &'static [String] {
-	DISABLED.get().map(|disabled| &disabled.0[..]).unwrap_or(&[])
+    DISABLED
+        .get()
+        .map(|disabled| &disabled.0[..])
+        .unwrap_or(&[])
 }
 
 #[cfg(test)]
 mod tests {
-	use super::*;
+    use super::*;
 
-	#[test]
-	fn a_disabled_tool_is_only_disabled_after_it_is_named() {
-		// The `OnceLock` takes the first set only, so this asserts the shape it can
-		// observe without racing whatever another test installed.
-		assert!(!is_tool_disabled("definitely_not_a_tool"));
-		// The two views are written from one value, so they cannot disagree.
-		for name in disabled_tools() {
-			assert!(is_tool_disabled(name), "{name} is listed but not disabled");
-		}
-	}
+    #[test]
+    fn a_disabled_tool_is_only_disabled_after_it_is_named() {
+        // The `OnceLock` takes the first set only, so this asserts the shape it can
+        // observe without racing whatever another test installed.
+        assert!(!is_tool_disabled("definitely_not_a_tool"));
+        // The two views are written from one value, so they cannot disagree.
+        for name in disabled_tools() {
+            assert!(is_tool_disabled(name), "{name} is listed but not disabled");
+        }
+    }
 }

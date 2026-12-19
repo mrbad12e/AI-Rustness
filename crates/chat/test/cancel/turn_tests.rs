@@ -70,7 +70,10 @@ async fn a_cancelled_batch_leaves_no_unanswered_tool_call() {
     .await
     .expect("a cancelled turn is not an error");
 
-    assert!(report.cancelled, "the report must say the turn was cancelled");
+    assert!(
+        report.cancelled,
+        "the report must say the turn was cancelled"
+    );
     assert_eq!(observer.seen, 1, "only the first tool call may start");
 
     // The persisted transcript: the assistant row's three calls each answered.
@@ -133,7 +136,6 @@ async fn a_cancelled_batch_leaves_no_unanswered_tool_call() {
         "the round must be complete, not repaired"
     );
 }
-
 
 /// A failed model request must come back as `Ok` *carrying the reason*.
 ///
@@ -209,7 +211,6 @@ async fn a_failed_request_is_an_ok_turn_that_says_why() {
         "the provider's own message must survive: {failure:?}"
     );
 }
-
 
 /// A wide retry budget must not defeat Esc.
 ///
@@ -294,5 +295,3 @@ async fn a_cancel_interrupts_the_wait_between_attempts() {
         "an interrupted wait must say so rather than looking like a provider error: {failure:?}"
     );
 }
-
-

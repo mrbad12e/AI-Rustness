@@ -17,7 +17,6 @@ fn typing_submits_and_clears_input() {
     assert_eq!(app.cursor(), 0);
 }
 
-
 #[test]
 fn info_entries_keep_source_newlines() {
     let mut app = App::new("test");
@@ -32,7 +31,6 @@ fn info_entries_keep_source_newlines() {
     assert_ne!(compact, agents, "commands were collapsed onto one line");
 }
 
-
 #[test]
 fn empty_input_does_not_submit() {
     let mut app = App::new("test");
@@ -40,7 +38,6 @@ fn empty_input_does_not_submit() {
     app.set_input("   ");
     assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
 }
-
 
 #[test]
 fn busy_input_stays_editable_and_enter_steers_the_running_turn() {
@@ -63,7 +60,6 @@ fn busy_input_stays_editable_and_enter_steers_the_running_turn() {
     assert_eq!(app.input(), "abd");
 }
 
-
 #[test]
 fn empty_input_does_not_steer_a_busy_turn() {
     let mut app = App::new("test");
@@ -72,7 +68,6 @@ fn empty_input_does_not_steer_a_busy_turn() {
     assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
     assert_eq!(app.input(), "   ");
 }
-
 
 #[test]
 fn answer_started_tracks_whether_the_model_is_writing() {
@@ -99,7 +94,6 @@ fn answer_started_tracks_whether_the_model_is_writing() {
     assert!(!app.streaming_answer());
 }
 
-
 #[test]
 fn steered_messages_render_where_they_reached_the_model() {
     let mut app = App::new("test");
@@ -119,7 +113,6 @@ fn steered_messages_render_where_they_reached_the_model() {
     let steer = rendered.find("also check the tests").unwrap();
     assert!(user < steer, "{rendered}");
 }
-
 
 #[test]
 fn editing_handles_unicode_and_cursor_moves() {
@@ -144,13 +137,11 @@ fn editing_handles_unicode_and_cursor_moves() {
     assert_eq!(app.input(), "one two ");
 }
 
-
 #[test]
 fn control_c_quits() {
     let mut app = App::new("test");
     assert_eq!(app.handle_key(ctrl(KeyCode::Char('c'))), Some(Action::Quit));
 }
-
 
 #[test]
 fn shift_enter_inserts_a_newline_in_the_chat_input() {
@@ -172,7 +163,6 @@ fn shift_enter_inserts_a_newline_in_the_chat_input() {
     );
 }
 
-
 #[test]
 fn alt_enter_is_a_newline_fallback() {
     let mut app = App::new("t");
@@ -183,14 +173,12 @@ fn alt_enter_is_a_newline_fallback() {
     assert_eq!(app.input(), "a\nb");
 }
 
-
 #[test]
 fn paste_preserves_multi_line_text() {
     let mut app = App::new("test");
     app.handle_event(Event::Paste("first\nsecond\r\nthird\rfourth".to_string()));
     assert_eq!(app.input(), "first\nsecond\nthird\nfourth");
 }
-
 
 #[test]
 fn multi_line_input_wraps_and_keeps_the_cursor_visible() {
@@ -204,9 +192,15 @@ fn multi_line_input_wraps_and_keeps_the_cursor_visible() {
     assert!(rendered.contains("first"));
     assert!(rendered.contains("second"));
     // Height 10 reserves one status row: two input rows start at row 8.
-    assert_eq!(cursor, Cursor { x: 8, y: 9, visible: true });
+    assert_eq!(
+        cursor,
+        Cursor {
+            x: 8,
+            y: 9,
+            visible: true
+        }
+    );
 }
-
 
 #[test]
 fn a_leading_newline_does_not_show_the_placeholder() {
@@ -221,7 +215,6 @@ fn a_leading_newline_does_not_show_the_placeholder() {
     assert!(rendered.contains("hello"));
 }
 
-
 #[test]
 fn long_input_wraps_and_does_not_hide_the_status_line() {
     let mut app = App::new("t");
@@ -234,7 +227,6 @@ fn long_input_wraps_and_does_not_hide_the_status_line() {
     assert!(rendered.contains("thinking:ON"));
     assert_eq!(cursor.y, 7);
 }
-
 
 #[test]
 fn scrolling_moves_away_from_and_back_to_bottom() {
@@ -253,9 +245,11 @@ fn transcript_does_not_draw_a_scrollbar_that_would_be_copied() {
         app.push(Role::Info, format!("row {index}"));
     }
     let screen = draw_screen(&mut app, 60, 12);
-    assert!(!screen.contains('┃'), "the scrollbar must stay out of selections: {screen}");
+    assert!(
+        !screen.contains('┃'),
+        "the scrollbar must stay out of selections: {screen}"
+    );
 }
-
 
 #[test]
 fn the_scrollbar_leaves_nothing_to_copy() {
@@ -264,8 +258,14 @@ fn the_scrollbar_leaves_nothing_to_copy() {
         app.push(Role::Info, format!("row {index}"));
     }
     let screen = draw_screen(&mut app, 60, 12);
-    assert!(!screen.contains('┃'), "the scrollbar must stay out of selections: {screen}");
-    assert!(!screen.contains('│'), "the track must stay out of selections: {screen}");
+    assert!(
+        !screen.contains('┃'),
+        "the scrollbar must stay out of selections: {screen}"
+    );
+    assert!(
+        !screen.contains('│'),
+        "the track must stay out of selections: {screen}"
+    );
 }
 
 /// Starts a shell through the same path `Ctrl-B` uses.
@@ -317,5 +317,3 @@ fn reaping_a_finished_shell_reports_the_change_once() {
     assert!(reaped, "reaping a finished shell is a screen change");
     assert!(!app.tick(), "a second reap has nothing left to report");
 }
-
-

@@ -40,7 +40,6 @@ fn command_menu_filters_navigates_and_completes() {
     );
 }
 
-
 #[test]
 fn fuzzy_matching_finds_subsequences_and_ranks_prefixes_first() {
     let mut app = commands_app();
@@ -71,7 +70,6 @@ fn fuzzy_matching_finds_subsequences_and_ranks_prefixes_first() {
     assert_eq!(names, vec!["/stream", "/history"]);
 }
 
-
 #[test]
 fn palette_rows_show_argument_hints() {
     let mut app = commands_app();
@@ -82,7 +80,6 @@ fn palette_rows_show_argument_hints() {
     assert!(rendered.contains("/stream"));
     assert!(rendered.contains("[on|off]"));
 }
-
 
 #[test]
 fn palette_keeps_the_description_visible_with_a_long_argument_hint() {
@@ -98,14 +95,12 @@ fn palette_keeps_the_description_visible_with_a_long_argument_hint() {
     );
 }
 
-
 #[test]
 fn mouse_command_is_not_offered_by_the_palette() {
     let mut app = commands_app();
     app.set_input("/mou");
     assert!(app.command_menu().is_none());
 }
-
 
 #[test]
 fn partial_command_runs_on_the_first_enter() {
@@ -118,7 +113,6 @@ fn partial_command_runs_on_the_first_enter() {
     assert_eq!(app.input(), "");
     assert!(app.command_menu().is_none());
 }
-
 
 #[test]
 fn command_with_a_required_argument_completes_instead_of_running() {
@@ -133,7 +127,6 @@ fn command_with_a_required_argument_completes_instead_of_running() {
     assert_eq!(app.input(), "/skill ");
     assert!(app.command_menu().is_none());
 }
-
 
 #[test]
 fn command_with_a_required_argument_after_an_optional_one_completes() {
@@ -150,7 +143,6 @@ fn command_with_a_required_argument_after_an_optional_one_completes() {
     assert_eq!(app.input(), "/loop ");
     assert!(app.command_menu().is_none());
 }
-
 
 #[test]
 fn skill_palette_offers_installed_names_and_completes_to_the_colon_form() {
@@ -186,7 +178,6 @@ fn skill_palette_offers_installed_names_and_completes_to_the_colon_form() {
     );
 }
 
-
 #[test]
 fn a_task_typed_after_a_completed_skill_name_is_submitted_whole() {
     // The point of the trailing space: `/skill:<name> <task>` is the form that
@@ -220,7 +211,6 @@ fn a_task_typed_after_a_completed_skill_name_is_submitted_whole() {
     );
 }
 
-
 #[test]
 fn typing_a_skill_name_survives_enter_without_the_palette() {
     // With no installed skills the palette is empty, so a typed name must still
@@ -237,7 +227,6 @@ fn typing_a_skill_name_survives_enter_without_the_palette() {
         Some(Action::Submit("/skill:find-skills".to_string()))
     );
 }
-
 
 #[test]
 fn completing_the_skill_command_reveals_installed_skills() {
@@ -262,7 +251,6 @@ fn completing_the_skill_command_reveals_installed_skills() {
     assert_eq!(menu.items[0].name, "find-skills");
 }
 
-
 #[test]
 fn completing_the_mcp_command_reveals_its_verbs() {
     // `/mcp` alone used to complete to `/mcp ` and then show nothing, which made
@@ -282,7 +270,6 @@ fn completing_the_mcp_command_reveals_its_verbs() {
         .collect();
     assert_eq!(names, vec!["search", "inspect", "add", "list", "remove"]);
 }
-
 
 #[test]
 fn mcp_verbs_filter_and_complete_with_a_trailing_space() {
@@ -307,7 +294,6 @@ fn mcp_verbs_filter_and_complete_with_a_trailing_space() {
     );
 }
 
-
 #[test]
 fn a_fully_typed_mcp_verb_runs_on_enter() {
     // `/mcp list` takes no argument, so Enter must run it. Completing it again
@@ -328,7 +314,6 @@ fn a_fully_typed_mcp_verb_runs_on_enter() {
     assert_eq!(app.input(), "");
 }
 
-
 #[test]
 fn an_unknown_mcp_verb_is_submitted_for_the_parser_to_reject() {
     let mut app = mcp_app();
@@ -341,7 +326,6 @@ fn an_unknown_mcp_verb_is_submitted_for_the_parser_to_reject() {
         Some(Action::Submit("/mcp bogus".to_string()))
     );
 }
-
 
 #[test]
 fn an_mcp_argument_closes_the_verb_list() {
@@ -359,16 +343,12 @@ fn an_mcp_argument_closes_the_verb_list() {
     );
 }
 
-
 #[test]
 fn a_command_without_verbs_keeps_the_name_only_palette() {
     // `/agents` was not given a verb list, so its argument must stay free-form
     // and its palette must not appear out of nowhere.
     let mut app = commands_app();
-    app.set_subcommands(vec![(
-        "/agents".to_string(),
-        Vec::new(),
-    )]);
+    app.set_subcommands(vec![("/agents".to_string(), Vec::new())]);
     app.set_input("/agents ");
     assert!(app.command_menu().is_none());
     app.set_input("/agents ad");
@@ -378,7 +358,6 @@ fn a_command_without_verbs_keeps_the_name_only_palette() {
         Some(Action::Submit("/agents ad".to_string()))
     );
 }
-
 
 #[test]
 fn command_with_optional_arguments_runs_on_enter() {
@@ -390,7 +369,6 @@ fn command_with_optional_arguments_runs_on_enter() {
     );
 }
 
-
 #[test]
 fn command_menu_does_not_submit_while_busy() {
     let mut app = commands_app();
@@ -399,7 +377,6 @@ fn command_menu_does_not_submit_while_busy() {
     assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
     assert_eq!(app.input(), "/h");
 }
-
 
 #[test]
 fn esc_dismisses_the_command_menu_until_the_input_changes() {
@@ -420,7 +397,6 @@ fn esc_dismisses_the_command_menu_until_the_input_changes() {
     assert!(app.command_menu().is_none());
 }
 
-
 #[test]
 fn command_menu_is_drawn_above_the_input() {
     let mut app = commands_app();
@@ -433,7 +409,6 @@ fn command_menu_is_drawn_above_the_input() {
     assert!(rendered.contains("Enter run"));
     assert!(rendered.contains("▸ /history"));
 }
-
 
 #[test]
 fn skill_menu_renders_skill_names_above_the_input() {
@@ -464,5 +439,3 @@ fn skill_menu_renders_skill_names_above_the_input() {
         .unwrap();
     assert!(row.contains("reverse engineering"), "{row}");
 }
-
-

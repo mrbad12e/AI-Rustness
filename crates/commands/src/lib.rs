@@ -2,14 +2,17 @@
 //! transcript summary shared with `--resume`.
 
 mod workflow;
-pub use workflow::{Workflow, WorkflowCommand, WorkflowDraft, WorkflowInfo, WorkflowInvocation, WorkflowReport, WorkflowStep, WorkflowStore, draft_from_history, render_workflow};
+pub use workflow::{
+    Workflow, WorkflowCommand, WorkflowDraft, WorkflowInfo, WorkflowInvocation, WorkflowReport,
+    WorkflowStep, WorkflowStore, draft_from_history, render_workflow,
+};
 
 use std::fs;
 use std::path::PathBuf;
 
 use agents::AgentStore;
 use anyhow::{Context, Result};
-use chat_protocol::{ChatMessage, SessionOptions};
+use chat_protocol::{ChatMessage, SessionOptions, ThinkingEffort};
 use store::{Session, Store};
 
 const HISTORY_LIMIT: usize = 20;
@@ -69,7 +72,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/thinking",
-        arguments: "[on|off|low|medium|high|default]",
+        arguments: "[on|off|none|minimal|low|medium|high|xhigh|max|default]",
         description: "toggle thinking or set reasoning effort",
     },
     CommandSpec {
@@ -626,7 +629,10 @@ pub enum ScheduleAction {
     /// Run a job now, ignoring whether it is due. Carries the job name.
     Run(String),
     /// Show a job's recorded runs; `limit` is how many.
-    Log { name: String, limit: usize },
+    Log {
+        name: String,
+        limit: usize,
+    },
     /// A verb this version does not know, with the text the user typed.
     Unknown(String),
 }
@@ -907,7 +913,10 @@ pub enum McpAction {
     Inspect(String),
     /// Install, into the tree named by `global`: `~/.agents/mcp/` when true and
     /// the project's `.agents/mcp/` when false.
-    Add { name: String, global: bool },
+    Add {
+        name: String,
+        global: bool,
+    },
     List,
     Remove(String),
     Unknown(String),
@@ -1135,7 +1144,11 @@ impl Command {
             "/loop" => Command::Loop(LoopRequest::parse(input[name.len()..].trim_start())),
             "/stream" => Command::Stream(ToggleArg::parse(parts.next())),
             "/thinking" => match parts.next() {
-                Some(level @ ("low" | "medium" | "high" | "default")) => Command::Effort(level.into()),
+                Some(level) if level == "default" || ThinkingEffort::parse(level).is_some() => {
+                    Command::Effort(level.into())
+                }
+                Some("on") => Command::Thinking(ToggleArg::On),
+                Some("off") => Command::Thinking(ToggleArg::Off),
                 arg => Command::Thinking(ToggleArg::parse(arg)),
             },
             "/history" => Command::History,
@@ -1415,7 +1428,7 @@ impl McpAction {
                             return McpAction::Unknown(format!(
                                 "/mcp add: unexpected '{other}'. Usage: \
                                  /mcp add <name> [--global]"
-                            ))
+                            ));
                         }
                     }
                 }
@@ -1431,8 +1444,13 @@ impl McpAction {
                 Some(name) => McpAction::Remove(name.to_string()),
                 None => McpAction::Unknown("/mcp remove <name>: missing server name".to_string()),
             },
-            Some(other) => McpAction::Unknown(format!("/mcp: unknown subcommand '{other}'. Usage: /mcp <search|inspect|add|list|remove> <name>")),
-            None => McpAction::Unknown("/mcp: missing subcommand. Usage: /mcp <search|inspect|add|list|remove> <name>".to_string()),
+            Some(other) => McpAction::Unknown(format!(
+                "/mcp: unknown subcommand '{other}'. Usage: /mcp <search|inspect|add|list|remove> <name>"
+            )),
+            None => McpAction::Unknown(
+                "/mcp: missing subcommand. Usage: /mcp <search|inspect|add|list|remove> <name>"
+                    .to_string(),
+            ),
         }
     }
 }
@@ -1483,7 +1501,9 @@ impl MemoryAction {
                 // the list, which is the only useful answer to a bare `/memory edit`.
                 None if rest.is_empty() => MemoryAction::List,
                 None => MemoryAction::EditFile(rest.to_string()),
-                Some((id, body)) if id.is_empty() => MemoryAction::EditFile(body.trim().to_string()),
+                Some((id, body)) if id.is_empty() => {
+                    MemoryAction::EditFile(body.trim().to_string())
+                }
                 Some((id, body)) => MemoryAction::Edit(id.to_string(), body.trim().to_string()),
             },
             _ => MemoryAction::List,
@@ -1543,7 +1563,8 @@ pub fn loop_is_done(answer: &str) -> bool {
         .find(|line| !line.trim().is_empty())
         .is_some_and(|line| {
             let trimmed = line.trim().trim_matches(|c: char| {
-                c.is_whitespace() || matches!(c, '*' | '_' | '`' | '#' | '"' | '\'' | '.' | '!' | ':')
+                c.is_whitespace()
+                    || matches!(c, '*' | '_' | '`' | '#' | '"' | '\'' | '.' | '!' | ':')
             });
             trimmed.eq_ignore_ascii_case(LOOP_DONE)
         })
@@ -1634,8 +1655,7 @@ impl SkillStore {
     /// The `SKILL.md` path for a skill, rejecting names that could escape the
     /// skills directory (the same rule agent names use).
     pub fn skill_path(&self, skill: &str) -> Result<PathBuf> {
-        agents::validate_name(skill)
-            .with_context(|| format!("invalid skill name '{}'", skill))?;
+        agents::validate_name(skill).with_context(|| format!("invalid skill name '{}'", skill))?;
         Ok(self.root.join(skill).join("SKILL.md"))
     }
 
@@ -1765,7 +1785,9 @@ impl SkillStore {
         task: &str,
     ) -> std::result::Result<SkillInvocation, String> {
         let name = self.resolve(requested)?;
-        let path = self.skill_path(&name).map_err(|error| format!("{:#}", error))?;
+        let path = self
+            .skill_path(&name)
+            .map_err(|error| format!("{:#}", error))?;
         let instructions = self
             .read(&name)
             .map_err(|error| format!("Could not read skill '{}': {:#}", name, error))?;
@@ -2026,14 +2048,20 @@ impl<'a> CommandContext<'a> {
                 let desired = !self.options.thinking;
                 self.set_option(&|options| options.thinking = desired, "Thinking", desired)
             }
-            ToggleArg::On => {
-                self.set_option(&|options| options.thinking = true, "Thinking", true)
-            }
+            ToggleArg::On => self.set_option(&|options| options.thinking = true, "Thinking", true),
             ToggleArg::Off => {
                 self.set_option(&|options| options.thinking = false, "Thinking", false)
             }
             ToggleArg::Invalid(value) => {
-                println!("Unknown value '{}'. Usage: /thinking [on|off|low|medium|high|default]", value);
+                println!(
+                    "Unknown value '{}'. Usage: /thinking [on|off|{}|default]",
+                    value,
+                    ThinkingEffort::ALL
+                        .iter()
+                        .map(|level| level.as_str())
+                        .collect::<Vec<_>>()
+                        .join("|")
+                );
                 Ok(())
             }
         }
@@ -2067,7 +2095,10 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
         Some(Command::Init) => Ok(Handled::Init),
         Some(Command::Doctor) => Ok(Handled::Doctor),
         Some(Command::Workflow(action)) => match action.report(&cx.workflows, cx.history) {
-            WorkflowReport::Info(text) | WorkflowReport::Error(text) => { println!("{text}"); Ok(Handled::Done) }
+            WorkflowReport::Info(text) | WorkflowReport::Error(text) => {
+                println!("{text}");
+                Ok(Handled::Done)
+            }
             WorkflowReport::Draft { name, draft } => Ok(Handled::WorkflowDraft { name, draft }),
             WorkflowReport::Edit(workflow) => Ok(Handled::WorkflowEdit(workflow)),
             WorkflowReport::Remove(name) => Ok(Handled::WorkflowRemove(name)),
@@ -2092,7 +2123,8 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
         Some(Command::Effort(level)) => {
             let mut options = cx.options.clone();
             options.set_effort(&level).map_err(anyhow::Error::msg)?;
-            cx.store.update_options(&cx.session.id, &options.to_json())?;
+            cx.store
+                .update_options(&cx.session.id, &options.to_json())?;
             *cx.options = options;
             println!("Thinking effort: {level}.");
             Ok(Handled::Done)

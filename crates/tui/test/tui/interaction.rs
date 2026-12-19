@@ -23,13 +23,14 @@ fn a_repeated_info_block_replaces_the_previous_one() {
     // Once something else was written after the block it is part of the
     // conversation, so a later report is appended instead of deleting it.
     app.apply(Update::Info("unrelated".to_string()));
-    app.apply(Update::InfoBlock("Active MCP servers matching 'c':".to_string()));
+    app.apply(Update::InfoBlock(
+        "Active MCP servers matching 'c':".to_string(),
+    ));
     let transcript = rendered(&app);
     assert!(transcript.contains("matching 'b'"), "{transcript}");
     assert!(transcript.contains("matching 'c'"), "{transcript}");
     assert_eq!(app.entries().len(), 3, "{transcript}");
 }
-
 
 #[test]
 fn mouse_wheel_scrolls_the_transcript() {
@@ -39,7 +40,6 @@ fn mouse_wheel_scrolls_the_transcript() {
     app.handle_event(mouse(MouseEventKind::ScrollDown, 5));
     assert_eq!(app.scroll(), 0);
 }
-
 
 #[test]
 fn clicking_a_scrolled_row_toggles_the_visible_thinking_entry() {
@@ -60,7 +60,6 @@ fn clicking_a_scrolled_row_toggles_the_visible_thinking_entry() {
     );
 }
 
-
 /// A compacted entry renders a placeholder while collapsed, and expands to
 /// show its summary and the raw folded rows.
 #[test]
@@ -77,7 +76,10 @@ fn a_compacted_entry_renders_a_placeholder_and_expands_to_the_summary() {
         drawn.contains("12 messages compacted — Ctrl-] expand"),
         "placeholder missing: {drawn}"
     );
-    assert!(!drawn.contains("Summary of the compacted context"), "{drawn}");
+    assert!(
+        !drawn.contains("Summary of the compacted context"),
+        "{drawn}"
+    );
     assert!(!drawn.contains("old question"), "{drawn}");
 
     app.toggle_collapse(0);
@@ -87,10 +89,12 @@ fn a_compacted_entry_renders_a_placeholder_and_expands_to_the_summary() {
         !drawn.contains("12 messages compacted — Ctrl-] expand"),
         "placeholder still visible after expand: {drawn}"
     );
-    assert!(drawn.contains("Summary of the compacted context"), "{drawn}");
+    assert!(
+        drawn.contains("Summary of the compacted context"),
+        "{drawn}"
+    );
     assert!(drawn.contains("old question"), "{drawn}");
 }
-
 
 /// A click on a compacted row resolves through `row_to_entry` to
 /// `Action::ToggleCollapse(index)`, mirroring the thinking-entry click test.
@@ -108,7 +112,6 @@ fn clicking_a_compacted_row_toggles_it() {
         Some(Action::ToggleCollapse(visible_entry))
     );
 }
-
 
 #[test]
 fn clicking_the_todos_pane_title_collapses_and_expands_it() {
@@ -141,7 +144,10 @@ fn clicking_the_todos_pane_title_collapses_and_expands_it() {
 
     let screen = draw_screen(&mut app, 100, 24);
     assert!(screen.contains("TODOs 0/2"), "{screen}");
-    assert!(!screen.contains("first step"), "collapsed must hide items: {screen}");
+    assert!(
+        !screen.contains("first step"),
+        "collapsed must hide items: {screen}"
+    );
 
     // The same title row expands it again.
     app.handle_event(Event::Mouse(MouseEvent {
@@ -155,16 +161,11 @@ fn clicking_the_todos_pane_title_collapses_and_expands_it() {
     assert!(screen.contains("first step"), "{screen}");
 }
 
-
 #[test]
 fn mouse_wheel_over_the_pane_scrolls_its_list_not_the_transcript() {
     let mut app = App::new("t");
     let items = (0..20)
-        .map(|index| {
-            format!(
-                r#"{{"id":"id{index:08}","title":"task {index}","completed":false}}"#
-            )
-        })
+        .map(|index| format!(r#"{{"id":"id{index:08}","title":"task {index}","completed":false}}"#))
         .collect::<Vec<_>>()
         .join(",");
     let snapshot = format!(r#"{{"items":[{items}],"total":20,"active":20,"completed":0}}"#);
@@ -204,7 +205,6 @@ fn mouse_wheel_over_the_pane_scrolls_its_list_not_the_transcript() {
         "the transcript wheel must not move the pane"
     );
 }
-
 
 #[test]
 fn clicking_a_thinking_row_in_a_focused_child_collapses_it() {
@@ -251,7 +251,6 @@ fn clicking_a_thinking_row_in_a_focused_child_collapses_it() {
     assert!(!screen.contains("child reasoning"), "{screen}");
 }
 
-
 #[test]
 fn collapsed_thinking_entries_show_a_placeholder() {
     let mut app = App::new("test");
@@ -262,5 +261,3 @@ fn collapsed_thinking_entries_show_a_placeholder() {
     assert!(rendered.contains("thinking collapsed"), "{}", rendered);
     assert!(!rendered.contains("secret reasoning"), "{}", rendered);
 }
-
-

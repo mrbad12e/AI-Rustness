@@ -37,10 +37,7 @@ fn workspace_readable(rules: &[permissions::Rule], cwd: &str) -> bool {
         return true;
     }
     let policy = permissions::Policy::new().with_rules(rules.to_vec());
-    let probe = permissions::Action::read_file(format!(
-        "{}/probe",
-        cwd.trim_end_matches('/')
-    ));
+    let probe = permissions::Action::read_file(format!("{}/probe", cwd.trim_end_matches('/')));
     policy
         .allows(&probe)
         .map(|verdict| verdict == permissions::Verdict::Allowed)
@@ -288,4 +285,3 @@ pub fn window_suffix(window: Option<usize>) -> String {
         None => String::new(),
     }
 }
-

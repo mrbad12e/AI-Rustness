@@ -219,7 +219,8 @@ pub fn price_lines(prices: &PriceTable, sources: &[String]) -> Vec<String> {
     let mut lines = if prices.is_empty() {
         vec![
             "No prices configured.".to_string(),
-            "  Add [[price]] entries to .agents/config.toml (or ~/.agents/config.toml):".to_string(),
+            "  Add [[price]] entries to .agents/config.toml (or ~/.agents/config.toml):"
+                .to_string(),
             "    [[price]]".to_string(),
             "    model = \"claude-sonnet-4\"".to_string(),
             "    input_per_million = 3.0".to_string(),

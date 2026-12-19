@@ -170,7 +170,10 @@ fn decisions(items: &[(&str, &str, &str, bool)]) -> Decisions {
         .collect();
     Decisions {
         items: rows,
-        pending: items.iter().filter(|(_, _, _, answered)| !*answered).count(),
+        pending: items
+            .iter()
+            .filter(|(_, _, _, answered)| !*answered)
+            .count(),
         answered: items.iter().filter(|(_, _, _, answered)| *answered).count(),
         main_owner: None,
     }
@@ -203,24 +206,23 @@ fn draw_screen(app: &mut App, width: u16, height: u16) -> String {
     String::from_utf8_lossy(&buffer).to_string()
 }
 
-
-mod terminal_modes;
-mod commands_palette;
-mod input;
-mod interaction;
-mod transcript;
-mod streaming;
-mod tool_calls;
-mod pickers;
+mod admin_prompt;
 mod agent_form;
-mod mentions;
-mod todos;
+mod attribution;
+mod column_layout;
+mod commands_palette;
 mod decision_prompt;
 mod decision_rendering;
-mod permission_rendering;
-mod admin_prompt;
 mod frame;
-mod attribution;
-mod subagents;
-mod column_layout;
+mod input;
+mod interaction;
+mod mentions;
+mod permission_rendering;
+mod pickers;
 mod split_layout;
+mod streaming;
+mod subagents;
+mod terminal_modes;
+mod todos;
+mod tool_calls;
+mod transcript;

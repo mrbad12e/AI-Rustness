@@ -18,7 +18,6 @@ fn template_names_every_section_and_nothing_else() {
     );
 }
 
-
 #[test]
 fn a_filled_handoff_passes_the_check() {
     let mut text = String::from("# HANDOFF\n\n");
@@ -28,7 +27,6 @@ fn a_filled_handoff_passes_the_check() {
     let check = handoff::check(&text);
     assert!(check.ok, "{:?}", check.problems);
 }
-
 
 #[test]
 fn a_missing_heading_is_reported_by_name() {
@@ -47,7 +45,6 @@ fn a_missing_heading_is_reported_by_name() {
     );
 }
 
-
 #[test]
 fn an_empty_heading_is_reported() {
     let mut text = String::from("# HANDOFF\n\n");
@@ -62,7 +59,6 @@ fn an_empty_heading_is_reported() {
         check.problems
     );
 }
-
 
 #[test]
 fn an_oversized_handoff_is_refused() {
@@ -80,5 +76,3 @@ fn an_oversized_handoff_is_refused() {
         check.problems
     );
 }
-
-

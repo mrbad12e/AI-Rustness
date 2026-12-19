@@ -30,7 +30,6 @@ fn updates_are_applied_to_the_transcript() {
     );
 }
 
-
 #[test]
 fn wrapping_is_word_aware_and_reflows_on_resize() {
     let entries = vec![Entry::new(Role::Assistant, "hello thinking world")];
@@ -56,7 +55,6 @@ fn wrapping_is_word_aware_and_reflows_on_resize() {
     assert_eq!(texts, vec!["aa", "thinking"]);
 }
 
-
 #[test]
 fn long_unbreakable_words_are_split_only_when_needed() {
     let entries = vec![Entry::new(Role::User, "abcdefghijklmnop")];
@@ -66,13 +64,13 @@ fn long_unbreakable_words_are_split_only_when_needed() {
     assert_eq!(lines.0[1].text(), "  ijklmnop");
 }
 
-
 #[test]
 fn assistant_markdown_is_rendered_without_syntax_markers() {
     let markdown = "# Heading\n\nThis is **bold**, *italic*, and `code`.\n\n| Name | Value |\n|:-----|------:|\n| one  | 1     |\n| two  | 2     |";
     let entries = vec![Entry::new(Role::Assistant, markdown)];
     let lines = wrapped_lines(&entries, 50, false);
-    let text = lines.0
+    let text = lines
+        .0
         .iter()
         .map(RenderedLine::text)
         .collect::<Vec<_>>()
@@ -87,19 +85,20 @@ fn assistant_markdown_is_rendered_without_syntax_markers() {
     assert!(!text.contains("**"));
     assert!(!text.contains("# Heading"));
     assert!(
-        lines.0
+        lines
+            .0
             .iter()
             .flat_map(|line| &line.spans)
             .any(|span| span.text.contains("bold") && span.style.bold)
     );
     assert!(
-        lines.0
+        lines
+            .0
             .iter()
             .flat_map(|line| &line.spans)
             .any(|span| span.text.contains("italic") && span.style.italic)
     );
 }
-
 
 #[test]
 fn code_blocks_do_not_apply_inline_markdown() {
@@ -114,13 +113,12 @@ fn code_blocks_do_not_apply_inline_markdown() {
     assert!(text.contains("**not bold**"));
     assert!(
         !lines
-        .0
+            .0
             .iter()
             .flat_map(|line| &line.spans)
             .any(|span| span.text.contains("not bold") && span.style.bold)
     );
 }
-
 
 #[test]
 fn draw_writes_content_and_positions_cursor() {
@@ -143,9 +141,15 @@ fn draw_writes_content_and_positions_cursor() {
     assert!(!rendered.contains("Assistant: "));
     assert!(rendered.contains("thinking:ON"));
     assert!(rendered.contains("next"));
-    assert_eq!(cursor, Cursor { x: 2, y: 9, visible: true });
+    assert_eq!(
+        cursor,
+        Cursor {
+            x: 2,
+            y: 9,
+            visible: true
+        }
+    );
 }
-
 
 #[test]
 fn status_line_shows_context_usage() {
@@ -162,7 +166,6 @@ fn status_line_shows_context_usage() {
     assert!(rendered.contains("ctx"));
     assert!(rendered.contains("12.3k/128k 10%"));
 }
-
 
 #[test]
 fn streaming_keeps_a_scrolled_view_anchored() {
@@ -212,7 +215,6 @@ fn streaming_keeps_a_scrolled_view_anchored() {
     assert_eq!(app.scroll(), 0);
 }
 
-
 /// Height 10 leaves 7 transcript rows (title, status, input).
 const TRANSCRIPT_ROWS: usize = 7;
 
@@ -225,7 +227,6 @@ fn scroll_up_and_draw(app: &mut App, width: u16, height: u16, lines: usize) -> u
     draw(&mut buffer, app, width, height).unwrap();
     app.scroll()
 }
-
 
 /// The rows a frame drew, read back through `row_to_entry` so the assertion is
 /// about what the screen shows rather than about the buffer behind it.
@@ -243,7 +244,6 @@ fn visible_rows(app: &mut App, width: u16, height: u16, transcript_rows: usize) 
     lines[start..end].to_vec()
 }
 
-
 /// An app scrolled up from the bottom of a `40x10` frame, with the rows it shows.
 fn scrolled_app(rows: usize, scroll: usize) -> (App, Vec<String>) {
     let mut app = App::new("t");
@@ -256,7 +256,6 @@ fn scrolled_app(rows: usize, scroll: usize) -> (App, Vec<String>) {
     (app, visible)
 }
 
-
 #[test]
 fn a_scrolled_view_stays_anchored_when_growth_bypasses_revision() {
     // Anchoring used to be gated on `revision != last_revision`, so a mutation
@@ -267,11 +266,12 @@ fn a_scrolled_view_stays_anchored_when_growth_bypasses_revision() {
 
     // Grow the transcript behind the renderer's back: no `set_render_state`, no
     // explicit revision bookkeeping, only new entries.
-    app.apply(Update::Assistant("appended without a revision bump".to_string()));
+    app.apply(Update::Assistant(
+        "appended without a revision bump".to_string(),
+    ));
     let after = visible_rows(&mut app, 40, 10, TRANSCRIPT_ROWS);
     assert_eq!(before, after, "the view jumped when the transcript grew");
 }
-
 
 #[test]
 fn a_scrolled_view_survives_the_transcript_shrinking() {
@@ -305,7 +305,6 @@ fn a_scrolled_view_survives_the_transcript_shrinking() {
     assert_eq!(before.len(), TRANSCRIPT_ROWS);
 }
 
-
 #[test]
 fn a_scrolled_view_keeps_its_position_when_the_entry_cap_drains() {
     // `MAX_ENTRIES` drains the oldest rows, shifting every surviving line up by
@@ -326,7 +325,6 @@ fn a_scrolled_view_keeps_its_position_when_the_entry_cap_drains() {
     );
     assert_eq!(before.len(), after.len());
 }
-
 
 #[test]
 fn a_scrolled_view_stays_put_while_the_viewport_is_resized() {
@@ -365,7 +363,6 @@ fn a_scrolled_view_stays_put_while_the_viewport_is_resized() {
     assert!(narrow.scroll() > 0, "the view must still be scrolled up");
 }
 
-
 #[test]
 fn end_stream_keeps_the_rendered_frame_current() {
     // `end_stream` clears the `streaming` flag without bumping `revision` or
@@ -379,12 +376,14 @@ fn end_stream_keeps_the_rendered_frame_current() {
 
     app.apply(Update::AssistantEnd);
     let after = draw_screen(&mut app, 40, 10);
-    assert_eq!(before, after, "end_stream changed the frame it should not have");
+    assert_eq!(
+        before, after,
+        "end_stream changed the frame it should not have"
+    );
 
     assert_eq!(app.entries().len(), 1);
     assert_eq!(app.entries()[0].text, "hello");
 }
-
 
 #[test]
 fn draw_uses_the_last_lines_when_scrolled_to_bottom() {
@@ -400,5 +399,3 @@ fn draw_uses_the_last_lines_when_scrolled_to_bottom() {
     assert!(rendered.contains("line 19"));
     assert!(!rendered.contains("line 0"));
 }
-
-

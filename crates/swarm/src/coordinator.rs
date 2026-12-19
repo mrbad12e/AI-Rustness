@@ -146,7 +146,12 @@ pub(crate) async fn start_with_policy(
             "limits": limits_payload(&request.limits),
         }),
     )?;
-    transition(store, &run_id, SwarmStatus::Planning, &request.owner_session_id)?;
+    transition(
+        store,
+        &run_id,
+        SwarmStatus::Planning,
+        &request.owner_session_id,
+    )?;
 
     // Review requests disable writes before validation; general runs can
     // accept scoped writes. Worktrees are refused independently.
@@ -159,7 +164,8 @@ pub(crate) async fn start_with_policy(
 
     let mut prompt = system_prompt(&request);
     if !allow_writes {
-        prompt.push_str("\nThis review is read-only. Do not propose writable tasks or write scopes.");
+        prompt
+            .push_str("\nThis review is read-only. Do not propose writable tasks or write scopes.");
     }
     let mut messages = vec![
         ChatMessage::new(Role::SYSTEM, prompt),
@@ -169,8 +175,18 @@ pub(crate) async fn start_with_policy(
 
     for round in 1..=request.limits.max_plans {
         if cancel.is_cancelled() {
-            transition(store, &run_id, SwarmStatus::Cancelling, &request.owner_session_id)?;
-            transition(store, &run_id, SwarmStatus::Cancelled, &request.owner_session_id)?;
+            transition(
+                store,
+                &run_id,
+                SwarmStatus::Cancelling,
+                &request.owner_session_id,
+            )?;
+            transition(
+                store,
+                &run_id,
+                SwarmStatus::Cancelled,
+                &request.owner_session_id,
+            )?;
             return Err(anyhow!("run {run_id} was cancelled while planning"));
         }
 
@@ -190,9 +206,9 @@ pub(crate) async fn start_with_policy(
             Err(error) => {
                 let reason = format!("{error:#}");
                 let _ = fail(store, &run_id, &reason, &request.owner_session_id);
-                return Err(error.context(format!(
-                    "run {run_id}: orchestrator request {round} failed"
-                )));
+                return Err(
+                    error.context(format!("run {run_id}: orchestrator request {round} failed"))
+                );
             }
         };
         record_usage(store, &request, usage)?;
@@ -214,7 +230,12 @@ pub(crate) async fn start_with_policy(
                 // never sees an active run with no work in its ledger, and a restart
                 // recovers the plan from the database rather than from an event blob.
                 store_plan(store, &run_id, &plan)?;
-                transition(store, &run_id, SwarmStatus::Active, &request.owner_session_id)?;
+                transition(
+                    store,
+                    &run_id,
+                    SwarmStatus::Active,
+                    &request.owner_session_id,
+                )?;
                 return Ok(StartedRun {
                     id: run_id,
                     plan,
@@ -418,12 +439,7 @@ pub(crate) fn store_plan(store: &mut Store, run_id: &str, plan: &AcceptedPlan) -
 /// A status change with no event would leave a reader unable to tell a run that was
 /// cancelled from one that crashed, so the pair travels together at every call site
 /// here. `set_run_status` itself refuses an edge §4 does not draw.
-fn transition(
-    store: &mut Store,
-    run_id: &str,
-    next: SwarmStatus,
-    actor_id: &str,
-) -> Result<()> {
+fn transition(store: &mut Store, run_id: &str, next: SwarmStatus, actor_id: &str) -> Result<()> {
     let run = store
         .set_run_status(run_id, next)
         .with_context(|| format!("moving run {run_id} to {next}"))?;
@@ -463,7 +479,9 @@ fn event(
     payload: serde_json::Value,
 ) -> Result<()> {
     store
-        .append_event(run_id, "", "", "", actor_kind, actor_id, event_type, &payload)
+        .append_event(
+            run_id, "", "", "", actor_kind, actor_id, event_type, &payload,
+        )
         .with_context(|| format!("recording {event_type} for run {run_id}"))?;
     Ok(())
 }

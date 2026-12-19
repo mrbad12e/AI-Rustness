@@ -66,7 +66,10 @@ fn a_reply_written_to_the_schema_parses_into_verdicts() {
 fn the_system_prompt_still_documents_the_line_form() {
     let prompt = store::DREAM_SYSTEM_PROMPT;
     for verb in ["PROMOTE", "MERGE", "DISCARD"] {
-        assert!(prompt.contains(verb), "the fallback form lost {verb}: {prompt}");
+        assert!(
+            prompt.contains(verb),
+            "the fallback form lost {verb}: {prompt}"
+        );
     }
     // And it asks for JSON, which is what the schema expects.
     assert!(prompt.contains("\"verdicts\""), "{prompt}");

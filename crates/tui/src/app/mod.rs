@@ -6,14 +6,13 @@
 
 use std::collections::HashMap;
 
+use crate::markdown::{self, Block};
+use crate::render::RenderedLine;
 use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use permissions::{Approval, Decision, Rule};
 use shells::{Shells, State};
-use crate::markdown::{self, Block};
-use crate::render::RenderedLine;
 
 mod access;
 mod input;
@@ -25,9 +24,9 @@ mod transcript_view;
 mod types;
 mod util;
 
-pub use types::*;
 pub(crate) use selection::highlight_line;
 use transcript_view::TranscriptView;
+pub use types::*;
 use util::*;
 
 pub struct App {
@@ -180,5 +179,4 @@ impl App {
             last_info_block: None,
         }
     }
-
 }

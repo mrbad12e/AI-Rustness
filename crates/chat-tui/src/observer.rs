@@ -95,17 +95,13 @@ impl ChatObserver for TuiObserver {
             SubagentEvent::Message { text } => {
                 self.send(Update::SubagentEvent {
                     id: id.clone(),
-                    event: tui::SubagentEventView::Message {
-                        text: text.clone(),
-                    },
+                    event: tui::SubagentEventView::Message { text: text.clone() },
                 });
             }
             SubagentEvent::Warning { text } => {
                 self.send(Update::SubagentEvent {
                     id: id.clone(),
-                    event: tui::SubagentEventView::Warning {
-                        text: text.clone(),
-                    },
+                    event: tui::SubagentEventView::Warning { text: text.clone() },
                 });
             }
         }
@@ -354,13 +350,15 @@ impl decision::DecisionResponder for TuiDecisionResponder {
         }
         drop(asked);
         if !already {
-            let _ = self.tx.send(tui::Update::DecisionPrompt(tui::DecisionPrompt {
-                id: request.id.to_string(),
-                question: request.question.to_string(),
-                options: request.options.to_vec(),
-                context: request.context.to_string(),
-                multiple: request.multiple,
-            }));
+            let _ = self
+                .tx
+                .send(tui::Update::DecisionPrompt(tui::DecisionPrompt {
+                    id: request.id.to_string(),
+                    question: request.question.to_string(),
+                    options: request.options.to_vec(),
+                    context: request.context.to_string(),
+                    multiple: request.multiple,
+                }));
         }
 
         // A set ticked in a multiple prompt.
@@ -409,10 +407,8 @@ impl ChatSession<'_> {
 
     /// Updates only the status-line gauge, without warning or triggering anything.
     pub(super) fn update_context_gauge(&mut self) -> context::ContextUsage {
-        let usage = context::ContextUsage::new(
-            context::estimate_tokens(&self.history),
-            self.window(),
-        );
+        let usage =
+            context::ContextUsage::new(context::estimate_tokens(&self.history), self.window());
         // The UI crate has its own level enum so it stays independent of `context`.
         let level = match usage.level() {
             context::ContextLevel::Normal => ContextLevel::Normal,
@@ -429,10 +425,7 @@ impl ChatSession<'_> {
     /// Updates the gauge and warns once per severity crossing. Dropping back to
     /// normal (after a compaction, say) re-arms the warning for later.
     /// Returns `true` when usage just crossed upward into a warning level.
-    pub(super) fn refresh_context_usage(
-        &mut self,
-        alert: &mut context::ContextAlert,
-    ) -> bool {
+    pub(super) fn refresh_context_usage(&mut self, alert: &mut context::ContextAlert) -> bool {
         let usage = self.update_context_gauge();
         let Some(level) = alert.observe(usage.level()) else {
             return false;
@@ -531,4 +524,3 @@ impl ChatSession<'_> {
         Ok(quit)
     }
 }
-

@@ -19,7 +19,10 @@ use crate::stream::Streamer;
 fn feed(
     mut streamer: Box<dyn Streamer + '_>,
     lines: &[&str],
-) -> (crate::stream::ChatResponseMessage, crate::stream::StreamedOutput) {
+) -> (
+    crate::stream::ChatResponseMessage,
+    crate::stream::StreamedOutput,
+) {
     for line in lines {
         crate::stream::apply_sse_line(line.as_bytes(), &mut *streamer).unwrap();
     }
@@ -299,7 +302,9 @@ fn anthropic_stream_keeps_the_input_count_when_the_stream_ends_early() {
     });
     let (_, streamed) = feed(
         streamer,
-        &[r#"data: {"type":"message_start","message":{"usage":{"input_tokens":17,"output_tokens":1}}}"#],
+        &[
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":17,"output_tokens":1}}}"#,
+        ],
     );
     let usage = streamed.usage.expect("usage");
     // Both halves come from the only event that spoke, so the prompt is not

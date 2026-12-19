@@ -138,16 +138,7 @@ pub(super) async fn handle_provider_command(
             return Ok(());
         }
         return switch_to_model(
-            session,
-            api_key,
-            store,
-            &provider,
-            &base_url,
-            dialect,
-            model,
-            None,
-            new_key,
-            observer,
+            session, api_key, store, &provider, &base_url, dialect, model, None, new_key, observer,
         );
     };
 

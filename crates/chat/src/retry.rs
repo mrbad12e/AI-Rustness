@@ -64,9 +64,16 @@ pub const STREAM_DIED_BEFORE_OUTPUT: &str = "(no output received)";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
     /// `429`: the account is sending faster than the provider allows.
-    RateLimited { body: String, wait: Option<Duration> },
+    RateLimited {
+        body: String,
+        wait: Option<Duration>,
+    },
     /// `5xx`: the provider broke, not the request.
-    ServerError { status: u16, body: String, wait: Option<Duration> },
+    ServerError {
+        status: u16,
+        body: String,
+        wait: Option<Duration>,
+    },
     /// No response at all: DNS, TLS, refused connection, reset mid-headers.
     Connection { detail: String },
     /// No response within the attempt budget. Retryable, because a provider that
@@ -94,7 +101,10 @@ pub enum Failure {
     /// once something is shown a second attempt would duplicate it in the
     /// transcript. The same error before the response headers is a
     /// [`Failure::Connection`]; this variant is the one that arrived after them.
-    StreamInterrupted { detail: String, received_output: bool },
+    StreamInterrupted {
+        detail: String,
+        received_output: bool,
+    },
     /// The user stopped the turn while it waited to retry. Not a provider failure
     /// at all, which is why it is not retryable *and* not reported as an error.
     Cancelled,
@@ -110,18 +120,18 @@ impl Failure {
     /// what was asked. Keeping the raw value is what lets a caller tell "no header"
     /// from "longer than I will wait" and stop instead of clamping and retrying —
     /// a clamp alone would spend the whole budget inside a window that is shut.
-    pub fn from_status(
-        status: reqwest::StatusCode,
-        body: String,
-        wait: Option<Duration>,
-    ) -> Self {
+    pub fn from_status(status: reqwest::StatusCode, body: String, wait: Option<Duration>) -> Self {
         let code = status.as_u16();
         let body = clip_body(&body);
         match code {
             429 => Failure::RateLimited { body, wait },
             401 | 403 => Failure::Auth { status: code, body },
             404 => Failure::NotFound { status: code, body },
-            _ if status.is_server_error() => Failure::ServerError { status: code, body, wait },
+            _ if status.is_server_error() => Failure::ServerError {
+                status: code,
+                body,
+                wait,
+            },
             _ if is_context_length_failure(&body) => Failure::ContextTooLong { status: code, body },
             _ => Failure::Other { status: code, body },
         }
@@ -235,12 +245,15 @@ impl Failure {
             // `/stream` is a session option and a one-shot is non-streaming by
             // construction.
             Failure::Auth { body, .. }
-                if body.contains("batch_processing") || body.contains("stream=true") => Some(
-                "the gateway answers only streamed requests, and this one was sent whole. A \
+                if body.contains("batch_processing") || body.contains("stream=true") =>
+            {
+                Some(
+                    "the gateway answers only streamed requests, and this one was sent whole. A \
                  session turn already streams (`/stream on`); a one-shot (/compact, /dream, \
                  /memorize) is non-streaming by construction, so it cannot run against a \
                  gateway with this rule.",
-            ),
+                )
+            }
             Failure::Auth { .. } => Some(
                 "the provider rejected the credentials, so retrying cannot help. Set the key for \
                  this provider (see /provider) and check what the key is allowed to reach.",
@@ -254,7 +267,9 @@ impl Failure {
                  mismatch rather than a transient fault; /models and /provider confirm the model \
                  in use.",
             ),
-            Failure::StreamInterrupted { received_output, .. } => Some(if *received_output {
+            Failure::StreamInterrupted {
+                received_output, ..
+            } => Some(if *received_output {
                 "the reply was cut off after it had already started rendering, so it is kept as \
                  partial output rather than retried — a second attempt would repeat what is \
                  already in the transcript. Ask again, or continue from here."
@@ -282,9 +297,7 @@ impl Failure {
             Failure::StreamInterrupted {
                 detail,
                 received_output: false,
-            } => format!(
-                "Failed while reading {request}: {detail} ({STREAM_DIED_BEFORE_OUTPUT})"
-            ),
+            } => format!("Failed while reading {request}: {detail} ({STREAM_DIED_BEFORE_OUTPUT})"),
             Failure::StreamInterrupted { detail, .. } => {
                 format!("Failed while reading {request}: {}", detail)
             }
@@ -495,10 +508,7 @@ mod tests {
     /// A provider's own instruction replaces the schedule, up to the clamp.
     fn headers(retry_after: &str) -> reqwest::header::HeaderMap {
         let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            reqwest::header::RETRY_AFTER,
-            retry_after.parse().unwrap(),
-        );
+        headers.insert(reqwest::header::RETRY_AFTER, retry_after.parse().unwrap());
         headers
     }
 
@@ -533,7 +543,10 @@ mod tests {
             retry_after_seconds(&headers("Wed, 21 Oct 2015 07:28:00 GMT")),
             None
         );
-        assert_eq!(retry_after_seconds(&reqwest::header::HeaderMap::new()), None);
+        assert_eq!(
+            retry_after_seconds(&reqwest::header::HeaderMap::new()),
+            None
+        );
     }
 
     #[test]
@@ -541,8 +554,14 @@ mod tests {
         // `0` is ignored so an instant provider is not hammered in a tight loop.
         assert_eq!(retry_after_seconds(&headers("0")), None);
         // The HTTP-date form is not honoured: a skewed clock is worse than backoff.
-        assert_eq!(retry_after_seconds(&headers("Wed, 21 Oct 2015 07:28:00 GMT")), None);
-        assert_eq!(retry_after_seconds(&reqwest::header::HeaderMap::new()), None);
+        assert_eq!(
+            retry_after_seconds(&headers("Wed, 21 Oct 2015 07:28:00 GMT")),
+            None
+        );
+        assert_eq!(
+            retry_after_seconds(&reqwest::header::HeaderMap::new()),
+            None
+        );
         // …and the schedule is what the wait falls back to in each of those cases.
         let max_wait = Some(Duration::from_secs(15));
         assert_eq!(
@@ -578,7 +597,11 @@ mod tests {
         assert!(matches!(limited, Failure::RateLimited { .. }));
         assert!(limited.is_retryable());
         assert_eq!(limited.wait(), wait);
-        assert!(limited.advice().is_some_and(|advice| advice.contains("/provider")));
+        assert!(
+            limited
+                .advice()
+                .is_some_and(|advice| advice.contains("/provider"))
+        );
 
         let broken = Failure::from_status(StatusCode::SERVICE_UNAVAILABLE, "busy".into(), None);
         assert!(matches!(broken, Failure::ServerError { status: 503, .. }));
@@ -602,9 +625,13 @@ mod tests {
         );
         assert!(matches!(long, Failure::ContextTooLong { status: 400, .. }));
         assert!(!long.is_retryable());
-        assert!(long.advice().is_some_and(|advice| advice.contains("/compact")));
+        assert!(
+            long.advice()
+                .is_some_and(|advice| advice.contains("/compact"))
+        );
 
-        let bad_request = Failure::from_status(StatusCode::BAD_REQUEST, "invalid field".into(), None);
+        let bad_request =
+            Failure::from_status(StatusCode::BAD_REQUEST, "invalid field".into(), None);
         assert!(matches!(bad_request, Failure::Other { status: 400, .. }));
         assert!(!bad_request.is_retryable());
         assert_eq!(bad_request.advice(), None);
@@ -620,12 +647,13 @@ mod tests {
 
         let client_gate = Failure::from_status(
             StatusCode::FORBIDDEN,
-            r#"{"error":{"code":"client_not_allowed","message":"Error error error"}}"#
-                .into(),
+            r#"{"error":{"code":"client_not_allowed","message":"Error error error"}}"#.into(),
             None,
         );
         assert!(matches!(client_gate, Failure::Auth { status: 403, .. }));
-        let advice = client_gate.advice().expect("a gated 403 is worth explaining");
+        let advice = client_gate
+            .advice()
+            .expect("a gated 403 is worth explaining");
         assert!(advice.contains("user_agent"), "{advice}");
         assert!(advice.contains("HARNESS_USER_AGENT"), "{advice}");
         assert!(!advice.contains("Set the key"), "{advice}");
@@ -637,12 +665,15 @@ mod tests {
             None,
         );
         assert!(matches!(stream_gate, Failure::Auth { .. }));
-        let advice = stream_gate.advice().expect("a stream-only 403 is worth explaining");
+        let advice = stream_gate
+            .advice()
+            .expect("a stream-only 403 is worth explaining");
         assert!(advice.contains("/stream on"), "{advice}");
 
         // An ordinary 401 keeps the credential advice: a missing key must never be
         // reported as a header problem.
-        let bad_key = Failure::from_status(StatusCode::UNAUTHORIZED, "invalid api key".into(), None);
+        let bad_key =
+            Failure::from_status(StatusCode::UNAUTHORIZED, "invalid api key".into(), None);
         let advice = bad_key.advice().expect("a bad key is worth explaining");
         assert!(advice.contains("Set the key"), "{advice}");
     }
@@ -660,20 +691,32 @@ mod tests {
             )
             .message("chat request")
         };
-        assert_eq!(status(429, "slow down"), "HTTP error 429 Too Many Requests: slow down");
+        assert_eq!(
+            status(429, "slow down"),
+            "HTTP error 429 Too Many Requests: slow down"
+        );
         assert_eq!(status(401, "nope"), "HTTP error 401 Unauthorized: nope");
 
         // A long body is clipped here, once, rather than at each call site.
         let long = status(500, &"x".repeat(2_000));
         assert!(long.contains("(body truncated)"), "{long}");
-        assert!(long.chars().count() < 600, "the body must not be dumped: {long}");
+        assert!(
+            long.chars().count() < 600,
+            "the body must not be dumped: {long}"
+        );
 
         assert_eq!(
-            Failure::Timeout { detail: "nothing for 600s".into() }.message("chat request"),
+            Failure::Timeout {
+                detail: "nothing for 600s".into()
+            }
+            .message("chat request"),
             "Timed out sending chat request: nothing for 600s"
         );
         assert_eq!(
-            Failure::Connection { detail: "refused".into() }.message("chat request"),
+            Failure::Connection {
+                detail: "refused".into()
+            }
+            .message("chat request"),
             "Failed to send chat request: refused"
         );
         assert_eq!(
@@ -688,8 +731,18 @@ mod tests {
     /// transcript.
     #[test]
     fn only_a_response_that_can_be_reissued_is_retryable() {
-        assert!(Failure::Timeout { detail: String::new() }.is_retryable());
-        assert!(Failure::Connection { detail: String::new() }.is_retryable());
+        assert!(
+            Failure::Timeout {
+                detail: String::new()
+            }
+            .is_retryable()
+        );
+        assert!(
+            Failure::Connection {
+                detail: String::new()
+            }
+            .is_retryable()
+        );
         assert!(!Failure::malformed("bad json").is_retryable());
         // A stream that died before its first delta lost nothing, so it is as
         // re-issuable as the same error during `send` — which is a `Connection`
@@ -713,13 +766,17 @@ mod tests {
         assert!(is_retryable_failure(
             "HTTP error 429 Too Many Requests: {\"status\":429}"
         ));
-        assert!(is_retryable_failure("HTTP error 503 Service Unavailable: busy"));
+        assert!(is_retryable_failure(
+            "HTTP error 503 Service Unavailable: busy"
+        ));
         assert!(is_retryable_failure(
             "Failed to send chat request: error sending request for url"
         ));
         // A bad key or a wrong model is permanent: retrying it wastes a turn.
         assert!(!is_retryable_failure("HTTP error 401 Unauthorized: no key"));
-        assert!(!is_retryable_failure("HTTP error 404 Not Found: no such model"));
+        assert!(!is_retryable_failure(
+            "HTTP error 404 Not Found: no such model"
+        ));
         assert!(!is_retryable_failure("response has no choice"));
         assert!(!is_retryable_failure("HTTP error 4290 nonsense"));
 

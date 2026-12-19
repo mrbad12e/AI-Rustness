@@ -4,7 +4,12 @@ use super::*;
 fn help_text_lists_every_command() {
     let help = help_text();
     for spec in COMMANDS {
-        assert!(help.contains(spec.name), "{} missing from {}", spec.name, help);
+        assert!(
+            help.contains(spec.name),
+            "{} missing from {}",
+            spec.name,
+            help
+        );
     }
     assert!(help.contains("/init"));
     assert!(help.contains("/stream [on|off]"));
@@ -15,7 +20,6 @@ fn help_text_lists_every_command() {
             && line.contains("manage and switch assistant agents")
     }));
 }
-
 
 #[test]
 fn new_commands_appear_in_help_and_the_palette() {
@@ -34,8 +38,9 @@ fn new_commands_appear_in_help_and_the_palette() {
 fn workflow_verbs_are_offered_to_the_palette() {
     // `/workflow` takes a small fixed verb set, so it completes like `/mcp`: a
     // user should not have to remember whether it is `show` or `inspect`.
-    let verbs: Vec<&str> = subcommands("/workflow").iter().map(|spec| spec.name).collect();
+    let verbs: Vec<&str> = subcommands("/workflow")
+        .iter()
+        .map(|spec| spec.name)
+        .collect();
     assert_eq!(verbs, ["list", "add", "show", "edit", "remove", "invoke"]);
 }
-
-

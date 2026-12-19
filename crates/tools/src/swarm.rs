@@ -151,7 +151,7 @@ pub(super) fn mailbox_send(args: &Args) -> Result<String, String> {
         other => {
             return Err(format!(
                 "kind must be report, status, question, checkpoint or note (got '{other}')"
-            ))
+            ));
         }
     };
 
@@ -300,9 +300,8 @@ pub(super) fn mailbox_recv(args: &Args) -> Result<String, String> {
 /// no session, and the scheduler binds a real session on its next pass, because
 /// credentials and prompts are the host's business and a tool has neither.
 pub(super) fn spawn(args: &Args) -> Result<String, String> {
-    let scope = current_swarm_scope().ok_or(
-        "spawn needs a swarm run, and this call has no session context".to_string(),
-    )?;
+    let scope = current_swarm_scope()
+        .ok_or("spawn needs a swarm run, and this call has no session context".to_string())?;
     let mut store = knowledge_store()?;
     let (run, side) = resolve(&store, &scope)?;
     if side != Role::Orchestrator {
@@ -364,9 +363,7 @@ pub(super) fn spawn(args: &Args) -> Result<String, String> {
         .ensure_worker(&run.id, &role, &agent, &provider, &model)
         .map_err(|error| format!("asking the run for a worker: {error:#}"))?;
     let state = if worker.session_id.is_empty() {
-        format!(
-            "queued on {provider}; the scheduler creates its session on its next pass"
-        )
+        format!("queued on {provider}; the scheduler creates its session on its next pass")
     } else {
         format!("already bound to session {}", worker.session_id)
     };

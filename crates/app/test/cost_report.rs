@@ -198,7 +198,10 @@ fn a_sub_cent_cost_is_distinguished_from_a_zero_cost() {
     };
     // 1000 tokens at $0.1/1M is $0.0001, far below a cent.
     let lines = cost::report_lines(&report, &events, &prices, "s");
-    assert!(lines.iter().any(|line| line.contains("<$0.01")), "{lines:?}");
+    assert!(
+        lines.iter().any(|line| line.contains("<$0.01")),
+        "{lines:?}"
+    );
 }
 
 #[test]
@@ -237,9 +240,12 @@ fn an_unknown_verb_is_a_usage_message_not_a_silent_narrowing() {
     let Some(commands::Command::Cost(action)) = commands::Command::parse("/cost bogus") else {
         panic!("expected a /cost command");
     };
-    let lines = cost_report::report(&store, &action, None, &dir.display().to_string(), None)
-        .unwrap();
-    assert!(lines[0].contains("unknown /cost command 'bogus'"), "{lines:?}");
+    let lines =
+        cost_report::report(&store, &action, None, &dir.display().to_string(), None).unwrap();
+    assert!(
+        lines[0].contains("unknown /cost command 'bogus'"),
+        "{lines:?}"
+    );
     assert!(lines[0].contains("/cost total"), "{lines:?}");
 }
 
@@ -301,8 +307,12 @@ fn only_this_session_is_summed_for_the_session_scope() {
     let mut store = store_in(&dir, None);
     let mine = new_session(&mut store, "m");
     let other = new_session(&mut store, "m");
-    store.record_usage(&mine.id, RequestKind::Chat, "m", 1_000, 100).unwrap();
-    store.record_usage(&other.id, RequestKind::Chat, "m", 9_000, 900).unwrap();
+    store
+        .record_usage(&mine.id, RequestKind::Chat, "m", 1_000, 100)
+        .unwrap();
+    store
+        .record_usage(&other.id, RequestKind::Chat, "m", 9_000, 900)
+        .unwrap();
 
     let session_lines = cost_report::report(
         &store,
@@ -321,7 +331,10 @@ fn only_this_session_is_summed_for_the_session_scope() {
     )
     .unwrap();
 
-    assert!(session_lines[0].contains("1 request(s)"), "{session_lines:?}");
+    assert!(
+        session_lines[0].contains("1 request(s)"),
+        "{session_lines:?}"
+    );
     assert!(total_lines[0].contains("2 request(s)"), "{total_lines:?}");
     assert!(total_lines[0].contains("this database"), "{total_lines:?}");
 }

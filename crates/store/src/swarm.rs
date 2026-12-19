@@ -24,15 +24,15 @@
 
 use std::sync::{Arc, Mutex};
 
-use anyhow::{ensure, Context, Result};
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::connection::Store;
 use mailbox::{
     Actor, ActorKind, Cursor, DeliveryState, Envelope, MessageId, MessageKind, MessageReceipt,
-    NewMessage, Recipient, RecipientKind, ReceiptStatus, RunId,
+    NewMessage, ReceiptStatus, Recipient, RecipientKind, RunId,
 };
 
 /// A SQLite-backed mailbox bound to one swarm run.
@@ -236,12 +236,7 @@ impl mailbox::Mailbox for SqliteMailbox {
         })
     }
 
-    fn receive(
-        &self,
-        recipient: &Recipient,
-        after: Cursor,
-        limit: usize,
-    ) -> Result<Vec<Envelope>> {
+    fn receive(&self, recipient: &Recipient, after: Cursor, limit: usize) -> Result<Vec<Envelope>> {
         let store = self
             .store
             .lock()
@@ -267,8 +262,7 @@ impl mailbox::Mailbox for SqliteMailbox {
             ],
             |row| {
                 Ok(Envelope {
-                    message_id: MessageId::new(row.get::<_, String>(0)?)
-                        .map_err(into_rusqlite)?,
+                    message_id: MessageId::new(row.get::<_, String>(0)?).map_err(into_rusqlite)?,
                     run_id: RunId::new(row.get::<_, String>(1)?).map_err(into_rusqlite)?,
                     task_id: parse_optional_id(row.get(2)?, mailbox::TaskId::new)
                         .map_err(into_rusqlite)?,
@@ -419,7 +413,9 @@ fn parse_actor_kind(value: String) -> Result<ActorKind> {
 
 #[allow(dead_code)]
 fn parse_recipient_kind(value: String) -> Result<RecipientKind> {
-    value.parse::<RecipientKind>().context("parsing recipient kind")
+    value
+        .parse::<RecipientKind>()
+        .context("parsing recipient kind")
 }
 
 #[allow(dead_code)]
@@ -429,7 +425,9 @@ fn parse_message_kind(value: String) -> Result<MessageKind> {
 
 #[allow(dead_code)]
 fn parse_delivery_state(value: String) -> Result<DeliveryState> {
-    value.parse::<DeliveryState>().context("parsing delivery state")
+    value
+        .parse::<DeliveryState>()
+        .context("parsing delivery state")
 }
 
 // --- Store-level swarm API --------------------------------------------------
@@ -664,7 +662,10 @@ impl Store {
                 params![run_id, next.as_str()],
             )
             .context("updating swarm run status")?;
-        ensure!(changed == 1, "run {run_id} disappeared during the status update");
+        ensure!(
+            changed == 1,
+            "run {run_id} disappeared during the status update"
+        );
         tx.commit()?;
 
         self.fetch_run(run_id)?
@@ -730,16 +731,8 @@ impl Store {
               event_type, payload_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
-                event_id,
-                run_id,
-                seq,
-                task_id,
-                worker_id,
-                attempt_id,
-                actor_kind,
-                actor_id,
-                event_type,
-                encoded,
+                event_id, run_id, seq, task_id, worker_id, attempt_id, actor_kind, actor_id,
+                event_type, encoded,
             ],
         )
         .context("inserting swarm event")?;
@@ -799,7 +792,13 @@ impl Store {
              LIMIT ?5",
         )?;
         let rows = stmt.query_map(
-            params![run_id, recipient_kind, recipient_id, after_seq, limit as i64],
+            params![
+                run_id,
+                recipient_kind,
+                recipient_id,
+                after_seq,
+                limit as i64
+            ],
             |row| {
                 Ok(SwarmMessage {
                     id: row.get(0)?,

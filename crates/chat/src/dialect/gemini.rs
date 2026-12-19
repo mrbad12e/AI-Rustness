@@ -22,16 +22,76 @@
 //! REST reference plus the function-calling guide.
 
 use chat_protocol::{ChatMessage, ChatObserver, ContentPart, TokenUsage, ToolCall};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use tools::ToolSpec;
 
 use super::{Authorization, Conversation, Plan, Request, Turn, Wire};
 use crate::retry::Failure;
-use crate::stream::{split_data_url, Assembled, ChatResponseMessage, PayloadError, StreamedOutput, Streamer};
+use crate::stream::{
+    Assembled, ChatResponseMessage, PayloadError, StreamedOutput, Streamer, split_data_url,
+};
 
 /// The largest entry in this API's `Type` enum, used for a schema node this harness
 /// cannot map. See [`to_schema`].
 const UNTYPED: &str = "STRING";
+
+/// The thinking budget, in tokens, for one level.
+///
+/// `thinkingBudget` is a soft limit on reasoning tokens. The numbers are the
+/// harness's long-standing 1024/8192/16384 for low/medium/high so a saved session
+/// keeps its behavior; the levels above `high` saturate because this is already the
+/// top of the useful range for a single reply.
+///
+/// Only the 2.5-era models take a budget at all. Gemini 3 and later replaced it
+/// with `thinking_level`, which they reject a budget alongside, so this is used
+/// behind a model check (see [`uses_thinking_level`]) and not for every model.
+pub(crate) fn budget_for(level: chat_protocol::ThinkingEffort) -> u64 {
+    use chat_protocol::ThinkingEffort;
+    match level {
+        ThinkingEffort::None | ThinkingEffort::Minimal => 1024,
+        ThinkingEffort::Low => 1024,
+        ThinkingEffort::Medium => 8_192,
+        ThinkingEffort::High => 16_384,
+        ThinkingEffort::Xhigh | ThinkingEffort::Max => 32_768,
+    }
+}
+
+/// Whether this model takes a `thinking_level` instead of a token budget.
+///
+/// Gemini 3 introduced the level and deprecated the budget; Gemini 4 rejects a
+/// budget outright, and a request that carries both is an error on either. The
+/// split is therefore by generation, read from the model name, and the default
+/// for an unrecognised name is the budget: it is the shape every older model
+/// accepts, and a wrong guess there is a soft limit rather than a 400.
+pub(crate) fn uses_thinking_level(model: &str) -> bool {
+    let model = model
+        .strip_prefix("models/")
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    // `gemini-3…`, `gemini-4…`, and the named families that followed them.
+    let generation = model
+        .strip_prefix("gemini-")
+        .and_then(|rest| rest.chars().next())
+        .and_then(|first| first.to_digit(10));
+    matches!(generation, Some(3..))
+}
+
+/// This API's spelling of one level, for the models that take `thinking_level`.
+///
+/// The names are the API's own (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`, `XHIGH`) and
+/// they are the same scale as [`chat_protocol::ThinkingEffort`], so the mapping is
+/// one-to-one except at the bottom: `none` has no level of its own, and the
+/// cheapest level is how a model that cannot stop thinking expresses it.
+pub(crate) fn thinking_level(level: chat_protocol::ThinkingEffort) -> &'static str {
+    use chat_protocol::ThinkingEffort;
+    match level {
+        ThinkingEffort::None | ThinkingEffort::Minimal => "MINIMAL",
+        ThinkingEffort::Low => "LOW",
+        ThinkingEffort::Medium => "MEDIUM",
+        ThinkingEffort::High => "HIGH",
+        ThinkingEffort::Xhigh | ThinkingEffort::Max => "XHIGH",
+    }
+}
 
 /// The endpoint, with the model in the path and the SSE selector in the query.
 ///
@@ -112,11 +172,19 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
     // built as one object rather than inserted twice — a second `insert` for
     // `generationConfig` would silently clobber the thinking budget.
     let mut generation = Map::new();
-    if request.thinking {
-        generation.insert(
-            "thinkingConfig".into(),
-            json!({"includeThoughts": true, "thinkingBudget": request.effort.map_or(8192, |e| e.budget())}),
-        );
+    if request.thinking && request.effort != Some(chat_protocol::ThinkingEffort::None) {
+        let thinking_config = if uses_thinking_level(request.model) {
+            json!({
+                "includeThoughts": true,
+                "thinkingLevel": thinking_level(request.effort.unwrap_or(chat_protocol::ThinkingEffort::Medium))
+            })
+        } else {
+            json!({
+                "includeThoughts": true,
+                "thinkingBudget": request.effort.map_or(8192, budget_for)
+            })
+        };
+        generation.insert("thinkingConfig".into(), thinking_config);
     }
     if let Some(cap) = request.max_output_tokens {
         generation.insert("maxOutputTokens".into(), json!(cap));
@@ -299,7 +367,13 @@ pub(crate) fn to_schema(schema: &Value) -> Value {
         // the whole declaration, so only strings are carried over.
         let strings: Vec<Value> = values
             .as_array()
-            .map(|items| items.iter().filter(|item| item.is_string()).cloned().collect())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| item.is_string())
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         if !strings.is_empty() {
             out.insert("enum".into(), Value::Array(strings));
@@ -360,7 +434,10 @@ fn fold_response(parsed: &Value) -> Result<ChatResponseMessage, Failure> {
         for part in parts {
             // `thought: true` marks a reasoning part; the text is display-only (see
             // `assistant_parts`).
-            let is_thought = part.get("thought").and_then(Value::as_bool).unwrap_or(false);
+            let is_thought = part
+                .get("thought")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if let Some(text) = part.get("text").and_then(Value::as_str) {
                 if is_thought {
                     reasoning.push_str(text);
@@ -492,7 +569,10 @@ impl Streamer for GeminiStream<'_> {
         };
         let mut appended = 0usize;
         for part in parts {
-            let is_thought = part.get("thought").and_then(Value::as_bool).unwrap_or(false);
+            let is_thought = part
+                .get("thought")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if let Some(text) = part.get("text").and_then(Value::as_str) {
                 if is_thought {
                     let thinking = self.thinking;
@@ -602,8 +682,14 @@ mod tests {
         let translated = to_schema(&schema);
         assert_eq!(translated["type"], json!("OBJECT"));
         assert_eq!(translated["properties"]["path"]["type"], json!("STRING"));
-        assert_eq!(translated["properties"]["path"]["description"], json!("where"));
-        assert_eq!(translated["properties"]["recursive"]["type"], json!("BOOLEAN"));
+        assert_eq!(
+            translated["properties"]["path"]["description"],
+            json!("where")
+        );
+        assert_eq!(
+            translated["properties"]["recursive"]["type"],
+            json!("BOOLEAN")
+        );
         assert_eq!(translated["properties"]["count"]["type"], json!("INTEGER"));
         assert_eq!(
             translated["properties"]["filter"]["enum"],
@@ -624,7 +710,10 @@ mod tests {
         );
         // An unknown type name is kept as a loose string rather than dropped: the
         // declaration stays callable and the tool validates its own arguments.
-        assert_eq!(to_schema(&json!({"type": "unheard-of"}))["type"], json!("STRING"));
+        assert_eq!(
+            to_schema(&json!({"type": "unheard-of"}))["type"],
+            json!("STRING")
+        );
     }
 
     /// The model is in the path, and a name copied from `/models` already carries
@@ -632,7 +721,11 @@ mod tests {
     #[test]
     fn the_endpoint_puts_the_model_in_the_path_without_doubling_it() {
         assert_eq!(
-            endpoint("https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-pro", false),
+            endpoint(
+                "https://generativelanguage.googleapis.com/v1beta",
+                "gemini-2.5-pro",
+                false
+            ),
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
         );
         assert_eq!(

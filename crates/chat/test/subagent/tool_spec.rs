@@ -21,5 +21,3 @@ fn the_tool_spec_is_the_one_the_parser_reads() {
 }
 
 // ----------------------------------------------------------- the observer
-
-

@@ -9,8 +9,8 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
-use anyhow::Result;
 use agents::AgentStore;
+use anyhow::Result;
 use chat::{
     CancelToken, ChatMessage, ChatObserver, Role, SessionOptions, Steering, SubagentEvent,
     SubagentInfo, complete,
@@ -34,23 +34,23 @@ use app::{clip, prompt_parts, remember_active, short_session_id};
 use repl::{activate_agent, compact_history, run_once_report, window_suffix};
 use repl::{apply_memorize, plan_memorize};
 
-mod slash;
+mod clear;
+mod dispatch;
+mod mcp_flow;
 mod observer;
 mod provider;
 mod session;
+mod slash;
 mod turn;
-mod mcp_flow;
-mod clear;
-mod dispatch;
 
-use slash::*;
+use clear::*;
+use dispatch::*;
+use mcp_flow::*;
 use observer::*;
 use provider::*;
 use session::*;
+use slash::*;
 use turn::*;
-use mcp_flow::*;
-use clear::*;
-use dispatch::*;
 
 /// Show a `/schedule` report in the transcript.
 ///
@@ -293,14 +293,7 @@ pub async fn run_chat(
     push_compacted_boundary(store, &session, &mut app);
 
     let mut chat = ChatSession::new(
-        store,
-        session,
-        api_key,
-        options,
-        history,
-        next_seq,
-        app,
-        terminal,
+        store, session, api_key, options, history, next_seq, app, terminal,
     );
     let mut state = LoopState::default();
     let mut context_alert = context::ContextAlert::default();
@@ -327,7 +320,9 @@ pub async fn run_chat(
             dirty = true;
         }
 
-        if let Some(text) = state.prefill_drained(std::mem::take(&mut polled.steer_drained), chat.app()) {
+        if let Some(text) =
+            state.prefill_drained(std::mem::take(&mut polled.steer_drained), chat.app())
+        {
             state.steer_queue.push(text);
         }
 
@@ -428,10 +423,10 @@ pub async fn run_chat(
         }
 
         {
-                let (session, api_key) = (chat.row().clone(), chat.key().to_string());
-                let app = chat.app();
-                dirty |= state.pump_generation(client, &session, api_key, app);
-            }
+            let (session, api_key) = (chat.row().clone(), chat.key().to_string());
+            let app = chat.app();
+            dirty |= state.pump_generation(client, &session, api_key, app);
+        }
 
         // A background shell finishes without any chat update, so the loop has to
         // poll for it; `tick` reports whether reaping one changed the screen.
@@ -595,7 +590,10 @@ fn run_editor(name: &str, chat: &mut ChatSession<'_>, reader: &EventReader) {
             reader.resume();
             match result {
                 Ok(true) => format!("Edited {}.", path.display()),
-                Ok(false) => format!("The editor exited with an error while editing {}.", path.display()),
+                Ok(false) => format!(
+                    "The editor exited with an error while editing {}.",
+                    path.display()
+                ),
                 Err(error) => format!("Could not run the editor for skill '{}': {}", name, error),
             }
         }
@@ -613,11 +611,20 @@ fn run_editor(name: &str, chat: &mut ChatSession<'_>, reader: &EventReader) {
 /// Opens a saved workflow TOML in `$EDITOR`, then re-reads and re-validates it
 /// in place. The editor needs raw mode off and stdin, so the background reader
 /// is paused for the duration.
-fn run_workflow_editor(workflow: commands::Workflow, chat: &mut ChatSession<'_>, reader: &EventReader) {
-    let path = match commands::WorkflowStore::default().and_then(|store| store.workflow_path(&workflow.name)) {
+fn run_workflow_editor(
+    workflow: commands::Workflow,
+    chat: &mut ChatSession<'_>,
+    reader: &EventReader,
+) {
+    let path = match commands::WorkflowStore::default()
+        .and_then(|store| store.workflow_path(&workflow.name))
+    {
         Ok(path) => path,
         Err(error) => {
-            chat.error(format!("Could not open workflow '{}': {error:#}", workflow.name));
+            chat.error(format!(
+                "Could not open workflow '{}': {error:#}",
+                workflow.name
+            ));
             return;
         }
     };
@@ -638,15 +645,23 @@ fn run_workflow_editor(workflow: commands::Workflow, chat: &mut ChatSession<'_>,
                 Err(error) => {
                     let message = error.to_string();
                     if message.contains("does not match its filename") {
-                        format!("{message}\n  Hint: the workflow name inside the file no longer matches the filename. The file was not moved or deleted — edit the name back, or rename the file to match, then try again.")
+                        format!(
+                            "{message}\n  Hint: the workflow name inside the file no longer matches the filename. The file was not moved or deleted — edit the name back, or rename the file to match, then try again."
+                        )
                     } else {
                         format!("{message}")
                     }
                 }
             }
         }
-        Ok(false) => format!("The editor exited with an error while editing {}.", path.display()),
-        Err(error) => format!("Could not run the editor for workflow '{}': {}", workflow.name, error),
+        Ok(false) => format!(
+            "The editor exited with an error while editing {}.",
+            path.display()
+        ),
+        Err(error) => format!(
+            "Could not run the editor for workflow '{}': {}",
+            workflow.name, error
+        ),
     };
     if outcome.starts_with("Could not") {
         chat.error(outcome);

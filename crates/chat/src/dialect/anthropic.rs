@@ -21,12 +21,14 @@
 //! The API reference this follows is `platform.claude.com/docs/en/api/messages`.
 
 use chat_protocol::{ChatMessage, ChatObserver, ContentPart, Role, TokenUsage, ToolCall};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use tools::ToolSpec;
 
 use super::{Authorization, Conversation, Plan, Request, Turn, Wire};
 use crate::retry::Failure;
-use crate::stream::{split_data_url, Assembled, ChatResponseMessage, PayloadError, StreamedOutput, Streamer};
+use crate::stream::{
+    Assembled, ChatResponseMessage, PayloadError, StreamedOutput, Streamer, split_data_url,
+};
 
 /// The `anthropic-version` this module speaks.
 ///
@@ -51,6 +53,16 @@ pub(crate) const MAX_TOKENS: u64 = 64_000;
 /// it. The two are therefore coupled: a budget larger than [`MAX_TOKENS`] would make
 /// every request a 400, so it is clamped.
 pub(crate) const THINKING_BUDGET: u64 = 8_000;
+
+/// Per-level extended-thinking budgets for models that still accept that shape.
+pub(crate) fn budget_for(level: chat_protocol::ThinkingEffort) -> u64 {
+    use chat_protocol::ThinkingEffort;
+    match level {
+        ThinkingEffort::None | ThinkingEffort::Minimal | ThinkingEffort::Low => 1_024,
+        ThinkingEffort::Medium => 8_192,
+        ThinkingEffort::High | ThinkingEffort::Xhigh | ThinkingEffort::Max => 16_384,
+    }
+}
 
 /// The endpoint: `{base}/messages`.
 ///
@@ -112,7 +124,7 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
         };
         body.insert("tool_choice".into(), json!({"type": kind}));
     }
-    if request.thinking {
+    if request.thinking && request.effort != Some(chat_protocol::ThinkingEffort::None) {
         // Only the two fields the API requires; `enabled` with a budget. A budget
         // at or above `max_tokens` is rejected, so the clamp is not optional.
         body.insert(
@@ -123,7 +135,7 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
                 // was set) wins over the effort.
                 "budget_tokens": request
                     .effort
-                    .map_or(THINKING_BUDGET, |e| e.budget())
+                    .map_or(8_192, budget_for)
                     .min(max_tokens / 2)
             }),
         );
@@ -177,7 +189,9 @@ pub(crate) fn json_schema_for(schema: &Value) -> Value {
             harden(&mut out);
             out
         }
-        _ => json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false}),
+        _ => {
+            json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false})
+        }
     }
 }
 
@@ -387,10 +401,15 @@ fn fold_blocks(blocks: &[Value]) -> ChatResponseMessage {
     let mut reasoning = String::new();
     let mut calls: Vec<ToolCall> = Vec::new();
     for block in blocks {
-        match block.get("type").and_then(Value::as_str).unwrap_or_default() {
+        match block
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+        {
             "text" => content.push_str(block.get("text").and_then(Value::as_str).unwrap_or("")),
-            "thinking" => reasoning
-                .push_str(block.get("thinking").and_then(Value::as_str).unwrap_or("")),
+            "thinking" => {
+                reasoning.push_str(block.get("thinking").and_then(Value::as_str).unwrap_or(""))
+            }
             "tool_use" => {
                 let id = block
                     .get("id")
@@ -492,7 +511,10 @@ impl Streamer for AnthropicStream<'_> {
             });
         }
 
-        let event = parsed.get("type").and_then(Value::as_str).unwrap_or_default();
+        let event = parsed
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         match event {
             "message_start" => {
                 // The prompt count is only ever here; the closing `message_delta`
@@ -506,7 +528,11 @@ impl Streamer for AnthropicStream<'_> {
             "content_block_start" => {
                 let index = parsed.get("index").and_then(Value::as_u64).unwrap_or(0);
                 if let Some(block) = parsed.get("content_block") {
-                    match block.get("type").and_then(Value::as_str).unwrap_or_default() {
+                    match block
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                    {
                         "tool_use" => {
                             let call = self.assembled.tool_calls.len();
                             self.call_for_block.insert(index, call);
@@ -535,11 +561,8 @@ impl Streamer for AnthropicStream<'_> {
                             if let Some(text) = block.get("thinking").and_then(Value::as_str) {
                                 let thinking = self.thinking;
                                 let text = text.to_string();
-                                self.assembled.push_reasoning(
-                                    &text,
-                                    thinking,
-                                    self.observer,
-                                );
+                                self.assembled
+                                    .push_reasoning(&text, thinking, self.observer);
                             }
                         }
                         _ => {}
@@ -551,7 +574,11 @@ impl Streamer for AnthropicStream<'_> {
                 let Some(delta) = parsed.get("delta") else {
                     return Ok(());
                 };
-                match delta.get("type").and_then(Value::as_str).unwrap_or_default() {
+                match delta
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                {
                     "text_delta" => {
                         if let Some(text) = delta.get("text").and_then(Value::as_str) {
                             let text = text.to_string();
@@ -570,9 +597,7 @@ impl Streamer for AnthropicStream<'_> {
                         // The arguments arrive as a fragmented JSON *string*, which
                         // is what the harness stores and replays, so the fragments
                         // concatenate verbatim.
-                        if let Some(slice) =
-                            delta.get("partial_json").and_then(Value::as_str)
-                        {
+                        if let Some(slice) = delta.get("partial_json").and_then(Value::as_str) {
                             let call = self.call_for_block.get(&index).copied().unwrap_or(0);
                             let slot = self.assembled.call_slot(call);
                             slot.function.arguments.push_str(slice);

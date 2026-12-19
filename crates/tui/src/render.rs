@@ -34,10 +34,8 @@ mod transcript;
 pub(crate) mod wrap;
 
 use commands::draw_commands;
-use decision::{
-    decision_modal, draw_decision_prompt, draw_decisions_pane, decisions_status,
-};
-use input::{draw_input, InputLayout};
+use decision::{decision_modal, decisions_status, draw_decision_prompt, draw_decisions_pane};
+use input::{InputLayout, draw_input};
 use shells::draw_shells;
 use subagents::{draw_subagents_pane, subagents_status};
 use todos::{draw_todos_pane, todos_pane_height, todos_status};
@@ -55,7 +53,6 @@ const TRANSCRIPT_MIN_COLS: usize = 40;
 const SECTION_TITLE: usize = 1;
 /// The least a sub-agent section is worth showing: header plus one detail row.
 const SUBAGENT_MIN_ROWS: usize = 3;
-
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
@@ -190,8 +187,9 @@ impl Screen {
 
         let prompt_open = app.decision_prompt().is_some();
         let wide_enough = width >= TODO_PANE_MIN_WIDTH;
-        let pane_visible =
-            !prompt_open && wide_enough && (app.todos_panel() || app.subagents_panel() || app.decisions_panel());
+        let pane_visible = !prompt_open
+            && wide_enough
+            && (app.todos_panel() || app.subagents_panel() || app.decisions_panel());
         let pane_width = if pane_visible {
             (width / 3)
                 .clamp(TODO_PANE_MIN_COLS, TODO_PANE_MAX_COLS)
@@ -204,7 +202,10 @@ impl Screen {
         // Reserved up front, so the wrap cache is keyed by a steady width.
         let text_width = body_width.max(1);
 
-        let menu_rows = command_rows.max(mention_rows).max(prompt_rows).max(permission_rows);
+        let menu_rows = command_rows
+            .max(mention_rows)
+            .max(prompt_rows)
+            .max(permission_rows);
         let status_y = height.saturating_sub(input_rows + 1 + menu_rows);
         Self {
             width,
@@ -248,8 +249,11 @@ impl Screen {
     /// Wraps the transcript, anchors a scrolled view, and draws the rows that fit.
     fn draw_transcript(&self, out: &mut impl Write, app: &mut App) -> io::Result<()> {
         let show_tool_output = app.shows_tool_output();
-        let (lines, entry_indices) =
-            cached_wrapped_lines(app.transcript_entries_mut(), self.text_width, show_tool_output);
+        let (lines, entry_indices) = cached_wrapped_lines(
+            app.transcript_entries_mut(),
+            self.text_width,
+            show_tool_output,
+        );
         let transcript_rows = self.status_y.saturating_sub(1);
 
         // Growth since the last frame is carried before the offset is clamped, so
@@ -266,7 +270,9 @@ impl Screen {
             0
         };
         app.view.note_growth(growth);
-        let scroll = app.view.settle(lines.len(), transcript_rows, self.text_width);
+        let scroll = app
+            .view
+            .settle(lines.len(), transcript_rows, self.text_width);
 
         let end = lines.len().saturating_sub(scroll);
         let start = end.saturating_sub(transcript_rows);
@@ -423,7 +429,12 @@ impl Screen {
                 },
                 subagent_collapsed,
             ),
-            (todo_wants, minimum(todo_wants, todo_collapsed, 2), todo_natural, todo_collapsed),
+            (
+                todo_wants,
+                minimum(todo_wants, todo_collapsed, 2),
+                todo_natural,
+                todo_collapsed,
+            ),
             (
                 decisions_wants,
                 minimum(decisions_wants, decisions_collapsed, 2),
@@ -440,7 +451,14 @@ impl Screen {
     /// The `├─` rule between two sections.
     fn draw_divider(&self, out: &mut impl Write, row: usize, separator: Style) -> io::Result<()> {
         let rule = format!("├{}", "─".repeat(self.pane_width));
-        draw_text_at(out, self.body_width, row, self.pane_width + 1, separator, &rule)
+        draw_text_at(
+            out,
+            self.body_width,
+            row,
+            self.pane_width + 1,
+            separator,
+            &rule,
+        )
     }
 
     fn draw_status(&self, out: &mut impl Write, app: &App) -> io::Result<()> {
@@ -726,7 +744,9 @@ impl<'a> StatusBar<'a> {
             }));
         }
         if self.app.shell_picker().is_some() {
-            return Some(Cow::Borrowed("Shells  ·  ↑/↓ move  ·  Ctrl-D kill  ·  Ctrl-B/Esc close"));
+            return Some(Cow::Borrowed(
+                "Shells  ·  ↑/↓ move  ·  Ctrl-D kill  ·  Ctrl-B/Esc close",
+            ));
         }
         if let Some(menu) = self.app.command_menu() {
             return Some(Cow::Owned(format!(
@@ -787,7 +807,10 @@ impl<'a> StatusBar<'a> {
         );
         let running = self.app.running_shells();
         if running > 0 {
-            modes.push_str(&format!("  {running} {} running", if running == 1 { "shell" } else { "shells" }));
+            modes.push_str(&format!(
+                "  {running} {} running",
+                if running == 1 { "shell" } else { "shells" }
+            ));
         }
         self.spans.push(self.dim(&modes));
     }
@@ -795,20 +818,19 @@ impl<'a> StatusBar<'a> {
     fn push_context(&mut self) {
         if let Some(usage) = self.app.context_usage() {
             self.spans.push(self.dim("  ctx "));
-            self.spans.push(Span::new(
-                usage.text.clone(),
-                context_style(usage.level),
-            ));
+            self.spans
+                .push(Span::new(usage.text.clone(), context_style(usage.level)));
         }
     }
 
     fn push_hints(&mut self) {
         if self.app.busy() {
-            self.spans.push(self.dim(if self.app.focused_subagent().is_none() {
-                "  Enter steer  Ctrl-B background  Esc interrupt"
-            } else {
-                "  Enter steer"
-            }));
+            self.spans
+                .push(self.dim(if self.app.focused_subagent().is_none() {
+                    "  Enter steer  Ctrl-B background  Esc interrupt"
+                } else {
+                    "  Enter steer"
+                }));
         } else {
             self.spans.push(self.dim("  Ctrl-B shells"));
         }

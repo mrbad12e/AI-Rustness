@@ -16,7 +16,8 @@ use super::draw_spans;
 use super::wrap::{spans_width, wrap_spans};
 
 /// The keys row, spelled out.
-const KEYS: &str = "[y] allow once   [a] allow for this session   [p] allow for this project   [n] deny";
+const KEYS: &str =
+    "[y] allow once   [a] allow for this session   [p] allow for this project   [n] deny";
 /// The same four answers when the terminal cannot hold the full row. Shortening
 /// it beats clipping it: `[n] deny` is the last cell of `KEYS`, so a clip would
 /// drop exactly the answer that refuses the call.
@@ -114,7 +115,9 @@ impl PermissionPrompt {
         let mut header = self.wrap(self.header(), width);
         let first = header.remove(0);
         let grant = self.wrap_optional(self.grant(), width).unwrap_or_default();
-        let warning = self.wrap_optional(self.warning(), width).unwrap_or_default();
+        let warning = self
+            .wrap_optional(self.warning(), width)
+            .unwrap_or_default();
 
         let mut budget = rows.saturating_sub(2);
         let warn_n = warning.len().min(budget);

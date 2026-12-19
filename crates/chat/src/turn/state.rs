@@ -74,4 +74,3 @@ impl Steering {
 /// monomorphic instead of generic over the approver, which would make the
 /// recursion in [`run_turn_with`] infinitely sized.
 pub type ApprovalFlow<'a> = &'a mut (dyn Approver + 'a);
-

@@ -14,9 +14,9 @@
 
 use std::path::PathBuf;
 
-use chat::CancelToken;
-use store::{SwarmStatus, Store};
 use crate::{Candidates, Limits, RunRequest, start};
+use chat::CancelToken;
+use store::{Store, SwarmStatus};
 
 /// A temp database directory that deletes itself.
 ///
@@ -104,8 +104,17 @@ async fn a_goal_is_planned_and_the_plan_lands_in_the_ledger() {
         .expect("the fixture returns a valid plan");
 
     assert_eq!(started.rounds, 1, "a good plan costs one round");
-    let ids: Vec<&str> = started.plan.tasks.iter().map(|task| task.id.as_str()).collect();
-    assert_eq!(ids, vec!["t1", "t2"], "execution order: t1 before its dependant");
+    let ids: Vec<&str> = started
+        .plan
+        .tasks
+        .iter()
+        .map(|task| task.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["t1", "t2"],
+        "execution order: t1 before its dependant"
+    );
     assert_eq!(started.plan.tasks[1].depends_on, vec!["t1".to_string()]);
 
     // The ledger, in order: created, planning, accepted, stored, active.
@@ -115,7 +124,13 @@ async fn a_goal_is_planned_and_the_plan_lands_in_the_ledger() {
         .collect();
     assert_eq!(
         kinds,
-        vec!["run_created", "run_status", "plan_accepted", "plan_stored", "run_status"],
+        vec![
+            "run_created",
+            "run_status",
+            "plan_accepted",
+            "plan_stored",
+            "run_status"
+        ],
         "{kinds:?}"
     );
 
@@ -130,8 +145,14 @@ async fn a_goal_is_planned_and_the_plan_lands_in_the_ledger() {
         .find(|(kind, _)| kind == "plan_accepted")
         .map(|(_, payload)| payload)
         .unwrap();
-    assert!(accepted.contains("\"title\":\"Read the parser\""), "{accepted}");
-    assert!(accepted.contains("\"capability\":\"repo_readonly\""), "{accepted}");
+    assert!(
+        accepted.contains("\"title\":\"Read the parser\""),
+        "{accepted}"
+    );
+    assert!(
+        accepted.contains("\"capability\":\"repo_readonly\""),
+        "{accepted}"
+    );
     assert!(accepted.contains("\"depends_on\":[\"t1\"]"), "{accepted}");
 
     // The orchestrator's tokens are attributed to its own session with the swarm kind,
@@ -188,7 +209,10 @@ async fn a_run_that_never_plans_is_failed_with_the_last_audit() {
         .await
         .expect_err("prose is never a plan");
     let message = format!("{error:#}");
-    assert!(message.contains("no acceptable plan after 3 attempt(s)"), "{message}");
+    assert!(
+        message.contains("no acceptable plan after 3 attempt(s)"),
+        "{message}"
+    );
     assert!(message.contains("unreadable-reply"), "{message}");
 
     // Nothing was left in `planning`: a refused run terminates, which is the edge §4
@@ -332,7 +356,13 @@ async fn live_review_plans_with_chat_and_decides_with_decisions_endpoint() {
         result.run_id, result.outcome, result.tasks, result.answer
     );
     let decisions = store.list_decisions(&result.run_id).unwrap();
-    eprintln!("decisions: {:?}", decisions.iter().map(|d| &d.applied_event).collect::<Vec<_>>());
+    eprintln!(
+        "decisions: {:?}",
+        decisions
+            .iter()
+            .map(|d| &d.applied_event)
+            .collect::<Vec<_>>()
+    );
     assert!(!decisions.is_empty(), "at least one decision turn");
     assert_eq!(result.outcome, "completed", "review outcome: {result:?}");
     assert!(!result.answer.trim().is_empty(), "synthesized answer");

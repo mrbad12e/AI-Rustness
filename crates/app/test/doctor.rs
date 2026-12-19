@@ -15,17 +15,38 @@ use crate::doctor::{Check, Local, Status, local_checks, report_lines};
 
 #[test]
 fn tool_usage_splits_children_and_counts_only_successful_misses() {
-    use store::{NewSession, NewMessage};
+    use store::{NewMessage, NewSession};
     let mut scratch = temp_store();
     let db = &mut scratch.store;
-    assert!(crate::doctor::tool_usage(&db).detail.contains("last 0 results"));
-    let root = db.create_session(NewSession { options_json: "{}", ..Default::default() }).unwrap();
-    let child = db.create_session(NewSession { parent_id: &root.id, options_json: "{}", ..Default::default() }).unwrap();
+    assert!(
+        crate::doctor::tool_usage(&db)
+            .detail
+            .contains("last 0 results")
+    );
+    let root = db
+        .create_session(NewSession {
+            options_json: "{}",
+            ..Default::default()
+        })
+        .unwrap();
+    let child = db
+        .create_session(NewSession {
+            parent_id: &root.id,
+            options_json: "{}",
+            ..Default::default()
+        })
+        .unwrap();
     let miss = "[tool result: recall]\nNo stored message matches 'q'";
-    for (id, seq, error) in [(&root.id, 1, false), (&child.id, 1, true), (&child.id, 2, false)] {
-        db.append_message(id, seq, &NewMessage::tool("id", "recall", miss, error)).unwrap();
+    for (id, seq, error) in [
+        (&root.id, 1, false),
+        (&child.id, 1, true),
+        (&child.id, 2, false),
+    ] {
+        db.append_message(id, seq, &NewMessage::tool("id", "recall", miss, error))
+            .unwrap();
     }
-    db.append_message(&root.id, 2, &NewMessage::user(miss)).unwrap();
+    db.append_message(&root.id, 2, &NewMessage::user(miss))
+        .unwrap();
     assert_eq!(db.recent_tool_results(1).unwrap().len(), 1);
     let check = crate::doctor::tool_usage(&db);
     assert!(check.detail.contains("recall: 1/2/1/2"), "{}", check.detail);
@@ -108,14 +129,21 @@ fn an_empty_provider_table_is_a_failure_that_names_the_fix() {
     });
     let providers = find(&checks, "providers");
     assert_eq!(providers.status, Status::Fail);
-    assert!(providers.detail.contains("/provider"), "{}", providers.detail);
+    assert!(
+        providers.detail.contains("/provider"),
+        "{}",
+        providers.detail
+    );
 }
 
 #[test]
 fn a_usable_provider_passes_and_a_missing_key_does_not() {
     let scratch = temp_store();
     let mut config = AgentsConfig::new();
-    config.insert("acme".to_string(), provider("secret", "http://localhost/v1"));
+    config.insert(
+        "acme".to_string(),
+        provider("secret", "http://localhost/v1"),
+    );
 
     let checks = local_checks(&Local {
         config: &config,
@@ -139,7 +167,11 @@ fn a_usable_provider_passes_and_a_missing_key_does_not() {
     });
     let providers = find(&checks, "providers");
     assert_eq!(providers.status, Status::Fail);
-    assert!(providers.detail.contains("no API key"), "{}", providers.detail);
+    assert!(
+        providers.detail.contains("no API key"),
+        "{}",
+        providers.detail
+    );
 }
 
 #[test]
@@ -178,7 +210,10 @@ fn no_recorded_active_model_is_a_warning_not_a_failure() {
     // say the harness is broken when it is only unconfigured for the next start.
     let scratch = temp_store();
     let mut config = AgentsConfig::new();
-    config.insert("acme".to_string(), provider("secret", "http://localhost/v1"));
+    config.insert(
+        "acme".to_string(),
+        provider("secret", "http://localhost/v1"),
+    );
     let checks = local_checks(&Local {
         config: &config,
         active: None,

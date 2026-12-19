@@ -24,7 +24,9 @@ impl Drop for Scratch {
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn scratch(name: &str) -> (std::sync::MutexGuard<'static, ()>, Scratch) {
-    let guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = std::env::temp_dir().join(format!(
         "my-rust-harness-migrate-{}-{name}",
         std::process::id()
@@ -68,9 +70,16 @@ fn the_move_is_idempotent() {
     let agents = home.0.join(".agents");
     fs::write(agents.join("config.json"), "{}").unwrap();
 
-    assert_eq!(crate::config::migrate_legacy_credentials().unwrap().len(), 1);
+    assert_eq!(
+        crate::config::migrate_legacy_credentials().unwrap().len(),
+        1
+    );
     // Nothing left to move, and no error.
-    assert!(crate::config::migrate_legacy_credentials().unwrap().is_empty());
+    assert!(
+        crate::config::migrate_legacy_credentials()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -89,7 +98,10 @@ fn an_existing_credential_file_is_not_overwritten() {
         fs::read_to_string(credential.join("config.json")).unwrap(),
         "new"
     );
-    assert_eq!(fs::read_to_string(agents.join("config.json")).unwrap(), "old");
+    assert_eq!(
+        fs::read_to_string(agents.join("config.json")).unwrap(),
+        "old"
+    );
 }
 
 #[test]

@@ -63,9 +63,11 @@ impl Palette {
             return Ok(());
         }
 
-        let label_width = self
-            .column_width(0)
-            .min(width.saturating_sub(self.description_width(width) + 4).max(1));
+        let label_width = self.column_width(0).min(
+            width
+                .saturating_sub(self.description_width(width) + 4)
+                .max(1),
+        );
         let hint_width = self.hint_column_width(label_width, width);
 
         let selected = self.selected.min(self.rows.len() - 1);
@@ -109,11 +111,7 @@ impl Palette {
             })
             .max()
             .unwrap_or(0);
-        if column == 0 {
-            width.max(10)
-        } else {
-            width
-        }
+        if column == 0 { width.max(10) } else { width }
     }
 
     fn description_width(&self, width: usize) -> usize {
@@ -128,11 +126,7 @@ impl Palette {
             return 0;
         }
         let available = width.saturating_sub(label_width + 3 + self.description_width(width));
-        if available < 3 {
-            0
-        } else {
-            raw.min(available)
-        }
+        if available < 3 { 0 } else { raw.min(available) }
     }
 
     /// Rows scroll around the selection once they overflow the budget.

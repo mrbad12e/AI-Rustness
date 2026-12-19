@@ -194,10 +194,7 @@ mod tests {
             Dialect::OpenAi.after_chat_completions_disabled(),
             Some(Dialect::Responses)
         );
-        assert_eq!(
-            Dialect::Responses.after_chat_completions_disabled(),
-            None
-        );
+        assert_eq!(Dialect::Responses.after_chat_completions_disabled(), None);
         assert_eq!(Dialect::Anthropic.after_chat_completions_disabled(), None);
         assert_eq!(Dialect::Gemini.after_chat_completions_disabled(), None);
         // And the endpoint knowledge used by the one-shot paths agrees.
@@ -228,10 +225,7 @@ mod tests {
             Dialect::Gemini
         );
         assert_eq!(Dialect::infer("https://api.openai.com/v1"), Dialect::OpenAi);
-        assert_eq!(
-            Dialect::infer("http://localhost:11434/v1"),
-            Dialect::OpenAi
-        );
+        assert_eq!(Dialect::infer("http://localhost:11434/v1"), Dialect::OpenAi);
         // An OpenAI-compatible proxy that hosts a Claude model stays OpenAI: what
         // matters is the wire format, not whose weights answer.
         assert_eq!(

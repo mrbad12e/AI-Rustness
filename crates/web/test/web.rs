@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::{Config, DEFAULT_PORT};
 use agents::{Agent, AgentStore};
 use commands::WorkflowStore;
 use serde_json::json;
-use crate::{Config, DEFAULT_PORT};
 
 /// Temporary directory removed on drop. Cleanup errors are ignored.
 struct Scratch {
@@ -262,10 +262,7 @@ async fn token_is_required_when_configured() {
 async fn workflow_and_mcp_read_endpoints() {
     let scratch = Scratch::new("reads");
     let config = test_config(&scratch, None);
-    let workflow_path = config
-        .workflows
-        .dir()
-        .join("smoke.toml");
+    let workflow_path = config.workflows.dir().join("smoke.toml");
     std::fs::create_dir_all(config.workflows.dir()).expect("workflow dir");
     std::fs::write(
         &workflow_path,
@@ -274,7 +271,12 @@ async fn workflow_and_mcp_read_endpoints() {
     .expect("write workflow");
 
     // Global MCP manifest with a secret-looking env value.
-    let mcp_dir = config.home.as_ref().expect("home").join(".agents").join("mcp");
+    let mcp_dir = config
+        .home
+        .as_ref()
+        .expect("home")
+        .join(".agents")
+        .join("mcp");
     std::fs::create_dir_all(&mcp_dir).expect("mcp dir");
     std::fs::write(
         mcp_dir.join("demo.json"),

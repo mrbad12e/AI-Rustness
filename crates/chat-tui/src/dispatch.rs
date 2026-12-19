@@ -96,9 +96,19 @@ pub(super) async fn run_submission(
     parts.append(&mut state.steer_queue);
     let prompt = parts.join("\n\n");
     run_turn(
-        chat, state, Submission::Typed { text: &prompt, display: None },
-        client, updates_tx, events, updates, context_alert,
-    ).await
+        chat,
+        state,
+        Submission::Typed {
+            text: &prompt,
+            display: None,
+        },
+        client,
+        updates_tx,
+        events,
+        updates,
+        context_alert,
+    )
+    .await
 }
 
 /// A fresh turn, with the gauge refreshed and the thresholds checked afterwards.
@@ -131,7 +141,8 @@ async fn run_turn(
         return Ok(SubmissionResult::Quit);
     }
     if !init
-        && chat.auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
+        && chat
+            .auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
             .await?
     {
         return Ok(SubmissionResult::Quit);
@@ -154,9 +165,19 @@ async fn run_command(
 ) -> Result<SubmissionResult> {
     match chat.handle_command(input)? {
         CommandOutcome::None => Ok(SubmissionResult::Continue),
-        CommandOutcome::Init => run_turn(
-            chat, state, Submission::Init, client, updates_tx, events, updates, context_alert,
-        ).await,
+        CommandOutcome::Init => {
+            run_turn(
+                chat,
+                state,
+                Submission::Init,
+                client,
+                updates_tx,
+                events,
+                updates,
+                context_alert,
+            )
+            .await
+        }
         CommandOutcome::Compact => {
             let quit = chat
                 .run_compact(client, updates_tx, events, updates)
@@ -205,19 +226,19 @@ async fn run_command(
             run_memory_command(chat, action);
             Ok(SubmissionResult::Continue)
         }
-        CommandOutcome::Dream => {
-            Ok(run_dream_command(chat, client, updates_tx).await)
+        CommandOutcome::Dream => Ok(run_dream_command(chat, client, updates_tx).await),
+        CommandOutcome::Clear => {
+            run_clear_command(
+                chat,
+                state,
+                client,
+                updates_tx,
+                events,
+                updates,
+                context_alert,
+            )
+            .await
         }
-        CommandOutcome::Clear => run_clear_command(
-            chat,
-            state,
-            client,
-            updates_tx,
-            events,
-            updates,
-            context_alert,
-        )
-        .await,
         CommandOutcome::New => {
             chat.start_new()?;
             state.steer_queue.clear();
@@ -244,8 +265,9 @@ async fn run_command(
             chat.app().apply(Update::Busy(false));
             // One replacing block: a second `/doctor` should replace the previous
             // report instead of stacking another five rows.
-            chat.app()
-                .apply(Update::InfoBlock(app::doctor::report_lines(&checks).join("\n")));
+            chat.app().apply(Update::InfoBlock(
+                app::doctor::report_lines(&checks).join("\n"),
+            ));
             Ok(SubmissionResult::Continue)
         }
         CommandOutcome::Embed(action) => {
@@ -265,7 +287,13 @@ async fn run_command(
         }
         CommandOutcome::Export(request) => {
             let dir = PathBuf::from(chat::launch_dir());
-            match app::transcript::export(chat.row(), chat.history(), request.format, request.path.as_deref(), &dir) {
+            match app::transcript::export(
+                chat.row(),
+                chat.history(),
+                request.format,
+                request.path.as_deref(),
+                &dir,
+            ) {
                 Ok(outcome) => chat.info(format!(
                     "Exported {} message(s) as {} to {} ({} chars).",
                     outcome.messages,
@@ -278,7 +306,16 @@ async fn run_command(
             Ok(SubmissionResult::Continue)
         }
         CommandOutcome::Import(path) => {
-            run_import(chat, &path, client, updates_tx, events, updates, context_alert).await
+            run_import(
+                chat,
+                &path,
+                client,
+                updates_tx,
+                events,
+                updates,
+                context_alert,
+            )
+            .await
         }
         CommandOutcome::Review(path) => {
             let quit = chat
@@ -293,12 +330,21 @@ async fn run_command(
         CommandOutcome::Loop(request) => {
             state.cancel.reset();
             let quit = chat
-                .run_loop(client, request, &state.steering, &state.cancel, updates_tx, events, updates)
+                .run_loop(
+                    client,
+                    request,
+                    &state.steering,
+                    &state.cancel,
+                    updates_tx,
+                    events,
+                    updates,
+                )
                 .await?;
             if matches!(quit, TurnOutcome::Quit) {
                 return Ok(SubmissionResult::Quit);
             }
-            if chat.auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
+            if chat
+                .auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
                 .await?
             {
                 return Ok(SubmissionResult::Quit);
@@ -506,13 +552,15 @@ fn run_memory_command(chat: &mut ChatSession<'_>, action: commands::MemoryAction
                 }
             }
         }
-        commands::MemoryAction::Edit(id, body) => match edit_memory_by_prefix(&memory, &id, &body) {
-            Ok(edited) => chat.info(format!(
-                "Edited memory {}. It applies on the next history build.",
-                short_id(&edited)
-            )),
-            Err(error) => chat.error(format!("Could not edit memory: {:#}", error)),
-        },
+        commands::MemoryAction::Edit(id, body) => {
+            match edit_memory_by_prefix(&memory, &id, &body) {
+                Ok(edited) => chat.info(format!(
+                    "Edited memory {}. It applies on the next history build.",
+                    short_id(&edited)
+                )),
+                Err(error) => chat.error(format!("Could not edit memory: {:#}", error)),
+            }
+        }
         commands::MemoryAction::EditFile(id) => {
             // The TUI has no editor integration, so it names the file path the
             // same way the REPL does.
@@ -548,11 +596,15 @@ async fn run_dream_command(
     updates_tx: &Sender<Update>,
 ) -> SubmissionResult {
     let mut observer = TuiObserver {
-            tx: updates_tx.clone(),
-            current_child: None,
-        };
+        tx: updates_tx.clone(),
+        current_child: None,
+    };
     let mut usage = None;
-    let (row, key, launch_dir) = (chat.row().clone(), chat.key().to_string(), chat::launch_dir());
+    let (row, key, launch_dir) = (
+        chat.row().clone(),
+        chat.key().to_string(),
+        chat::launch_dir(),
+    );
     let dreamed = crate::dream::run_dream(
         client,
         &row,
@@ -658,9 +710,7 @@ async fn run_clear_command(
                     "Removed the unwritten HANDOFF.md so it is not injected into the next session.",
                 ),
                 Ok(false) => {}
-                Err(error) => {
-                    chat.warning(format!("Could not remove HANDOFF.md: {:#}", error))
-                }
+                Err(error) => chat.warning(format!("Could not remove HANDOFF.md: {:#}", error)),
             }
             chat.error(format!(
                 "The handoff is not usable yet, so this session was kept: {:#}",
@@ -764,7 +814,13 @@ async fn run_import(
                         crate::short_session_id(&chat.row().id)
                     ));
                     if chat
-                        .auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
+                        .auto_compact_on_threshold(
+                            client,
+                            updates_tx,
+                            events,
+                            updates,
+                            context_alert,
+                        )
                         .await?
                     {
                         return Ok(SubmissionResult::Quit);
@@ -800,7 +856,8 @@ async fn run_skill_invocation(
     context_alert: &mut context::ContextAlert,
 ) -> Result<SubmissionResult> {
     let cwd = std::env::current_dir().unwrap_or_default();
-    let expanded = { let (session, store) = chat.row_and_store();
+    let expanded = {
+        let (session, store) = chat.row_and_store();
         crate::mentions::expand_and_activate(&invocation.task, &cwd, session, store).await
     };
     for warning in &expanded.warnings {
@@ -840,7 +897,8 @@ async fn run_skill_invocation(
     if matches!(quit, TurnOutcome::Quit) {
         return Ok(SubmissionResult::Quit);
     }
-    if chat.auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
+    if chat
+        .auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
         .await?
     {
         return Ok(SubmissionResult::Quit);
@@ -862,7 +920,8 @@ async fn run_workflow_invocation(
     context_alert: &mut context::ContextAlert,
 ) -> Result<SubmissionResult> {
     let cwd = std::env::current_dir().unwrap_or_default();
-    let expanded = { let (session, store) = chat.row_and_store();
+    let expanded = {
+        let (session, store) = chat.row_and_store();
         crate::mentions::expand_and_activate(&invocation.task, &cwd, session, store).await
     };
     for warning in &expanded.warnings {
@@ -899,7 +958,8 @@ async fn run_workflow_invocation(
     if matches!(quit, TurnOutcome::Quit) {
         return Ok(SubmissionResult::Quit);
     }
-    if chat.auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
+    if chat
+        .auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
         .await?
     {
         return Ok(SubmissionResult::Quit);
@@ -930,7 +990,9 @@ async fn run_mcp_command(
             // a few times used to stack an equally tall report each time and push
             // the conversation off screen.
             match result {
-                Ok(text) => chat.app().apply(Update::InfoBlock(text.trim_end().to_string())),
+                Ok(text) => chat
+                    .app()
+                    .apply(Update::InfoBlock(text.trim_end().to_string())),
                 Err(error) => chat.error(format!("mcp error: {error}")),
             }
         }

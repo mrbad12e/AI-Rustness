@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::subagent::{
-    compose_subagent_prompt, deeper, render_run_notes, tool_spec, DelegationObserver, NoteDigest,
+    DelegationObserver, NoteDigest, compose_subagent_prompt, deeper, render_run_notes, tool_spec,
 };
 use crate::{SubagentEvent, SubagentInfo};
 use permissions::Rule;
@@ -152,11 +152,7 @@ impl ChatObserver for Labelled {
     }
 
     fn tool_call(&mut self, name: &str, _arguments: &str) {
-        self.inner
-            .lock()
-            .unwrap()
-            .tool_calls
-            .push(name.to_string());
+        self.inner.lock().unwrap().tool_calls.push(name.to_string());
     }
 
     fn tool_result(&mut self, name: &str, _text: &str, _is_error: bool) {
@@ -168,12 +164,11 @@ impl ChatObserver for Labelled {
     }
 }
 
-
-mod spec;
 mod depth;
-mod lane;
-mod report;
 mod digest;
-mod prompt;
-mod tool_spec;
+mod lane;
 mod observer_tests;
+mod prompt;
+mod report;
+mod spec;
+mod tool_spec;

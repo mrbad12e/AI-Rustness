@@ -12,18 +12,24 @@ fn a_directory_grant_lets_the_builtin_tools_use_it() {
     // so this is the same wall the model hits before it asks for access.
     let denied = crate::turn::policy_for_session(&session);
     assert_eq!(
-        denied.allows(&Action::write_file("/var/tmp/out/x")).unwrap(),
+        denied
+            .allows(&Action::write_file("/var/tmp/out/x"))
+            .unwrap(),
         Verdict::Denied
     );
 
     tools::sandbox::set_access_grants(vec![AccessGrant::write("/var/tmp/out")]);
     let granted = crate::turn::policy_for_session(&session);
     assert_eq!(
-        granted.allows(&Action::write_file("/var/tmp/out/x")).unwrap(),
+        granted
+            .allows(&Action::write_file("/var/tmp/out/x"))
+            .unwrap(),
         Verdict::Allowed
     );
     assert_eq!(
-        granted.allows(&Action::read_file("/var/tmp/out/x")).unwrap(),
+        granted
+            .allows(&Action::read_file("/var/tmp/out/x"))
+            .unwrap(),
         Verdict::Allowed
     );
     assert_eq!(
@@ -33,7 +39,6 @@ fn a_directory_grant_lets_the_builtin_tools_use_it() {
 
     tools::sandbox::set_access_grants(Vec::new());
 }
-
 
 #[test]
 fn turn_grants_merge_session_and_project_access_by_path() {
@@ -52,12 +57,14 @@ fn turn_grants_merge_session_and_project_access_by_path() {
     assert_eq!(merged.len(), 3, "{merged:?}");
     // The project's write answer widens the session's read grant in place.
     assert_eq!(merged[0].path, "/var/tmp/shared");
-    assert!(merged[0].write, "write must win over a read for the same path");
+    assert!(
+        merged[0].write,
+        "write must win over a read for the same path"
+    );
     assert_eq!(merged[1].path, "/var/tmp/session");
     assert!(!merged[1].write);
     assert_eq!(merged[2].path, "/var/tmp/project");
 }
-
 
 #[test]
 fn an_unrestricted_session_still_asks_for_directory_access() {
@@ -74,7 +81,9 @@ fn an_unrestricted_session_still_asks_for_directory_access() {
         policy.allows(&Action::tool("request_access")).unwrap(),
         Verdict::Allowed
     );
-    assert!(crate::turn::action_for_tool("request_access", &serde_json::json!({}), false).is_none());
+    assert!(
+        crate::turn::action_for_tool("request_access", &serde_json::json!({}), false).is_none()
+    );
     // Malformed and ungrantable requests must reach the tool (and its error)
     // without consuming a permission prompt first.
     assert!(
@@ -88,7 +97,6 @@ fn an_unrestricted_session_still_asks_for_directory_access() {
         .is_none()
     );
 }
-
 
 #[test]
 fn a_tilde_path_is_judged_as_the_home_directory_it_names() {
@@ -108,13 +116,24 @@ fn a_tilde_path_is_judged_as_the_home_directory_it_names() {
 
     // Before: `~/.agents/credential/config.json` does not begin with `/`, so `deny_read("/**")`
     // never matched it and a permissive policy allowed the literal string.
-    let raw = action_for_tool("read_file", &json!({"path": "~/.agents/credential/config.json"}), false);
+    let raw = action_for_tool(
+        "read_file",
+        &json!({"path": "~/.agents/credential/config.json"}),
+        false,
+    );
     assert_eq!(raw.unwrap().target, "~/.agents/credential/config.json");
 
     // After: the checked target is the real path, so the vault deny applies.
-    let resolved = action_for_tool("read_file", &json!({"path": "~/.agents/credential/config.json"}), true)
-        .unwrap();
-    assert_eq!(resolved.target, format!("{home}/.agents/credential/config.json"));
+    let resolved = action_for_tool(
+        "read_file",
+        &json!({"path": "~/.agents/credential/config.json"}),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        resolved.target,
+        format!("{home}/.agents/credential/config.json")
+    );
     assert_eq!(
         policy.allows(&resolved).unwrap(),
         Verdict::Denied,
@@ -122,13 +141,15 @@ fn a_tilde_path_is_judged_as_the_home_directory_it_names() {
     );
 
     // And the tool is handed that same expanded path rather than the literal `~`.
-    let args = with_resolved_paths("read_file", &json!({"path": "~/.agents/credential/config.json"}));
+    let args = with_resolved_paths(
+        "read_file",
+        &json!({"path": "~/.agents/credential/config.json"}),
+    );
     assert_eq!(
         args["path"].as_str().unwrap(),
         format!("{home}/.agents/credential/config.json")
     );
 }
-
 
 #[test]
 fn a_symlink_cannot_carry_a_read_past_the_rules() {
@@ -148,14 +169,18 @@ fn a_symlink_cannot_carry_a_read_past_the_rules() {
     std::os::unix::fs::symlink(&outside, &link).unwrap();
 
     // Only the `allowed` directory is granted.
-    let allowed = allowed_dir.canonicalize().unwrap().to_string_lossy().to_string();
+    let allowed = allowed_dir
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
     let granted = Policy::new()
         .with_rule(permissions::Rule::allow_read(allowed.clone()))
         .with_rule(permissions::Rule::allow_read(format!("{allowed}/**")));
 
     // Spelled out, the link looks like a file inside the grant.
-    let raw = action_for_tool("read_file", &json!({"path": link.to_str().unwrap()}), false)
-        .unwrap();
+    let raw =
+        action_for_tool("read_file", &json!({"path": link.to_str().unwrap()}), false).unwrap();
     assert_eq!(granted.allows(&raw).unwrap(), Verdict::Allowed);
 
     // Resolved, it is the file it points at, which is outside the grant.
@@ -168,7 +193,6 @@ fn a_symlink_cannot_carry_a_read_past_the_rules() {
     );
     assert_ne!(raw.target, resolved.target);
 }
-
 
 #[test]
 fn the_credential_file_is_denied_even_when_its_directory_is_granted() {
@@ -235,10 +259,10 @@ fn the_credential_file_is_denied_even_when_its_directory_is_granted() {
     // A skill stays readable: the deny is the one file, not the directory.
     assert_eq!(
         policy
-            .allows(&Action::read_file(format!("{home}/.agents/skills/x/SKILL.md")))
+            .allows(&Action::read_file(format!(
+                "{home}/.agents/skills/x/SKILL.md"
+            )))
             .unwrap(),
         Verdict::Allowed
     );
 }
-
-

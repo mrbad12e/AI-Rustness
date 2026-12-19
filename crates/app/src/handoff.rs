@@ -90,7 +90,11 @@ pub fn path_for(launch_dir: &str) -> PathBuf {
 /// wrote, which is why it is exactly what gets filtered here.
 pub fn read(launch_dir: &str) -> String {
     let text = std::fs::read_to_string(path_for(launch_dir)).unwrap_or_default();
-    if is_unwritten(&text) { String::new() } else { text }
+    if is_unwritten(&text) {
+        String::new()
+    } else {
+        text
+    }
 }
 
 /// Whether nobody has written anything into the file yet.
@@ -135,8 +139,7 @@ pub fn write(path: &Path, text: &str) -> Result<()> {
             .with_context(|| format!("creating {}", parent.display()))?;
     }
     let temporary = path.with_extension("md.tmp");
-    std::fs::write(&temporary, text)
-        .with_context(|| format!("writing {}", temporary.display()))?;
+    std::fs::write(&temporary, text).with_context(|| format!("writing {}", temporary.display()))?;
     std::fs::rename(&temporary, path)
         .with_context(|| format!("renaming into {}", path.display()))?;
     Ok(())
@@ -187,7 +190,9 @@ pub fn check(text: &str) -> HandoffCheck {
         };
         let body = body.trim();
         if body.contains("(fill in)") {
-            problems.push(format!("{section}: still holds the `(fill in)` placeholder"));
+            problems.push(format!(
+                "{section}: still holds the `(fill in)` placeholder"
+            ));
         } else if body.is_empty() {
             problems.push(format!("{section}: the heading has no content"));
         }
@@ -215,9 +220,17 @@ pub fn fact_sections(messages: &[chat_protocol::ChatMessage]) -> String {
         // `context` renders `FILES TOUCHED: …` / `COMMANDS RUN: …`; a handoff reads
         // better as headings, and the checker's section names have to match.
         if let Some(rest) = line.strip_prefix("FILES TOUCHED: ") {
-            out.push_str(&format!("\n## {}\n- {}\n", FACT_SECTIONS[0], rest.replace(", ", "\n- ")));
+            out.push_str(&format!(
+                "\n## {}\n- {}\n",
+                FACT_SECTIONS[0],
+                rest.replace(", ", "\n- ")
+            ));
         } else if let Some(rest) = line.strip_prefix("COMMANDS RUN: ") {
-            out.push_str(&format!("\n## {}\n- {}\n", FACT_SECTIONS[1], rest.replace("; ", "\n- ")));
+            out.push_str(&format!(
+                "\n## {}\n- {}\n",
+                FACT_SECTIONS[1],
+                rest.replace("; ", "\n- ")
+            ));
         }
     }
     out

@@ -5,9 +5,8 @@ fn str_replace_is_drawn_as_a_diff_instead_of_json() {
     let mut app = App::new("t");
     app.apply(Update::ToolCall {
         name: "str_replace".to_string(),
-        arguments:
-            r#"{"path":"src/lib.rs","old_str":"let a = 1;","new_str":"let a = 2;"}"#
-                .to_string(),
+        arguments: r#"{"path":"src/lib.rs","old_str":"let a = 1;","new_str":"let a = 2;"}"#
+            .to_string(),
     });
     app.apply(Update::Tool {
         name: "str_replace".to_string(),
@@ -26,7 +25,6 @@ fn str_replace_is_drawn_as_a_diff_instead_of_json() {
     app.handle_key(ctrl(KeyCode::Char('o')));
     assert!(rendered(&app).contains("Replaced 1 occurrence(s)"));
 }
-
 
 #[test]
 fn write_file_tool_call_shows_path_and_size_not_content() {
@@ -48,7 +46,6 @@ fn write_file_tool_call_shows_path_and_size_not_content() {
     assert!(!text.contains("\"path\""), "{}", text);
 }
 
-
 #[test]
 fn short_multiline_bash_tool_call_previews_its_body() {
     let mut app = App::new("t");
@@ -66,7 +63,6 @@ fn short_multiline_bash_tool_call_previews_its_body() {
     assert!(text.contains("│ PYEOF"), "{}", text);
     assert!(!text.contains("more lines"), "{}", text);
 }
-
 
 #[test]
 fn long_bash_tool_call_previews_four_lines_then_ctrl_bracket_expands() {
@@ -114,7 +110,6 @@ fn long_bash_tool_call_previews_four_lines_then_ctrl_bracket_expands() {
     assert!(!rendered(&app).contains("│ echo step-4"));
 }
 
-
 #[test]
 fn bash_result_previews_four_lines_then_ctrl_bracket_expands() {
     let mut app = App::new("t");
@@ -152,7 +147,6 @@ fn bash_result_previews_four_lines_then_ctrl_bracket_expands() {
     assert!(text.contains("Ctrl-] collapse"), "{}", text);
 }
 
-
 #[test]
 fn bash_error_output_previews_four_lines_then_ctrl_bracket_expands() {
     let mut app = App::new("t");
@@ -181,7 +175,6 @@ fn bash_error_output_previews_four_lines_then_ctrl_bracket_expands() {
     assert!(text.contains("Ctrl-] collapse"), "{text}");
 }
 
-
 #[test]
 fn ctrl_bracket_toggles_the_latest_collapsible_bash_row() {
     let mut app = App::new("t");
@@ -201,7 +194,6 @@ fn ctrl_bracket_toggles_the_latest_collapsible_bash_row() {
     assert!(!rendered(&app).contains("failure 7"));
 }
 
-
 #[test]
 fn bash_output_with_no_body_says_so() {
     let mut app = App::new("t");
@@ -213,7 +205,6 @@ fn bash_output_with_no_body_says_so() {
 
     assert!(rendered(&app).contains("(no output)"), "{}", rendered(&app));
 }
-
 
 #[test]
 fn long_single_line_bash_command_is_clipped() {
@@ -229,7 +220,6 @@ fn long_single_line_bash_command_is_clipped() {
     assert!(text.contains('…'), "{}", text);
     assert!(!text.contains(&"x".repeat(200)), "{}", text);
 }
-
 
 #[test]
 fn long_single_line_bash_expands_below_the_header() {
@@ -247,14 +237,17 @@ fn long_single_line_bash_expands_below_the_header() {
             .filter(|line| line.starts_with("│ ") && line.contains('x'))
             .count()
     };
-    assert_eq!(wrapped(&text), 0, "a long one-liner is clipped before expanding");
+    assert_eq!(
+        wrapped(&text),
+        0,
+        "a long one-liner is clipped before expanding"
+    );
 
     app.toggle_collapse(0);
     let text = rendered(&app);
     assert!(wrapped(&text) >= 3, "{text}");
     assert!(text.contains("Ctrl-] collapse"), "{}", text);
 }
-
 
 #[test]
 fn short_bash_tool_call_stays_on_one_line() {
@@ -268,7 +261,6 @@ fn short_bash_tool_call_stays_on_one_line() {
     assert!(text.contains("→ bash cargo test"), "{}", text);
     assert!(!text.contains('…'), "{}", text);
 }
-
 
 #[test]
 fn write_file_preview_expands_with_ctrl_o() {
@@ -289,7 +281,6 @@ fn write_file_preview_expands_with_ctrl_o() {
     assert!(text.contains("+ three"), "{}", text);
 }
 
-
 #[test]
 fn long_bash_body_expands_with_ctrl_o() {
     let mut app = App::new("t");
@@ -308,7 +299,6 @@ fn long_bash_body_expands_with_ctrl_o() {
     assert!(text.contains("│ import os"), "{}", text);
     assert!(text.contains("│ PYEOF"), "{}", text);
 }
-
 
 #[test]
 fn whole_file_diff_arguments_are_capped() {
@@ -331,5 +321,3 @@ fn whole_file_diff_arguments_are_capped() {
     assert!(!text.contains("- old 8"));
     assert!(text.contains("… 4 more lines"));
 }
-
-

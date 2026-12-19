@@ -7,7 +7,6 @@ fn run_notes_digest_empty_when_no_notes() {
     assert_eq!(render_run_notes(&[], 0), "");
 }
 
-
 #[test]
 fn run_notes_digest_truncates_long_subject_and_body() {
     let long_subject = "s".repeat(120);
@@ -23,10 +22,12 @@ fn run_notes_digest_truncates_long_subject_and_body() {
         .expect("subject and line are separated");
     assert_eq!(subject.trim().chars().count(), 40, "subject cap: {line:?}");
     assert_eq!(first_line.chars().count(), 90, "line cap: {line:?}");
-    assert!(subject.trim().ends_with('…'), "a cut must be visible: {line:?}");
+    assert!(
+        subject.trim().ends_with('…'),
+        "a cut must be visible: {line:?}"
+    );
     assert!(first_line.ends_with('…'), "a cut must be visible: {line:?}");
 }
-
 
 #[test]
 fn run_notes_digest_caps_at_eight() {
@@ -44,7 +45,6 @@ fn run_notes_digest_caps_at_eight() {
         .count();
     assert_eq!(bullets, 8, "at most 8 bullets: {text}");
 }
-
 
 #[test]
 fn run_notes_digest_admits_when_more_exist() {
@@ -74,5 +74,3 @@ fn run_notes_digest_admits_when_more_exist() {
         "a complete digest must not claim it was cut: {whole}"
     );
 }
-
-

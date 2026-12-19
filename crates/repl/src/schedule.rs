@@ -95,7 +95,11 @@ impl<'a> ScheduleRun<'a> {
         // is not the one path that speaks the wrong protocol.
         let dialect = app::config::load_config()
             .ok()
-            .and_then(|config| config.get(&active.provider).map(|provider| provider.dialect()))
+            .and_then(|config| {
+                config
+                    .get(&active.provider)
+                    .map(|provider| provider.dialect())
+            })
             .unwrap_or_else(|| chat::Dialect::infer(&active.base_url));
         self.store
             .create_session(store::NewSession {
@@ -282,9 +286,9 @@ impl<'a> ScheduleRun<'a> {
         let mut session_id: Option<String> = None;
         let result = match self.schedule.kind {
             Kind::Dream => self.run_dream_job(&mut session_id).await,
-            Kind::Task if app::mentions::swarm_god_goal(&self.schedule.task).is_some() => {
-                Err(anyhow::anyhow!("`@swarm-god` requires an interactive session"))
-            }
+            Kind::Task if app::mentions::swarm_god_goal(&self.schedule.task).is_some() => Err(
+                anyhow::anyhow!("`@swarm-god` requires an interactive session"),
+            ),
             Kind::Task => match self.schedule.mode {
                 Mode::Propose => self.propose(&mut session_id).await,
                 Mode::Apply => self.apply(&mut session_id).await,

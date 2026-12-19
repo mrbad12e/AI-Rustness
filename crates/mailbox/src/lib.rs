@@ -18,7 +18,7 @@
 use std::fmt::{self, Display};
 use std::str::FromStr;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -382,8 +382,7 @@ pub fn validate_message(message: &NewMessage) -> Result<()> {
         message.payload.is_object(),
         "message payload must be a JSON object"
     );
-    let encoded = serde_json::to_string(&message.payload)
-        .context("serializing message payload")?;
+    let encoded = serde_json::to_string(&message.payload).context("serializing message payload")?;
     ensure!(
         encoded.len() <= MAX_PAYLOAD_BYTES,
         "message payload exceeds {MAX_PAYLOAD_BYTES} bytes"
@@ -404,12 +403,7 @@ pub trait Mailbox: Send + Sync {
 
     /// Returns messages addressed to `recipient` with `recipient_seq > after`,
     /// ordered by `recipient_seq` ascending and bounded by `limit`.
-    fn receive(
-        &self,
-        recipient: &Recipient,
-        after: Cursor,
-        limit: usize,
-    ) -> Result<Vec<Envelope>>;
+    fn receive(&self, recipient: &Recipient, after: Cursor, limit: usize) -> Result<Vec<Envelope>>;
 
     /// Records that `recipient` has accepted every message up through
     /// `through`, advancing its durable cursor.

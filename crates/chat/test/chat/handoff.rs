@@ -22,7 +22,6 @@ fn a_handoff_is_injected_as_a_previous_session_report() {
     assert!(system.contains("AGENTS.md"), "{system}");
 }
 
-
 #[test]
 fn an_absent_handoff_leaves_the_prompt_alone() {
     let session = session_at("/work/project", "You are a test.");
@@ -38,7 +37,6 @@ fn an_absent_handoff_leaves_the_prompt_alone() {
     assert!(!system.contains("harness:handoff"), "{system}");
     assert!(!system.contains("HANDOFF"), "{system}");
 }
-
 
 #[test]
 fn recomposing_replaces_a_stale_handoff_instead_of_appending_a_second() {
@@ -65,4 +63,3 @@ fn recomposing_replaces_a_stale_handoff_instead_of_appending_a_second() {
     assert!(!fresh.contains("an old handoff"), "{fresh}");
     assert!(!fresh.contains("/old"), "{fresh}");
 }
-

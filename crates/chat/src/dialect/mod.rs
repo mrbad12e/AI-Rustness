@@ -55,6 +55,7 @@ pub(crate) struct Request<'a> {
     pub stream: bool,
     pub thinking: bool,
     pub effort: Option<chat_protocol::ThinkingEffort>,
+    pub reasoning_adapter: Option<chat_protocol::ReasoningAdapter>,
     /// The tool specs, already filtered to the ones this turn may use.
     pub tools: &'a [ToolSpec],
     /// `auto` or `required` — the harness's own vocabulary, translated per dialect.
@@ -279,7 +280,9 @@ pub(crate) fn dialect_plan(
     format: Option<&ResponseFormat>,
     api_key: &str,
 ) -> Result<Box<dyn Plan>, Failure> {
-    dialect_plan_with_cap(wire, model, base_url, history, options, tools, format, api_key, None)
+    dialect_plan_with_cap(
+        wire, model, base_url, history, options, tools, format, api_key, None,
+    )
 }
 
 /// [`dialect_plan`] with an explicit output ceiling, for the caller that needs one.
@@ -302,6 +305,7 @@ pub(crate) fn dialect_plan_with_cap(
         stream: options.stream,
         thinking: options.thinking,
         effort: options.effort.filter(|_| options.thinking),
+        reasoning_adapter: options.reasoning_adapter,
         tools,
         tool_choice: &options.tool_choice,
         format,

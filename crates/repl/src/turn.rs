@@ -33,7 +33,9 @@ impl Approver for StdinApprover {
         if let Some(warning) = request.warning() {
             println!("  warning: {warning}");
         }
-        print!("  [y] allow once   [a] allow for this session   [p] allow for this project   [n] deny: ");
+        print!(
+            "  [y] allow once   [a] allow for this session   [p] allow for this project   [n] deny: "
+        );
         let _ = io::stdout().flush();
         let mut answer = String::new();
         if io::stdin().read_line(&mut answer).unwrap_or(0) == 0 {
@@ -95,9 +97,7 @@ impl StdinApprover {
             "r" | "review" | "y" | "yes" => {}
             _ => return AdminOutcome::Denied,
         }
-        println!(
-            "  Do it in your own terminal now, then say what happened."
-        );
+        println!("  Do it in your own terminal now, then say what happened.");
         print!("  [c] done   [f] attempted, failed   [Enter] cancel: ");
         let _ = io::stdout().flush();
         let mut outcome = String::new();
@@ -155,7 +155,9 @@ impl DecisionResponder for StdinDecisionResponder {
         if trimmed.starts_with('/') {
             // The prompt loop cannot get this line back, so the command would
             // otherwise vanish without an explanation.
-            println!("  '{trimmed}' is a command, not an option; answer with a number, or press Enter to let the agent decide.");
+            println!(
+                "  '{trimmed}' is a command, not an option; answer with a number, or press Enter to let the agent decide."
+            );
             return None;
         }
         // Every entry must be a number for this to be a set answer; if any is

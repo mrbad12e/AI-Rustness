@@ -8,6 +8,7 @@ agents = { path = "../agents" }
 app = { path = "../app" }
 axum = { workspace = true }
 commands = { path = "../commands" }
+chat-protocol = { path = "../chat-protocol" }
 mcp = { path = "../mcp" }
 permissions = { path = "../permissions" }
 serde.workspace = true

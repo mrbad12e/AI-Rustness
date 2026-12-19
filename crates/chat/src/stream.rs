@@ -12,7 +12,7 @@ use chat_protocol::{ChatObserver, SessionOptions, TokenUsage, ToolCall};
 
 use crate::cancel::CancelToken;
 use crate::dialect::Wire;
-use crate::retry::{retry_after_seconds, wait_before_retry, Failure};
+use crate::retry::{Failure, retry_after_seconds, wait_before_retry};
 
 /// The assistant reply, normalized out of whichever dialect produced it.
 ///
@@ -270,7 +270,10 @@ where
         // [`Failure::ServerError`] only before the first delta, so a retry here cannot
         // duplicate output. Every other read failure is not retryable and `back_off`
         // stops the loop at once.
-        match attempt.read(response, wire, stream, thinking, observer).await {
+        match attempt
+            .read(response, wire, stream, thinking, observer)
+            .await
+        {
             Ok(done) => return Ok(done),
             Err(failure) => {
                 last_error = failure;
@@ -494,10 +497,7 @@ fn clip_body_for_error(body: &str) -> String {
 /// lines are deliberately ignored: every payload in every dialect carries its own
 /// `type`, and trusting the payload means a provider that omits or renames the
 /// event name still decodes.
-pub(crate) fn apply_sse_line(
-    line: &[u8],
-    streamer: &mut dyn Streamer,
-) -> Result<(), PayloadError> {
+pub(crate) fn apply_sse_line(line: &[u8], streamer: &mut dyn Streamer) -> Result<(), PayloadError> {
     let line = String::from_utf8_lossy(line);
     let line = line.trim_end_matches(['\r', '\n']);
     if line.is_empty() || line.starts_with(':') {
@@ -525,10 +525,7 @@ pub(crate) enum PayloadError {
     /// Bytes that are not the dialect's shape: bad JSON, a chunk that is not a delta.
     Malformed(String),
     /// The provider's own error event, with the numeric status when it gave one.
-    Provider {
-        status: Option<u16>,
-        body: String,
-    },
+    Provider { status: Option<u16>, body: String },
 }
 
 impl From<String> for PayloadError {
@@ -597,7 +594,11 @@ pub(crate) fn provider_status(value: &serde_json::Value) -> Option<u16> {
     error
         .and_then(|error| error.get("status"))
         .and_then(as_status)
-        .or_else(|| error.and_then(|error| error.get("code")).and_then(as_status))
+        .or_else(|| {
+            error
+                .and_then(|error| error.get("code"))
+                .and_then(as_status)
+        })
         .or_else(|| value.get("status").and_then(as_status))
         .or_else(|| value.get("code").and_then(as_status))
 }
@@ -692,8 +693,7 @@ impl Assembled {
     /// one, rather than dropping work the model asked for.
     pub(crate) fn call_slot(&mut self, index: usize) -> &mut ToolCall {
         while self.tool_calls.len() <= index {
-            self.tool_calls
-                .push(ToolCall::function("", "", ""));
+            self.tool_calls.push(ToolCall::function("", "", ""));
         }
         &mut self.tool_calls[index]
     }

@@ -89,7 +89,10 @@ pub(crate) fn tool_usage(store: &Store) -> Check {
             counts[3] += 1;
         }
     }
-    let mut detail = format!("last {} results across sessions (leader/child/errors/empty searches)", rows.len());
+    let mut detail = format!(
+        "last {} results across sessions (leader/child/errors/empty searches)",
+        rows.len()
+    );
     for (name, [leader, child, errors, empty]) in totals {
         detail.push_str(&format!("\n    {name}: {leader}/{child}/{errors}/{empty}"));
     }
@@ -112,12 +115,7 @@ pub fn local_checks(local: &Local<'_>) -> Vec<Check> {
 /// The network probe is last and is the only slow step (`fetch_models_timeout`
 /// bounds it at ten seconds), so a dead endpoint cannot hide the local
 /// diagnostics behind itself.
-pub async fn run(
-    client: &Client,
-    store: &Store,
-    session: &Session,
-    api_key: &str,
-) -> Vec<Check> {
+pub async fn run(client: &Client, store: &Store, session: &Session, api_key: &str) -> Vec<Check> {
     let config = config::load_config().unwrap_or_default();
     let active = config::load_active().ok().flatten();
     let project = PathBuf::from(chat::launch_dir());
@@ -212,7 +210,10 @@ fn check_mcp(project: &Path, home: Option<&Path>) -> Check {
         }
         return Check::ok(
             "mcp",
-            format!("{} server(s) configured, no manifest warnings", loaded.servers.len()),
+            format!(
+                "{} server(s) configured, no manifest warnings",
+                loaded.servers.len()
+            ),
         );
     }
     let first = loaded
@@ -285,9 +286,18 @@ async fn check_model(client: &Client, session: &Session, api_key: &str) -> Check
 /// The header counts by status so the first line (the transcript block's title in
 /// the TUI) already answers "is anything wrong?".
 pub fn report_lines(checks: &[Check]) -> Vec<String> {
-    let ok = checks.iter().filter(|check| check.status == Status::Ok).count();
-    let warn = checks.iter().filter(|check| check.status == Status::Warn).count();
-    let fail = checks.iter().filter(|check| check.status == Status::Fail).count();
+    let ok = checks
+        .iter()
+        .filter(|check| check.status == Status::Ok)
+        .count();
+    let warn = checks
+        .iter()
+        .filter(|check| check.status == Status::Warn)
+        .count();
+    let fail = checks
+        .iter()
+        .filter(|check| check.status == Status::Fail)
+        .count();
     let mut lines = vec![format!(
         "Doctor — {ok} ok, {warn} warning(s), {fail} failed"
     )];
@@ -302,9 +312,7 @@ pub fn report_lines(checks: &[Check]) -> Vec<String> {
     if fail == 0 && warn == 0 {
         lines.push("  Everything checked looks usable.".to_string());
     } else if fail > 0 {
-        lines.push(
-            "  Fix the failed checks first; /doctor changes nothing itself.".to_string(),
-        );
+        lines.push("  Fix the failed checks first; /doctor changes nothing itself.".to_string());
     }
     lines
 }

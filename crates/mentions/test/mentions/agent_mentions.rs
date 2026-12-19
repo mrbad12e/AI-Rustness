@@ -13,7 +13,6 @@ fn agent_mentions_attach_the_definition() {
     cleanup(&dir);
 }
 
-
 /// Naming an agent is a request to *delegate* to it, not a request for the current
 /// model to adopt the persona for the turn. The block therefore has to tell the
 /// model to call the `subagent` tool with that agent, and still carry the
@@ -38,7 +37,6 @@ fn agent_mentions_ask_for_a_delegation() {
     cleanup(&dir);
 }
 
-
 /// The persona's instructions must not be able to close the wrapper and escape it.
 #[test]
 fn agent_instructions_cannot_close_the_block() {
@@ -52,7 +50,6 @@ fn agent_instructions_cannot_close_the_block() {
     cleanup(&dir);
 }
 
-
 #[test]
 fn agent_names_match_case_insensitively_once() {
     let dir = scratch_dir("agent-case");
@@ -63,7 +60,6 @@ fn agent_names_match_case_insensitively_once() {
     assert_eq!(expanded.text.matches("<agent name=").count(), 1);
     cleanup(&dir);
 }
-
 
 #[test]
 fn agent_wins_over_a_same_named_file_and_warns() {
@@ -84,7 +80,6 @@ fn agent_wins_over_a_same_named_file_and_warns() {
     cleanup(&dir);
 }
 
-
 #[test]
 fn an_agent_without_a_prompt_is_skipped() {
     let dir = scratch_dir("agent-empty");
@@ -98,7 +93,6 @@ fn an_agent_without_a_prompt_is_skipped() {
     cleanup(&dir);
 }
 
-
 #[test]
 fn descriptions_cannot_close_the_attribute() {
     let dir = scratch_dir("agent-escape");
@@ -106,10 +100,12 @@ fn descriptions_cannot_close_the_attribute() {
 
     let expanded = expand_mentions_with("@tricky", &dir, &agents);
 
-    assert!(expanded.text.contains("description=\"say &quot;hi&quot; &amp; bye\""));
+    assert!(
+        expanded
+            .text
+            .contains("description=\"say &quot;hi&quot; &amp; bye\"")
+    );
     cleanup(&dir);
 }
 
 // ---------------------------------------------------------------------- mcp
-
-

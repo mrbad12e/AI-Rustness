@@ -106,12 +106,20 @@ pub(crate) fn draw_frame(
 pub(crate) fn write_clipboard(out: &mut impl Write, text: &str) -> io::Result<()> {
     use base64::Engine as _;
     let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-    queue!(out, crossterm::style::Print(format!("\x1b]52;c;{encoded}\x07")))
+    queue!(
+        out,
+        crossterm::style::Print(format!("\x1b]52;c;{encoded}\x07"))
+    )
 }
 
 /// Enters the alternate screen and enables input modes for the TUI.
 pub(crate) fn activate_sequence(out: &mut impl Write) -> io::Result<()> {
-    execute!(out, EnterAlternateScreen, EnableBracketedPaste, EnableMouseCapture)
+    execute!(
+        out,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableMouseCapture
+    )
 }
 
 /// Undoes the terminal setup. Mouse reporting is enabled while the TUI is active

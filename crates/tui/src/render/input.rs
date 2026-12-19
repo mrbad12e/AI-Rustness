@@ -6,7 +6,7 @@ use crate::app::App;
 use crate::markdown::{Span, Style};
 
 use super::wrap::{char_width, text_width};
-use super::{draw_spans, Cursor, INPUT_PREFIX};
+use super::{Cursor, INPUT_PREFIX, draw_spans};
 
 /// The wrapped rows of an input buffer and, for every character boundary
 /// (including the end), the row and display column where the cursor belongs.
@@ -74,8 +74,7 @@ pub(super) fn draw_input(
     let prefix_width = text_width(INPUT_PREFIX);
     let available = width.saturating_sub(prefix_width + 1).max(1);
     let layout = InputLayout::new(app.input(), available);
-    let (start, end, (cursor_row, cursor_column)) =
-        layout.window(app.cursor(), max_rows.max(1));
+    let (start, end, (cursor_row, cursor_column)) = layout.window(app.cursor(), max_rows.max(1));
 
     let mut last_cursor = Cursor::visible(0, start_y as u16);
     for (index, row_text) in layout.rows[start..end].iter().enumerate() {

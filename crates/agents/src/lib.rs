@@ -9,7 +9,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
+use chat_protocol::ThinkingEffort;
 use permissions::Rule;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -42,10 +43,9 @@ pub struct Agent {
     /// thinking off, `None` keeps the parent's setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
-    /// Reasoning effort override for sub-agents: "low", "medium", or "high".
-    /// `None` keeps the parent's setting.
+    /// Reasoning effort override for sub-agents. `None` keeps the parent's level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
+    pub effort: Option<ThinkingEffort>,
     pub created_at: String,
     pub updated_at: String,
 }

@@ -97,7 +97,9 @@ pub(super) fn poll_ui(
                     Some(Action::Permission(_)) | Some(Action::Admin(_)) => {}
                     // A decision modal only exists while a turn is running; if it
                     // is somehow open now, ignore it until a turn picks it up.
-                    Some(Action::Decide(_)) | Some(Action::DecideFree(_)) | Some(Action::DecideMulti(_)) => {}
+                    Some(Action::Decide(_))
+                    | Some(Action::DecideFree(_))
+                    | Some(Action::DecideMulti(_)) => {}
                     None => {}
                 }
             }
@@ -264,46 +266,52 @@ pub(super) async fn run_ui_turn(
     let turn = async {
         match submission {
             Submission::Init => repl::init_project(
-                client, session, api_key, options, history, next_seq, store,
-                &mut observer, &mut approver, cancel,
-            ).await.map(Some),
-            Submission::Typed { text, .. } => {
-                run_once_report(
-                    client,
-                    session,
-                    api_key,
-                    options,
-                    history,
-                    next_seq,
-                    store,
-                    text,
-                    &mut observer,
-                    &mut approver,
-                    steering,
-                    cancel,
-                )
-                .await.map(Some)
-            }
-            Submission::Composed {
-                prompt, images, ..
-            } => {
-                repl::submit_turn_with_images(
-                    client,
-                    session,
-                    api_key,
-                    options,
-                    history,
-                    next_seq,
-                    store,
-                    prompt,
-                    images,
-                    &mut observer,
-                    &mut approver,
-                    steering,
-                    cancel,
-                )
-                .await.map(Some)
-            }
+                client,
+                session,
+                api_key,
+                options,
+                history,
+                next_seq,
+                store,
+                &mut observer,
+                &mut approver,
+                cancel,
+            )
+            .await
+            .map(Some),
+            Submission::Typed { text, .. } => run_once_report(
+                client,
+                session,
+                api_key,
+                options,
+                history,
+                next_seq,
+                store,
+                text,
+                &mut observer,
+                &mut approver,
+                steering,
+                cancel,
+            )
+            .await
+            .map(Some),
+            Submission::Composed { prompt, images, .. } => repl::submit_turn_with_images(
+                client,
+                session,
+                api_key,
+                options,
+                history,
+                next_seq,
+                store,
+                prompt,
+                images,
+                &mut observer,
+                &mut approver,
+                steering,
+                cancel,
+            )
+            .await
+            .map(Some),
         }
     };
     tokio::pin!(turn);
@@ -534,21 +542,8 @@ pub(super) async fn run_ui_loop(
         cancel.reset();
         let tools_before = repl::Transcript(history).tool_result_count();
         let outcome = run_ui_turn(
-            client,
-            session,
-            api_key,
-            options,
-            history,
-            next_seq,
-            store,
-            submission,
-            steering,
-            cancel,
-            updates_tx,
-            events,
-            updates,
-            app,
-            terminal,
+            client, session, api_key, options, history, next_seq, store, submission, steering,
+            cancel, updates_tx, events, updates, app, terminal,
         )
         .await?;
         let report = match outcome {
@@ -574,7 +569,9 @@ pub(super) async fn run_ui_loop(
             return Ok(TurnOutcome::Ended(last_report));
         }
 
-        let answer = repl::Transcript(history).last_assistant_answer().unwrap_or_default();
+        let answer = repl::Transcript(history)
+            .last_assistant_answer()
+            .unwrap_or_default();
         if commands::loop_is_done(&answer) {
             app.apply(Update::Info(format!(
                 "Loop complete after {} iteration(s).",
@@ -728,8 +725,13 @@ pub(super) async fn run_ui_review(
         .map(|d| d.to_string_lossy().to_string())
         .unwrap_or_else(|_| ".".to_string());
 
-    let expanded = crate::mentions::expand_with_installed_agents(target, std::path::Path::new(&cwd));
-    if expanded.warnings.iter().any(|w| w.contains("could not read")) {
+    let expanded =
+        crate::mentions::expand_with_installed_agents(target, std::path::Path::new(&cwd));
+    if expanded
+        .warnings
+        .iter()
+        .any(|w| w.contains("could not read"))
+    {
         for warning in &expanded.warnings {
             app.apply(Update::Warning(warning.clone()));
         }
@@ -874,4 +876,3 @@ pub(super) async fn run_ui_review(
     terminal.draw(app)?;
     Ok(quit)
 }
-

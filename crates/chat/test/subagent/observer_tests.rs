@@ -54,7 +54,6 @@ fn a_streamed_block_is_labelled_once_not_per_delta() {
     );
 }
 
-
 #[test]
 fn tool_call_and_result_stay_labelled() {
     let recorded = Labelled::default();
@@ -91,10 +90,7 @@ fn tool_call_and_result_stay_labelled() {
         .collect();
     assert_eq!(tool_calls.len(), 2);
     // A multi-line argument produces a detail with no newline.
-    observer.tool_call(
-        "bash",
-        "cargo build\n&& cargo test\n",
-    );
+    observer.tool_call("bash", "cargo build\n&& cargo test\n");
     let events = recorded.events();
     let last = events.last().unwrap();
     assert!(
@@ -106,7 +102,6 @@ fn tool_call_and_result_stay_labelled() {
         "expected bash tool call: {last:?}"
     );
 }
-
 
 #[test]
 fn a_tool_call_detail_is_one_bounded_line() {
@@ -126,7 +121,10 @@ fn a_tool_call_detail_is_one_bounded_line() {
         },
     );
 
-    let arguments = format!(r#"{{"path":"src/main.rs","old_str":"{}"}}"#, "x".repeat(4_000));
+    let arguments = format!(
+        r#"{{"path":"src/main.rs","old_str":"{}"}}"#,
+        "x".repeat(4_000)
+    );
     observer.tool_call("str_replace", &arguments);
 
     let events = recorded.events();
@@ -150,9 +148,11 @@ fn a_tool_call_detail_is_one_bounded_line() {
         "detail must be bounded, got {} chars",
         detail.chars().count()
     );
-    assert!(!detail.contains('\n'), "detail must be one line: {detail:?}");
+    assert!(
+        !detail.contains('\n'),
+        "detail must be one line: {detail:?}"
+    );
 }
-
 
 #[test]
 fn error_and_warning_produce_warning_events() {
@@ -179,7 +179,6 @@ fn error_and_warning_produce_warning_events() {
         .collect();
     assert_eq!(warnings.len(), 2);
 }
-
 
 #[test]
 fn at_most_one_message_per_assistant_end() {
@@ -221,7 +220,6 @@ fn at_most_one_message_per_assistant_end() {
     assert_eq!(messages.len(), 2);
 }
 
-
 #[test]
 fn a_persona_less_child_is_labelled_plain_subagent() {
     let recorded = Labelled::default();
@@ -244,7 +242,6 @@ fn a_persona_less_child_is_labelled_plain_subagent() {
     assert_eq!(recorded.attribution_ends(), 1);
     assert_eq!(recorded.assistant(), "hi");
 }
-
 
 #[test]
 fn attribution_end_fires_once_per_announced_block() {
@@ -272,9 +269,12 @@ fn attribution_end_fires_once_per_announced_block() {
     observer.assistant_delta("again");
     observer.assistant_end();
 
-    assert_eq!(recorded.attribution_ends(), 3, "one end per announced block");
+    assert_eq!(
+        recorded.attribution_ends(),
+        3,
+        "one end per announced block"
+    );
 }
-
 
 #[test]
 fn attribution_end_not_emitted_for_non_streamed_block() {
@@ -299,7 +299,6 @@ fn attribution_end_not_emitted_for_non_streamed_block() {
     assert_eq!(recorded.attribution_ends(), 0);
 }
 
-
 #[test]
 fn attribution_end_not_emitted_for_end_without_delta() {
     let recorded = Labelled::default();
@@ -320,4 +319,3 @@ fn attribution_end_not_emitted_for_end_without_delta() {
     assert!(recorded.attributions().is_empty());
     assert_eq!(recorded.attribution_ends(), 0);
 }
-

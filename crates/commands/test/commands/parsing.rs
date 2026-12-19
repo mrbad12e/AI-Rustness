@@ -22,23 +22,33 @@ fn parses_known_commands_and_toggle_values() {
     );
     assert_eq!(
         Command::parse("/skill find-skills"),
-        Some(Command::Skill(SkillSubcommand::Show("find-skills".to_string())))
+        Some(Command::Skill(SkillSubcommand::Show(
+            "find-skills".to_string()
+        )))
     );
     assert_eq!(
         Command::parse("/skill:find-skills"),
-        Some(Command::Skill(SkillSubcommand::Show("find-skills".to_string())))
+        Some(Command::Skill(SkillSubcommand::Show(
+            "find-skills".to_string()
+        )))
     );
     assert_eq!(
         Command::parse("/skill:find-skills edit"),
-        Some(Command::Skill(SkillSubcommand::Edit("find-skills".to_string())))
+        Some(Command::Skill(SkillSubcommand::Edit(
+            "find-skills".to_string()
+        )))
     );
     assert_eq!(
         Command::parse("/skill:find-skills remove"),
-        Some(Command::Skill(SkillSubcommand::Remove("find-skills".to_string())))
+        Some(Command::Skill(SkillSubcommand::Remove(
+            "find-skills".to_string()
+        )))
     );
     assert_eq!(
         Command::parse("/skill find-skills edit"),
-        Some(Command::Skill(SkillSubcommand::Edit("find-skills".to_string())))
+        Some(Command::Skill(SkillSubcommand::Edit(
+            "find-skills".to_string()
+        )))
     );
     assert_eq!(
         Command::parse("/skill:find-skills bogus"),
@@ -198,7 +208,10 @@ fn parses_known_commands_and_toggle_values() {
     );
     // A bare `/import` still parses, so `handle` prints the usage instead of the
     // line looking like a prompt.
-    assert_eq!(Command::parse("/import"), Some(Command::Import(PathBuf::new())));
+    assert_eq!(
+        Command::parse("/import"),
+        Some(Command::Import(PathBuf::new()))
+    );
     assert_eq!(Command::parse("/new"), Some(Command::New));
     assert_eq!(Command::parse("/help"), Some(Command::Help));
     assert_eq!(Command::parse("/provider"), Some(Command::Provider));
@@ -272,5 +285,3 @@ fn parses_known_commands_and_toggle_values() {
     );
     assert_eq!(Command::parse("hello"), None);
 }
-
-

@@ -82,7 +82,6 @@ async fn a_denied_call_that_repeats_still_leaves_the_transcript_valid() {
     }
 }
 
-
 /// A denial the *user* made is not the same as one the policy made.
 ///
 /// `Approval::Deny` answers this one prompt, and an approval timeout may just be
@@ -102,8 +101,7 @@ async fn a_user_denial_is_not_remembered_as_a_policy_refusal() {
         permissions::Rule::ask_tool("bash"),
         permissions::Rule::ask_command("ls"),
     ];
-    let (mut store, mut session, _cleanup) =
-        denial_fixture(&base_url, &rules, "userdeny");
+    let (mut store, mut session, _cleanup) = denial_fixture(&base_url, &rules, "userdeny");
 
     let options = SessionOptions::from_json(r#"{"stream":false}"#);
     let mut history = vec![ChatMessage::new(Role::USER, "go")];
@@ -152,5 +150,3 @@ async fn a_user_denial_is_not_remembered_as_a_policy_refusal() {
         );
     }
 }
-
-

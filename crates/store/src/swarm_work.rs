@@ -18,8 +18,8 @@
 //!   rewrites it from `swarm_attempts` on every scheduler pass, so a crash cannot leave
 //!   a phantom in-flight count behind.
 
-use anyhow::{ensure, Context, Result};
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::connection::Store;
 
@@ -137,7 +137,10 @@ impl TaskStatus {
                 Self::AwaitingReview | Self::Completed | Self::Failed | Self::Cancelled
             ),
             Self::AwaitingReview => {
-                matches!(next, Self::Completed | Self::Ready | Self::Failed | Self::Cancelled)
+                matches!(
+                    next,
+                    Self::Completed | Self::Ready | Self::Failed | Self::Cancelled
+                )
             }
             Self::Failed => matches!(next, Self::Ready | Self::Cancelled),
             Self::Completed | Self::Cancelled => false,
@@ -203,10 +206,7 @@ impl AttemptStatus {
                 next,
                 Self::Sleeping | Self::Completed | Self::Failed | Self::Cancelled
             ),
-            Self::Sleeping => matches!(
-                next,
-                Self::Running | Self::Failed | Self::Cancelled
-            ),
+            Self::Sleeping => matches!(next, Self::Running | Self::Failed | Self::Cancelled),
             Self::Completed | Self::Failed | Self::Cancelled => false,
         }
     }
@@ -410,8 +410,7 @@ fn into_rusqlite(error: anyhow::Error) -> rusqlite::Error {
     )
 }
 
-const WORKER_COLUMNS: &str =
-    "id, run_id, role, agent, provider, model, session_id, status, queued_for, \
+const WORKER_COLUMNS: &str = "id, run_id, role, agent, provider, model, session_id, status, queued_for, \
      last_cursor, created_at, updated_at";
 
 const TASK_COLUMNS: &str = "id, run_id, plan_index, title, brief, acceptance_json, role, \
@@ -521,7 +520,10 @@ impl Store {
     /// Binds the session the scheduler materialised. Only a `queued` worker can be
     /// bound, and binding it is what moves it to `idle`.
     pub fn set_worker_session(&mut self, worker_id: &str, session_id: &str) -> Result<()> {
-        ensure!(!session_id.trim().is_empty(), "a worker session id is empty");
+        ensure!(
+            !session_id.trim().is_empty(),
+            "a worker session id is empty"
+        );
         let changed = self
             .conn
             .execute(
@@ -627,9 +629,7 @@ impl Store {
     pub fn get_task(&self, run_id: &str, task_id: &str) -> Result<Option<SwarmTask>> {
         self.conn
             .query_row(
-                &format!(
-                    "SELECT {TASK_COLUMNS} FROM swarm_tasks WHERE run_id = ?1 AND id = ?2"
-                ),
+                &format!("SELECT {TASK_COLUMNS} FROM swarm_tasks WHERE run_id = ?1 AND id = ?2"),
                 params![run_id, task_id],
                 task_from_row,
             )
@@ -729,9 +729,7 @@ impl Store {
     pub fn get_attempt(&self, attempt_id: &str) -> Result<Option<SwarmAttempt>> {
         self.conn
             .query_row(
-                &format!(
-                    "SELECT {ATTEMPT_COLUMNS} FROM swarm_attempts WHERE id = ?1"
-                ),
+                &format!("SELECT {ATTEMPT_COLUMNS} FROM swarm_attempts WHERE id = ?1"),
                 params![attempt_id],
                 attempt_from_row,
             )

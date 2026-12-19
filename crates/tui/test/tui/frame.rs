@@ -90,7 +90,6 @@ fn shift_drag_is_left_to_terminal_native_selection() {
     );
 }
 
-
 #[test]
 fn cached_layout_matches_uncached_rendering() {
     // The draw path memoizes each entry's wrapped lines. If the cache disagrees
@@ -143,7 +142,6 @@ fn cached_layout_matches_uncached_rendering() {
     assert_matches(&mut app, "resize");
 }
 
-
 #[test]
 fn huge_tool_arguments_are_summarized_not_dumped() {
     // Tools without a compact view fall back to `name(args)`. Rebuilding and
@@ -161,7 +159,11 @@ fn huge_tool_arguments_are_summarized_not_dumped() {
         "row kept {} chars instead of the 240-char clip",
         entry.text.chars().count()
     );
-    assert!(entry.text.starts_with("no_compact_view(xxx"), "{}", entry.text);
+    assert!(
+        entry.text.starts_with("no_compact_view(xxx"),
+        "{}",
+        entry.text
+    );
     // Clipped inside the parentheses, before the closing one.
     assert!(entry.text.ends_with("…)"), "{}", entry.text);
 
@@ -174,14 +176,16 @@ fn huge_tool_arguments_are_summarized_not_dumped() {
     assert_eq!(app.entries()[0].text, r#"read_file({"path":"x"})"#);
 }
 
-
 #[test]
 fn permission_prompt_owns_the_keyboard_until_answered() {
     let mut app = App::new("t");
     app.show_permission("write_file", "write src/main.rs");
     assert!(app.has_overlay());
     assert_eq!(app.permission_prompt().unwrap().tool, "write_file");
-    assert_eq!(app.permission_prompt().unwrap().summary, "write src/main.rs");
+    assert_eq!(
+        app.permission_prompt().unwrap().summary,
+        "write src/main.rs"
+    );
 
     // An unrelated key must not dismiss the prompt or reach the input.
     assert_eq!(app.handle_key(key(KeyCode::Char('x'))), None);
@@ -195,7 +199,6 @@ fn permission_prompt_owns_the_keyboard_until_answered() {
     assert!(!app.has_overlay());
 }
 
-
 #[test]
 fn permission_prompt_denies_with_escape() {
     let mut app = App::new("t");
@@ -206,7 +209,6 @@ fn permission_prompt_denies_with_escape() {
     );
 }
 
-
 #[test]
 fn set_busy_clears_a_stale_permission_prompt() {
     let mut app = App::new("t");
@@ -214,5 +216,3 @@ fn set_busy_clears_a_stale_permission_prompt() {
     app.set_busy(false);
     assert!(app.permission_prompt().is_none());
 }
-
-

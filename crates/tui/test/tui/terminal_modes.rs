@@ -34,7 +34,10 @@ fn repaint_synchronizes_the_clear_contents_and_visible_cursor() {
 
     assert!(screen.starts_with("\x1b[?2026h\x1b[?25l"), "{screen:?}");
     assert!(screen.find("\x1b[2J").unwrap() < screen.find("test title").unwrap());
-    assert!(screen.ends_with("\x1b[24;3H\x1b[?25h\x1b[?2026l"), "{screen:?}");
+    assert!(
+        screen.ends_with("\x1b[24;3H\x1b[?25h\x1b[?2026l"),
+        "{screen:?}"
+    );
     assert_eq!(out.flushes, [out.bytes.len()]);
 
     app.start_agent_form();
@@ -50,7 +53,10 @@ fn repaint_synchronizes_the_clear_contents_and_visible_cursor() {
 #[test]
 fn render_error_still_ends_and_flushes_the_synchronized_update() {
     let mut app = App::new("test title");
-    let mut out = FrameOutput { fail_on_clear: true, ..FrameOutput::default() };
+    let mut out = FrameOutput {
+        fail_on_clear: true,
+        ..FrameOutput::default()
+    };
     let error = crate::terminal::draw_frame(&mut out, &mut app, 80, 24).unwrap_err();
     assert_eq!(error.to_string(), "clear failed");
     assert!(out.bytes.ends_with(b"\x1b[?2026l"));
@@ -106,7 +112,6 @@ fn ctrl_shift_c_is_not_quit() {
     );
     assert_eq!(app.handle_key(ctrl(KeyCode::Char('c'))), Some(Action::Quit));
 }
-
 
 #[test]
 fn ctrl_g_is_not_a_mouse_toggle() {

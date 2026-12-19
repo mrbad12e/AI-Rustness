@@ -70,7 +70,10 @@ fn the_prompt_carries_the_procedure_and_this_runs_facts() {
     assert!(prompt.contains("/project"));
     // Limits are rendered from the value, so a custom `Limits` is described correctly.
     assert!(prompt.contains("at most 8 task(s) in one plan"));
-    assert!(prompt.contains("96 for the run"), "the run total, not the per-task cap");
+    assert!(
+        prompt.contains("96 for the run"),
+        "the run total, not the per-task cap"
+    );
     assert!(prompt.contains("nvidia, openrouter"));
     assert!(prompt.contains("agents: explorer"));
     // No roster recorded: the prompt says so per provider rather than listing nothing,
@@ -140,7 +143,11 @@ fn a_reply_with_no_json_is_refused_as_unreadable() {
     assert_eq!(refused.codes(), vec!["unreadable-reply"]);
     // The detail quotes the reply, clipped: a looping reply must not be pasted whole
     // into an audit line the ledger stores.
-    assert!(refused.audit().contains("I would rather discuss"), "{}", refused.audit());
+    assert!(
+        refused.audit().contains("I would rather discuss"),
+        "{}",
+        refused.audit()
+    );
 }
 
 #[test]
@@ -239,14 +246,17 @@ fn the_schema_offers_every_capability_the_validator_can_enforce() {
     // `repo_write` is advertised now; withholding it would invite a plan the
     // validator accepts while the schema never mentioned it.
     let schema = plan_format().schema().clone();
-    let capabilities = schema["properties"]["tasks"]["items"]["properties"]
-        ["capability_profile"]["enum"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| value.as_str().unwrap().to_string())
-        .collect::<Vec<_>>();
-    assert!(capabilities.contains(&"repo_write".to_string()), "{capabilities:?}");
+    let capabilities =
+        schema["properties"]["tasks"]["items"]["properties"]["capability_profile"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+    assert!(
+        capabilities.contains(&"repo_write".to_string()),
+        "{capabilities:?}"
+    );
     assert!(Capability::RepoWrite.writes());
     assert!(!Capability::RepoReadonly.writes());
     // The two fields a write plan needs are offered, or the model cannot say them.

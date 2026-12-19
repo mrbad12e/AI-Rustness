@@ -111,11 +111,7 @@ fn longest_words(text: &str, count: usize) -> String {
         .filter(|word| word.chars().any(char::is_alphanumeric))
         .collect();
     words.sort_by_key(|word| std::cmp::Reverse(word.len()));
-    words
-        .into_iter()
-        .take(count)
-        .collect::<Vec<_>>()
-        .join(" ")
+    words.into_iter().take(count).collect::<Vec<_>>().join(" ")
 }
 
 /// The curation instructions. Kept explicit about what is *not* durable: the
@@ -247,7 +243,10 @@ pub fn build_prompt(candidates: &[Candidate]) -> String {
         if !candidate.related.is_empty() {
             out.push_str("    related memory:\n");
             for memory in &candidate.related {
-                out.push_str(&format!("      {} [{}]: {}\n", memory.id, memory.kind, memory.body));
+                out.push_str(&format!(
+                    "      {} [{}]: {}\n",
+                    memory.id, memory.kind, memory.body
+                ));
             }
         }
         out.push('\n');
@@ -286,7 +285,10 @@ pub fn parse_verdicts(reply: &str, candidates: &[Candidate]) -> Vec<Verdict> {
         if let Some(verdict) = parse_line(line, candidates) {
             // One verdict per note, first wins: a model that answers twice must not
             // produce conflicting writes.
-            if !verdicts.iter().any(|seen: &Verdict| seen.note_id() == verdict.note_id()) {
+            if !verdicts
+                .iter()
+                .any(|seen: &Verdict| seen.note_id() == verdict.note_id())
+            {
                 verdicts.push(verdict);
             }
         }
@@ -619,9 +621,7 @@ pub fn apply(
                     "project"
                 };
                 let result = match merge_into {
-                    Some(target) => memory
-                        .update(target, body, Some(kind))
-                        .map(|_| "merged"),
+                    Some(target) => memory.update(target, body, Some(kind)).map(|_| "merged"),
                     None => memory
                         .add(
                             scope,

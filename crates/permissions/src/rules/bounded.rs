@@ -6,8 +6,8 @@
 //! without letting the profile widen the session that delegated the work.
 
 use super::{
-	home_dir, scoped_path_rules, skill_read_rules, Action, ActionKind, Decision, Policy, Rule,
-	Verdict,
+    Action, ActionKind, Decision, Policy, Rule, Verdict, home_dir, scoped_path_rules,
+    skill_read_rules,
 };
 
 /// The rules a child runs under: the agent's own, bounded by the parent's.
@@ -36,75 +36,75 @@ use super::{
 /// closes. Probing the parent's own policy keeps either from widening a parent
 /// that denies those paths deliberately.
 pub fn bounded_rules(parent: &[Rule], agent: &[Rule], cwd: &str) -> Vec<Rule> {
-	if parent.is_empty() {
-		return agent.to_vec();
-	}
-	if agent.is_empty() {
-		return parent.to_vec();
-	}
+    if parent.is_empty() {
+        return agent.to_vec();
+    }
+    if agent.is_empty() {
+        return parent.to_vec();
+    }
 
-	let parent_policy = Policy::new().with_rules(parent.to_vec());
-	// `scoped_path_rules` spells the launch directory absolutely. The child
-	// shares the parent's cwd, so it must also accept the *relative* spelling:
-	// glob matching is textual, so with only `/abs/**` inherited a call like
-	// `read_file("doc/subagents.md")` matched nothing and fell through to
-	// deny-by-default, and a sub-agent had to be told absolute paths to do
-	// anything. `/tmp` stays absolute-only because no relative path can reach it.
-	//
-	// The installed-skills grant is added *after* `with_relative_scope`, on
-	// purpose. That helper gives every `/<abs>/**` rule a relative `**` twin so a
-	// child can name project files the way a model naturally does. Skills are
-	// absolute by nature and have no relative spelling, so a twin would add the
-	// blanket `**` allow for no benefit — and that is the one pattern whose
-	// placement has to be reasoned about. Adding it here, after the twin pass,
-	// means it is a single absolute read rule and gives the child no relative
-	// reach at all.
-	let scope = scoped_path_rules(cwd);
-	let read_scope = with_relative_scope(scope.read);
-	let write_scope = with_relative_scope(scope.write);
-	// Read only: a skill is an input, so it never joins `write_scope`.
-	let read_scope = read_scope
-		.into_iter()
-		.chain(skill_read_rules(&home_dir()))
-		.filter(|rule| parent_permits(&parent_policy, ActionKind::ReadFile, &rule.pattern))
-		.collect();
-	let write_scope: Vec<Rule> = write_scope
-		.into_iter()
-		.filter(|rule| parent_permits(&parent_policy, ActionKind::WriteFile, &rule.pattern))
-		.collect();
-	let mut read_scope = Some(read_scope);
-	let mut write_scope = Some(write_scope);
+    let parent_policy = Policy::new().with_rules(parent.to_vec());
+    // `scoped_path_rules` spells the launch directory absolutely. The child
+    // shares the parent's cwd, so it must also accept the *relative* spelling:
+    // glob matching is textual, so with only `/abs/**` inherited a call like
+    // `read_file("doc/subagents.md")` matched nothing and fell through to
+    // deny-by-default, and a sub-agent had to be told absolute paths to do
+    // anything. `/tmp` stays absolute-only because no relative path can reach it.
+    //
+    // The installed-skills grant is added *after* `with_relative_scope`, on
+    // purpose. That helper gives every `/<abs>/**` rule a relative `**` twin so a
+    // child can name project files the way a model naturally does. Skills are
+    // absolute by nature and have no relative spelling, so a twin would add the
+    // blanket `**` allow for no benefit — and that is the one pattern whose
+    // placement has to be reasoned about. Adding it here, after the twin pass,
+    // means it is a single absolute read rule and gives the child no relative
+    // reach at all.
+    let scope = scoped_path_rules(cwd);
+    let read_scope = with_relative_scope(scope.read);
+    let write_scope = with_relative_scope(scope.write);
+    // Read only: a skill is an input, so it never joins `write_scope`.
+    let read_scope = read_scope
+        .into_iter()
+        .chain(skill_read_rules(&home_dir()))
+        .filter(|rule| parent_permits(&parent_policy, ActionKind::ReadFile, &rule.pattern))
+        .collect();
+    let write_scope: Vec<Rule> = write_scope
+        .into_iter()
+        .filter(|rule| parent_permits(&parent_policy, ActionKind::WriteFile, &rule.pattern))
+        .collect();
+    let mut read_scope = Some(read_scope);
+    let mut write_scope = Some(write_scope);
 
-	let mut rules = Vec::new();
-	for rule in parent.iter().filter(|rule| rule.decision == Decision::Deny) {
-		// The blanket `/**` deny is the scoping half of the parent's path grant.
-		// Put the absolute spelling of what the parent actually permits in front
-		// of it, so the inherited deny cannot subtract a capability the parent
-		// had (and the agent may rely on); the relative spelling goes just
-		// behind it, with the reasons given at `rules.extend(relative)`.
-		if rule.pattern == "/**" {
-			let scope = match rule.kind {
-				ActionKind::ReadFile => read_scope.take().unwrap_or_default(),
-				ActionKind::WriteFile => write_scope.take().unwrap_or_default(),
-				_ => Vec::new(),
-			};
-			let (absolute, relative): (Vec<Rule>, Vec<Rule>) = scope
-				.into_iter()
-				.partition(|rule| rule.pattern.starts_with('/'));
-			rules.extend(absolute);
-			rules.push(rule.clone());
-			// The relative spelling goes *after* the blanket deny, never before
-			// it: `**` also matches an absolute path, so putting it in front
-			// would hand the child `/etc/passwd`. Behind the deny, `/etc/...`
-			// is stopped by that rule first, while a relative path — which
-			// cannot match a pattern that starts with `/` — reaches it.
-			rules.extend(relative);
-			continue;
-		}
-		rules.push(rule.clone());
-	}
-	rules.extend(agent.iter().cloned());
-	rules
+    let mut rules = Vec::new();
+    for rule in parent.iter().filter(|rule| rule.decision == Decision::Deny) {
+        // The blanket `/**` deny is the scoping half of the parent's path grant.
+        // Put the absolute spelling of what the parent actually permits in front
+        // of it, so the inherited deny cannot subtract a capability the parent
+        // had (and the agent may rely on); the relative spelling goes just
+        // behind it, with the reasons given at `rules.extend(relative)`.
+        if rule.pattern == "/**" {
+            let scope = match rule.kind {
+                ActionKind::ReadFile => read_scope.take().unwrap_or_default(),
+                ActionKind::WriteFile => write_scope.take().unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let (absolute, relative): (Vec<Rule>, Vec<Rule>) = scope
+                .into_iter()
+                .partition(|rule| rule.pattern.starts_with('/'));
+            rules.extend(absolute);
+            rules.push(rule.clone());
+            // The relative spelling goes *after* the blanket deny, never before
+            // it: `**` also matches an absolute path, so putting it in front
+            // would hand the child `/etc/passwd`. Behind the deny, `/etc/...`
+            // is stopped by that rule first, while a relative path — which
+            // cannot match a pattern that starts with `/` — reaches it.
+            rules.extend(relative);
+            continue;
+        }
+        rules.push(rule.clone());
+    }
+    rules.extend(agent.iter().cloned());
+    rules
 }
 
 /// Adds the project-relative spelling of a scope's rules.
@@ -119,30 +119,30 @@ pub fn bounded_rules(parent: &[Rule], agent: &[Rule], cwd: &str) -> Vec<Rule> {
 /// The relative allow cannot become an escape: the inherited `**/..` denies
 /// come before the scopes, so `../x` never reaches these rules.
 fn with_relative_scope(rules: Vec<Rule>) -> Vec<Rule> {
-	// Only the project scope (the `/<cwd>/` subtree) gets a relative twin; the
-	// `/tmp` entries are left alone.
-	let mut out = Vec::with_capacity(rules.len() + 3);
-	for rule in rules {
-		let subtree = rule.pattern.ends_with("/**") && rule.pattern != "/**";
-		out.push(rule.clone());
-		if subtree {
-			out.push(Rule::new(rule.kind, "**", rule.decision));
-		}
-	}
-	out
+    // Only the project scope (the `/<cwd>/` subtree) gets a relative twin; the
+    // `/tmp` entries are left alone.
+    let mut out = Vec::with_capacity(rules.len() + 3);
+    for rule in rules {
+        let subtree = rule.pattern.ends_with("/**") && rule.pattern != "/**";
+        out.push(rule.clone());
+        if subtree {
+            out.push(Rule::new(rule.kind, "**", rule.decision));
+        }
+    }
+    out
 }
 
 /// Whether the parent's policy allows a scoped rule's pattern, probed with a
 /// concrete path under it. `cwd`-absolute and `/tmp` are the only patterns this
 /// is asked about.
 fn parent_permits(policy: &Policy, kind: ActionKind, pattern: &str) -> bool {
-	let target = match pattern.strip_suffix("/**") {
-		Some(prefix) => format!("{prefix}/probe"),
-		None => pattern.to_string(),
-	};
-	let action = Action { kind, target };
-	policy
-		.allows(&action)
-		.map(|verdict| verdict == Verdict::Allowed)
-		.unwrap_or(false)
+    let target = match pattern.strip_suffix("/**") {
+        Some(prefix) => format!("{prefix}/probe"),
+        None => pattern.to_string(),
+    };
+    let action = Action { kind, target };
+    policy
+        .allows(&action)
+        .map(|verdict| verdict == Verdict::Allowed)
+        .unwrap_or(false)
 }

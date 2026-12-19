@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::time::Duration;
 
-use chat::retry::{retry_after_seconds, wait_before_retry, Failure};
+use chat::retry::{Failure, retry_after_seconds, wait_before_retry};
 
 #[derive(Deserialize)]
 pub struct ModelItem {
@@ -207,7 +207,10 @@ async fn enrich_context_windows(
                 Err(_) => break,
             };
             apply_management_limits(models, &parsed);
-            let fetched = parsed.output.page_no.saturating_mul(parsed.output.page_size);
+            let fetched = parsed
+                .output
+                .page_no
+                .saturating_mul(parsed.output.page_size);
             if parsed.output.models.is_empty() || fetched >= parsed.output.total || page >= 10 {
                 break;
             }
@@ -259,7 +262,8 @@ pub async fn fetch_models(
             Ok(Err(error)) => {
                 last_error = Failure::from_transport(&error, error.to_string());
                 if attempt + 1 < MAX_ATTEMPTS {
-                    tokio::time::sleep(wait_before_retry(None, attempt, Some(RETRY_MAX_WAIT))).await;
+                    tokio::time::sleep(wait_before_retry(None, attempt, Some(RETRY_MAX_WAIT)))
+                        .await;
                 }
                 continue;
             }
@@ -271,7 +275,8 @@ pub async fn fetch_models(
                     ),
                 };
                 if attempt + 1 < MAX_ATTEMPTS {
-                    tokio::time::sleep(wait_before_retry(None, attempt, Some(RETRY_MAX_WAIT))).await;
+                    tokio::time::sleep(wait_before_retry(None, attempt, Some(RETRY_MAX_WAIT)))
+                        .await;
                 }
                 continue;
             }
@@ -304,11 +309,12 @@ pub async fn fetch_models(
                 enrich_context_windows(client, clean_base, api_key, &mut models).await;
                 Ok(models)
             }
-            Err(error) => Err(
-                Failure::malformed(format!("failed to parse models response: {}", error))
-                    .message("models request")
-                    .into(),
-            ),
+            Err(error) => Err(Failure::malformed(format!(
+                "failed to parse models response: {}",
+                error
+            ))
+            .message("models request")
+            .into()),
         };
     }
 

@@ -37,14 +37,14 @@ mod responses;
 pub mod retry;
 mod stream;
 pub mod subagent;
-mod turn;
 mod tool_guidance;
+mod turn;
 
+pub use cancel::CancelToken;
 pub use chat_protocol::{
     ChatMessage, ChatObserver, Dialect, FunctionCall, ResponseFormat, Role, SessionOptions,
     SubagentEvent, SubagentInfo, ThinkingKwargs, TokenUsage, ToolCall, UsageTotals,
 };
-pub use cancel::CancelToken;
 pub use complete::complete;
 pub use history::{
     PromptParts, compose_system_prompt, history_from_session, history_from_stored, initial_history,
@@ -53,12 +53,14 @@ pub use history::{
 pub use observer::PrintObserver;
 pub use responses::{complete_responses, complete_responses_as};
 pub use subagent::{
-    MAX_SUBAGENT_DEPTH, NoSubagentHost, StepCounter, SubagentHost,
-    SubagentReport, SubagentRequest, SubagentTarget, TurnReport, current_depth, run_subagent,
-    set_subagent_host,
+    MAX_SUBAGENT_DEPTH, NoSubagentHost, StepCounter, SubagentHost, SubagentReport, SubagentRequest,
+    SubagentTarget, TurnReport, current_depth, run_subagent, set_subagent_host,
 };
 pub use tools::SubagentScope;
-pub use turn::{ApprovalFlow, FallbackTarget, Steering, fallbacks, run_init_turn, run_turn, run_turn_with, set_fallbacks};
+pub use turn::{
+    ApprovalFlow, FallbackTarget, Steering, fallbacks, run_init_turn, run_turn, run_turn_with,
+    set_fallbacks,
+};
 
 #[cfg(test)]
 pub(crate) use stream::Assembled;

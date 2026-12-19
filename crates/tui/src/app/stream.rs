@@ -10,7 +10,11 @@ impl App {
         if entry.role == Role::Thinking && self.collapse_thinking {
             entry.collapsed = true;
         }
-        entry.owner = if routed { None } else { self.current_owner.clone() };
+        entry.owner = if routed {
+            None
+        } else {
+            self.current_owner.clone()
+        };
         {
             let entries = self.target_entries();
             entries.push(entry);
@@ -65,13 +69,9 @@ impl App {
     /// the last transcript row.
     pub(super) fn push_info_block(&mut self, text: impl Into<String>) {
         let text = text.into();
-        let supersedes_previous = self
-            .entries
-            .last()
-            .is_some_and(|last| {
-                last.role == Role::Info
-                    && self.last_info_block.as_deref() == Some(last.text.as_str())
-            });
+        let supersedes_previous = self.entries.last().is_some_and(|last| {
+            last.role == Role::Info && self.last_info_block.as_deref() == Some(last.text.as_str())
+        });
         if supersedes_previous {
             self.entries.pop();
         }
@@ -186,11 +186,7 @@ impl App {
                 is_error,
             } => {
                 let name = self.routed_tool_name(&name);
-                let text = if text.is_empty() {
-                    name.clone()
-                } else {
-                    text
-                };
+                let text = if text.is_empty() { name.clone() } else { text };
                 let role = if is_error { Role::Error } else { Role::Tool };
                 let entry =
                     Entry::new(role, text).with_tool(name.clone(), ToolView::Result { name });
@@ -253,5 +249,4 @@ impl App {
             }
         }
     }
-
 }

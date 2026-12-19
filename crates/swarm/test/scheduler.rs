@@ -15,10 +15,7 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "swarm-sched-{tag}-{}",
-            uuid::Uuid::now_v7()
-        ));
+        let dir = std::env::temp_dir().join(format!("swarm-sched-{tag}-{}", uuid::Uuid::now_v7()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("creating the scratch directory");
         Self(dir)
@@ -146,7 +143,9 @@ fn a_task_starts_only_after_its_dependency_completes() {
     let started: Vec<&str> = second.starts.iter().map(|s| s.task.id.as_str()).collect();
     assert_eq!(started, vec!["t2"]);
     assert!(
-        event_types(&store, &run_id).iter().any(|kind| kind == "task_ready"),
+        event_types(&store, &run_id)
+            .iter()
+            .any(|kind| kind == "task_ready"),
         "readiness is a recorded fact, not an inference"
     );
 }
@@ -205,7 +204,9 @@ fn a_queue_names_the_provider_and_does_not_start_the_second_task() {
     assert_eq!(queued.status, WorkerStatus::Queued);
     assert_eq!(queued.queued_for, "nvidia");
     assert!(
-        event_types(&store, &run_id).iter().any(|kind| kind == "worker_queued"),
+        event_types(&store, &run_id)
+            .iter()
+            .any(|kind| kind == "worker_queued"),
         "a queue is recorded once, naming the provider"
     );
 }
@@ -223,7 +224,13 @@ fn a_sleeping_worker_wakes_on_a_completed_dependency() {
     // a *dependency* task in the real design; here t1 is the only task, so the wake
     // condition names it and its completion is what resumes the turn).
     store
-        .finish_attempt(&attempt.id, AttemptStatus::Sleeping, "", 5, &["t1".to_string()])
+        .finish_attempt(
+            &attempt.id,
+            AttemptStatus::Sleeping,
+            "",
+            5,
+            &["t1".to_string()],
+        )
         .expect("sleeping");
     store
         .set_worker_status(&worker, WorkerStatus::Sleeping, "")
@@ -238,7 +245,11 @@ fn a_sleeping_worker_wakes_on_a_completed_dependency() {
         .expect("completing t1");
     let woken = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
     assert_eq!(woken.wakes.len(), 1, "{:?}", woken.wakes);
-    assert!(woken.wakes[0].reason.contains("completed"), "{:?}", woken.wakes[0].reason);
+    assert!(
+        woken.wakes[0].reason.contains("completed"),
+        "{:?}",
+        woken.wakes[0].reason
+    );
     assert_eq!(woken.wakes[0].attempt.status, AttemptStatus::Running);
 }
 
@@ -251,7 +262,13 @@ fn a_failed_dependency_wakes_the_sleeper_with_the_failure() {
     let first = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
     let attempt = first.starts[0].attempt.clone();
     store
-        .finish_attempt(&attempt.id, AttemptStatus::Sleeping, "", 5, &["t1".to_string()])
+        .finish_attempt(
+            &attempt.id,
+            AttemptStatus::Sleeping,
+            "",
+            5,
+            &["t1".to_string()],
+        )
         .expect("sleeping");
     store
         .set_worker_status(&worker, WorkerStatus::Sleeping, "")
@@ -278,7 +295,13 @@ fn a_cancelled_run_wakes_nobody() {
     let first = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
     let attempt = first.starts[0].attempt.clone();
     store
-        .finish_attempt(&attempt.id, AttemptStatus::Sleeping, "", 5, &["t1".to_string()])
+        .finish_attempt(
+            &attempt.id,
+            AttemptStatus::Sleeping,
+            "",
+            5,
+            &["t1".to_string()],
+        )
         .expect("sleeping");
     store
         .set_worker_status(&worker, WorkerStatus::Sleeping, "")
@@ -286,7 +309,13 @@ fn a_cancelled_run_wakes_nobody() {
 
     // Cancelling the run cancels the sleeper at once; there is no wake afterwards.
     store
-        .finish_attempt(&attempt.id, AttemptStatus::Cancelled, "run cancelled", 5, &[])
+        .finish_attempt(
+            &attempt.id,
+            AttemptStatus::Cancelled,
+            "run cancelled",
+            5,
+            &[],
+        )
         .expect("cancelling the attempt");
     store
         .set_worker_status(&worker, WorkerStatus::Failed, "")
@@ -334,7 +363,13 @@ fn a_failed_task_makes_the_run_fail_rather_than_complete() {
     let first = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
     let attempt = &first.starts[0].attempt;
     store
-        .finish_attempt(&attempt.id, AttemptStatus::Failed, "the model errored", 0, &[])
+        .finish_attempt(
+            &attempt.id,
+            AttemptStatus::Failed,
+            "the model errored",
+            0,
+            &[],
+        )
         .expect("failing the attempt");
     store
         .set_task_status(&run_id, "t1", TaskStatus::Failed)
@@ -367,7 +402,13 @@ fn recovery_fails_interrupted_attempts_and_leaves_sleepers_alone() {
         .start_attempt(&run_id, "t2", &docs, "session-docs", &[])
         .expect("a second attempt");
     store
-        .finish_attempt(&sleeping.id, AttemptStatus::Sleeping, "", 3, &["t1".to_string()])
+        .finish_attempt(
+            &sleeping.id,
+            AttemptStatus::Sleeping,
+            "",
+            3,
+            &["t1".to_string()],
+        )
         .expect("sleeping");
     store
         .set_worker_status(&docs, WorkerStatus::Idle, "")
@@ -386,7 +427,11 @@ fn recovery_fails_interrupted_attempts_and_leaves_sleepers_alone() {
 
     let failed = store.get_attempt(&running.id).unwrap().unwrap();
     assert_eq!(failed.status, AttemptStatus::Failed);
-    assert!(failed.reason.contains("interrupted before this attempt finished"));
+    assert!(
+        failed
+            .reason
+            .contains("interrupted before this attempt finished")
+    );
     assert!(
         failed.reason.contains("could repeat a write"),
         "…and says why it was not retried: {}",
@@ -430,7 +475,10 @@ fn an_exclusive_task_first_blocks_later_tasks() {
 
     // While it is running, everything else waits even though it is not exclusive.
     let second = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
-    assert!(second.starts.is_empty(), "nothing starts while exclusive holds");
+    assert!(
+        second.starts.is_empty(),
+        "nothing starts while exclusive holds"
+    );
     assert!(
         second
             .blocked
@@ -452,7 +500,11 @@ fn two_ready_tasks_for_one_role_do_not_double_book() {
     // Only one of them starts in this pass.
     let first = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
     let started: Vec<&str> = first.starts.iter().map(|s| s.task.id.as_str()).collect();
-    assert_eq!(started.len(), 1, "one role, one simultaneous task: {started:?}");
+    assert_eq!(
+        started.len(),
+        1,
+        "one role, one simultaneous task: {started:?}"
+    );
 
     // The other is blocked because this pass already started a task on its worker.
     assert!(
@@ -547,7 +599,13 @@ fn a_failed_dependency_cancels_a_three_task_chain() {
     // t1 fails; t2 and t3 must be cancelled without any of them running.
     let attempt = &first.starts[0].attempt;
     store
-        .finish_attempt(&attempt.id, AttemptStatus::Failed, "the model errored", 0, &[])
+        .finish_attempt(
+            &attempt.id,
+            AttemptStatus::Failed,
+            "the model errored",
+            0,
+            &[],
+        )
         .expect("failing t1");
     store
         .set_task_status(&run_id, "t1", TaskStatus::Failed)
@@ -558,7 +616,10 @@ fn a_failed_dependency_cancels_a_three_task_chain() {
 
     let second = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
     let started: Vec<&str> = second.starts.iter().map(|s| s.task.id.as_str()).collect();
-    assert!(started.is_empty(), "nothing starts after t1 fails: {started:?}");
+    assert!(
+        started.is_empty(),
+        "nothing starts after t1 fails: {started:?}"
+    );
 
     let tasks = store.list_tasks(&run_id).expect("tasks");
     let by_id: std::collections::HashMap<_, _> =
@@ -582,14 +643,24 @@ fn a_sleeping_run_reports_waiting_not_completed() {
     let first = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
     let attempt = first.starts[0].attempt.clone();
     store
-        .finish_attempt(&attempt.id, AttemptStatus::Sleeping, "", 5, &["t1".to_string()])
+        .finish_attempt(
+            &attempt.id,
+            AttemptStatus::Sleeping,
+            "",
+            5,
+            &["t1".to_string()],
+        )
         .expect("sleeping");
     store
         .set_worker_status(&first.starts[0].worker.id, WorkerStatus::Sleeping, "")
         .expect("sleeping worker");
 
     let after = decide(&mut store, &run_id, &Limits::default()).expect("a pass");
-    assert!(after.finished.is_none(), "a sleeping run is not finished: {:?}", after.finished);
+    assert!(
+        after.finished.is_none(),
+        "a sleeping run is not finished: {:?}",
+        after.finished
+    );
 }
 
 #[test]
@@ -616,7 +687,11 @@ fn recovery_runs_twice_without_repeating_or_occupying() {
 
     // Second recovery is idempotent: nothing running, nothing changes.
     let again = crate::recover(&mut store, &run_id).expect("recovering twice");
-    assert!(again.interrupted.is_empty(), "no repeat: {:?}", again.interrupted);
+    assert!(
+        again.interrupted.is_empty(),
+        "no repeat: {:?}",
+        again.interrupted
+    );
     assert_eq!(
         store.get_attempt(&running.id).unwrap().unwrap().status,
         AttemptStatus::Failed

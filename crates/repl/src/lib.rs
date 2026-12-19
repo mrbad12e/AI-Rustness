@@ -7,7 +7,9 @@ use chat::{
     CancelToken, ChatMessage, ChatObserver, PrintObserver, Role, SessionOptions, Steering,
     initial_history, run_turn,
 };
-use commands::{Handled, handle, is_command, is_exit, print_history, WorkflowInvocation, WorkflowStore};
+use commands::{
+    Handled, WorkflowInvocation, WorkflowStore, handle, is_command, is_exit, print_history,
+};
 use permissions::{Approval, ApprovalRequest, Approver, DenyApprover};
 use reqwest::Client;
 use store::{NewMessage, NewSession, Session, Store};
@@ -123,9 +125,7 @@ pub async fn run_once(
     // interactively. Refuse locally instead of letting generic `@agent` expansion
     // run the orchestrator as a child that cannot delegate.
     if mentions::swarm_god_goal(text).is_some() {
-        eprintln!(
-            "`@swarm-god` refused: --prompt is unattended; use the interactive session."
-        );
+        eprintln!("`@swarm-god` refused: --prompt is unattended; use the interactive session.");
         return Ok(());
     }
 
@@ -250,11 +250,15 @@ pub async fn run_once_report(
         if !expanded.workflows.is_empty() {
             observer.warning(&format!(
                 "workflow '{}' ignored: this turn already runs under skill '{}'",
-                expanded.workflows.join(", "), skill.name
+                expanded.workflows.join(", "),
+                skill.name
             ));
         }
         composed = skill.prompt(&expanded.text);
-        observer.info(&format!("Running skill '{}' from {}", skill.name, skill.path));
+        observer.info(&format!(
+            "Running skill '{}' from {}",
+            skill.name, skill.path
+        ));
         composed.as_str()
     } else if let Some(name) = expanded.workflows.first() {
         // `@workflow:<name> <task>` is a recipe prompt, not deterministic replay:
@@ -335,9 +339,7 @@ pub fn load_pending_images(
 ///
 /// The TUI has no `ChatObserver` at this point in a skill invocation — it reports
 /// through `Update` — so the split lets both front ends share one reader.
-pub fn read_pending_images(
-    images: &[app::mentions::ImageRef],
-) -> (Vec<PendingImage>, Vec<String>) {
+pub fn read_pending_images(images: &[app::mentions::ImageRef]) -> (Vec<PendingImage>, Vec<String>) {
     let mut pending = Vec::with_capacity(images.len());
     let mut warnings = Vec::new();
     for image in images {
@@ -378,8 +380,19 @@ pub async fn submit_turn(
     cancel: &CancelToken,
 ) -> Result<chat::TurnReport> {
     submit_turn_with_images(
-        client, session, api_key, options, history, next_seq, store, text, &[], observer, approver,
-        steering, cancel,
+        client,
+        session,
+        api_key,
+        options,
+        history,
+        next_seq,
+        store,
+        text,
+        &[],
+        observer,
+        approver,
+        steering,
+        cancel,
     )
     .await
 }
@@ -821,10 +834,7 @@ impl<'a> ReplContext<'a> {
         }
         // The semantic layer is reported separately: it is off unless configured, and
         // the freshness of each kind is what says whether a `/embed` is due.
-        for line in app::semantic::status_lines(
-            self.store,
-            embedding_config(self.store).as_ref(),
-        ) {
+        for line in app::semantic::status_lines(self.store, embedding_config(self.store).as_ref()) {
             observer.info(&line);
         }
     }
@@ -1248,13 +1258,22 @@ pub async fn run_chat(
                     decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
                     let mut observer = ctx.observer();
                     if let Err(error) = init_project(
-                        ctx.client, ctx.session, ctx.api_key, ctx.options, ctx.history,
-                        ctx.next_seq, ctx.store, &mut observer, &mut StdinApprover,
+                        ctx.client,
+                        ctx.session,
+                        ctx.api_key,
+                        ctx.options,
+                        ctx.history,
+                        ctx.next_seq,
+                        ctx.store,
+                        &mut observer,
+                        &mut StdinApprover,
                         &CancelToken::default(),
-                    ).await {
+                    )
+                    .await
+                    {
                         observer.error(&format!("Could not initialize project: {error:#}"));
                     }
-                },
+                }
                 Handled::Doctor => ctx.doctor().await,
                 Handled::Embed(action) => ctx.embed(action).await?,
                 Handled::Export(request) => ctx.export(request)?,
@@ -1324,4 +1343,3 @@ pub async fn run_chat(
 
     Ok(())
 }
-

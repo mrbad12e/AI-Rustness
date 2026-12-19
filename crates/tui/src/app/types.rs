@@ -1,6 +1,8 @@
 use super::*;
 use crate::markdown::{Span, Style};
-use crate::render::wrap::{clip_to_width, expand_tabs, push_span_merged, spans_width, split_str_at_width};
+use crate::render::wrap::{
+    clip_to_width, expand_tabs, push_span_merged, spans_width, split_str_at_width,
+};
 use crossterm::style::Color;
 
 /// How a transcript entry is styled and prefixed.
@@ -135,13 +137,13 @@ pub(super) const PREVIEW_MAX_BYTES: usize = 64 * 1024;
 /// per frame.
 pub(super) fn tool_view(name: &str, arguments: &str) -> ToolView {
     let typed = match name {
-        "str_replace" => parse_str_replace(arguments).map(|(path, removed, added)| {
-            TypedView::StrReplace {
+        "str_replace" => {
+            parse_str_replace(arguments).map(|(path, removed, added)| TypedView::StrReplace {
                 path,
                 removed,
                 added,
-            }
-        }),
+            })
+        }
         "write_file" => parse_write_file(arguments).map(|(path, content)| {
             let lines = content.lines().count();
             let bytes = content.len();
@@ -187,7 +189,10 @@ impl Command {
             body.push(line.to_string());
         }
         Self {
-            first: lines.first().map(|line| line.to_string()).unwrap_or_default(),
+            first: lines
+                .first()
+                .map(|line| line.to_string())
+                .unwrap_or_default(),
             line_count,
             total_chars,
             body,
@@ -308,9 +313,7 @@ impl Entry {
     pub(crate) fn tool_preview_name(&self) -> Option<&str> {
         let tool = self.tool.as_ref()?;
         match (&tool.view, self.role) {
-            (ToolView::Typed(TypedView::Bash { .. }), Role::ToolCall) => {
-                Some(tool.name.as_str())
-            }
+            (ToolView::Typed(TypedView::Bash { .. }), Role::ToolCall) => Some(tool.name.as_str()),
             (ToolView::Result { name }, Role::Tool) if name == "bash" => Some(name.as_str()),
             (ToolView::Result { name }, Role::Error) if name == "bash" => Some(name.as_str()),
             _ => None,
@@ -362,20 +365,22 @@ impl Entry {
         out: &mut Vec<RenderedLine>,
     ) -> Option<()> {
         match self.role {
-            Role::ToolCall => self.tool.as_ref()?.view.draw_request(
-                width,
-                show_tool_output,
-                self.expanded,
-                out,
-            ),
-            Role::Tool | Role::Error if self.tool_preview_name().is_some() => self.tool.as_ref()?.view.draw_result(
-                width,
-                show_tool_output,
-                self.expanded,
-                &self.text,
-                self.role == Role::Error,
-                out,
-            ),
+            Role::ToolCall => {
+                self.tool
+                    .as_ref()?
+                    .view
+                    .draw_request(width, show_tool_output, self.expanded, out)
+            }
+            Role::Tool | Role::Error if self.tool_preview_name().is_some() => {
+                self.tool.as_ref()?.view.draw_result(
+                    width,
+                    show_tool_output,
+                    self.expanded,
+                    &self.text,
+                    self.role == Role::Error,
+                    out,
+                )
+            }
             _ => None,
         }
     }
@@ -392,7 +397,11 @@ impl ToolView {
         out: &mut Vec<RenderedLine>,
     ) -> Option<()> {
         match self {
-            ToolView::Typed(TypedView::StrReplace { path, removed, added }) => {
+            ToolView::Typed(TypedView::StrReplace {
+                path,
+                removed,
+                added,
+            }) => {
                 ToolHeader::new(&format!("→ str_replace {path}")).push(width, out);
                 // The model sends one old/new pair rather than a contextual diff,
                 // so the removed block comes first and the added block after it.
@@ -415,13 +424,18 @@ impl ToolView {
                 ))
                 .push(width, out);
                 if show_tool_output {
-                    if let Some(preview) = preview.as_deref().filter(|preview| !preview.is_empty()) {
+                    if let Some(preview) = preview.as_deref().filter(|preview| !preview.is_empty())
+                    {
                         DiffSide::new("+ ", Color::Green, preview).draw(width, out);
                     }
                 }
             }
-            ToolView::Typed(TypedView::Bash { command }) => command.draw("bash", width, show_tool_output, expanded, out),
-            ToolView::Typed(TypedView::Subagent { agent, task }) => task.draw_subagent(agent, width, show_tool_output, out),
+            ToolView::Typed(TypedView::Bash { command }) => {
+                command.draw("bash", width, show_tool_output, expanded, out)
+            }
+            ToolView::Typed(TypedView::Subagent { agent, task }) => {
+                task.draw_subagent(agent, width, show_tool_output, out)
+            }
             _ => return None,
         }
         Some(())
@@ -460,17 +474,26 @@ impl ToolView {
         if shown == 0 {
             ToolNote::new("  │ (no output)").push(width, out);
         } else {
-            let body: Vec<String> = lines[..shown].iter().map(|line| (*line).to_string()).collect();
+            let body: Vec<String> = lines[..shown]
+                .iter()
+                .map(|line| (*line).to_string())
+                .collect();
             HardLines::new(&body, "│ ", Color::DarkGrey).draw(width, out);
         }
 
         let hidden = lines.len().saturating_sub(shown);
         if hidden > 0 {
-            ToolNote::new(&format!("  {} {hidden} more lines · Ctrl-] expand", if is_error { "!" } else { "▸" }))
-                .push(width, out);
+            ToolNote::new(&format!(
+                "  {} {hidden} more lines · Ctrl-] expand",
+                if is_error { "!" } else { "▸" }
+            ))
+            .push(width, out);
         } else if expanded && lines.len() > TOOL_PREVIEW_LINES {
-            ToolNote::new(&format!("  {} Ctrl-] collapse", if is_error { "!" } else { "▾" }))
-                .push(width, out);
+            ToolNote::new(&format!(
+                "  {} Ctrl-] collapse",
+                if is_error { "!" } else { "▾" }
+            ))
+            .push(width, out);
         }
         Some(())
     }
@@ -502,9 +525,9 @@ impl Command {
                     ToolNote::new("  Ctrl-] collapse").push(width, out);
                 } else {
                     ToolNote::new(&format!(
-                    "  ▸ {} chars · Ctrl-] expand",
-                    format_count(self.total_chars)
-                ))
+                        "  ▸ {} chars · Ctrl-] expand",
+                        format_count(self.total_chars)
+                    ))
                     .push(width, out);
                 }
             }
@@ -525,14 +548,12 @@ impl Command {
         let undrawn = self.line_count.saturating_sub(1 + shown);
         if expanded {
             if undrawn > 0 {
-                ToolNote::new(&format!("  {undrawn} more lines · Ctrl-] expand"))
-                    .push(width, out);
+                ToolNote::new(&format!("  {undrawn} more lines · Ctrl-] expand")).push(width, out);
             } else {
                 ToolNote::new("  Ctrl-] collapse").push(width, out);
             }
         } else if undrawn > 0 {
-            ToolNote::new(&format!("  ▸ {undrawn} more lines · Ctrl-] expand"))
-                .push(width, out);
+            ToolNote::new(&format!("  ▸ {undrawn} more lines · Ctrl-] expand")).push(width, out);
         }
     }
 
@@ -630,15 +651,18 @@ pub(crate) struct DiffSide<'a> {
 
 impl<'a> DiffSide<'a> {
     fn new(marker: &'a str, color: Color, lines: &'a [String]) -> Self {
-        Self { marker, color, lines }
+        Self {
+            marker,
+            color,
+            lines,
+        }
     }
 
     fn draw(&self, width: usize, out: &mut Vec<RenderedLine>) {
         let shown = self.lines.len().min(DIFF_LINES);
         HardLines::new(&self.lines[..shown], self.marker, self.color).draw(width, out);
         if shown < self.lines.len() {
-            ToolNote::new(&format!("  … {} more lines", self.lines.len() - shown))
-                .push(width, out);
+            ToolNote::new(&format!("  … {} more lines", self.lines.len() - shown)).push(width, out);
         }
     }
 }
@@ -652,19 +676,28 @@ pub(crate) struct HardLines<'a> {
 
 impl<'a> HardLines<'a> {
     pub(crate) fn new(lines: &'a [String], marker: &'a str, color: Color) -> Self {
-        Self { lines, marker, color }
+        Self {
+            lines,
+            marker,
+            color,
+        }
     }
 
     pub(crate) fn draw(&self, width: usize, out: &mut Vec<RenderedLine>) {
         let style = Style::fg(self.color);
-        let prefix = vec![Span::new(clip_to_width(self.marker, width.saturating_sub(1).max(1)), style)];
+        let prefix = vec![Span::new(
+            clip_to_width(self.marker, width.saturating_sub(1).max(1)),
+            style,
+        )];
         let prefix_width = spans_width(&prefix);
         let available = width.saturating_sub(prefix_width).max(1);
 
         for line in self.lines {
             let expanded = expand_tabs(line);
             if expanded.is_empty() {
-                out.push(RenderedLine { spans: prefix.clone() });
+                out.push(RenderedLine {
+                    spans: prefix.clone(),
+                });
                 continue;
             }
             let mut rest = expanded;
@@ -970,10 +1003,19 @@ pub enum Update {
     Busy(bool),
     Todos(Todos),
     /// A steering message reached the model; rendered where it landed.
-    Steered { text: String },
+    Steered {
+        text: String,
+    },
     SubagentStarted(SubagentRow),
-    SubagentEvent { id: String, event: SubagentEventView },
-    SubagentFinished { id: String, steps: usize, stopped: Option<String> },
+    SubagentEvent {
+        id: String,
+        event: SubagentEventView,
+    },
+    SubagentFinished {
+        id: String,
+        steps: usize,
+        stopped: Option<String>,
+    },
     /// A tool call is waiting for permission; answered with [`Action::Permission`].
     Permission {
         tool: String,
@@ -1244,7 +1286,11 @@ impl Todos {
         let Some(main) = &self.main_owner else {
             return self.done_of();
         };
-        let items: Vec<&TodoRow> = self.items.iter().filter(|item| &item.owner == main).collect();
+        let items: Vec<&TodoRow> = self
+            .items
+            .iter()
+            .filter(|item| &item.owner == main)
+            .collect();
         if items.is_empty() {
             None
         } else {
@@ -1387,4 +1433,3 @@ pub struct SubagentRow {
     pub steps: usize,
     pub last: String,
 }
-

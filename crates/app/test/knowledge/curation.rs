@@ -11,7 +11,9 @@ fn retiring_moves_the_file_into_trash_and_stops_injecting_it() {
         .unwrap();
     assert!(store::render_memory_block(&memory.all()).contains("a retired fact"));
 
-    memory.retire(&store::short_id(&entry.id), "no longer true").unwrap();
+    memory
+        .retire(&store::short_id(&entry.id), "no longer true")
+        .unwrap();
     let block = store::render_memory_block(&memory.all());
     assert!(!block.contains("a retired fact"), "{block}");
 
@@ -25,7 +27,6 @@ fn retiring_moves_the_file_into_trash_and_stops_injecting_it() {
     let text = std::fs::read_to_string(kept[0].path()).unwrap();
     assert!(text.contains("a retired fact"), "{text}");
 }
-
 
 #[test]
 fn a_merge_records_the_absorbed_ids_in_the_surviving_file() {
@@ -52,5 +53,3 @@ fn a_merge_records_the_absorbed_ids_in_the_surviving_file() {
     assert!(block.contains("the merged fact"), "{block}");
     assert!(!block.contains("one and two are"), "{block}");
 }
-
-

@@ -200,12 +200,24 @@ impl Default for SwarmDecisionSetting {
 impl SwarmDecisionSetting {
     /// Overlay fields this configuration names onto an inherited setting.
     fn overlay(&mut self, other: Self) {
-        if other.provider.is_some() { self.provider = other.provider; }
-        if other.model.is_some() { self.model = other.model; }
-        if other.effort.is_some() { self.effort = other.effort; }
-        if other.wire.is_some() { self.wire = other.wire; }
-        if other.max_rounds.is_some() { self.max_rounds = other.max_rounds; }
-        if other.max_replans.is_some() { self.max_replans = other.max_replans; }
+        if other.provider.is_some() {
+            self.provider = other.provider;
+        }
+        if other.model.is_some() {
+            self.model = other.model;
+        }
+        if other.effort.is_some() {
+            self.effort = other.effort;
+        }
+        if other.wire.is_some() {
+            self.wire = other.wire;
+        }
+        if other.max_rounds.is_some() {
+            self.max_rounds = other.max_rounds;
+        }
+        if other.max_replans.is_some() {
+            self.max_replans = other.max_replans;
+        }
         if other.max_retries_per_task.is_some() {
             self.max_retries_per_task = other.max_retries_per_task;
         }
@@ -478,7 +490,11 @@ impl ProjectConfig {
             // A project's price for a model replaces the global one for that model,
             // so a local gateway's cheaper rate is not averaged with the hosted one.
             for price in other.price {
-                match self.price.iter_mut().find(|known| known.model == price.model) {
+                match self
+                    .price
+                    .iter_mut()
+                    .find(|known| known.model == price.model)
+                {
                     Some(existing) => *existing = price,
                     None => self.price.push(price),
                 }

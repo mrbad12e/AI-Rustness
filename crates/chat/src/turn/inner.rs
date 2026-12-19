@@ -25,7 +25,9 @@ pub(super) async fn run_turn_inner<'a>(
     let mut explore = init;
     let mut init_written = false;
     let mut counter = counter;
-    let mut metrics = counter.as_ref().map(|_| crate::subagent::RequestMetrics::default());
+    let mut metrics = counter
+        .as_ref()
+        .map(|_| crate::subagent::RequestMetrics::default());
     // The active API key: starts as the caller's key and is reassigned when a
     // fallback switch changes the provider. A local `String` rather than a
     // reborrow of the parameter, because the parameter is `&str` and the
@@ -170,7 +172,9 @@ pub(super) async fn run_turn_inner<'a>(
                 crate::stream::ChatResponseMessage {
                     content: None,
                     tool_calls: vec![chat_protocol::ToolCall::function(
-                        format!("init_explorer_{next_seq}"), SUBAGENT_TOOL, args.to_string(),
+                        format!("init_explorer_{next_seq}"),
+                        SUBAGENT_TOOL,
+                        args.to_string(),
                     )],
                     role: "assistant".to_string(),
                     reasoning_content: None,
@@ -178,68 +182,73 @@ pub(super) async fn run_turn_inner<'a>(
                 crate::stream::StreamedOutput::default(),
             )
         } else {
-        // Recomputed each iteration, because a fallback switch changes
-        // `session.base_url`, `session.model` *and* `session.dialect` — a fallback
-        // may be a different vendor, not merely a different host, so the request has
-        // to be rebuilt in the other protocol rather than re-pointed.
-        let wire = dialect::wire_for(Dialect::parse(&session.dialect));
-        let clean_base = session.base_url.trim_end_matches('/');
+            // Recomputed each iteration, because a fallback switch changes
+            // `session.base_url`, `session.model` *and* `session.dialect` — a fallback
+            // may be a different vendor, not merely a different host, so the request has
+            // to be rebuilt in the other protocol rather than re-pointed.
+            let wire = dialect::wire_for(Dialect::parse(&session.dialect));
+            let clean_base = session.base_url.trim_end_matches('/');
 
-        // The request is rebuilt per attempt by `send_request`, which owns the
-        // retry (`Failure::is_retryable` decides: a `429`/`5xx`, a timeout, or a
-        // connection failure is retried; a failed stream is not, because its
-        // deltas were already reported). The wait is interruptible by `cancel`, so
-        // a wide retry budget cannot outlast Esc.
-        //
-        // `plan` is called inside the closure, not before it, so a retry cannot
-        // re-send a body built for an endpoint the previous attempt already left.
-        let mut plan_failure: Option<Failure> = None;
-        let planned = crate::tool_guidance::with_prompt(history, &extra, |messages| {
-            dialect::dialect_plan_with_cap(
-                wire, session.model.as_str(), clean_base, messages, options, &offered,
-                None, // Structured output belongs to the tool-less one-shots.
-                active_api_key.as_str(),
-                options.max_output_tokens,
-            )
-        });
-        let plan = match planned {
-            Ok(plan) => Some(plan),
-            Err(failure) => {
-                // A body that will not serialize is not a provider failure and
-                // retrying cannot fix it, so it ends the turn with the reason.
-                plan_failure = Some(failure);
-                None
-            }
-        };
-        let Some(plan) = plan else {
-            let error = plan_failure.expect("a missing plan always carries its failure");
-            let message = error.message("chat request");
-            failure = Some(message.clone());
-            observer.error(&message);
-            break 'tool_round;
-        };
+            // The request is rebuilt per attempt by `send_request`, which owns the
+            // retry (`Failure::is_retryable` decides: a `429`/`5xx`, a timeout, or a
+            // connection failure is retried; a failed stream is not, because its
+            // deltas were already reported). The wait is interruptible by `cancel`, so
+            // a wide retry budget cannot outlast Esc.
+            //
+            // `plan` is called inside the closure, not before it, so a retry cannot
+            // re-send a body built for an endpoint the previous attempt already left.
+            let mut plan_failure: Option<Failure> = None;
+            let planned = crate::tool_guidance::with_prompt(history, &extra, |messages| {
+                dialect::dialect_plan_with_cap(
+                    wire,
+                    session.model.as_str(),
+                    clean_base,
+                    messages,
+                    options,
+                    &offered,
+                    None, // Structured output belongs to the tool-less one-shots.
+                    active_api_key.as_str(),
+                    options.max_output_tokens,
+                )
+            });
+            let plan = match planned {
+                Ok(plan) => Some(plan),
+                Err(failure) => {
+                    // A body that will not serialize is not a provider failure and
+                    // retrying cannot fix it, so it ends the turn with the reason.
+                    plan_failure = Some(failure);
+                    None
+                }
+            };
+            let Some(plan) = plan else {
+                let error = plan_failure.expect("a missing plan always carries its failure");
+                let message = error.message("chat request");
+                failure = Some(message.clone());
+                observer.error(&message);
+                break 'tool_round;
+            };
 
-        let (msg, streamed) = match Box::pin(send_request(
-            || {
-                let mut request = client
-                    .post(plan.url())
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .json(plan.body());
-                // The endpoint already says which dialect it speaks, so the reply is
-                // read by the *same* wire — a retry cannot change one without the
-                // other.
-                request = plan.auth().apply(request);
-                request
-            },
-            wire,
-            options.stream,
-            options.thinking,
-            observer,
-            options,
-            cancel,
-        ))
-        .await
-        {
+            let (msg, streamed) = match Box::pin(send_request(
+                || {
+                    let mut request = client
+                        .post(plan.url())
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                        .json(plan.body());
+                    // The endpoint already says which dialect it speaks, so the reply is
+                    // read by the *same* wire — a retry cannot change one without the
+                    // other.
+                    request = plan.auth().apply(request);
+                    request
+                },
+                wire,
+                options.stream,
+                options.thinking,
+                observer,
+                options,
+                cancel,
+            ))
+            .await
+            {
                 Ok(result) => result,
                 Err(error) => {
                     // A gateway that retired `/chat/completions` says so with a
@@ -310,9 +319,8 @@ pub(super) async fn run_turn_inner<'a>(
                             &session.dialect,
                             session.context_window,
                         ) {
-                            observer.warning(&format!(
-                                "could not persist fallback switch: {err:#}"
-                            ));
+                            observer
+                                .warning(&format!("could not persist fallback switch: {err:#}"));
                         }
                         // Retry the request with the new provider. The next
                         // iteration of the loop rebuilds the payload (which
@@ -337,16 +345,22 @@ pub(super) async fn run_turn_inner<'a>(
                 }
             };
 
-        if let (Some(metrics), Some(counter)) = (&mut metrics, &counter) {
-            let prompt = crate::subagent::PromptSample::measure(
-                history, &extra, plan.body(), counter.note_chars,
-            );
-            metrics.record(
-                session, msg.reasoning_content.as_deref(), streamed.usage,
-                prompt, msg.tool_calls.len(),
-            );
-        }
-        (msg, streamed)
+            if let (Some(metrics), Some(counter)) = (&mut metrics, &counter) {
+                let prompt = crate::subagent::PromptSample::measure(
+                    history,
+                    &extra,
+                    plan.body(),
+                    counter.note_chars,
+                );
+                metrics.record(
+                    session,
+                    msg.reasoning_content.as_deref(),
+                    streamed.usage,
+                    prompt,
+                    msg.tool_calls.len(),
+                );
+            }
+            (msg, streamed)
         };
 
         // The provider's own numbers for this request, recorded before anything
@@ -460,10 +474,14 @@ pub(super) async fn run_turn_inner<'a>(
             let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
             let tool_name = call.function.name.clone();
             let unavailable = !exploring && !tool_names.contains(&tool_name);
-            let wrong_init_call = init && !exploring
+            let wrong_init_call = init
+                && !exploring
                 && (tool_name != "write_file"
                     || args.get("path").and_then(Value::as_str) != Some("AGENTS.md")
-                    || args.get("content").and_then(Value::as_str).is_none_or(|text| text.trim().is_empty()));
+                    || args
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .is_none_or(|text| text.trim().is_empty()));
             if unavailable || wrong_init_call {
                 let reason = if wrong_init_call {
                     "/init only permits creating AGENTS.md in the working directory"
@@ -472,7 +490,11 @@ pub(super) async fn run_turn_inner<'a>(
                 };
                 let result = format!("[tool error: {tool_name}]\n{reason}");
                 observer.tool_result(&tool_name, &result, true);
-                store.append_message(&session.id, *next_seq, &NewMessage::tool(&call.id, &tool_name, &result, true))?;
+                store.append_message(
+                    &session.id,
+                    *next_seq,
+                    &NewMessage::tool(&call.id, &tool_name, &result, true),
+                )?;
                 *next_seq += 1;
                 history.push(ChatMessage::tool_result(call.id, result));
                 continue;
@@ -632,10 +654,7 @@ pub(super) async fn run_turn_inner<'a>(
                     // Say which call is waiting before polling. A UI that fails
                     // to raise a panel otherwise leaves the turn silent for
                     // APPROVAL_TIMEOUT, with nothing on screen to explain it.
-                    observer.warning(&format!(
-                        "waiting for permission: {}",
-                        request.summary()
-                    ));
+                    observer.warning(&format!("waiting for permission: {}", request.summary()));
                     // `poll` lets the UI answer on its own event loop instead of
                     // blocking the turn thread; the sleep only paces the retry.
                     let deadline = tokio::time::Instant::now() + APPROVAL_TIMEOUT;
@@ -715,9 +734,7 @@ pub(super) async fn run_turn_inner<'a>(
                                 "permission request not answered within {seconds}s; denying {}",
                                 request.summary()
                             ));
-                            Some(format!(
-                                "permission denied: no answer within {seconds}s"
-                            ))
+                            Some(format!("permission denied: no answer within {seconds}s"))
                         }
                     }
                 }
@@ -847,17 +864,8 @@ pub(super) async fn run_turn_inner<'a>(
             let (result, image) = if delegated {
                 (
                     Box::pin(delegate(
-                        client,
-                        options,
-                        session,
-                        api_key,
-                        store,
-                        observer,
-                        &args,
-                        tool_names,
-                        cancel,
-                        approval,
-                        exploring,
+                        client, options, session, api_key, store, observer, &args, tool_names,
+                        cancel, approval, exploring,
                     ))
                     .await,
                     None,
@@ -874,9 +882,7 @@ pub(super) async fn run_turn_inner<'a>(
                 // that never answers would otherwise ignore Esc entirely.
                 (
                     match mcp::hub() {
-                        None => Err(
-                            "mcp: no MCP client is installed in this process".to_string()
-                        ),
+                        None => Err("mcp: no MCP client is installed in this process".to_string()),
                         Some(hub) => {
                             match tokio::time::timeout(
                                 mcp::MCP_CALL_TIMEOUT,
@@ -979,7 +985,11 @@ pub(super) async fn run_turn_inner<'a>(
                 && let Some(grant) = &access_grant
             {
                 if grant.network {
-                    if !session.sandbox_grants.iter().any(|existing| existing.network) {
+                    if !session
+                        .sandbox_grants
+                        .iter()
+                        .any(|existing| existing.network)
+                    {
                         session.sandbox_grants.push(grant.clone());
                     }
                 } else {
@@ -1009,13 +1019,10 @@ pub(super) async fn run_turn_inner<'a>(
                 && !is_error
                 && let Some(grant) = &access_grant
             {
-                if let Err(error) = permissions::record_access_grant(
-                    std::path::Path::new(&session.cwd),
-                    grant,
-                ) {
-                    observer.warning(&format!(
-                        "could not save the project access grant: {error}"
-                    ));
+                if let Err(error) =
+                    permissions::record_access_grant(std::path::Path::new(&session.cwd), grant)
+                {
+                    observer.warning(&format!("could not save the project access grant: {error}"));
                 }
                 forget_project_settings(&session.cwd);
             }
@@ -1027,7 +1034,8 @@ pub(super) async fn run_turn_inner<'a>(
             )?;
             *next_seq += 1;
 
-            let init_error = (exploring && is_error).then(|| format!("/init stopped: {result_str}"));
+            let init_error =
+                (exploring && is_error).then(|| format!("/init stopped: {result_str}"));
             history.push(ChatMessage::tool_result(call.id, result_str));
             if let Some(message) = init_error {
                 observer.error(&message);
@@ -1053,8 +1061,8 @@ pub(super) async fn run_turn_inner<'a>(
                         Ok(asset) => vec![asset],
                         Err(error) => {
                             observer.warning(&format!(
-                                "could not keep the image, so it will not survive a resume: {error:#}"
-                            ));
+                            "could not keep the image, so it will not survive a resume: {error:#}"
+                        ));
                             Vec::new()
                         }
                     };
@@ -1084,10 +1092,7 @@ pub(super) async fn run_turn_inner<'a>(
         // Loop again so the model sees the tool results.
     }
 
-    let steps = counter
-        .as_ref()
-        .map(|counter| counter.steps())
-        .unwrap_or(0);
+    let steps = counter.as_ref().map(|counter| counter.steps()).unwrap_or(0);
     Ok(TurnReport {
         metrics,
         steps,
@@ -1135,22 +1140,17 @@ pub(super) async fn delegate(
     // the installed persona would normally be allowed to write.
     let read_only;
     let tool_names = if require_findings {
-        read_only = tool_names.iter().filter(|name| name.as_str() != "write_file").cloned().collect::<Vec<_>>();
+        read_only = tool_names
+            .iter()
+            .filter(|name| name.as_str() != "write_file")
+            .cloned()
+            .collect::<Vec<_>>();
         &read_only
     } else {
         tool_names
     };
     let report = crate::subagent::run_subagent(
-        client,
-        options,
-        store,
-        session,
-        api_key,
-        tool_names,
-        &request,
-        observer,
-        approval,
-        cancel,
+        client, options, store, session, api_key, tool_names, &request, observer, approval, cancel,
     )
     .await
     .map_err(|error| format!("{:#}", error))?;
@@ -1176,4 +1176,3 @@ pub(super) async fn delegate(
     ));
     Ok(text)
 }
-

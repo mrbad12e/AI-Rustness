@@ -128,21 +128,26 @@ parent's row value rather than re-resolving.
 
 `crates/chat/src/dialect/openai/reasoning.rs` translates the current session's
 thinking switch and optional effort on every request, including child sessions.
-Off overrides any saved effort. The adapter is selected automatically; it does
-not change the Responses API or the other dialects.
+Off overrides any saved effort. The adapter is selected automatically unless a
+provider explicitly sets `reasoning_adapter` in the persisted session options.
+OpenAI `reasoning_effort` levels and other vendor vocabularies remain model-dependent;
+the harness's level names are a union, not a promise that every model supports them.
 
 | Model | Request controls |
 | --- | --- |
-| `nvidia/nemotron-3.5-super-vl-120b-a12b` and listed local variants | `chat_template_kwargs.enable_thinking`; low and medium set `medium_effort: true`, high sets it to false, default and off omit it |
+| `nvidia/nemotron-3.5-super-vl-120b-a12b` and listed local variants | `chat_template_kwargs.enable_thinking`; low and medium set `medium_effort: true`, high and above set it to false, default omits it; off disables thinking |
 | Original hybrid `Qwen/Qwen3-*` IDs listed in the adapter | `chat_template_kwargs.enable_thinking` only |
-| `deepseek-ai/DeepSeek-V3.1` | `chat_template_kwargs.thinking` only |
-| `gpt-5.1`, `gpt-5.2`, `gpt-5.4` at `https://api.openai.com/v1` | `reasoning_effort` only; off sends `none`, default omits the field |
-| `gpt-4.1`, `gpt-4.1-mini`, `gpt-4.1-nano`, `gpt-4o`, `gpt-4o-mini` at that same URL | No reasoning fields |
-| Other combinations | Legacy `chat_template_kwargs.thinking` plus `reasoning_effort` only for an explicit enabled level |
+| `deepseek-ai/DeepSeek-V3.1` | `chat_template_kwargs.thinking` plus `reasoning_effort` (`low`, `high`, `max`); `medium` and `xhigh` map to `high` |
+| Native OpenAI `gpt-*` models at `https://api.openai.com/v1` | `reasoning_effort` only; off sends `none`, default omits the field; known non-reasoning models send no reasoning fields |
+| Other combinations | Legacy `chat_template_kwargs.thinking` plus `reasoning_effort` for an explicit enabled level |
 
 The [Nemotron template](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16/blob/main/chat_template.jinja)
 and [vLLM reasoning guide](https://docs.vllm.ai/en/latest/features/reasoning_outputs/)
 describe template controls, not guarantees that a gateway forwards them.
+OpenAI Responses uses the same effort vocabulary under `reasoning.effort`,
+including newer levels such as `xhigh` and `max`; support is model-dependent.
+The harness's canonical levels are the union, and model/adapter support determines
+whether an exact value is sent, rounded, or omitted.
 Both streamed deltas and full messages accept `reasoning_content` and `reasoning`;
 nonempty `reasoning_content` takes precedence so duplicated text appears once.
 

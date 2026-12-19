@@ -54,9 +54,11 @@ pub fn collect_entries(
             .iter()
             .map(|skill| MentionEntry::skill(&skill.name, &skill.description)),
     );
-    entries.extend(workflows.iter().map(|workflow| {
-        MentionEntry::workflow(&workflow.name, &workflow.description)
-    }));
+    entries.extend(
+        workflows
+            .iter()
+            .map(|workflow| MentionEntry::workflow(&workflow.name, &workflow.description)),
+    );
     entries.extend(walk(base, limit));
     entries
 }
@@ -108,7 +110,11 @@ pub fn walk(base: &Path, limit: usize) -> Vec<MentionEntry> {
                 }
                 Ok(kind) if kind.is_file() => {
                     // Huge files are attachable but never useful to suggest.
-                    if child.metadata().map(|meta| meta.len() > MAX_FILE_BYTES).unwrap_or(false) {
+                    if child
+                        .metadata()
+                        .map(|meta| meta.len() > MAX_FILE_BYTES)
+                        .unwrap_or(false)
+                    {
                         continue;
                     }
                     entries.push(MentionEntry {

@@ -15,7 +15,9 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/providers/{name}/models", get(providers::models))
         .route(
             "/agents/{name}",
-            get(agents::get_one).put(agents::put_one).delete(agents::delete_one),
+            get(agents::get_one)
+                .put(agents::put_one)
+                .delete(agents::delete_one),
         )
         .route("/workflows", get(workflows::list))
         .route(

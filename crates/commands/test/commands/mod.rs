@@ -74,16 +74,15 @@ fn remove_db(path: &std::path::Path) {
     }
 }
 
-
-mod parsing;
-mod skills;
-mod loops;
 mod agent_commands;
-mod help;
-mod handling;
-mod memory_commands;
-mod mcp_commands;
-mod schedule_commands;
 mod cost_commands;
 mod embed_command;
+mod handling;
+mod help;
+mod loops;
+mod mcp_commands;
+mod memory_commands;
+mod parsing;
+mod schedule_commands;
+mod skills;
 mod workflows;

@@ -88,7 +88,11 @@ fn summary_input_folds_tool_results_into_the_calls_that_made_them() {
         ChatMessage::from_response(
             Role::ASSISTANT,
             Some("Reading it now.".to_string()),
-            vec![ToolCall::function("c1", "read_file", r#"{"path":"src/parse.rs"}"#)],
+            vec![ToolCall::function(
+                "c1",
+                "read_file",
+                r#"{"path":"src/parse.rs"}"#,
+            )],
         ),
         tool_result("c1"),
     ];
@@ -150,12 +154,18 @@ fn summary_input_records_commands_and_skips_subagent_instructions() {
     );
     // The command it ran is recorded mechanically, flattened onto one line.
     let stored = with_facts("GOAL: run the tests.", &history);
-    assert!(stored.contains("COMMANDS RUN: cargo test -p store"), "{stored}");
+    assert!(
+        stored.contains("COMMANDS RUN: cargo test -p store"),
+        "{stored}"
+    );
     assert!(
         !stored.contains("survey the store crate"),
         "a delegated task is not a parent command: {stored}"
     );
-    assert!(input.contains("- subagent: delegated to explorer"), "{input}");
+    assert!(
+        input.contains("- subagent: delegated to explorer"),
+        "{input}"
+    );
 }
 
 #[test]
@@ -289,7 +299,10 @@ async fn compact_replaces_old_turns_with_a_summary() {
     assert!(seen_input.starts_with(SUMMARY_SYSTEM_PROMPT));
     assert_eq!(compacted.summarized, 4);
     assert_eq!(compacted.kept, 4);
-    assert_eq!(compacted.history[0].content.as_deref(), Some("You are a test."));
+    assert_eq!(
+        compacted.history[0].content.as_deref(),
+        Some("You are a test.")
+    );
     assert!(
         compacted.history[1]
             .content
@@ -332,19 +345,27 @@ async fn compact_appends_the_files_and_commands_to_the_summary() {
         message("assistant", "fourth answer"),
     ];
 
-    let compacted = compact(&history, 3, |_| async { Ok("GOAL: run the tests.".to_string()) })
-        .await
-        .unwrap()
-        .unwrap();
+    let compacted = compact(&history, 3, |_| async {
+        Ok("GOAL: run the tests.".to_string())
+    })
+    .await
+    .unwrap()
+    .unwrap();
 
-    assert!(compacted.summary.contains("GOAL: run the tests."), "{}", compacted.summary);
+    assert!(
+        compacted.summary.contains("GOAL: run the tests."),
+        "{}",
+        compacted.summary
+    );
     assert!(
         compacted.summary.contains("FILES TOUCHED: src/parse.rs"),
         "the summary must carry the file: {}",
         compacted.summary
     );
     assert!(
-        compacted.summary.contains("COMMANDS RUN: cargo test -p store"),
+        compacted
+            .summary
+            .contains("COMMANDS RUN: cargo test -p store"),
         "the summary must carry the command: {}",
         compacted.summary
     );
@@ -373,7 +394,10 @@ fn previous_summary_finds_the_compaction_brief() {
     ];
     let previous = previous_summary(&history).unwrap();
     assert!(previous.contains("GOAL: ship the parser."), "{previous}");
-    assert!(!previous.contains(SUMMARY_PREFIX), "the header is stripped: {previous}");
+    assert!(
+        !previous.contains(SUMMARY_PREFIX),
+        "the header is stripped: {previous}"
+    );
 
     // A session with no summary, or a system message that merely mentions the
     // words, is not a summary.
@@ -419,7 +443,10 @@ async fn compact_folds_the_previous_summary_instead_of_replacing_it() {
         "the new span must be folded in too: {seen_input}"
     );
     // The prior summary is a system row, so it is not replayed as transcript.
-    assert!(!seen_input.contains("USER: GOAL: ship the parser."), "{seen_input}");
+    assert!(
+        !seen_input.contains("USER: GOAL: ship the parser."),
+        "{seen_input}"
+    );
     // Facts recorded by the earlier compaction survive even though the model
     // never repeated them.
     assert!(
@@ -427,10 +454,18 @@ async fn compact_folds_the_previous_summary_instead_of_replacing_it() {
         "the first brief's files must be carried: {}",
         compacted.summary
     );
-    assert!(compacted.summary.contains("NEXT: wire the AST."), "{}", compacted.summary);
+    assert!(
+        compacted.summary.contains("NEXT: wire the AST."),
+        "{}",
+        compacted.summary
+    );
     assert_eq!(compacted.history[1].role, Role::SYSTEM);
     assert!(
-        compacted.history[1].content.as_deref().unwrap().contains("GOAL: ship the parser."),
+        compacted.history[1]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("GOAL: ship the parser."),
         "the stored summary replaces the old one: {:?}",
         compacted.history[1].content
     );

@@ -2,8 +2,8 @@ use crossterm::style::Color;
 
 use crate::markdown::{Align, Span, Style};
 
-use super::wrap::{push_span_merged, spans_width, wrap_spans};
 use super::RenderedLine;
+use super::wrap::{push_span_merged, spans_width, wrap_spans};
 
 /// A Markdown table drawn as a bordered grid.
 pub(super) struct Table<'a> {
@@ -86,7 +86,14 @@ impl<'a> Table<'a> {
         widths
     }
 
-    fn border(&self, left: &str, middle: &str, right: &str, widths: &[usize], style: Style) -> RenderedLine {
+    fn border(
+        &self,
+        left: &str,
+        middle: &str,
+        right: &str,
+        widths: &[usize],
+        style: Style,
+    ) -> RenderedLine {
         let mut spans = Vec::new();
         push_span_merged(&mut spans, Span::new(left, style));
         for (index, width) in widths.iter().enumerate() {
@@ -100,7 +107,13 @@ impl<'a> Table<'a> {
     }
 
     /// One logical row, which may span several terminal rows when a cell wraps.
-    fn draw_row(&self, cells: &[Vec<Span>], widths: &[usize], header: bool, out: &mut Vec<RenderedLine>) {
+    fn draw_row(
+        &self,
+        cells: &[Vec<Span>],
+        widths: &[usize],
+        header: bool,
+        out: &mut Vec<RenderedLine>,
+    ) {
         let cell_style = if header {
             self.base.merge(Style {
                 bold: true,

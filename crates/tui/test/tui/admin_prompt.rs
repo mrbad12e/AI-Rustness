@@ -118,8 +118,14 @@ fn a_model_supplied_escape_sequence_cannot_reach_the_terminal() {
         false,
     );
     let screen = draw_screen(&mut app, 100, 24);
-    assert!(!screen.contains("needed\x1b[2Jfor"), "the escape must be gone");
-    assert!(screen.contains("needed[2Jfor the build"), "the rest is kept verbatim");
+    assert!(
+        !screen.contains("needed\x1b[2Jfor"),
+        "the escape must be gone"
+    );
+    assert!(
+        screen.contains("needed[2Jfor the build"),
+        "the rest is kept verbatim"
+    );
 }
 
 #[test]
@@ -151,7 +157,12 @@ fn a_privileged_request_offers_to_run_it_and_has_no_second_phase() {
 #[test]
 fn a_privileged_request_never_reaches_the_waiting_phase() {
     let mut app = App::new("t");
-    app.show_admin_request("run privileged command", "sudo -n uptime", "load check", true);
+    app.show_admin_request(
+        "run privileged command",
+        "sudo -n uptime",
+        "load check",
+        true,
+    );
     // `r` closes the band in the TUI; this is the belt to that brace, because a
     // second phase here would ask the user about work they did not do.
     app.admin_begin_waiting();

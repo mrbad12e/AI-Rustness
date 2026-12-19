@@ -19,7 +19,7 @@
 //! endpoint that could not complete anything here would silently lose those
 //! features.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use chat_protocol::{ChatMessage, ChatObserver, Dialect, ResponseFormat, SessionOptions};
 use reqwest::Client;
 use store::Session;
@@ -108,8 +108,8 @@ pub async fn complete(
 
     let mut asked = format;
     let mut active_wire = wire;
-    let mut plan = send(active_wire, asked)
-        .map_err(|failure| anyhow!(failure.message("chat request")))?;
+    let mut plan =
+        send(active_wire, asked).map_err(|failure| anyhow!(failure.message("chat request")))?;
     let mut attempt_stream = send_one(client, &*plan, active_wire, &options, cancel).await;
 
     if let (Err(failure), Some(_)) = (&attempt_stream, asked)

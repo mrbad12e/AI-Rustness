@@ -83,7 +83,11 @@ impl AdminPrompt {
             format!(
                 "  You perform this yourself; the agent gets no privileged shell and no \
                  stored approval.{}",
-                if self.reviewing() { "" } else { " This is the one request it covers." }
+                if self.reviewing() {
+                    ""
+                } else {
+                    " This is the one request it covers."
+                }
             ),
             Style::fg(Color::Yellow),
         )

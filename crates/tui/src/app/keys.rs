@@ -126,7 +126,10 @@ impl App {
                 return None;
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if self.has_overlay() || self.command_menu().is_some() || self.mention_menu().is_some() {
+                if self.has_overlay()
+                    || self.command_menu().is_some()
+                    || self.mention_menu().is_some()
+                {
                     return None;
                 }
                 if panel_section.is_none() {
@@ -151,7 +154,9 @@ impl App {
                 if self.transcript_drag.is_none() {
                     return None;
                 }
-                if let selection::SelectionResult::Copy(text) = self.finish_transcript_drag(row, column) {
+                if let selection::SelectionResult::Copy(text) =
+                    self.finish_transcript_drag(row, column)
+                {
                     return Some(Action::Copy(text));
                 }
                 // A plain click resolves below, exactly as it did before drags:
@@ -201,7 +206,10 @@ impl App {
 
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == KeyCode::Char('c') && control {
-            if key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) {
+            if key
+                .modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+            {
                 // Terminal emulators using Ctrl+Shift+C can also report the
                 // Shift bit here. Never turn an attempted copy into a quit.
                 return None;
@@ -213,7 +221,9 @@ impl App {
             // is ignored: dismissing it strands the tool until its timeout. Only
             // Up/Down move the selection — `j`/`k` used to, which made a free
             // answer containing those letters impossible to type.
-            let Some(prompt) = self.decision_prompt.as_ref() else { unreachable!() };
+            let Some(prompt) = self.decision_prompt.as_ref() else {
+                unreachable!()
+            };
             let multiple = prompt.multiple;
             let last = if multiple {
                 prompt.options.len().saturating_sub(1)
@@ -389,8 +399,12 @@ impl App {
 
         // Handle the exact command even with the palette dismissed: it must
         // never become a steering message for the old conversation.
-        if self.busy && key.code == KeyCode::Enter && self.input.trim() == "/new"
-            && !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+        if self.busy
+            && key.code == KeyCode::Enter
+            && self.input.trim() == "/new"
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
         {
             self.clear_input();
             self.pending_new = true;
@@ -438,9 +452,8 @@ impl App {
                     if let Some((name, arguments)) = chosen {
                         if let Some(index) = subcommand {
                             let typed = self.input.trim().to_string();
-                            let completed = self
-                                .subcommand_completion(index, &name)
-                                .unwrap_or_default();
+                            let completed =
+                                self.subcommand_completion(index, &name).unwrap_or_default();
                             if !requires_argument(&arguments) && completed == typed {
                                 if self.busy {
                                     return None;
@@ -484,10 +497,8 @@ impl App {
             // not something typed on the input line — which a busy input line
             // cannot send anyway. So the same key means the same thing in both
             // modes: escape a long command without killing it.
-            KeyCode::Char('b')
-                if control && self.busy && self.input.trim().is_empty() =>
-            {
-                return Some(Action::Background)
+            KeyCode::Char('b') if control && self.busy && self.input.trim().is_empty() => {
+                return Some(Action::Background);
             }
             KeyCode::Char('b') if control => self.background(),
             KeyCode::Char('o') if control => self.toggle_tool_output(),

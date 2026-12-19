@@ -71,6 +71,7 @@ fn the_responses_api_spells_the_counts_differently() {
 
 #[test]
 fn a_responses_body_without_usage_reports_none() {
-    let body = r#"{"output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]}"#;
+    let body =
+        r#"{"output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]}"#;
     assert_eq!(crate::dialect::responses::decode(body).unwrap().1, None);
 }

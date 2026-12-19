@@ -247,10 +247,17 @@ mod tests {
     #[test]
     fn highlight_only_changes_selected_cells() {
         let highlighted = highlight_line(&line("hello"), 1, 4);
-        let text: String = highlighted.spans.iter().map(|span| span.text.as_str()).collect();
+        let text: String = highlighted
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
         assert_eq!(text, "hello");
         assert!(
-            highlighted.spans.iter().any(|span| span.style.bg == Some(Color::Cyan)),
+            highlighted
+                .spans
+                .iter()
+                .any(|span| span.style.bg == Some(Color::Cyan)),
             "{:?}",
             highlighted.spans
         );

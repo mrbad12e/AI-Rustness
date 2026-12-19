@@ -13,11 +13,11 @@ use crossterm::style::Color;
 use crate::app::{App, PanelSection, TodoRow, Todos};
 use crate::markdown::{Span, Style};
 
+use super::RenderedLine;
 use super::draw_spans_at;
 use super::draw_text_at;
 use super::progress::ProgressBar;
 use super::wrap::wrap_spans;
-use super::RenderedLine;
 
 /// One owner's slice of the list, in the order its items first appeared.
 struct Group<'a> {
@@ -258,8 +258,7 @@ pub(super) fn draw_todos_pane(
 
 /// Rows the TODO section needs to draw every row of this snapshot.
 pub(super) fn todos_pane_height(app: &App, width: usize) -> usize {
-    app.todos()
-        .pane_height(app.todos_pane_collapsed(), width)
+    app.todos().pane_height(app.todos_pane_collapsed(), width)
 }
 
 /// The status-line gauge for the TODO list.
@@ -288,9 +287,18 @@ mod todo_panel_tests {
     #[test]
     fn progress_shows_the_count_and_percent() {
         // Any width past the bar's own fits the full 20-column bar.
-        assert_eq!(ProgressBar::new(0, 4).row(40), "[--------------------] 0/4 (0%)");
-        assert_eq!(ProgressBar::new(2, 4).row(40), "[##########----------] 2/4 (50%)");
-        assert_eq!(ProgressBar::new(4, 4).row(40), "[####################] 4/4 (100%)");
+        assert_eq!(
+            ProgressBar::new(0, 4).row(40),
+            "[--------------------] 0/4 (0%)"
+        );
+        assert_eq!(
+            ProgressBar::new(2, 4).row(40),
+            "[##########----------] 2/4 (50%)"
+        );
+        assert_eq!(
+            ProgressBar::new(4, 4).row(40),
+            "[####################] 4/4 (100%)"
+        );
     }
 
     #[test]

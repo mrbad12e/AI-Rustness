@@ -183,14 +183,7 @@ pub(super) fn draw_subagents_pane(
     let start = app.panel_scroll(PanelSection::Subagents).min(max_start);
     let mut budget = item_rows;
     if start > 0 {
-        draw_text_at(
-            out,
-            x,
-            row,
-            width,
-            hint_style,
-            &format!("↑ {start} more"),
-        )?;
+        draw_text_at(out, x, row, width, hint_style, &format!("↑ {start} more"))?;
         row += 1;
         budget = budget.saturating_sub(1);
     }
@@ -279,7 +272,10 @@ mod subagent_pane_tests {
         draw_subagents_pane(&mut buffer, &app, 50, 30, 2, 10).unwrap();
         let rendered = String::from_utf8_lossy(&buffer);
         // MoveTo(50, 2) is 0-based input → CSI 3;51H output, matching todos.rs.
-        assert!(rendered.contains("\x1b[3;51H"), "pane must start at x=50: {rendered:?}");
+        assert!(
+            rendered.contains("\x1b[3;51H"),
+            "pane must start at x=50: {rendered:?}"
+        );
         assert!(
             !rendered.contains("\x1b[K"),
             "pane must not clear to end of line: {rendered:?}"

@@ -64,7 +64,8 @@ pub fn build(
     let evidence_values: Vec<Value> = evidence
         .iter()
         .map(|entry| {
-            let (excerpt, marker) = clip_excerpt(&entry.content, per_task_cap.min(remaining_budget));
+            let (excerpt, marker) =
+                clip_excerpt(&entry.content, per_task_cap.min(remaining_budget));
             remaining_budget = remaining_budget.saturating_sub(excerpt.chars().count());
             json!({
                 "id": entry.id,
@@ -155,11 +156,10 @@ pub fn clip_excerpt(text: &str, max: usize) -> (String, Value) {
         return (text.to_string(), Value::Null);
     }
     let mut clipped: String = text.chars().take(max).collect();
-    clipped.push_str(&format!("\n[evidence truncated: {max} of {total} characters kept]"));
-    (
-        clipped,
-        json!({ "kept_chars": max, "total_chars": total }),
-    )
+    clipped.push_str(&format!(
+        "\n[evidence truncated: {max} of {total} characters kept]"
+    ));
+    (clipped, json!({ "kept_chars": max, "total_chars": total }))
 }
 
 #[cfg(test)]

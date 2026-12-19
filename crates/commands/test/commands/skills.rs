@@ -9,12 +9,13 @@ fn skill_names_must_not_escape_the_skills_directory() {
             "skill_path accepted unsafe name {bad:?}"
         );
     }
-    assert!(store
-        .skill_path("find-skills")
-        .unwrap()
-        .ends_with("find-skills/SKILL.md"));
+    assert!(
+        store
+            .skill_path("find-skills")
+            .unwrap()
+            .ends_with("find-skills/SKILL.md")
+    );
 }
-
 
 #[test]
 fn skill_description_reads_front_matter() {
@@ -27,7 +28,6 @@ fn skill_description_reads_front_matter() {
     assert_eq!(SkillStore::skill_description("# no front matter\n"), "");
     assert_eq!(SkillStore::skill_description("---\nname: demo\n---\n"), "");
 }
-
 
 #[test]
 fn an_invocation_prompt_carries_the_skill_instructions_and_the_task() {
@@ -49,14 +49,10 @@ fn an_invocation_prompt_carries_the_skill_instructions_and_the_task() {
     assert!(prompt.contains("check the diff"), "{prompt}");
     assert!(task_at > prompt.find("Read the diff.").unwrap(), "{prompt}");
     // The directory is named so the model can read files the skill ships with.
-    assert!(
-        prompt.contains("/home/x/.agents/skills/review"),
-        "{prompt}"
-    );
+    assert!(prompt.contains("/home/x/.agents/skills/review"), "{prompt}");
     // And the scope is explicit: a skill is a procedure, not a permission.
     assert!(prompt.contains("do not grant"), "{prompt}");
 }
-
 
 #[test]
 fn skill_text_cannot_close_its_own_block() {
@@ -73,7 +69,6 @@ fn skill_text_cannot_close_its_own_block() {
     // Exactly one real closer: the wrapper's own.
     assert_eq!(prompt.matches("</skill>").count(), 1, "{prompt}");
 }
-
 
 #[test]
 fn the_transcript_line_names_the_skill_and_shortens_a_long_task() {
@@ -96,7 +91,6 @@ fn the_transcript_line_names_the_skill_and_shortens_a_long_task() {
     assert!(line.chars().count() < 110, "{line}");
 }
 
-
 #[test]
 fn a_missing_skill_is_an_error_before_any_turn_could_run() {
     // The resolution happens in `commands`, so a typo costs no model request and
@@ -108,7 +102,6 @@ fn a_missing_skill_is_an_error_before_any_turn_could_run() {
     assert!(error.contains("No skill named"), "{error}");
     assert!(error.contains("/skill list"), "{error}");
 }
-
 
 #[test]
 fn skills_text_handles_an_empty_list() {
@@ -122,5 +115,3 @@ fn skills_text_handles_an_empty_list() {
     assert!(text.contains("find-skills"));
     assert!(text.contains("Discovers skills"));
 }
-
-

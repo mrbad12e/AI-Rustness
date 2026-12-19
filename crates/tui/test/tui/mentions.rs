@@ -17,7 +17,6 @@ fn mention_menu_opens_on_at_and_filters_by_the_cursor_token() {
     assert_eq!(menu.items[0].target, "src/main.rs");
 }
 
-
 #[test]
 fn mention_menu_is_hidden_outside_a_mention_and_for_commands() {
     let mut app = mentions_app();
@@ -30,7 +29,6 @@ fn mention_menu_is_hidden_outside_a_mention_and_for_commands() {
     app.set_input("mail dev@example.com");
     assert!(app.mention_menu().is_none());
 }
-
 
 #[test]
 fn a_skill_mention_completes_with_a_trailing_space_for_the_task() {
@@ -56,7 +54,6 @@ fn a_skill_mention_completes_with_a_trailing_space_for_the_task() {
     assert!(app.mention_menu().is_none());
 }
 
-
 #[test]
 fn a_skill_mention_is_ranked_below_an_agent_but_above_a_path() {
     // `@sw` matches an agent, a skill, and a file. A persona is still the more
@@ -74,7 +71,6 @@ fn a_skill_mention_is_ranked_below_an_agent_but_above_a_path() {
     assert_eq!(menu.items[0].target, "skill:swarm");
 }
 
-
 #[test]
 fn tab_completes_the_selected_mention_in_place() {
     let mut app = mentions_app();
@@ -84,7 +80,6 @@ fn tab_completes_the_selected_mention_in_place() {
     assert_eq!(app.input(), "please explain @reviewer");
     assert_eq!(app.cursor(), app.input().chars().count());
 }
-
 
 #[test]
 fn enter_picks_the_mention_then_the_next_enter_sends() {
@@ -103,7 +98,6 @@ fn enter_picks_the_mention_then_the_next_enter_sends() {
     );
 }
 
-
 #[test]
 fn a_target_with_a_space_is_completed_quoted() {
     let mut app = mentions_app();
@@ -114,7 +108,6 @@ fn a_target_with_a_space_is_completed_quoted() {
     assert_eq!(app.handle_key(key(KeyCode::Tab)), None);
     assert_eq!(app.input(), "@\"notes file.md\"");
 }
-
 
 #[test]
 fn down_moves_the_mention_selection() {
@@ -127,7 +120,6 @@ fn down_moves_the_mention_selection() {
     assert_eq!(menu.selected, 1);
     assert_ne!(menu.items[1].target, first);
 }
-
 
 #[test]
 fn esc_dismisses_the_mention_palette_until_the_input_changes() {
@@ -145,7 +137,6 @@ fn esc_dismisses_the_mention_palette_until_the_input_changes() {
     assert!(app.mention_menu().is_some());
 }
 
-
 #[test]
 fn mention_menu_is_drawn_above_the_input_with_its_kind() {
     let mut app = mentions_app();
@@ -160,5 +151,3 @@ fn mention_menu_is_drawn_above_the_input_with_its_kind() {
 }
 
 // ---- TODO panel -----------------------------------------------------------
-
-

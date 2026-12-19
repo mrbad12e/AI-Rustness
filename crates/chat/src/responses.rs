@@ -17,11 +17,11 @@
 //! `max_output_tokens` is supported, and the reply is bounded afterwards by the
 //! stored-summary limit ([`context::SUMMARY_MAX_CHARS`]) instead.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use chat_protocol::{ChatMessage, ChatObserver, ResponseFormat, Role, SessionOptions};
 use reqwest::Client;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use store::Session;
 
 use crate::cancel::CancelToken;
@@ -257,7 +257,9 @@ async fn send_responses(
         .content
         .map(|content| content.trim().to_string())
         .filter(|content| !content.is_empty())
-        .ok_or_else(|| ResponsesError::Unreadable(anyhow!("the model returned an empty response")))?;
+        .ok_or_else(|| {
+            ResponsesError::Unreadable(anyhow!("the model returned an empty response"))
+        })?;
     // Store the successful response in the cache for future identical requests.
     crate::cache::insert(key, &text, streamed.usage);
     Ok(text)

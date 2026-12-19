@@ -14,8 +14,13 @@ pub(super) enum ProviderFlow {
     /// would not imply.
     ChooseProvider(Vec<(String, String, String, chat::Dialect)>),
     AddName,
-    AddBaseUrl { name: String },
-    AddKey { name: String, base_url: String },
+    AddBaseUrl {
+        name: String,
+    },
+    AddKey {
+        name: String,
+        base_url: String,
+    },
     /// Choose a model from the selected provider's `/models` response.
     ChooseModel {
         provider: String,
@@ -125,10 +130,8 @@ impl ChatSession<'_> {
                 match text.parse::<usize>() {
                     Ok(index) => match providers.get(index) {
                         Some((name, base_url, key, dialect)) => {
-                            fetch_models_flow(
-                                client, name, base_url, key, *dialect, self.app(),
-                            )
-                            .await
+                            fetch_models_flow(client, name, base_url, key, *dialect, self.app())
+                                .await
                         }
                         None => {
                             self.error(format!("Invalid provider index {}.", index));
@@ -136,10 +139,7 @@ impl ChatSession<'_> {
                         }
                     },
                     Err(_) => {
-                        self.error(format!(
-                            "Invalid option '{}'; enter an index or N.",
-                            text
-                        ));
+                        self.error(format!("Invalid option '{}'; enter an index or N.", text));
                         Ok(Some(ProviderFlow::ChooseProvider(providers)))
                     }
                 }
@@ -221,14 +221,7 @@ impl ChatSession<'_> {
                 api_key: key,
                 dialect,
             } => {
-                self.adopt_provider_model(
-                    &provider,
-                    &base_url,
-                    dialect,
-                    text,
-                    None,
-                    key,
-                )?;
+                self.adopt_provider_model(&provider, &base_url, dialect, text, None, key)?;
                 self.info(format!(
                     "Switched to provider '{}' ({}), model '{}' (session {}).",
                     self.session.provider,
@@ -416,4 +409,3 @@ pub(super) fn agent_store_save(agent: &agents::Agent) -> Result<()> {
 pub(super) fn agent_store_contains(name: &str) -> Result<bool> {
     Ok(AgentStore::open()?.get(name)?.is_some())
 }
-

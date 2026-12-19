@@ -11,7 +11,6 @@ fn todos_from_json_parses_the_snapshot() {
     assert!(!parsed.items[0].completed);
 }
 
-
 #[test]
 fn todos_from_json_reads_owner_groups_and_main_owner() {
     let raw = r#"{"items":[
@@ -28,7 +27,6 @@ fn todos_from_json_reads_owner_groups_and_main_owner() {
     assert_eq!(parsed.done_of(), Some((1, 2)));
 }
 
-
 #[test]
 fn todos_from_json_rejects_malformed_input() {
     // A version skew must not look like an empty list, which would read as
@@ -37,7 +35,6 @@ fn todos_from_json_rejects_malformed_input() {
     assert!(Todos::from_json("{}").is_none());
     assert!(Todos::from_json(r#"{"items":[{"id":"x"}]}"#).is_none());
 }
-
 
 #[test]
 fn esc_still_interrupts_while_a_todo_list_is_visible() {
@@ -50,7 +47,6 @@ fn esc_still_interrupts_while_a_todo_list_is_visible() {
     assert_eq!(app.handle_key(key(KeyCode::Esc)), Some(Action::Interrupt));
 }
 
-
 #[test]
 fn todo_pane_appears_with_a_plan_and_disappears_without() {
     let mut app = App::new("t");
@@ -60,7 +56,6 @@ fn todo_pane_appears_with_a_plan_and_disappears_without() {
     app.apply(Update::Todos(Todos::default()));
     assert!(!app.todos_panel());
 }
-
 
 #[test]
 fn removed_control_keys_are_inert_and_do_not_swallow_input() {
@@ -79,7 +74,6 @@ fn removed_control_keys_are_inert_and_do_not_swallow_input() {
     assert_eq!(app.input(), "hello");
 }
 
-
 #[test]
 fn todo_pane_draws_items_titles_and_progress_beside_the_transcript() {
     let mut app = App::new("t");
@@ -95,7 +89,10 @@ fn todo_pane_draws_items_titles_and_progress_beside_the_transcript() {
     assert!(rendered.contains("TODOs 1/2"), "{rendered}");
     // Pane content is 31 columns, so the bar shrinks to 19 while the count and
     // percentage still fit (the old fixed 20-column bar was clipped mid-count).
-    assert!(rendered.contains("[##########---------] 1/2 (50%)"), "{rendered}");
+    assert!(
+        rendered.contains("[##########---------] 1/2 (50%)"),
+        "{rendered}"
+    );
     assert!(rendered.contains("☑ done task"), "{rendered}");
     assert!(rendered.contains("☐ open task"), "{rendered}");
     // The short handle is model-facing (`todo_toggle` takes it), not something
@@ -104,11 +101,13 @@ fn todo_pane_draws_items_titles_and_progress_beside_the_transcript() {
 
     // 100 columns: pane 33, body 66, so the separator sits at column 66 and the
     // pane starts at 68. `MoveTo` is 1-based, hence 67/69.
-    assert!(rendered.contains("\x1b[2;67H"), "separator column: {rendered}");
+    assert!(
+        rendered.contains("\x1b[2;67H"),
+        "separator column: {rendered}"
+    );
     assert!(rendered.contains("\x1b[2;69H"), "pane column: {rendered}");
     assert!(!rendered.contains("Ctrl-K/Esc close"), "{rendered}");
 }
-
 
 #[test]
 fn todo_gauge_leads_the_status_line_and_survives_narrow_terminals() {
@@ -126,7 +125,10 @@ fn todo_gauge_leads_the_status_line_and_survives_narrow_terminals() {
     let gauge = rendered.find("todos 1/2").expect("gauge must be visible");
     let modes = rendered.find("thinking:ON").expect("mode flags");
     assert!(gauge < modes, "{rendered}");
-    assert!(!rendered.contains("done task"), "pane must be skipped: {rendered}");
+    assert!(
+        !rendered.contains("done task"),
+        "pane must be skipped: {rendered}"
+    );
 
     // The gauge stays visible regardless of pane state: progress is reported
     // whenever the model has a list. At 120 columns the pane itself is drawn,
@@ -135,9 +137,11 @@ fn todo_gauge_leads_the_status_line_and_survives_narrow_terminals() {
     draw(&mut buffer, &mut app, 120, 24).unwrap();
     let rendered = String::from_utf8_lossy(&buffer);
     assert!(rendered.contains("todos 1/2"), "{rendered}");
-    assert!(rendered.contains("done task"), "pane drawn at 120 columns: {rendered}");
+    assert!(
+        rendered.contains("done task"),
+        "pane drawn at 120 columns: {rendered}"
+    );
 }
-
 
 #[test]
 fn the_todo_pane_is_not_an_overlay() {
@@ -150,7 +154,6 @@ fn the_todo_pane_is_not_an_overlay() {
     assert!(!app.has_overlay());
 }
 
-
 #[test]
 fn busy_status_line_offers_ctrl_b_and_esc() {
     let mut app = App::new("t");
@@ -160,9 +163,11 @@ fn busy_status_line_offers_ctrl_b_and_esc() {
     assert!(screen.contains("Ctrl-B background"), "{screen}");
     assert!(screen.contains("Esc interrupt"), "{screen}");
     assert!(!screen.contains("Esc back"), "{screen}");
-    assert!(!screen.contains("Esc stop"), "old wording must be gone: {screen}");
+    assert!(
+        !screen.contains("Esc stop"),
+        "old wording must be gone: {screen}"
+    );
 }
-
 
 #[test]
 fn a_focused_subagent_shows_esc_back_without_a_second_esc_hint() {
@@ -178,9 +183,11 @@ fn a_focused_subagent_shows_esc_back_without_a_second_esc_hint() {
     app.toggle_focus("child-1");
     let screen = draw_screen(&mut app, 120, 24);
     assert!(screen.contains("Esc back"), "{screen}");
-    assert!(!screen.contains("Esc to interrupt"), "Esc goes back in this state: {screen}");
+    assert!(
+        !screen.contains("Esc to interrupt"),
+        "Esc goes back in this state: {screen}"
+    );
 }
-
 
 #[test]
 fn opening_a_picker_keeps_the_todo_pane() {
@@ -193,7 +200,6 @@ fn opening_a_picker_keeps_the_todo_pane() {
     // The picker floats over the docked pane; it does not destroy its state.
     assert!(app.todos_panel());
 }
-
 
 #[test]
 fn todo_pane_has_no_selection_marker() {
@@ -212,5 +218,3 @@ fn todo_pane_has_no_selection_marker() {
     );
     assert!(rendered.contains("☐ second"), "{rendered}");
 }
-
-

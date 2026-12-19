@@ -40,9 +40,11 @@ All endpoints use JSON. Errors have the shape `{ "error": "...", "detail": "..."
   - `PUT /api/agents/{name}` validates and saves an agent.
   - `DELETE /api/agents/{name}` deletes an agent (returns 204).
   - Agent JSON has optional `thinking` (`true`, `false`, or omitted to
-    inherit) and `effort` (`low`, `medium`, `high`, or omitted to inherit).
-    Sub-agents run as the agent use these values; an `effort` argument on the
-    subagent call wins.
+    inherit) and `effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+    `max`, or omitted to inherit). Provider/model support varies; those strings
+    are the harness's common vocabulary, not a promise that every model accepts
+    every level. Sub-agents run as the agent use these values; an `effort`
+    argument on the subagent call wins.
 - Workflows
   - `GET /api/workflows` returns names and descriptions.
   - `GET /api/workflows/{name}` returns JSON; add `?format=toml` for TOML text.
