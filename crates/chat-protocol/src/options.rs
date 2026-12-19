@@ -385,6 +385,72 @@ impl RetryKnob {
     }
 }
 
+/// The effort levels one endpoint accepts, and what it sends for each.
+///
+/// Providers do not share a vocabulary: DeepSeek documents `low`, `high` and
+/// `max`, Gemini 3 spells its levels in capitals, and a local template may have
+/// only a switch. This is the shared answer to "what does `xhigh` become here?":
+/// every dialect builds one, and every front end (the `/thinking` status line,
+/// the CLI, docs) can report the effective level instead of the requested one.
+///
+/// Clamping is by distance in [`ThinkingEffort::ALL`], a tie going to the
+/// cheaper level: a provider that has no exact match gets the neighbour it
+/// documents, never a level it does not accept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffortSupport {
+    /// The levels the wire accepts, cheapest first. Empty means the endpoint has
+    /// no effort control at all (a switch-only template).
+    levels: &'static [ThinkingEffort],
+}
+impl EffortSupport {
+    /// Every level is forwarded unchanged: the wire owns the vocabulary.
+    pub const EVERY: Self = Self {
+        levels: &ThinkingEffort::ALL,
+    };
+    /// A switch and nothing else: no effort is ever sent.
+    pub const SWITCH_ONLY: Self = Self { levels: &[] };
+    /// Only `levels` are accepted; anything else rounds to the nearest one.
+    pub const fn of(levels: &'static [ThinkingEffort]) -> Self {
+        Self { levels }
+    }
+    /// The levels the wire accepts, cheapest first.
+    pub const fn levels(self) -> &'static [ThinkingEffort] {
+        self.levels
+    }
+    /// Whether the endpoint has any effort control.
+    pub const fn is_switch_only(self) -> bool {
+        self.levels.is_empty()
+    }
+    /// What `level` becomes on this wire, if anything.
+    ///
+    /// The nearest accepted level wins, and a tie goes *down*: `medium` between
+    /// `low` and `high` is sent as `low`, because a provider that documents no
+    /// `medium` is cheaper to under-ask than to over-ask, and an over-ask on a
+    /// metered endpoint is the more expensive mistake.
+    pub fn round(self, level: ThinkingEffort) -> Option<ThinkingEffort> {
+        self.levels
+            .iter()
+            .copied()
+            .min_by_key(|candidate| (candidate.rank().abs_diff(level.rank()), candidate.rank()))
+    }
+    /// A one-line explanation of a level that is not sent verbatim, for the
+    /// status line: `None` when `level` is accepted as-is (or not sent at all).
+    ///
+    /// This is what turns "the UI says xhigh" into "xhigh (sent as high:
+    /// accepts low/high/max)" on an endpoint that cannot express the request.
+    pub fn note(self, level: ThinkingEffort) -> Option<String> {
+        let sent = self.round(level)?;
+        (sent != level).then(|| {
+            let accepted = self
+                .levels
+                .iter()
+                .map(|level| level.as_str())
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("sent as {sent}: accepts {accepted}")
+        })
+    }
+}
 /// Raises the attempt budget for this process: `HARNESS_RETRY_ATTEMPTS=8`.
 pub const RETRY_ATTEMPTS_ENV: &str = "HARNESS_RETRY_ATTEMPTS";
 

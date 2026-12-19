@@ -168,7 +168,20 @@ impl ChatSession<'_> {
                     self.options = options;
                     let thinking = self.options.thinking;
                     self.app().set_thinking(thinking);
-                    self.info(format!("Thinking effort: {level}."));
+                    // The effective level, not the requested one: a provider
+                    // without `xhigh` sends `high`, and the status line is where
+                    // that difference is allowed to show.
+                    let note = chat::effective_effort_note(
+                        chat::Dialect::parse(&self.session.dialect),
+                        &self.session.base_url,
+                        &self.session.model,
+                        self.options.reasoning_adapter,
+                        &self.options,
+                    );
+                    self.info(match note {
+                        Some(note) => format!("Thinking effort: {level} ({note})."),
+                        None => format!("Thinking effort: {level}."),
+                    });
                 }
             Command::Provider => return Ok(CommandOutcome::Provider),
             Command::Models => return Ok(CommandOutcome::Models),

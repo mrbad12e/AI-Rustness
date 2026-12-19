@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 agents = { path = "../agents" }
+chat = { path = "../chat" }
 chat-protocol = { path = "../chat-protocol" }
 store = { path = "../store" }
 serde.workspace = true

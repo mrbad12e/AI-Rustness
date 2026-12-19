@@ -62,10 +62,11 @@ fn gemini_uses_the_documented_default_level_and_skips_thinking_when_off() {
     .unwrap()
     .body()
     .clone();
-    assert_eq!(
-        body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-        "MEDIUM"
-    );
+    // No level chosen means the provider's own default: the field is omitted
+    // rather than filled with a level the user never asked for.
+    let config = &body["generationConfig"]["thinkingConfig"];
+    assert!(config.get("thinkingLevel").is_none());
+    assert_eq!(config["includeThoughts"], true);
     options.set_effort("off").unwrap();
     let body = dialect_plan(
         gemini::wire(),
@@ -141,12 +142,14 @@ fn template_switches_do_not_send_unsupported_effort() {
 }
 
 #[test]
-fn deepseek_gets_the_effort_it_documents_and_rounds_up() {
+fn deepseek_gets_the_effort_it_documents_and_rounds_to_the_nearest() {
     const DEEPSEEK: &str = "deepseek-ai/DeepSeek-V3.1";
     for (level, sent) in [
         ("minimal", "low"),
         ("low", "low"),
-        ("medium", "high"),
+        // A tie between low and high goes down: an under-ask is the cheaper
+        // mistake on a metered endpoint.
+        ("medium", "low"),
         ("high", "high"),
         ("xhigh", "high"),
         ("max", "max"),

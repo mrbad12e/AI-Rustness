@@ -137,7 +137,7 @@ the harness's level names are a union, not a promise that every model supports t
 | --- | --- |
 | `nvidia/nemotron-3.5-super-vl-120b-a12b` and listed local variants | `chat_template_kwargs.enable_thinking`; low and medium set `medium_effort: true`, high and above set it to false, default omits it; off disables thinking |
 | Original hybrid `Qwen/Qwen3-*` IDs listed in the adapter | `chat_template_kwargs.enable_thinking` only |
-| `deepseek-ai/DeepSeek-V3.1` | `chat_template_kwargs.thinking` plus `reasoning_effort` (`low`, `high`, `max`); `medium` and `xhigh` map to `high` |
+| `deepseek-ai/DeepSeek-V3.1` (or any `deepseek` host) | `chat_template_kwargs.thinking` plus `reasoning_effort` (`low`, `high`, `max`); every other level rounds to the nearest of those, ties going down (`medium` and `xhigh` → `high` and `low` respectively) |
 | Native OpenAI `gpt-*` models at `https://api.openai.com/v1` | `reasoning_effort` only; off sends `none`, default omits the field; known non-reasoning models send no reasoning fields |
 | Other combinations | Legacy `chat_template_kwargs.thinking` plus `reasoning_effort` for an explicit enabled level |
 

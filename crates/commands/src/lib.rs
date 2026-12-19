@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use agents::AgentStore;
 use anyhow::{Context, Result};
-use chat_protocol::{ChatMessage, SessionOptions, ThinkingEffort};
+use chat_protocol::{ChatMessage, Dialect, SessionOptions, ThinkingEffort};
 use store::{Session, Store};
 
 const HISTORY_LIMIT: usize = 20;
@@ -2049,6 +2049,8 @@ impl<'a> CommandContext<'a> {
                 self.set_option(&|options| options.thinking = desired, "Thinking", desired)
             }
             ToggleArg::On => self.set_option(&|options| options.thinking = true, "Thinking", true),
+            // The level is kept, not cleared: `/thinking off` is a kill switch, and
+            // `/thinking on` has to restore what it interrupted.
             ToggleArg::Off => {
                 self.set_option(&|options| options.thinking = false, "Thinking", false)
             }
@@ -2126,7 +2128,20 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
             cx.store
                 .update_options(&cx.session.id, &options.to_json())?;
             *cx.options = options;
+            // The effective level, not the requested one: a provider with no
+            // `xhigh` sends `high`, and echoing `xhigh` would make the next
+            // request look like it ignored the command.
+            let note = chat::effective_effort_note(
+                Dialect::parse(&cx.session.dialect),
+                &cx.session.base_url,
+                &cx.session.model,
+                cx.options.reasoning_adapter,
+                cx.options,
+            );
             println!("Thinking effort: {level}.");
+            if let Some(note) = note {
+                println!("  {note}");
+            }
             Ok(Handled::Done)
         }
         Some(Command::Thinking(arg)) => {

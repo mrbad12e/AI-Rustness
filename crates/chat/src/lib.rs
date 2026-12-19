@@ -64,6 +64,26 @@ pub use turn::{
 
 #[cfg(test)]
 pub(crate) use stream::Assembled;
+/// What `effort` becomes on this endpoint, for a status line.
+///
+/// The user picks from one vocabulary (`none..max`), but a provider accepts a
+/// subset: DeepSeek has no `xhigh`, an NVIDIA template has no `max`. This is the
+/// one place that answers "what will actually be sent?", so the `/thinking`
+/// reply can say `xhigh (sent as high: accepts low/high/max)` instead of echoing
+/// a level the request will never carry.
+///
+/// `None` when nothing is sent at all: thinking is off, the endpoint has no
+/// effort control, or no level was chosen.
+pub fn effective_effort_note(
+    dialect: Dialect,
+    base_url: &str,
+    model: &str,
+    reasoning_adapter: Option<chat_protocol::ReasoningAdapter>,
+    options: &SessionOptions,
+) -> Option<String> {
+    let level = options.effective_effort()?;
+    dialect::effort_support(dialect, base_url, model, reasoning_adapter).note(level)
+}
 
 pub fn system_prompt() -> String {
     String::from(

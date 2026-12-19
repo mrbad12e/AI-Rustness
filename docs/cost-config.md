@@ -119,9 +119,13 @@ Settings persist.
 In the REPL or TUI, `/thinking` accepts any canonical level (`none`, `minimal`,
 `low`, `medium`, `high`, `xhigh`, `max`), plus `default`, `on` and `off`. The
 level names are a common vocabulary; each provider adapter maps them to the
-subset and spelling its selected model accepts. `none` is a level that asks for
-no reasoning where supported; `off` is the independent kill switch. `/thinking on`
-restores the saved level.
+subset and spelling its selected model accepts, and the command reports the
+**effective** level when the request is not sent verbatim, e.g.
+`Thinking effort: xhigh.` followed by `  sent as high: accepts low/high/max`.
+A level the endpoint cannot express is rounded to the nearest one it does
+accept, a tie going to the cheaper level. `none` is a level that asks for no
+reasoning where supported; `off` is the independent kill switch, and it keeps
+the saved level so `/thinking on` restores it.
 
 Sub-agents inherit the current thinking switch and level, even when changing
 models. The `subagent` tool can override both for one delegation, for example

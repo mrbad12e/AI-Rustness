@@ -5,7 +5,8 @@
 //! [`Adapter::apply`] writes only from that declaration, and the tests assert the
 //! declaration is not exceeded, so an adapter cannot quietly send a field its
 //! provider rejects.
-use chat_protocol::ThinkingEffort;
+
+use chat_protocol::{EffortSupport, ThinkingEffort};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy)]
@@ -32,13 +33,14 @@ impl Mode {
 /// What one adapter can write, declared once.
 #[derive(Debug, Clone, Copy)]
 struct Controls {
-    /// Top-level body keys this adapter may touch. The invariant test asserts
-    /// the planned body contains none outside this list.
+    /// Top-level body keys this adapter may touch. Read only by the invariant
+    /// test, which asserts the planned body contains none outside this list:
+    /// the field documents the contract, the test enforces it.
+    #[cfg_attr(not(test), allow(dead_code))]
     keys: &'static [&'static str],
-    /// What the wire receives for each canonical level, indexed by
-    /// [`ThinkingEffort::rank`]. `None` means this adapter has no effort
-    /// control at all.
-    levels: [Option<ThinkingEffort>; ThinkingEffort::ALL.len()],
+    /// What the wire receives for each canonical level. `SWITCH_ONLY` means
+    /// this adapter has no effort control at all.
+    levels: EffortSupport,
 }
 
 impl Controls {
@@ -49,7 +51,7 @@ impl Controls {
     fn verbatim(keys: &'static [&'static str]) -> Self {
         Self {
             keys,
-            levels: ThinkingEffort::ALL.map(Some),
+            levels: EffortSupport::EVERY,
         }
     }
 
@@ -57,49 +59,22 @@ impl Controls {
     fn switch_only(keys: &'static [&'static str]) -> Self {
         Self {
             keys,
-            levels: ThinkingEffort::ALL.map(|_| None),
+            levels: EffortSupport::SWITCH_ONLY,
         }
     }
 
     /// Only `supported` are distinct; anything else rounds to the nearest one,
     /// and a tie goes to the cheaper level (the list is cheapest first).
-    fn nearest(keys: &'static [&'static str], supported: &[ThinkingEffort]) -> Self {
-        debug_assert!(!supported.is_empty());
-        let nearest = |level: ThinkingEffort| {
-            supported
-                .iter()
-                .copied()
-                .min_by_key(|candidate| candidate.rank().abs_diff(level.rank()))
-        };
+    fn nearest(keys: &'static [&'static str], supported: &'static [ThinkingEffort]) -> Self {
         Self {
             keys,
-            levels: ThinkingEffort::ALL.map(nearest),
+            levels: EffortSupport::of(supported),
         }
-    }
-
-    /// [`Self::nearest`] with explicit exceptions, for a provider whose
-    /// documented rounding is not a distance at all.
-    fn nearest_except(
-        keys: &'static [&'static str],
-        supported: &[ThinkingEffort],
-        exceptions: &[(ThinkingEffort, ThinkingEffort)],
-    ) -> Self {
-        let mut controls = Self::nearest(keys, supported);
-        for (from, to) in exceptions {
-            controls.levels[from.rank()] = Some(*to);
-        }
-        controls
     }
 
     /// The level the wire receives for `level`, if any.
     fn round(&self, level: ThinkingEffort) -> Option<ThinkingEffort> {
-        if self.levels.is_empty() {
-            return None;
-        }
-        if let Some(mapped) = self.levels[level.rank()] {
-            return Some(mapped);
-        }
-        None
+        self.levels.round(level)
     }
 }
 
@@ -148,7 +123,19 @@ impl Adapter {
                 _ => Self::OpenAi,
             };
         }
-
+        // A host that names itself is the adapter it names, whatever the model
+        // is called: an OpenAI-compatible relay in front of DeepSeek keeps
+        // DeepSeek's vocabulary, and one in front of a Nemotron model keeps the
+        // template switch. Without this, every non-OpenAI endpoint fell into
+        // `Legacy` and a `max` request was forwarded to an API that has no such
+        // level.
+        let host = base_url.to_ascii_lowercase();
+        if host.contains("deepseek") {
+            return Self::Thinking;
+        }
+        if host.contains("nvidia") {
+            return Self::Nemotron35;
+        }
         // Match complete template IDs, not families: later releases can change
         // switches or ship separate thinking-only and instruct templates.
         match model.to_ascii_lowercase().as_str() {
@@ -182,17 +169,17 @@ impl Adapter {
             Self::OpenAi => Controls::verbatim(&[Controls::REASONING_EFFORT]),
             // Templates with a switch and nothing else.
             Self::EnableThinking => Controls::switch_only(&[Controls::CHAT_TEMPLATE]),
-            // DeepSeek documents `low`, `high` and `max`; its own table maps
-            // `medium` and `xhigh` to `high`, so the harness sends what the
-            // provider would have chosen anyway.
-            Self::Thinking => Controls::nearest_except(
+            // DeepSeek documents `low`, `high` and `max`; anything between
+            // rounds to the nearest of those, so `medium` becomes `high` and
+            // `xhigh` stays `high` rather than being sent as a level the API
+            // does not have.
+            Self::Thinking => Controls::nearest(
                 &[Controls::CHAT_TEMPLATE, Controls::REASONING_EFFORT],
                 &[
                     ThinkingEffort::Low,
                     ThinkingEffort::High,
                     ThinkingEffort::Max,
                 ],
-                &[(ThinkingEffort::Medium, ThinkingEffort::High)],
             ),
             // One efficient flag, not a range: low and medium set it, high and
             // above clear it.
@@ -257,6 +244,18 @@ pub(crate) fn adapter_name(
     format!("{:?}", Adapter::resolve(base_url, model, explicit))
 }
 
+/// The effort levels this endpoint accepts, for a status line that has to say
+/// what was actually sent.
+pub(crate) fn effort_support(
+    base_url: &str,
+    model: &str,
+    explicit: Option<chat_protocol::ReasoningAdapter>,
+) -> EffortSupport {
+    Adapter::resolve(base_url, model, explicit)
+        .controls()
+        .levels
+}
+
 pub(super) fn apply(body: &mut Value, request: &super::Request<'_>) {
     let adapter = Adapter::resolve(request.base_url, request.model, request.reasoning_adapter);
     adapter.apply(body, Mode::new(request.thinking, request.effort));
@@ -298,13 +297,32 @@ mod tests {
         }
     }
 
+    /// A provider is never sent a level its table does not list, for every
+    /// canonical level: the table is the whole vocabulary, so this is what stops
+    /// `xhigh` reaching DeepSeek or `max` reaching a template that has three.
+    #[test]
+    fn every_level_rounds_onto_the_declared_set() {
+        for adapter in ALL {
+            let controls = adapter.controls();
+            for level in ThinkingEffort::ALL {
+                if let Some(sent) = controls.round(level) {
+                    assert!(
+                        controls.levels.levels().contains(&sent),
+                        "{adapter:?} would send {sent} for {level}, which it does not accept"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn levels_round_onto_the_declared_set() {
-        // DeepSeek rounds medium and xhigh to high, as its own docs table does.
+        // DeepSeek accepts low/high/max; anything else is the nearest of those,
+        // and a tie goes down.
         let deepseek = Adapter::Thinking.controls();
         assert_eq!(
             deepseek.round(ThinkingEffort::Medium),
-            Some(ThinkingEffort::High)
+            Some(ThinkingEffort::Low)
         );
         assert_eq!(
             deepseek.round(ThinkingEffort::Xhigh),
@@ -318,7 +336,6 @@ mod tests {
             deepseek.round(ThinkingEffort::Max),
             Some(ThinkingEffort::Max)
         );
-
         // Nemotron has three levels; the nearest wins, ties to the cheaper one.
         let nemotron = Adapter::Nemotron35.controls();
         assert_eq!(
@@ -333,7 +350,6 @@ mod tests {
             nemotron.round(ThinkingEffort::None),
             Some(ThinkingEffort::Low)
         );
-
         // A switch-only adapter has no levels to round onto.
         assert_eq!(
             Adapter::EnableThinking
@@ -367,5 +383,24 @@ mod tests {
         // A proxy keeps the legacy shape whatever the model is called.
         let proxy = Adapter::resolve("http://localhost:8000/v1", "gpt-6.3-astra", None).controls();
         assert!(proxy.keys.contains(&Controls::CHAT_TEMPLATE));
+    }
+
+    /// An OpenAI-compatible relay keeps the vocabulary of the provider behind
+    /// it: a DeepSeek endpoint is never offered `xhigh`, and an NVIDIA one is
+    /// never offered `max`.
+    #[test]
+    fn the_host_decides_the_vocabulary() {
+        let deepseek = Adapter::resolve("https://api.deepseek.com/v1", "anything", None);
+        assert!(matches!(deepseek, Adapter::Thinking));
+        assert_eq!(
+            deepseek.controls().round(ThinkingEffort::Xhigh),
+            Some(ThinkingEffort::High)
+        );
+        let nvidia = Adapter::resolve("https://integrate.api.nvidia.com/v1", "anything", None);
+        assert!(matches!(nvidia, Adapter::Nemotron35));
+        assert_eq!(
+            nvidia.controls().round(ThinkingEffort::Max),
+            Some(ThinkingEffort::High)
+        );
     }
 }

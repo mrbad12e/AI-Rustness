@@ -82,14 +82,30 @@ pub(crate) fn uses_thinking_level(model: &str) -> bool {
 /// they are the same scale as [`chat_protocol::ThinkingEffort`], so the mapping is
 /// one-to-one except at the bottom: `none` has no level of its own, and the
 /// cheapest level is how a model that cannot stop thinking expresses it.
-pub(crate) fn thinking_level(level: chat_protocol::ThinkingEffort) -> &'static str {
+pub(crate) fn thinking_level(level: chat_protocol::ThinkingEffort) -> Option<&'static str> {
     use chat_protocol::ThinkingEffort;
-    match level {
+    Some(match level {
         ThinkingEffort::None | ThinkingEffort::Minimal => "MINIMAL",
         ThinkingEffort::Low => "LOW",
         ThinkingEffort::Medium => "MEDIUM",
         ThinkingEffort::High => "HIGH",
         ThinkingEffort::Xhigh | ThinkingEffort::Max => "XHIGH",
+    })
+}
+/// The level names this API uses, for a status line.
+pub(crate) fn effort_support(model: &str) -> chat_protocol::EffortSupport {
+    use chat_protocol::ThinkingEffort;
+    if uses_thinking_level(model) {
+        chat_protocol::EffortSupport::of(&[
+            ThinkingEffort::Minimal,
+            ThinkingEffort::Low,
+            ThinkingEffort::Medium,
+            ThinkingEffort::High,
+            ThinkingEffort::Xhigh,
+        ])
+    } else {
+        // The budget path takes a token count: every level is expressible.
+        chat_protocol::EffortSupport::EVERY
     }
 }
 
@@ -173,15 +189,23 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
     // `generationConfig` would silently clobber the thinking budget.
     let mut generation = Map::new();
     if request.thinking && request.effort != Some(chat_protocol::ThinkingEffort::None) {
+        // `None` means "the provider's own default": `thinking_level` is then
+        // omitted rather than filled with a level the user never asked for.
         let thinking_config = if uses_thinking_level(request.model) {
-            json!({
-                "includeThoughts": true,
-                "thinkingLevel": thinking_level(request.effort.unwrap_or(chat_protocol::ThinkingEffort::Medium))
-            })
+            let mut config = Map::new();
+            config.insert("includeThoughts".into(), json!(true));
+            if let Some(level) = request.effort {
+                config.insert(
+                    "thinkingLevel".into(),
+                    json!(thinking_level(level).expect("level models accept every level")),
+                );
+            }
+            Value::Object(config)
         } else {
             json!({
                 "includeThoughts": true,
-                "thinkingBudget": request.effort.map_or(8192, budget_for)
+                // The budget path is the 2.5-era one: a level is a token count there.
+                "thinkingBudget": budget_for(request.effort.unwrap_or(chat_protocol::ThinkingEffort::Medium))
             })
         };
         generation.insert("thinkingConfig".into(), thinking_config);

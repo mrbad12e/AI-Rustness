@@ -30,9 +30,9 @@ mod wire_tests;
 pub use observer::{ChatObserver, SubagentEvent, SubagentInfo};
 pub use options::{
     DEFAULT_REQUEST_TIMEOUT_SECS, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_MAX_WAIT_SECS,
-    DEFAULT_TOOL_CHOICE, MAX_REQUEST_TIMEOUT_SECS, MAX_RETRY_ATTEMPTS, MAX_RETRY_MAX_WAIT_SECS,
-    REQUEST_TIMEOUT_ENV, RETRY_ATTEMPTS_ENV, RETRY_MAX_WAIT_ENV, ReasoningAdapter, RetryKnob,
-    SessionOptions, ThinkingEffort,
+    DEFAULT_TOOL_CHOICE, EffortSupport, MAX_REQUEST_TIMEOUT_SECS, MAX_RETRY_ATTEMPTS,
+    MAX_RETRY_MAX_WAIT_SECS, REQUEST_TIMEOUT_ENV, RETRY_ATTEMPTS_ENV, RETRY_MAX_WAIT_ENV,
+    ReasoningAdapter, RetryKnob, SessionOptions, ThinkingEffort,
 };
 pub use usage::{TokenUsage, UsageTotals};
 

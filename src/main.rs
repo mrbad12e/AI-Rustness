@@ -57,7 +57,23 @@ struct Cli {
 }
 
 const DEFAULT_WEB_PORT: u16 = 8787;
-
+/// Prints what a chosen effort level actually becomes on this endpoint.
+///
+/// Silent when the level is sent verbatim, when the endpoint has no effort
+/// control, or when thinking is off: a note on every command would be noise, and
+/// the point is to speak only when the request differs from the request.
+fn print_effort_note_for(
+    dialect: chat::Dialect,
+    base_url: &str,
+    model: &str,
+    options: &SessionOptions,
+) {
+    if let Some(note) =
+        chat::effective_effort_note(dialect, base_url, model, options.reasoning_adapter, options)
+    {
+        eprintln!("effort: {note}");
+    }
+}
 fn usage() -> &'static str {
     "Usage: my-rust-harness [OPTIONS]
 
@@ -1209,7 +1225,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
             SessionOptions::from_json(&loaded.session.options_json).with_retry_overrides_from_env();
         let mut options_changed = false;
         if let Some(level) = &cli.effort {
+            // A level the endpoint cannot express is not an error: the request
+            // is clamped to the nearest level it does accept, and saying so here
+            // is the difference between "xhigh did nothing" and "xhigh became
+            // high". The saved session still records what was asked for.
             options.set_effort(level)?;
+            print_effort_note_for(
+                chat::Dialect::parse(&loaded.session.dialect),
+                &loaded.session.base_url,
+                &loaded.session.model,
+                &options,
+            );
             options_changed = true;
         }
         if let Some(thinking) = cli.thinking
@@ -1330,6 +1356,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     if let Some(level) = &cli.effort {
         options.set_effort(level)?;
+        print_effort_note_for(target.dialect, &target.base_url, &target.model, &options);
     }
     if let Some(thinking) = cli.thinking {
         options.thinking = thinking;
