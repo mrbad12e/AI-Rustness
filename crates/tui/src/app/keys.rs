@@ -45,6 +45,7 @@ impl App {
                         }
                     }
                     PickerKind::Models => return Some(Action::PickModel(choice.id.clone())),
+                    PickerKind::Effort => return Some(Action::PickEffort(choice.id.clone())),
                 }
             }
             _ => {}

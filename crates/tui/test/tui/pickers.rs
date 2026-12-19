@@ -111,6 +111,40 @@ fn model_picker_stays_compact_and_scrolls_large_catalogs() {
 }
 
 #[test]
+fn effort_picker_selects_and_cancels() {
+    let mut app = App::new("t");
+    app.apply(Update::Effort {
+        items: vec![
+            SessionChoice {
+                id: "default".into(),
+                title: "Provider default".into(),
+                detail: "".into(),
+            },
+            SessionChoice {
+                id: "high".into(),
+                title: "high".into(),
+                detail: "".into(),
+            },
+        ],
+        selected: 1,
+    });
+    assert_eq!(
+        app.picker().map(|picker| picker.kind),
+        Some(PickerKind::Effort)
+    );
+    assert_eq!(app.picker().map(|picker| picker.selected), Some(1));
+    let screen = draw_screen(&mut app, 80, 20);
+    assert!(screen.contains("Thinking effort"));
+    assert!(screen.contains("high"));
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::PickEffort("high".into()))
+    );
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.picker().is_none());
+}
+
+#[test]
 fn rewind_picker_selects_a_message_seq() {
     let mut app = App::new("t");
     app.apply(Update::Rewind(vec![

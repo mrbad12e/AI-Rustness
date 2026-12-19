@@ -801,6 +801,7 @@ pub enum PickerKind {
     Sessions,
     Rewind,
     Models,
+    Effort,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -999,6 +1000,11 @@ pub enum Update {
     Rewind(Vec<SessionChoice>),
     /// Replaces the model picker contents (`id` is the model name).
     Models(Vec<SessionChoice>),
+    /// Replaces the effort picker contents (`id` is the canonical effort level).
+    Effort {
+        items: Vec<SessionChoice>,
+        selected: usize,
+    },
     CloseSessions,
     Busy(bool),
     Todos(Todos),
@@ -1330,6 +1336,8 @@ pub enum Action {
     PickRewind(i64),
     /// The user chose a model in the `/models` picker (`id` is the model name).
     PickModel(String),
+    /// The user chose a level in the `/effort` picker.
+    PickEffort(String),
     /// The agent creation form reached Done and the user pressed a key to
     /// confirm saving. The caller saves the agent and clears the form.
     AgentFormDone,

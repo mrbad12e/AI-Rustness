@@ -162,51 +162,11 @@ impl ChatSession<'_> {
             Command::Thinking(request) => return self.toggle_thinking(request),
             Command::Effort(level) => {
                 if level.is_empty() {
-                    let effort = self.options.effort.map_or_else(
-                        || "provider default".to_string(),
-                        |effort| effort.to_string(),
-                    );
-                    let note = if self.options.thinking {
-                        self.options.effort.and_then(|_| {
-                            chat::effective_effort_note(
-                                chat::Dialect::parse(&self.session.dialect),
-                                &self.session.base_url,
-                                &self.session.model,
-                                self.options.reasoning_adapter,
-                                &self.options,
-                            )
-                        })
-                    } else {
-                        None
-                    };
-                    self.info(format!(
-                        "Effort: {effort} (thinking {}).{}",
-                        if self.options.thinking { "ON" } else { "OFF" },
-                        note.map(|note| format!(" {note}.")).unwrap_or_default()
-                    ));
+                    self.open_effort_picker();
                     return Ok(CommandOutcome::None);
                 }
 
-                let mut options = self.options.clone();
-                options.set_effort(&level).map_err(anyhow::Error::msg)?;
-                let id = self.session.id.clone();
-                self.store().update_options(&id, &options.to_json())?;
-                self.options = options;
-                let thinking = self.options.thinking;
-                self.app().set_thinking(thinking);
-                self.sync_effort_status();
-                let note = chat::effective_effort_note(
-                    chat::Dialect::parse(&self.session.dialect),
-                    &self.session.base_url,
-                    &self.session.model,
-                    self.options.reasoning_adapter,
-                    &self.options,
-                );
-                self.info(commands::effort_confirmation(
-                    level.to_ascii_lowercase().as_str(),
-                    thinking,
-                    note.as_deref(),
-                ));
+                self.set_effort(&level)?;
             }
             Command::Provider => return Ok(CommandOutcome::Provider),
             Command::Models => return Ok(CommandOutcome::Models),

@@ -27,11 +27,13 @@ impl Picker {
             PickerKind::Sessions => "Sessions",
             PickerKind::Rewind => "Rewind",
             PickerKind::Models => "Models",
+            PickerKind::Effort => "Thinking effort",
         };
         let empty = match self.kind {
             PickerKind::Sessions => "No saved sessions yet.",
             PickerKind::Rewind => "No earlier messages to rewind to.",
             PickerKind::Models => "No models available.",
+            PickerKind::Effort => "No effort levels available.",
         };
         let title = if self.items.is_empty() {
             format!(" {name} ")

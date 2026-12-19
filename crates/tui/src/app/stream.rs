@@ -218,6 +218,7 @@ impl App {
             Update::Sessions(items) => self.open_sessions(items),
             Update::Rewind(items) => self.open_rewind(items),
             Update::Models(items) => self.open_models(items),
+            Update::Effort { items, selected } => self.open_effort(items, selected),
             Update::CloseSessions => self.close_picker(),
             Update::Busy(busy) => self.set_busy(busy),
             Update::Todos(todos) => self.set_todos(todos),

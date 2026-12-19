@@ -485,6 +485,15 @@ impl App {
         });
     }
 
+    pub fn open_effort(&mut self, items: Vec<SessionChoice>, selected: usize) {
+        self.shells_panel = None;
+        self.picker = Some(Picker {
+            kind: PickerKind::Effort,
+            items,
+            selected,
+        });
+    }
+
     pub fn close_picker(&mut self) {
         self.picker = None;
     }

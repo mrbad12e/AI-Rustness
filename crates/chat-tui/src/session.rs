@@ -211,7 +211,10 @@ impl ChatSession<'_> {
         )?;
         self.api_key = api_key;
         self.remember_active();
-        self.app.set_title(session_title(&self.session));
+        self.app.set_title(crate::effort_ui::effort_session_title(
+            &self.session,
+            &self.options,
+        ));
         self.sync_effort_status();
         self.update_context_gauge();
         Ok(())
@@ -274,6 +277,14 @@ impl ChatSession<'_> {
         self.sync_effort_status();
     }
 
+    pub(super) fn open_effort_picker(&mut self) {
+        crate::effort_ui::open_effort_picker(self)
+    }
+
+    pub(super) fn set_effort(&mut self, level: &str) -> Result<()> {
+        crate::effort_ui::set_effort(self, level)
+    }
+
     /// Refreshes the compact status label for the saved level and this endpoint.
     pub(super) fn sync_effort_status(&mut self) {
         let label = self.options.effort.map(|level| {
@@ -291,14 +302,14 @@ impl ChatSession<'_> {
                 Some(note) if note.contains("unavailable") => {
                     format!("{level} (switch only)")
                 }
-                Some(_) => format!("{level} (unsupported)"),
-                Some(note) => {
+                Some(note) if note.starts_with("sent as ") => {
                     let effective = note
                         .strip_prefix("sent as ")
                         .and_then(|rest| rest.split(':').next())
                         .unwrap_or(&note);
                     format!("{level}→{effective}")
                 }
+                Some(_) => format!("{level} (unsupported)"),
                 None => level.to_string(),
             }
         });
@@ -311,7 +322,10 @@ impl ChatSession<'_> {
     /// transition must not leave the previous session's plan, or its jobs
     /// answering polls, in this one.
     fn adopt_screen(&mut self) {
-        self.app.reset(session_title(&self.session));
+        self.app.reset(crate::effort_ui::effort_session_title(
+            &self.session,
+            &self.options,
+        ));
         self.app.set_thinking(self.options.thinking);
         self.app.set_stream(self.options.stream);
         self.sync_effort_status();
@@ -383,7 +397,7 @@ impl ChatSession<'_> {
     /// Re-derives the screen from the current row and history after something
     /// outside this type changed the session (an activated agent, a `/new`).
     pub(super) fn reseed_screen(&mut self) {
-        let title = session_title(&self.session);
+        let title = crate::effort_ui::effort_session_title(&self.session, &self.options);
         self.app.reset(title);
         self.app.set_thinking(self.options.thinking);
         self.app.set_stream(self.options.stream);
@@ -644,14 +658,6 @@ pub(super) fn set_skill_entries(app: &mut App) {
 /// Called at startup and after a session switch, like `set_skill_entries`.
 pub(super) fn set_mention_entries(app: &mut App) {
     app.set_mentions(crate::mentions::palette_entries_here());
-}
-
-pub(super) fn session_title(session: &Session) -> String {
-    format!(
-        "my-rust-harness  ·  {}  ·  session {}",
-        session.model,
-        crate::short_session_id(&session.id)
-    )
 }
 
 /// Load the TODO plan belonging to `session` (or start empty for a new session).

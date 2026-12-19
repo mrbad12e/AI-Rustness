@@ -36,6 +36,7 @@ use repl::{apply_memorize, plan_memorize};
 
 mod clear;
 mod dispatch;
+mod effort_ui;
 mod mcp_flow;
 mod observer;
 mod provider;
@@ -45,6 +46,7 @@ mod turn;
 
 use clear::*;
 use dispatch::*;
+use effort_ui::*;
 use mcp_flow::*;
 use observer::*;
 use provider::*;
@@ -282,7 +284,7 @@ pub async fn run_chat(
     let (reader, events) = EventReader::spawn()?;
     let (updates_tx, updates) = mpsc::channel::<Update>();
 
-    let mut app = App::new(session_title(&session));
+    let mut app = App::new(effort_session_title(&session, &options));
     configure_palette(&mut app);
     publish_todos(updates_tx.clone());
     publish_decisions(updates_tx.clone());
@@ -362,6 +364,10 @@ pub async fn run_chat(
         if let Some(model) = polled.pick_model.take() {
             dirty |= handle_model_pick(&mut chat, model, &state.models_list, &mut context_alert);
             state.models_list.clear();
+        }
+
+        if let Some(effort) = polled.pick_effort.take() {
+            dirty |= handle_effort_pick(&mut chat, effort);
         }
 
         if let Some(seq) = polled.rewind.take() {
@@ -539,6 +545,21 @@ fn handle_model_pick(
             ));
         }
         Err(error) => chat.error(format!("Could not switch model: {:#}", error)),
+    }
+    true
+}
+
+fn handle_effort_pick(chat: &mut ChatSession<'_>, effort: String) -> bool {
+    chat.app.close_picker();
+    if chat.app.busy() {
+        chat.warning("Wait for the current turn before changing effort.");
+        return true;
+    }
+    match chat.set_effort(&effort) {
+        Ok(()) => chat
+            .app
+            .set_title(effort_session_title(&chat.session, &chat.options)),
+        Err(error) => chat.error(format!("Could not set effort: {error:#}")),
     }
     true
 }

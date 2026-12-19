@@ -13,6 +13,7 @@ pub(super) struct Polled {
     pub(super) steer_drained: Vec<String>,
     pub(super) pick_session: Option<String>,
     pub(super) pick_model: Option<String>,
+    pub(super) pick_effort: Option<String>,
     pub(super) rewind: Option<i64>,
     pub(super) interrupt: bool,
     /// `Ctrl-B` asked for the running `bash` call to move to the background.
@@ -84,6 +85,10 @@ pub(super) fn poll_ui(
                     }
                     Some(Action::PickModel(model)) => {
                         polled.pick_model = Some(model);
+                        break;
+                    }
+                    Some(Action::PickEffort(effort)) => {
+                        polled.pick_effort = Some(effort);
                         break;
                     }
                     Some(Action::PickRewind(seq)) => {
