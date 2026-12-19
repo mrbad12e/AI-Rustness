@@ -162,13 +162,27 @@ impl ChatSession<'_> {
             Command::Thinking(request) => return self.toggle_thinking(request),
             Command::Effort(level) => {
                 if level.is_empty() {
-                    let note = self.options.effort.map_or_else(
+                    let effort = self.options.effort.map_or_else(
                         || "provider default".to_string(),
                         |effort| effort.to_string(),
                     );
+                    let note = if self.options.thinking {
+                        self.options.effort.and_then(|_| {
+                            chat::effective_effort_note(
+                                chat::Dialect::parse(&self.session.dialect),
+                                &self.session.base_url,
+                                &self.session.model,
+                                self.options.reasoning_adapter,
+                                &self.options,
+                            )
+                        })
+                    } else {
+                        None
+                    };
                     self.info(format!(
-                        "Effort: {note} (thinking {}).",
-                        if self.options.thinking { "ON" } else { "OFF" }
+                        "Effort: {effort} (thinking {}).{}",
+                        if self.options.thinking { "ON" } else { "OFF" },
+                        note.map(|note| format!(" {note}.")).unwrap_or_default()
                     ));
                     return Ok(CommandOutcome::None);
                 }

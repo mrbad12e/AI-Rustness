@@ -167,7 +167,8 @@ impl Adapter {
             }
             // The native API: effort only, no template kwargs.
             Self::OpenAi => Controls::verbatim(&[Controls::REASONING_EFFORT]),
-            // Templates with a switch and nothing else.
+            // Templates with a switch and nothing else. The command reports that
+            // named effort levels do not alter the request for these models.
             Self::EnableThinking => Controls::switch_only(&[Controls::CHAT_TEMPLATE]),
             // DeepSeek documents `low`, `high` and `max`; anything between
             // rounds to the nearest of those, so `medium` becomes `high` and
@@ -191,7 +192,10 @@ impl Adapter {
                     ThinkingEffort::High,
                 ],
             ),
-            Self::Unsupported => Controls::switch_only(&[]),
+            Self::Unsupported => Controls {
+                keys: &[],
+                levels: EffortSupport::NONE,
+            },
         }
     }
 

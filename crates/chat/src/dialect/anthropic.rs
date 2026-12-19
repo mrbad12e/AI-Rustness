@@ -77,7 +77,11 @@ pub(crate) fn effort_support(model: &str) -> chat_protocol::EffortSupport {
             chat_protocol::ThinkingEffort::Max,
         ])
     } else {
-        chat_protocol::EffortSupport::SWITCH_ONLY
+        chat_protocol::EffortSupport::of(&[
+            chat_protocol::ThinkingEffort::Low,
+            chat_protocol::ThinkingEffort::Medium,
+            chat_protocol::ThinkingEffort::High,
+        ])
     }
 }
 /// This API's spelling of one effort level, for the models that take one.

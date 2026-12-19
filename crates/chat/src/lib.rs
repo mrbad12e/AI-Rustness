@@ -72,8 +72,7 @@ pub(crate) use stream::Assembled;
 /// reply can say `xhigh (sent as high: accepts low/high/max)` instead of echoing
 /// a level the request will never carry.
 ///
-/// `None` when nothing is sent at all: thinking is off, the endpoint has no
-/// effort control, or no level was chosen.
+/// `None` when no level was chosen, or thinking is disabled.
 pub fn effective_effort_note(
     dialect: Dialect,
     base_url: &str,

@@ -398,28 +398,41 @@ impl RetryKnob {
 /// documents, never a level it does not accept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EffortSupport {
-    /// The levels the wire accepts, cheapest first. Empty means the endpoint has
-    /// no effort control at all (a switch-only template).
+    /// The levels the wire accepts, cheapest first. Empty means no named level.
     levels: &'static [ThinkingEffort],
+    /// True when the endpoint supports a reasoning on/off switch but no levels.
+    switch_only: bool,
 }
 impl EffortSupport {
     /// Every level is forwarded unchanged: the wire owns the vocabulary.
     pub const EVERY: Self = Self {
         levels: &ThinkingEffort::ALL,
+        switch_only: false,
     };
     /// A switch and nothing else: no effort is ever sent.
-    pub const SWITCH_ONLY: Self = Self { levels: &[] };
+    pub const SWITCH_ONLY: Self = Self {
+        levels: &[],
+        switch_only: true,
+    };
+    /// No reasoning controls are sent or supported for this endpoint.
+    pub const NONE: Self = Self {
+        levels: &[],
+        switch_only: false,
+    };
     /// Only `levels` are accepted; anything else rounds to the nearest one.
     pub const fn of(levels: &'static [ThinkingEffort]) -> Self {
-        Self { levels }
+        Self {
+            levels,
+            switch_only: false,
+        }
     }
     /// The levels the wire accepts, cheapest first.
     pub const fn levels(self) -> &'static [ThinkingEffort] {
         self.levels
     }
-    /// Whether the endpoint has any effort control.
+    /// Whether this endpoint has a reasoning switch but no named levels.
     pub const fn is_switch_only(self) -> bool {
-        self.levels.is_empty()
+        self.switch_only
     }
     /// What `level` becomes on this wire, if anything.
     ///
@@ -439,6 +452,12 @@ impl EffortSupport {
     /// This is what turns "the UI says xhigh" into "xhigh (sent as high:
     /// accepts low/high/max)" on an endpoint that cannot express the request.
     pub fn note(self, level: ThinkingEffort) -> Option<String> {
+        if self.levels.is_empty() {
+            if self.switch_only {
+                return Some("effort control unavailable; thinking is on/off only".to_string());
+            }
+            return Some("reasoning effort is unsupported by this model".to_string());
+        }
         let sent = self.round(level)?;
         (sent != level).then(|| {
             let accepted = self

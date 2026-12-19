@@ -83,10 +83,17 @@ fn effort_support_rounds_onto_its_own_set() {
         let sent = deepseek.round(level).unwrap();
         assert!(deepseek.levels().contains(&sent), "{level} -> {sent}");
     }
-    // A switch-only endpoint has nothing to round onto, and says nothing.
+    // A switch-only endpoint has nothing to round onto, and says so explicitly.
     assert_eq!(EffortSupport::SWITCH_ONLY.round(High), None);
-    assert_eq!(EffortSupport::SWITCH_ONLY.note(High), None);
-    assert!(EffortSupport::SWITCH_ONLY.is_switch_only());
+    assert_eq!(
+        EffortSupport::SWITCH_ONLY.note(High).as_deref(),
+        Some("effort control unavailable; thinking is on/off only")
+    );
+    assert_eq!(EffortSupport::NONE.round(High), None);
+    assert_eq!(
+        EffortSupport::NONE.note(High).as_deref(),
+        Some("reasoning effort is unsupported by this model")
+    );
     // The full table changes nothing, so a native endpoint gets no note.
     for level in ThinkingEffort::ALL {
         assert_eq!(EffortSupport::EVERY.round(level), Some(level));

@@ -2145,13 +2145,27 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
         }
         Some(Command::Effort(level)) => {
             if level.is_empty() {
+                let effort = cx.options.effort.map_or_else(
+                    || "provider default".to_string(),
+                    |effort| effort.to_string(),
+                );
+                let note = if cx.options.thinking {
+                    cx.options.effort.and_then(|_| {
+                        chat::effective_effort_note(
+                            Dialect::parse(&cx.session.dialect),
+                            &cx.session.base_url,
+                            &cx.session.model,
+                            cx.options.reasoning_adapter,
+                            cx.options,
+                        )
+                    })
+                } else {
+                    None
+                };
                 println!(
-                    "Effort: {} (thinking {}).",
-                    cx.options.effort.map_or_else(
-                        || "provider default".to_string(),
-                        |effort| effort.to_string()
-                    ),
-                    if cx.options.thinking { "ON" } else { "OFF" }
+                    "Effort: {effort} (thinking {}).{}",
+                    if cx.options.thinking { "ON" } else { "OFF" },
+                    note.map(|note| format!(" {note}.")).unwrap_or_default()
                 );
                 return Ok(Handled::Done);
             }

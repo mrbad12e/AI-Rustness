@@ -1,5 +1,6 @@
 use super::{Recorded, SessionOptions};
 use crate::dialect::{dialect_plan, gemini, openai};
+use chat_protocol::{EffortSupport, ThinkingEffort};
 use serde_json::{Value, json};
 
 const LOCAL: &str = "http://localhost/v1";
@@ -118,6 +119,18 @@ fn nemotron_uses_only_native_switches() {
         ),
     ] {
         let body = openai_plan("https://integrate.api.nvidia.com/v1", NEMOTRON, level);
+        let support = openai::effort_support(LOCAL, "Qwen/Qwen3-32B", None);
+        assert!(support.is_switch_only());
+        assert_eq!(
+            support.note(ThinkingEffort::High).as_deref(),
+            Some("effort control unavailable; thinking is on/off only")
+        );
+        let unsupported = openai::effort_support("https://api.openai.com/v1", "gpt-4o", None);
+        assert!(!unsupported.is_switch_only());
+        assert_eq!(
+            unsupported.note(ThinkingEffort::High).as_deref(),
+            Some("reasoning effort is unsupported by this model")
+        );
         assert_eq!(body["chat_template_kwargs"], expected);
         assert!(body.get("reasoning_effort").is_none());
     }

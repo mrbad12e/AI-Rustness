@@ -288,6 +288,10 @@ impl ChatSession<'_> {
                 &self.options,
             );
             match note {
+                Some(note) if note.contains("unavailable") => {
+                    format!("{level} (switch only)")
+                }
+                Some(_) => format!("{level} (unsupported)"),
                 Some(note) => {
                     let effective = note
                         .strip_prefix("sent as ")
