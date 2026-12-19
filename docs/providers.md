@@ -129,24 +129,24 @@ parent's row value rather than re-resolving.
 `crates/chat/src/dialect/openai/reasoning.rs` translates the current session's
 thinking switch and optional effort on every request, including child sessions.
 Thinking is off, but the TUI displays the saved effort beside the switch and marks provider mapping as `requested→effective`; when thinking is off, the level is explicitly labelled saved rather than active. OpenAI
-`reasoning_effort` levels and other vendor vocabularies remain model-dependent;
-the harness's level names are a union, not a promise that every model supports them.
+`reasoning_effort` levels and other vendor vocabularies are model-dependent. The
+harness's canonical names are accepted only when the provider/model pair is listed
+in the effort metadata; otherwise no named effort is offered and the provider's
+own default is used.
 
 | Model | Request controls |
 | --- | --- |
 | `nvidia/nemotron-3.5-super-vl-120b-a12b` and listed local variants | `chat_template_kwargs.enable_thinking`; low and medium set `medium_effort: true`, high and above set it to false, default omits it; off disables thinking |
 | Original hybrid `Qwen/Qwen3-*` IDs listed in the adapter | `chat_template_kwargs.enable_thinking` only |
-| `deepseek-ai/DeepSeek-V3.1` (or any `deepseek` host) | `chat_template_kwargs.thinking` plus `reasoning_effort` (`low`, `high`, `max`); every other level rounds to the nearest of those, ties going down (`medium` and `xhigh` → `high` and `low` respectively) |
-| Native OpenAI `gpt-*` models at `https://api.openai.com/v1` | `reasoning_effort` only; off sends `none`, default omits the field; known non-reasoning models send no reasoning fields |
-| Other combinations | Legacy `chat_template_kwargs.thinking` plus `reasoning_effort` for an explicit enabled level |
+| `deepseek-ai/DeepSeek-V3.1` (or any `deepseek` host) | `chat_template_kwargs.thinking` plus the metadata-resolved `reasoning_effort` |
+| Native OpenAI `gpt-*` models at `https://api.openai.com/v1` | `reasoning_effort` for a metadata-resolved level; off sends `none`, default omits the field |
+| Other combinations | Legacy `chat_template_kwargs.thinking`; a metadata-resolved level is also sent as `reasoning_effort` |
+
+The adapter selects the wire shape and translates the resolved level (for example, a token budget versus a provider field); it does not decide which levels a model supports. Missing entries use the provider's own default when thinking is enabled.
 
 The [Nemotron template](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16/blob/main/chat_template.jinja)
-and [vLLM reasoning guide](https://docs.vllm.ai/en/latest/features/reasoning_outputs/)
 describe template controls, not guarantees that a gateway forwards them.
-OpenAI Responses uses the same effort vocabulary under `reasoning.effort`,
-including newer levels such as `xhigh` and `max`; support is model-dependent.
-The harness's canonical levels are the union, and model/adapter support determines
-whether an exact value is sent, rounded, or omitted.
+OpenAI Responses uses the metadata-resolved effort under `reasoning.effort`.
 Both streamed deltas and full messages accept `reasoning_content` and `reasoning`;
 nonempty `reasoning_content` takes precedence so duplicated text appears once.
 
@@ -512,8 +512,10 @@ The older wrapped format (`{"providers": { ... }}`) remains accepted. Optional `
 URLs may be added to a model entry. Project entries override matching user entries.
 
 Valid levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. The
-registry controls TUI picker choices and status descriptions; wire translation remains
-adapter-specific. Missing entries use built-in behavior. Public catalogs such as
+registry controls TUI picker choices and status descriptions, and is authoritative for
+named effort levels. Wire translation remains adapter-specific. Missing entries offer no
+named levels: thinking can still be enabled, but the provider's own default is used.
+Public catalogs such as
 [models.dev](https://models.dev/api.json) and [OpenRouter's model catalog](https://openrouter.ai/api/v1/models)
 expose reasoning metadata, but their IDs and vocabularies may not match a configured
 endpoint. Check the linked provider/model documentation before adding entries.

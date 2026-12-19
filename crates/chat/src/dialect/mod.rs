@@ -168,24 +168,6 @@ pub(crate) fn wire_for(dialect: Dialect) -> &'static dyn Wire {
         Dialect::Gemini => gemini::wire(),
     }
 }
-/// What `dialect` accepts for effort, as one table a UI can report from.
-///
-/// The adapter argument only means something for the OpenAI-shaped dialect,
-/// where the reasoning spelling is chosen separately from the transport; every
-/// other dialect decides from the model alone.
-pub(crate) fn effort_support(
-    dialect: Dialect,
-    base_url: &str,
-    model: &str,
-    reasoning_adapter: Option<chat_protocol::ReasoningAdapter>,
-) -> chat_protocol::EffortSupport {
-    match dialect {
-        Dialect::OpenAi => openai::effort_support(base_url, model, reasoning_adapter),
-        Dialect::Responses => chat_protocol::EffortSupport::EVERY,
-        Dialect::Anthropic => anthropic::effort_support(model),
-        Dialect::Gemini => gemini::effort_support(model),
-    }
-}
 
 /// Whether a provider refused the request *because of the output format*, rather
 /// than because the request was wrong in general.

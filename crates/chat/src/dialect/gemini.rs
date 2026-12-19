@@ -92,22 +92,6 @@ pub(crate) fn thinking_level(level: chat_protocol::ThinkingEffort) -> Option<&'s
         ThinkingEffort::Xhigh | ThinkingEffort::Max => "XHIGH",
     })
 }
-/// The level names this API uses, for a status line.
-pub(crate) fn effort_support(model: &str) -> chat_protocol::EffortSupport {
-    use chat_protocol::ThinkingEffort;
-    if uses_thinking_level(model) {
-        chat_protocol::EffortSupport::of(&[
-            ThinkingEffort::Minimal,
-            ThinkingEffort::Low,
-            ThinkingEffort::Medium,
-            ThinkingEffort::High,
-            ThinkingEffort::Xhigh,
-        ])
-    } else {
-        // The budget path takes a token count: every level is expressible.
-        chat_protocol::EffortSupport::EVERY
-    }
-}
 
 /// The endpoint, with the model in the path and the SSE selector in the query.
 ///

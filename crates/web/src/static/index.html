@@ -21,6 +21,18 @@
     </section>
 
     <section id="editor-panel" aria-label="Editor">
+      <form id="metadata-form" class="editor" hidden>
+        <h2>API metadata</h2>
+        <p class="hint">Edit <code>~/.agents/api.json</code>. This file holds provider/model metadata such as supported reasoning effort levels; API keys are stored separately and are never shown here.</p>
+        <label>JSON
+          <textarea id="metadata-contents" rows="24" spellcheck="false" aria-label="API metadata JSON"></textarea>
+        </label>
+        <div class="buttons">
+          <button type="submit">Save metadata</button>
+          <button id="reload-metadata" type="button">Reload</button>
+        </div>
+        <p id="metadata-path" class="hint"></p>
+      </form>
       <form id="agent-form" class="editor">
         <h2 id="agent-title">New agent</h2>
         <label>Name
@@ -120,6 +132,10 @@
     </section>
 
     <section id="side-panel" aria-label="Workflows and MCP servers">
+      <div class="panel-head">
+        <h2>API metadata</h2>
+        <button id="edit-metadata" type="button">Edit</button>
+      </div>
       <div class="panel-head">
         <h2>Workflows</h2>
         <button id="new-workflow" type="button">New</button>

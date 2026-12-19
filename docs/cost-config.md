@@ -107,11 +107,8 @@ safe to share.
 
 ### Thinking effort
 
-Use `cargo run -- --effort low` for faster replies, or set `effort = "low"`
-in `.agents/config.toml` for new sessions. Levels are `none`, `minimal`, `low`,
-`medium`, `high`, `xhigh` and `max`; provider support varies. `thinking = false`
-disables the configured level. An explicit CLI level enables thinking and
-overrides config or saved session settings, including on `--resume`.
+Levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`; provider/model support comes from `$HOME/.agents/api.json` (or the other documented metadata files). If no matching entry exists, the picker offers no named levels and thinking uses the provider's default. `thinking = false`
+If a saved or CLI effort is not present in the metadata, it is ignored for the request and the provider default is used. An explicit CLI level enables thinking and overrides config or saved session settings, including on `--resume`.
 `--effort default` restores the original thinking-on request; `--effort off`
 disables thinking while retaining the selected level for `/thinking on`.
 Settings persist.

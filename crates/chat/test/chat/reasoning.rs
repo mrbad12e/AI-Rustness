@@ -1,6 +1,5 @@
 use super::{Recorded, SessionOptions};
 use crate::dialect::{dialect_plan, gemini, openai};
-use chat_protocol::{EffortSupport, ThinkingEffort};
 use serde_json::{Value, json};
 
 const LOCAL: &str = "http://localhost/v1";
@@ -119,17 +118,14 @@ fn nemotron_uses_only_native_switches() {
         ),
     ] {
         let body = openai_plan("https://integrate.api.nvidia.com/v1", NEMOTRON, level);
-        let support = openai::effort_support(LOCAL, "Qwen/Qwen3-32B", None);
-        assert!(support.is_switch_only());
+        // Effort capability comes from metadata; the adapter only picks the switch shape.
         assert_eq!(
-            support.note(ThinkingEffort::High).as_deref(),
-            Some("effort control unavailable; thinking is on/off only")
+            openai::adapter_name(LOCAL, "Qwen/Qwen3-32B", None),
+            "EnableThinking"
         );
-        let unsupported = openai::effort_support("https://api.openai.com/v1", "gpt-4o", None);
-        assert!(!unsupported.is_switch_only());
         assert_eq!(
-            unsupported.note(ThinkingEffort::High).as_deref(),
-            Some("reasoning effort is unsupported by this model")
+            openai::adapter_name("https://api.openai.com/v1", "gpt-4o", None),
+            "OpenAi"
         );
         assert_eq!(body["chat_template_kwargs"], expected);
         assert!(body.get("reasoning_effort").is_none());
@@ -155,16 +151,14 @@ fn template_switches_do_not_send_unsupported_effort() {
 }
 
 #[test]
-fn deepseek_gets_the_effort_it_documents_and_rounds_to_the_nearest() {
+fn deepseek_sends_resolved_efforts_without_another_capability_clamp() {
     const DEEPSEEK: &str = "deepseek-ai/DeepSeek-V3.1";
     for (level, sent) in [
-        ("minimal", "low"),
+        ("minimal", "minimal"),
         ("low", "low"),
-        // A tie between low and high goes down: an under-ask is the cheaper
-        // mistake on a metered endpoint.
-        ("medium", "low"),
+        ("medium", "medium"),
         ("high", "high"),
-        ("xhigh", "high"),
+        ("xhigh", "xhigh"),
         ("max", "max"),
     ] {
         let body = openai_plan(LOCAL, DEEPSEEK, level);
@@ -196,7 +190,7 @@ fn native_controls_are_endpoint_and_model_specific() {
     assert!(newer.get("chat_template_kwargs").is_none());
     let body = openai_plan(NATIVE, "gpt-4o", "low");
     assert!(body.get("chat_template_kwargs").is_none());
-    assert!(body.get("reasoning_effort").is_none());
+    assert_eq!(body.get("reasoning_effort"), Some(&json!("low")));
 }
 
 #[test]

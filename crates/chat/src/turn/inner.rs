@@ -198,13 +198,15 @@ pub(super) async fn run_turn_inner<'a>(
             // `plan` is called inside the closure, not before it, so a retry cannot
             // re-send a body built for an endpoint the previous attempt already left.
             let mut plan_failure: Option<Failure> = None;
+            let request_options =
+                crate::effort_registry::request_options(&session.provider, &session.model, options);
             let planned = crate::tool_guidance::with_prompt(history, &extra, |messages| {
                 dialect::dialect_plan_with_cap(
                     wire,
                     session.model.as_str(),
                     clean_base,
                     messages,
-                    options,
+                    &request_options,
                     &offered,
                     None, // Structured output belongs to the tool-less one-shots.
                     active_api_key.as_str(),

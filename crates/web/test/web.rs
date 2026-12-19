@@ -375,6 +375,61 @@ async fn workflow_and_mcp_read_endpoints() {
     assert_eq!(bad.status(), 400);
 }
 
+#[tokio::test]
+async fn api_metadata_editor_reads_and_writes_home_file_without_accepting_invalid_json() {
+    let scratch = Scratch::new("api-metadata");
+    let config = test_config(&scratch, None);
+    let metadata_path = config.home.as_ref().unwrap().join(".agents/api.json");
+    std::fs::create_dir_all(metadata_path.parent().unwrap()).expect("create .agents");
+    std::fs::write(&metadata_path, r#"{"provider":{"models":{}}}"#).expect("write metadata");
+    let server = start(config).await;
+
+    let read = server
+        .client
+        .get(format!("{}/api/metadata", server.base))
+        .send()
+        .await
+        .expect("GET metadata");
+    assert_eq!(read.status(), 200);
+    let read: serde_json::Value = read.json().await.expect("metadata json");
+    assert!(
+        read["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/.agents/api.json")
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(read["contents"].as_str().unwrap()).unwrap()["provider"]
+            ["models"],
+        json!({})
+    );
+
+    let saved = server
+        .client
+        .put(format!("{}/api/metadata", server.base))
+        .json(&json!({"contents": r#"{"provider":{"models":{"model-a":{"efforts":["high"]}}}}"#}))
+        .send()
+        .await
+        .expect("PUT metadata");
+    assert_eq!(saved.status(), 200);
+    let raw = std::fs::read_to_string(&metadata_path).expect("read saved metadata");
+    assert!(raw.ends_with('\n'));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&raw).unwrap()["provider"]["models"]["model-a"]["efforts"],
+        json!(["high"])
+    );
+
+    let invalid = server
+        .client
+        .put(format!("{}/api/metadata", server.base))
+        .json(&json!({"contents": "[]"}))
+        .send()
+        .await
+        .expect("PUT invalid metadata");
+    assert_eq!(invalid.status(), 400);
+    assert_eq!(std::fs::read_to_string(&metadata_path).unwrap(), raw);
+}
+
 #[test]
 fn default_bind_is_loopback_only() {
     assert!(crate::bind_addr(DEFAULT_PORT, false).ip().is_loopback());

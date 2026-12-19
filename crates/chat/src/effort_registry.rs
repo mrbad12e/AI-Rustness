@@ -1,8 +1,8 @@
-//! Optional per-provider, per-model reasoning effort capabilities.
+//! File-backed per-provider, per-model reasoning effort capabilities.
 //!
-//! Project entries override user entries. This data is advisory: request adapters
-//! still translate selected levels to each API's wire format.
-use chat_protocol::{EffortSupport, ThinkingEffort};
+//! Project entries override user entries. Metadata is the only source of named
+//! levels; request adapters translate resolved selections to each wire format.
+use chat_protocol::ThinkingEffort;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -94,43 +94,61 @@ fn parse_efforts(values: &[&str]) -> Vec<ThinkingEffort> {
     levels
 }
 
-pub fn model_efforts(provider: &str, model: &str) -> Option<ModelEfforts> {
-    let file = load();
-    let entry = file.providers.get(provider)?.models.get(model)?;
-    let levels = parse_efforts(&entry.efforts.iter().map(String::as_str).collect::<Vec<_>>());
-    Some(ModelEfforts {
-        levels,
-        docs: entry.docs.clone(),
-    })
+impl File {
+    fn model_efforts(&self, provider: &str, model: &str) -> Option<ModelEfforts> {
+        let entry = self.providers.get(provider)?.models.get(model)?;
+        let levels = parse_efforts(&entry.efforts.iter().map(String::as_str).collect::<Vec<_>>());
+        Some(ModelEfforts {
+            levels,
+            docs: entry.docs.clone(),
+        })
+    }
 }
 
-pub fn supported_efforts(
-    provider: &str,
-    model: &str,
-    fallback: EffortSupport,
-) -> Vec<ThinkingEffort> {
+pub fn model_efforts(provider: &str, model: &str) -> Option<ModelEfforts> {
+    load().model_efforts(provider, model)
+}
+
+pub fn supported_efforts(provider: &str, model: &str) -> Vec<ThinkingEffort> {
     model_efforts(provider, model)
         .map(|entry| entry.levels)
-        .unwrap_or_else(|| fallback.levels().to_vec())
+        .unwrap_or_default()
 }
 
-pub fn effort_note(
-    provider: &str,
-    model: &str,
+/// Resolve a saved/CLI/agent selection through the same metadata used by the UI.
+/// Missing or empty metadata leaves the provider's default effort in charge.
+pub(crate) fn resolve(
+    entry: Option<&ModelEfforts>,
     requested: ThinkingEffort,
-    fallback: EffortSupport,
-) -> Option<String> {
-    let Some(entry) = model_efforts(provider, model) else {
-        return fallback.note(requested);
-    };
-    if entry.levels.is_empty() {
-        return Some("provider/model has no configured reasoning effort levels".into());
-    }
-    let sent = entry
+) -> Option<ThinkingEffort> {
+    entry?
         .levels
         .iter()
         .copied()
-        .min_by_key(|level| (level.rank().abs_diff(requested.rank()), level.rank()))?;
+        .min_by_key(|level| (level.rank().abs_diff(requested.rank()), level.rank()))
+}
+
+pub(crate) fn request_options(
+    provider: &str,
+    model: &str,
+    options: &chat_protocol::SessionOptions,
+) -> chat_protocol::SessionOptions {
+    let mut options = options.clone();
+    if options.thinking {
+        let entry = model_efforts(provider, model);
+        options.effort = options
+            .effort
+            .and_then(|level| resolve(entry.as_ref(), level));
+    }
+    options
+}
+
+pub fn effort_note(provider: &str, model: &str, requested: ThinkingEffort) -> Option<String> {
+    let entry = model_efforts(provider, model);
+    let Some(sent) = resolve(entry.as_ref(), requested) else {
+        return Some("no reasoning effort levels configured; using provider default (edit ~/.agents/api.json)".into());
+    };
+    let entry = entry?;
     if sent == requested {
         None
     } else {

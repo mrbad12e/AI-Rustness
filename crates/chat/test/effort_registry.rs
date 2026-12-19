@@ -1,5 +1,3 @@
-use super::*;
-
 #[test]
 fn project_efforts_override_user_and_carry_docs() {
     let global: super::File = serde_json::from_str(
@@ -52,5 +50,29 @@ fn configured_efforts_are_parsed_and_canonicalized() {
             chat_protocol::ThinkingEffort::High,
             chat_protocol::ThinkingEffort::Xhigh,
         ]
+    );
+}
+
+#[test]
+fn missing_metadata_has_no_named_efforts_and_clears_saved_effort() {
+    let options = chat_protocol::SessionOptions {
+        thinking: true,
+        effort: Some(chat_protocol::ThinkingEffort::High),
+        ..chat_protocol::SessionOptions::default()
+    };
+    assert!(super::supported_efforts("missing", "model").is_empty());
+    let resolved = super::request_options("missing", "model", &options);
+    assert_eq!(resolved.effort, None);
+}
+
+#[test]
+fn metadata_resolves_to_the_nearest_declared_level() {
+    let file: super::File =
+        serde_json::from_str(r#"{"provider":{"models":{"model":{"efforts":["low","high"]}}}}"#)
+            .unwrap();
+    let entry = file.model_efforts("provider", "model").unwrap();
+    assert_eq!(
+        super::resolve(Some(&entry), chat_protocol::ThinkingEffort::Medium),
+        Some(chat_protocol::ThinkingEffort::Low)
     );
 }

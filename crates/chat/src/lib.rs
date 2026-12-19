@@ -65,44 +65,30 @@ pub use turn::{
 
 #[cfg(test)]
 pub(crate) use stream::Assembled;
-/// What `effort` becomes on this endpoint, for a status line.
-///
-/// The user picks from one vocabulary (`none..max`), but a provider accepts a
-/// subset: DeepSeek has no `xhigh`, an NVIDIA template has no `max`. This is the
-/// one place that answers "what will actually be sent?", so the `/thinking`
-/// reply can say `xhigh (sent as high: accepts low/high/max)` instead of echoing
-/// a level the request will never carry.
-///
-/// `None` when no level was chosen, or thinking is disabled.
+/// Explain how a selected effort resolves through provider/model metadata.
+/// No metadata means provider default, not a hardcoded capability guess.
+/// `None` when no level was chosen, thinking is disabled, or the level is exact.
 pub fn effective_effort_note(
-    dialect: Dialect,
+    _dialect: Dialect,
     provider: &str,
-    base_url: &str,
+    _base_url: &str,
     model: &str,
-    reasoning_adapter: Option<chat_protocol::ReasoningAdapter>,
+    _reasoning_adapter: Option<chat_protocol::ReasoningAdapter>,
     options: &SessionOptions,
 ) -> Option<String> {
     let level = options.effective_effort()?;
-    let note = effort_registry::effort_note(
-        provider,
-        model,
-        level,
-        dialect::effort_support(dialect, base_url, model, reasoning_adapter),
-    );
-    note
+    effort_registry::effort_note(provider, model, level)
 }
 
-/// The levels an endpoint/model is configured to support, falling back to the
-/// protocol adapter's current capability guess when there is no registry entry.
+/// Only metadata declares supported named levels. Missing entries offer none.
 pub fn supported_efforts(
-    dialect: Dialect,
+    _dialect: Dialect,
     provider: &str,
-    base_url: &str,
+    _base_url: &str,
     model: &str,
-    reasoning_adapter: Option<chat_protocol::ReasoningAdapter>,
+    _reasoning_adapter: Option<chat_protocol::ReasoningAdapter>,
 ) -> Vec<chat_protocol::ThinkingEffort> {
-    let fallback = dialect::effort_support(dialect, base_url, model, reasoning_adapter);
-    effort_registry::supported_efforts(provider, model, fallback)
+    effort_registry::supported_efforts(provider, model)
 }
 
 pub fn effort_docs(provider: &str, model: &str) -> Option<String> {

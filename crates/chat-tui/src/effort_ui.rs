@@ -1,5 +1,4 @@
 use super::*;
-use chat_protocol::ThinkingEffort;
 use tui::SessionChoice;
 
 pub(super) fn open_effort_picker(chat: &mut ChatSession<'_>) {

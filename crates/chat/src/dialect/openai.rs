@@ -6,7 +6,7 @@
 //! module produces.
 
 mod reasoning;
-pub(crate) use reasoning::{adapter_name, effort_support};
+pub(crate) use reasoning::adapter_name;
 
 use chat_protocol::{ChatMessage, ChatObserver, ContentPart, TokenUsage};
 use serde::{Deserialize, Serialize};

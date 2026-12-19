@@ -304,7 +304,7 @@ fn a_running_shell_does_not_ask_for_a_repaint() {
 #[test]
 fn reaping_a_finished_shell_reports_the_change_once() {
     let mut app = App::new("test");
-    let id = start_background(&mut app, "true");
+    start_background(&mut app, "true");
 
     // The child needs a moment to exit, and only `poll` observes it: each `tick`
     // both reaps and reports, so the first one that sees the exit is the change.

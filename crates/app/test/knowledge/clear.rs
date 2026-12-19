@@ -118,8 +118,6 @@ fn a_leftover_template_is_still_a_file_to_edit_rather_than_reseeded() {
 
 #[test]
 fn only_an_unwritten_body_is_called_unwritten() {
-    let dir = project();
-    let launch = dir_of(&dir);
     assert!(handoff::is_unwritten(""));
     assert!(handoff::is_unwritten(&handoff::template()));
     let mut filled = String::from("# HANDOFF\n\n");

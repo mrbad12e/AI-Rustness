@@ -113,7 +113,7 @@
   // ---------------------------------------------------------------- editors
 
   function showEditor(which) {
-    for (const id of ["agent-form", "workflow-form", "mcp-form"]) {
+    for (const id of ["agent-form", "workflow-form", "mcp-form", "metadata-form"]) {
       $(id).hidden = id !== which;
     }
   }
@@ -546,6 +546,52 @@
     await loadMcp();
   }
 
+  // ---------------------------------------------------------- API metadata
+
+  async function loadMetadata() {
+    const response = await api("/api/metadata");
+    if (!response.ok) {
+      setStatus(await errorMessage(response), true);
+      return;
+    }
+    const document = await response.json();
+    $("metadata-contents").value = document.contents;
+    $("metadata-path").textContent = document.path;
+  }
+
+  function editMetadata() {
+    showEditor("metadata-form");
+    loadMetadata().then(() => $("metadata-contents").focus());
+    setStatus("");
+  }
+
+  async function saveMetadata(event) {
+    event.preventDefault();
+    let parsed;
+    try {
+      parsed = JSON.parse($("metadata-contents").value);
+    } catch (error) {
+      setStatus("Invalid JSON: " + error.message, true);
+      return;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      setStatus("api.json must contain a JSON object.", true);
+      return;
+    }
+    const response = await api("/api/metadata", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ contents: $("metadata-contents").value }),
+    });
+    if (!response.ok) {
+      setStatus(await errorMessage(response), true);
+      return;
+    }
+    const document = await response.json();
+    $("metadata-contents").value = document.contents;
+    setStatus("Saved API metadata.");
+  }
+
   // --------------------------------------------------------------- wiring
 
   $("new-agent").addEventListener("click", () => {
@@ -574,6 +620,10 @@
   $("mcp-form").addEventListener("submit", saveMcp);
   $("delete-mcp").addEventListener("click", deleteMcp);
   $("add-mcp-rule").addEventListener("click", () => addRuleRow("mcp-rules", null, true));
+
+  $("edit-metadata").addEventListener("click", editMetadata);
+  $("metadata-form").addEventListener("submit", saveMetadata);
+  $("reload-metadata").addEventListener("click", loadMetadata);
 
   clearAgentForm();
   Promise.all([loadProviders(), loadAgents(), loadWorkflows(), loadMcp()]).catch((error) =>

@@ -63,27 +63,6 @@ pub(crate) fn budget_for(level: chat_protocol::ThinkingEffort) -> u64 {
         ThinkingEffort::High | ThinkingEffort::Xhigh | ThinkingEffort::Max => 16_384,
     }
 }
-/// The effort levels this API accepts, for a status line.
-///
-/// Claude 5 and later take `low..max`; the budget-era models have no effort
-/// field at all, so the level is only a budget there and nothing is "rounded".
-pub(crate) fn effort_support(model: &str) -> chat_protocol::EffortSupport {
-    if uses_adaptive_thinking(model) {
-        chat_protocol::EffortSupport::of(&[
-            chat_protocol::ThinkingEffort::Low,
-            chat_protocol::ThinkingEffort::Medium,
-            chat_protocol::ThinkingEffort::High,
-            chat_protocol::ThinkingEffort::Xhigh,
-            chat_protocol::ThinkingEffort::Max,
-        ])
-    } else {
-        chat_protocol::EffortSupport::of(&[
-            chat_protocol::ThinkingEffort::Low,
-            chat_protocol::ThinkingEffort::Medium,
-            chat_protocol::ThinkingEffort::High,
-        ])
-    }
-}
 /// This API's spelling of one effort level, for the models that take one.
 ///
 /// `none` and `minimal` have no level of their own: the cheapest accepted level

@@ -14,7 +14,7 @@ use permissions::{Approval, ApprovalRequest, Approver, DenyApprover};
 use reqwest::Client;
 use store::{NewMessage, NewSession, Session, Store};
 
-use app::config::{self, AgentsConfig, load_config, save_provider_config};
+use app::config::{self, AgentsConfig, load_config};
 use app::dream;
 use app::mcp_cmd::{mcp_add, mcp_inspect, mcp_list, mcp_remove, mcp_search};
 use app::memory::{edit_memory_by_prefix, memory_report, remove_memory_by_prefix, short_id};

@@ -54,6 +54,8 @@ All endpoints use JSON. Errors have the shape `{ "error": "...", "detail": "..."
 - Providers and models
   - `GET /api/providers` lists configured provider names and base URLs (never keys).
   - `GET /api/providers/{name}/models` fetches available models from that provider.
+  - `GET /api/metadata` reads `$HOME/.agents/api.json` (returns `{}` if absent).
+  - `PUT /api/metadata` saves a JSON object as `$HOME/.agents/api.json`; invalid JSON and non-object roots are rejected. The editor contains capability metadata, not provider credentials.
     The agent editor uses these endpoints to populate its provider and model selections.
 - MCP manifests
   - `GET /api/mcp` lists servers from the project and global trees.
