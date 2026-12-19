@@ -26,6 +26,23 @@ fn project_efforts_override_user_and_carry_docs() {
 }
 
 #[test]
+fn flat_provider_map_matches_api_json_format() {
+    let file: super::File = serde_json::from_str(
+        r#"{"localhost":{"models":{"model-a":{"efforts":["low","high"]},"model-b":{"efforts":["medium"]}}},"localhost-2":{"models":{"other-model":{"efforts":["minimal","xhigh"]}}}}"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        file.providers["localhost"].models["model-a"].efforts,
+        ["low", "high"]
+    );
+    assert_eq!(
+        file.providers["localhost-2"].models["other-model"].efforts,
+        ["minimal", "xhigh"]
+    );
+}
+
+#[test]
 fn configured_efforts_are_parsed_and_canonicalized() {
     let levels = super::parse_efforts(&["xhigh", "low", "high", "low", "bogus"]);
     assert_eq!(

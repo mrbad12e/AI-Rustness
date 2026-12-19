@@ -6,10 +6,31 @@ use chat_protocol::{EffortSupport, ThinkingEffort};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct File {
-    #[serde(default)]
     providers: std::collections::HashMap<String, Provider>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FileFormat {
+    Wrapped {
+        providers: std::collections::HashMap<String, Provider>,
+    },
+    Direct(std::collections::HashMap<String, Provider>),
+}
+
+impl<'de> Deserialize<'de> for File {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let providers = match FileFormat::deserialize(deserializer)? {
+            FileFormat::Wrapped { providers } => providers,
+            FileFormat::Direct(providers) => providers,
+        };
+        Ok(Self { providers })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -39,8 +60,11 @@ fn load() -> File {
     let cwd = std::env::current_dir().ok();
     let mut merged = File::default();
     for path in [
-        home.map(|path| path.join(".agents/efforts.json")),
-        cwd.map(|path| path.join(".agents/efforts.json")),
+        home.as_ref().map(|path| path.join(".agents/efforts.json")),
+        home.as_ref().map(|path| path.join(".agents/api.json")),
+        cwd.as_ref().map(|path| path.join(".agents/efforts.json")),
+        cwd.as_ref().map(|path| path.join(".agents/api.json")),
+        cwd.as_ref().map(|path| path.join("api.json")),
     ]
     .into_iter()
     .flatten()

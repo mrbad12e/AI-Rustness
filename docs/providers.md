@@ -484,25 +484,32 @@ to be explicit or discovered by the automatic switch.
 
 ## Per-model thinking levels
 
-Optional capability metadata can be kept in `~/.agents/efforts.json` and
-`<project>/.agents/efforts.json`; project entries override matching user entries.
-Provider keys use the name from `~/.agents/credential/config.json`; model keys match
-IDs returned by `/models` or entered manually.
+Optional capability metadata can be kept in `~/.agents/api.json` or `~/.agents/efforts.json`,
+`<project>/.agents/efforts.json`, or a project-root `api.json`. The provider key is the
+provider name in `~/.agents/credential/config.json`, and model keys must exactly match
+the IDs returned by that provider's `/models` endpoint (or entered manually). This is a
+lookup map: selecting `/provider`, then a model, then `/effort` uses the selected
+provider/model pair to find its configured levels.
+
+The compact direct-map format is recommended for `api.json`:
 
 ```json
 {
-  "providers": {
-    "nvidia": {
-      "models": {
-        "nvidia/nemotron-3.5-super-vl-120b-a12b": {
-          "efforts": ["low", "medium", "high"],
-          "docs": "https://build.nvidia.com/nvidia/nemotron-3.5-super-vl-120b-a12b"
-        }
-      }
+  "localhost": {
+    "models": {
+      "my-model": { "efforts": ["low", "high"] }
+    }
+  },
+  "localhost-2": {
+    "models": {
+      "another-model": { "efforts": ["minimal", "xhigh"] }
     }
   }
 }
 ```
+
+The older wrapped format (`{"providers": { ... }}`) remains accepted. Optional `docs`
+URLs may be added to a model entry. Project entries override matching user entries.
 
 Valid levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. The
 registry controls TUI picker choices and status descriptions; wire translation remains
