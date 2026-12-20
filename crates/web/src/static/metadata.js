@@ -38,6 +38,8 @@ let loaded = false;
 let loadingPromise = null;
 let saving = false;
 let loadSeq = 0;
+let configuredProviders = [];
+let fetchedModelIds = [];
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -207,10 +209,199 @@ function renderModels() {
   }
 }
 
+function renderConfiguredProviders() {
+  const select = $("configured-provider-select");
+  const previous = select.value;
+  select.textContent = "";
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = configuredProviders.length ? "Choose configured provider" : "No configured providers";
+  select.appendChild(placeholder);
+  for (const provider of configuredProviders) {
+    const option = document.createElement("option");
+    option.value = provider.name;
+    option.textContent = provider.name;
+    select.appendChild(option);
+  }
+  select.value = configuredProviders.some((item) => item.name === previous) ? previous : "";
+  $("add-configured-provider").disabled = !select.value;
+}
+
+async function loadConfiguredProviders() {
+  const select = $("configured-provider-select");
+  select.disabled = true;
+  select.textContent = "";
+  const loading = document.createElement("option");
+  loading.value = "";
+  loading.textContent = "Loading configured providers…";
+  select.appendChild(loading);
+  try {
+    const response = await api("/api/providers");
+    if (!response.ok) throw new Error(await errorMessage(response));
+    configuredProviders = await response.json();
+    renderConfiguredProviders();
+  } catch (error) {
+    configuredProviders = [];
+    select.textContent = "";
+    const failed = document.createElement("option");
+    failed.value = "";
+    failed.textContent = "Could not load configured providers";
+    select.appendChild(failed);
+    setStatus("Could not load configured providers: " + (error instanceof Error ? error.message : String(error)), true);
+  } finally {
+    select.disabled = configuredProviders.length === 0;
+  }
+}
+
+function addConfiguredProvider() {
+  const name = $("configured-provider-select").value;
+  if (!name) return;
+  if (blockIfUnappliedJson()) return;
+  const root = providers();
+  if (hasOwn(root, name)) {
+    setStatus(`Provider "${name}" already exists in metadata.`, true);
+    return;
+  }
+  root[name] = { models: {} };
+  selectedProvider = name;
+  selectedModel = null;
+  renderAll();
+  $("metadata-provider-name").focus();
+  setStatus(`Added configured provider "${name}" to the metadata form. Fetch its models or add them manually, then Save metadata.`);
+}
+
+async function fetchConfiguredModels() {
+  const providerName = selectedProvider;
+  if (!providerName) {
+    setFieldError($("metadata-provider"), "Select or add a provider first.");
+    $("metadata-provider").focus();
+    return;
+  }
+  const provider = configuredProviders.find((item) => item.name === providerName);
+  if (!provider) {
+    setStatus(`"${providerName}" is not in the configured providers list. Refresh the page or add it from configured providers first.`, true);
+    return;
+  }
+  const button = $("fetch-metadata-models");
+  setButtonBusy(button, true, "Fetching model IDs…");
+  const field = $("fetched-models-field");
+  const select = $("fetched-models");
+  field.hidden = false;
+  select.textContent = "";
+  const loading = document.createElement("option");
+  loading.value = "";
+  loading.textContent = "Fetching from configured provider…";
+  select.appendChild(loading);
+  try {
+    const response = await api("/api/providers/" + encodeURIComponent(providerName) + "/models");
+    if (!response.ok) throw new Error(await errorMessage(response));
+    const models = await response.json();
+    if (selectedProvider !== providerName) return;
+    fetchedModelIds = models.map((model) => model.id);
+    select.textContent = "";
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = fetchedModelIds.length ? "Choose a discovered model" : "Provider returned no models";
+    select.appendChild(placeholder);
+    for (const id of fetchedModelIds) {
+      const option = document.createElement("option");
+      option.value = id;
+      option.textContent = id;
+      select.appendChild(option);
+    }
+    select.disabled = fetchedModelIds.length === 0;
+    $("use-fetched-model").disabled = fetchedModelIds.length === 0;
+    setStatus(`Fetched ${fetchedModelIds.length} model ID${fetchedModelIds.length === 1 ? "" : "s"} from configured provider "${providerName}". Choose one to fill the model ID.`);
+  } catch (error) {
+    if (selectedProvider !== providerName) return;
+    fetchedModelIds = [];
+    select.textContent = "";
+    const failed = document.createElement("option");
+    failed.value = "";
+    failed.textContent = "Could not fetch models";
+    select.appendChild(failed);
+    setStatus(`Could not fetch model IDs from "${providerName}": ${error instanceof Error ? error.message : String(error)}`, true);
+  } finally {
+    setButtonBusy(button, false);
+  }
+}
+
+function useFetchedModel() {
+  const id = $("fetched-models").value;
+  if (!id || !fetchedModelIds.includes(id)) return;
+  $("metadata-model-id").value = id;
+  $("metadata-model-id").focus();
+  setStatus(`Filled model ID "${id}". Copy capability if needed, then Save model and Save metadata.`);
+}
+
+function renderCopySources() {
+  const providerSelect = $("metadata-copy-provider");
+  const modelSelect = $("metadata-copy-model");
+  const previousProvider = providerSelect.value;
+  const previousModel = modelSelect.value;
+  const root = providers();
+  const names = Object.keys(root).filter((name) => isPlainObject(root[name]) && isPlainObject(root[name].models)).sort();
+  providerSelect.textContent = "";
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = names.length ? "Choose a provider" : "No model metadata available";
+  providerSelect.appendChild(placeholder);
+  for (const name of names) {
+    const option = document.createElement("option");
+    option.value = name;
+    option.textContent = name;
+    providerSelect.appendChild(option);
+  }
+  providerSelect.value = names.includes(previousProvider) ? previousProvider : "";
+  const modelsSelect = modelSelect;
+  modelsSelect.textContent = "";
+  const sourceModels = providerSelect.value ? Object.keys(models(providerSelect.value)).sort() : [];
+  const modelPlaceholder = document.createElement("option");
+  modelPlaceholder.value = "";
+  modelPlaceholder.textContent = providerSelect.value
+    ? sourceModels.length ? "Choose a model" : "No models for this provider"
+    : "Choose a source provider first";
+  modelsSelect.appendChild(modelPlaceholder);
+  for (const name of sourceModels) {
+    const option = document.createElement("option");
+    option.value = name;
+    option.textContent = name;
+    modelsSelect.appendChild(option);
+  }
+  modelsSelect.value = sourceModels.includes(previousModel) ? previousModel : "";
+  modelsSelect.disabled = !sourceModels.length;
+  $("copy-metadata-model").disabled = !providerSelect.value || !modelsSelect.value;
+}
+
+function copyModelCapability() {
+  if (blockIfUnappliedJson()) return;
+  const sourceProvider = $("metadata-copy-provider").value;
+  const sourceModel = $("metadata-copy-model").value;
+  if (!sourceProvider || !sourceModel) return;
+  if (!selectedProvider) {
+    setFieldError($("metadata-provider"), "Select or create a destination provider first.");
+    $("metadata-provider").focus();
+    return;
+  }
+  const source = models(sourceProvider)[sourceModel];
+  if (!isPlainObject(source)) {
+    setStatus("The selected source model has no copyable metadata.", true);
+    return;
+  }
+  renderEfforts(source.efforts || []);
+  $("metadata-model-docs").value = typeof source.docs === "string" ? source.docs : "";
+  if (!selectedModel) $("metadata-model-id").value = sourceModel;
+  setStatus(`Copied effort settings${source.docs ? " and documentation URL" : ""} from ${sourceProvider}/${sourceModel} into ${selectedProvider}/${$("metadata-model-id").value || "new model"}. Save model, then Save metadata to write api.json.`);
+}
+
 function renderAll() {
   updateFormatInfo();
   renderProviders();
   renderModels();
+  renderConfiguredProviders();
+  renderCopySources();
+  const fetchedField = $("fetched-models-field");
+  fetchedField.hidden = true;
   $("metadata-contents").value = json();
 }
 
@@ -765,9 +956,23 @@ export function init(handlers) {
   initErrorClearing(form);
   form.addEventListener("submit", saveMetadata);
   $("reload-metadata").addEventListener("click", reloadMetadata);
-  $("metadata-provider").addEventListener("change", (event) =>
-    selectProvider(event.target.value)
-  );
+  $("metadata-provider").addEventListener("change", (event) => {
+    $("fetched-models-field").hidden = true;
+    fetchedModelIds = [];
+    selectProvider(event.target.value);
+  });
+  $("metadata-copy-provider").addEventListener("change", () => {
+    $("metadata-copy-model").value = "";
+    renderCopySources();
+  });
+  $("metadata-copy-model").addEventListener("change", renderCopySources);
+  $("copy-metadata-model").addEventListener("click", copyModelCapability);
+  $("add-configured-provider").addEventListener("click", addConfiguredProvider);
+  $("fetch-metadata-models").addEventListener("click", fetchConfiguredModels);
+  $("use-fetched-model").addEventListener("click", useFetchedModel);
+  $("fetched-models").addEventListener("change", () => {
+    $("use-fetched-model").disabled = !$("fetched-models").value;
+  });
   $("metadata-model").addEventListener("change", (event) =>
     selectModel(event.target.value)
   );
@@ -781,6 +986,7 @@ export function init(handlers) {
   $("convert-metadata").addEventListener("click", openConvertDialog);
   renderAll();
   baseline = json();
+  loadConfiguredProviders();
 }
 
 export { enter, discard, isDirty, describeDirty };

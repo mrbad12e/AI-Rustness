@@ -64,7 +64,7 @@ All endpoints use JSON. Errors have the shape `{ "error": "...", "detail": "..."
 - Providers and models
   - `GET /api/providers` lists configured provider names and base URLs (never keys).
   - `GET /api/providers/{name}/models` fetches available models from that provider.
-  - `GET /api/metadata` reads `$HOME/.agents/api.json` (returns `{}` if absent).
+  - API metadata lists configured provider names separately from saved metadata. Use “Add configured provider” to add a provider from `config.json` to `api.json` without copying credentials. “Fetch model IDs” calls the existing model-discovery endpoint for the selected configured provider; choosing a result fills the metadata model ID, then “Save model” and “Save metadata” are still required to persist it. To copy effort levels from another metadata entry, use “Copy capability from another model.”
   - `PUT /api/metadata` saves a JSON object as `$HOME/.agents/api.json`; invalid JSON and non-object roots are rejected. The editor contains capability metadata, not provider credentials. The dashboard presents provider/model forms with effort checkboxes and an advanced JSON escape hatch; both the direct provider map and older wrapped `{"providers": ...}` format are supported. Format changes use an explicit conversion dialog with a result preview, warnings and cancel; converting updates the form only until Save metadata, preserves unknown fields, and stores the file unchanged until saved.
     The agent editor uses these endpoints to populate its provider and model selections.
 - MCP manifests
@@ -148,10 +148,17 @@ the command.
 The metadata editor edits capability metadata only and never shows provider
 credentials. It lists providers and models with labeled controls and empty
 states, a model ID field, an optional documentation URL validated as an
-`http://` or `https://` URL, and visible effort checkboxes. Provider/model
-changes update the form until Save metadata writes `api.json`. The current
-document format is detected: a document whose root has only the key
-`"providers"` with an object value is treated as wrapped; otherwise it is a
+`http://` or `https://` URL, and visible effort checkboxes. Configured provider
+names are loaded from the harness credential config without returning keys;
+“Add configured provider” adds the selected name to the metadata form only.
+“Fetch model IDs from configured provider” uses the configured provider's model
+endpoint and offers returned IDs to fill the model ID field. Fetching does not
+create metadata by itself; use Save model and Save metadata. “Copy capability
+from another model” copies the selected source model's effort levels and
+optional documentation URL into the destination form. Provider/model changes
+update the form until Save metadata writes `api.json`. The current document
+format is detected: a document whose root has only the key
+"providers" with an object value is treated as wrapped; otherwise it is a
 direct provider map. Convert format opens a dialog that shows the source and
 target format, a JSON result preview, and warnings; Cancel leaves the document
 unchanged, and Convert updates the form only. Reload from disk warns before it

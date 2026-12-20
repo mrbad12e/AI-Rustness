@@ -31,6 +31,26 @@
   padding: var(--space-1);
   overflow-wrap: anywhere;
 }
+.copy-capability {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  background: var(--surface-2);
+}
+.copy-capability > .hint { margin: 0; }
+.copy-capability .field-row { gap: var(--space-3); }
+.copy-capability > button { align-self: flex-start; }
+.configured-provider {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  background: var(--surface-2);
+}
+.configured-provider > .hint { margin: 0; }
+.configured-provider .field-inline { align-items: stretch; }
+#fetch-metadata-models { align-self: flex-start; }
+.optional { color: var(--muted); font-weight: 400; }
 .effort-fieldset { padding: var(--space-3); }
 .effort-options {
   display: grid;

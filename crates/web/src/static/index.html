@@ -211,6 +211,14 @@
             <select id="metadata-provider" size="7" aria-describedby="metadata-provider-empty"></select>
             <p id="metadata-provider-empty" class="hint" hidden>No providers yet. Use New provider to add one.</p>
             <button id="new-metadata-provider" type="button">New provider</button>
+            <fieldset class="configured-provider">
+              <legend>Add configured provider</legend>
+              <p class="hint">Provider names come from the harness credential config. Credentials stay on the server and are never sent to the page.</p>
+              <div class="field-inline">
+                <select id="configured-provider-select" aria-label="Configured provider"></select>
+                <button id="add-configured-provider" type="button">Add to metadata</button>
+              </div>
+            </fieldset>
             <div class="field">
               <label for="metadata-provider-name">Provider name</label>
               <input id="metadata-provider-name" type="text" placeholder="e.g. openai" aria-describedby="metadata-provider-name-hint">
@@ -248,6 +256,31 @@
             <div class="button-row">
               <button id="save-metadata-model" type="button">Save model</button>
             </div>
+            <button id="save-metadata-model" type="button">Save model</button>
+            <button id="fetch-metadata-models" type="button">Fetch model IDs from configured provider</button>
+            <div class="field" id="fetched-models-field" hidden>
+              <label for="fetched-models">Discovered models</label>
+              <div class="field-inline">
+                <select id="fetched-models"></select>
+                <button id="use-fetched-model" type="button" disabled>Use model ID</button>
+              </div>
+              <p id="fetched-models-hint" class="hint">Choosing a model only fills its ID. Save model and Save metadata to add it.</p>
+            </div>
+            <fieldset class="copy-capability">
+              <legend>Copy capability from another model</legend>
+              <p class="hint">Copy effort levels and optional metadata into the model above. This only updates the form; Save model and Save metadata write the changes.</p>
+              <div class="field-row">
+                <div class="field">
+                  <label for="metadata-copy-provider">Source provider</label>
+                  <select id="metadata-copy-provider"></select>
+                </div>
+                <div class="field">
+                  <label for="metadata-copy-model">Source model</label>
+                  <select id="metadata-copy-model"></select>
+                </div>
+              </div>
+              <button id="copy-metadata-model" type="button" disabled>Copy capability</button>
+            </fieldset>
           </fieldset>
         </div>
 
