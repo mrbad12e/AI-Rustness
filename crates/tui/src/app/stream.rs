@@ -188,6 +188,17 @@ impl App {
                 let name = self.routed_tool_name(&name);
                 let text = if text.is_empty() { name.clone() } else { text };
                 let role = if is_error { Role::Error } else { Role::Tool };
+                if name == "bash"
+                    && let Some(request) = self.target_entries().iter_mut().rev().find(|entry| {
+                        entry.role == Role::ToolCall && entry.tool_preview_name() == Some("bash")
+                    })
+                {
+                    request.set_bash_status(if is_error {
+                        BashStatus::Failed
+                    } else {
+                        BashStatus::Success
+                    });
+                }
                 let entry =
                     Entry::new(role, text).with_tool(name.clone(), ToolView::Result { name });
                 self.push_entry(entry);

@@ -224,3 +224,38 @@ fn parse_programs_skips_shell_keywords_and_redirect_targets() {
         vec!["sleep"]
     );
 }
+
+#[test]
+fn parse_programs_preserves_executable_paths_for_project_runtimes() {
+    assert_eq!(
+        parse_programs("cd /work/project && .venv/bin/python -c 'print(1)'"),
+        vec!["cd", ".venv/bin/python"]
+    );
+
+    let policy = Policy::new()
+        .with_rule(Rule::allow_command("cd"))
+        .with_rule(Rule::allow_command(".venv/bin/python"))
+        .with_rule(Rule::ask_command("*"));
+    let allowed = policy
+        .allows_bash("cd /work/project && .venv/bin/python -c 'print(1)'")
+        .unwrap();
+    assert_eq!(allowed.verdict, Verdict::Allowed);
+    assert!(allowed.asks.is_empty());
+
+    // The project-local approval must not silently approve a different runtime
+    // with the same basename.
+    let system = policy
+        .allows_bash("cd /work/project && python -c 'print(1)'")
+        .unwrap();
+    assert_eq!(system.verdict, Verdict::Ask);
+    assert_eq!(system.asks, vec![Action::run_command("python")]);
+
+    let denied_system = Policy::new()
+        .with_rule(Rule::allow_command(".venv/bin/python"))
+        .with_rule(Rule::deny_command("python3"))
+        .with_rule(Rule::ask_command("*"))
+        .allows_bash(".venv/bin/python -c 'print(1)' && python3 -c 'print(2)'")
+        .unwrap();
+    assert_eq!(denied_system.verdict, Verdict::Denied);
+    assert_eq!(denied_system.denied, vec!["python3"]);
+}

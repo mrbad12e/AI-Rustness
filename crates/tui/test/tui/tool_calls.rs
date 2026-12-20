@@ -112,7 +112,7 @@ fn long_bash_tool_call_previews_four_lines_then_ctrl_bracket_expands() {
 }
 
 #[test]
-fn bash_result_uses_a_gray_background_without_changing_thinking_style() {
+fn bash_result_uses_a_success_background_without_changing_thinking_style() {
     let mut app = App::new("t");
     app.apply(Update::Thinking("reasoning".to_string()));
     app.apply(Update::Tool {
@@ -129,9 +129,9 @@ fn bash_result_uses_a_gray_background_without_changing_thinking_style() {
     assert!(output.spans.iter().all(|span| {
         span.style.bg
             == Some(Color::Rgb {
-                r: 128,
-                g: 128,
-                b: 128,
+                r: 166,
+                g: 227,
+                b: 161,
             })
     }));
 
@@ -140,6 +140,102 @@ fn bash_result_uses_a_gray_background_without_changing_thinking_style() {
         .find(|line| line.text().contains("reasoning"))
         .expect("thinking row");
     assert!(thinking.spans.iter().all(|span| span.style.bg.is_none()));
+}
+
+#[test]
+fn bash_request_uses_the_running_background_until_result_arrives() {
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "bash".to_string(),
+        arguments: serde_json::json!({"command": "cargo test"}).to_string(),
+    });
+
+    let lines = wrapped_lines(app.entries(), 40, app.shows_tool_output()).0;
+    let command = lines
+        .iter()
+        .find(|line| line.text().contains("→ bash cargo test"))
+        .expect("bash command row");
+    assert!(command.spans.iter().all(|span| {
+        span.style.bg
+            == Some(Color::Rgb {
+                r: 249,
+                g: 226,
+                b: 175,
+            })
+    }));
+}
+
+#[test]
+fn failed_bash_command_and_output_share_the_failed_background() {
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "bash".to_string(),
+        arguments: serde_json::json!({"command": "cargo test"}).to_string(),
+    });
+    app.apply(Update::Tool {
+        name: "bash".to_string(),
+        text: "[tool error: bash]\nfailed output".to_string(),
+        is_error: true,
+    });
+
+    let lines = wrapped_lines(app.entries(), 40, app.shows_tool_output()).0;
+    for needle in ["→ bash cargo test", "failed output"] {
+        let line = lines
+            .iter()
+            .find(|line| line.text().contains(needle))
+            .expect("bash row");
+        assert!(line.spans.iter().all(|span| {
+            span.style.bg
+                == Some(Color::Rgb {
+                    r: 243,
+                    g: 139,
+                    b: 168,
+                })
+        }));
+    }
+}
+
+#[test]
+fn edit_tool_sections_use_the_yellow_background() {
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "str_replace".to_string(),
+        arguments: serde_json::json!({
+            "path": "src/lib.rs",
+            "old_str": "old",
+            "new_str": "new",
+        })
+        .to_string(),
+    });
+    app.apply(Update::ToolCall {
+        name: "write_file".to_string(),
+        arguments: serde_json::json!({
+            "path": "src/main.rs",
+            "content": "one\ntwo",
+        })
+        .to_string(),
+    });
+
+    let lines = wrapped_lines(app.entries(), 40, app.shows_tool_output()).0;
+    for needle in [
+        "→ str_replace src/lib.rs",
+        "- old",
+        "→ write_file src/main.rs",
+        "+2 lines",
+    ] {
+        let line = lines
+            .iter()
+            .find(|line| line.text().contains(needle))
+            .expect("edit row");
+        assert!(line.spans.iter().all(|span| {
+            span.style.bg
+                == Some(Color::Rgb {
+                    r: 249,
+                    g: 226,
+                    b: 175,
+                })
+        }));
+    }
 }
 
 #[test]

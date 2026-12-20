@@ -159,8 +159,12 @@ add your own `Tool` rules — an omission is a permission, not a denial.
 `RunCommand` rules come in two shapes, distinguished by whether the pattern
 names a program or a whole command line:
 
-- **program rules** — a bare name with no whitespace and no shell syntax, e.g.
-  `sed`, `cargo`, `*`. Matched against *each program the command invokes*.
+- **program rules** — a bare name with no whitespace or shell syntax, e.g.
+  `sed`, `cargo`, `*`. Matched against *each program the command invokes*. An
+  executable path such as `.venv/bin/python` is also a program rule: it matches
+  that exact path, while a bare rule such as `python` matches the basename of
+  an executable path. This lets a project approve `.venv/bin/python` without
+  approving every `python` on `PATH`.
 - **command rules** — anything containing whitespace or shell metacharacters,
   e.g. `cargo test`. Matched against *the whole line*.
 
@@ -184,7 +188,10 @@ xargs -n 1 sed -i
 because `parse_programs` splits the line into programs and unwraps `sudo`,
 `env`, `command`, `exec`, `time`, `nohup`, `nice`, `stdbuf`, `timeout`,
 `builtin`, then recurses into `sh -c`/`bash -c` and looks past `xargs`
-options. Meanwhile `allow_command("cargo test")` still matches the whole line.
+options. It preserves executable paths, so `.venv/bin/python` stays distinct
+from `python` while bare rules still match the basename.
+
+Meanwhile `allow_command("cargo test")` still matches the whole line.
 
 `allows_bash` returns a `BashVerdict { verdict, asks }`, where `asks` lists the
 *individual programs* that asked. That matters for the prompt: the user is

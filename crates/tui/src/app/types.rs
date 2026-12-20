@@ -89,12 +89,10 @@ pub(crate) enum TypedView {
     },
     Bash {
         command: Command,
+        status: BashStatus,
     },
     /// A delegation: which agent, and the start of the task it was given.
-    Subagent {
-        agent: String,
-        task: Command,
-    },
+    Subagent { agent: String, task: Command },
 }
 
 /// A shell command shaped for display: the first line plus size counts, with
@@ -125,12 +123,57 @@ pub(crate) const TOOL_PREVIEW_LINES: usize = 4;
 /// remainder instead of pinning an unbounded script in memory.
 pub(crate) const TOOL_EXPAND_LINES: usize = 200;
 
-/// The background used to distinguish shell output from reasoning text.
-const BASH_OUTPUT_BACKGROUND: Color = Color::Rgb {
-    r: 128,
-    g: 128,
-    b: 128,
+/// Background used for file-edit tool sections.
+const EDIT_BACKGROUND: Color = Color::Rgb {
+    r: 249,
+    g: 226,
+    b: 175,
 };
+
+/// Backgrounds used to show a bash command's lifecycle. The request starts
+/// yellow and changes to the result colour once its tool result arrives.
+const BASH_RUNNING_BACKGROUND: Color = Color::Rgb {
+    r: 249,
+    g: 226,
+    b: 175,
+};
+const BASH_SUCCESS_BACKGROUND: Color = Color::Rgb {
+    r: 166,
+    g: 227,
+    b: 161,
+};
+const BASH_FAILED_BACKGROUND: Color = Color::Rgb {
+    r: 243,
+    g: 139,
+    b: 168,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BashStatus {
+    Running,
+    Success,
+    Failed,
+}
+
+fn bash_style(status: BashStatus) -> Style {
+    Style {
+        fg: Some(Color::DarkGrey),
+        bg: Some(match status {
+            BashStatus::Running => BASH_RUNNING_BACKGROUND,
+            BashStatus::Success => BASH_SUCCESS_BACKGROUND,
+            BashStatus::Failed => BASH_FAILED_BACKGROUND,
+        }),
+        ..Style::default()
+    }
+}
+
+fn edit_style(foreground: Color) -> Style {
+    Style {
+        fg: Some(foreground),
+        bg: Some(EDIT_BACKGROUND),
+        ..Style::default()
+    }
+}
 
 /// Character budget for the retained command body. A command can be one huge
 /// line, so the line cap alone does not bound it.
@@ -164,6 +207,7 @@ pub(super) fn tool_view(name: &str, arguments: &str) -> ToolView {
         }),
         "bash" => parse_string_field(arguments, "command").map(|command| TypedView::Bash {
             command: Command::new(command),
+            status: BashStatus::Running,
         }),
         "subagent" => parse_string_field(arguments, "task").map(|task| TypedView::Subagent {
             agent: parse_string_field(arguments, "agent")
@@ -275,6 +319,18 @@ impl Entry {
     pub(super) fn with_tool(mut self, name: String, view: ToolView) -> Self {
         self.tool = Some(Tool { name, view });
         self
+    }
+
+    /// Updates the lifecycle colour for a bash request once its result arrives.
+    pub(super) fn set_bash_status(&mut self, status: BashStatus) {
+        if let Some(tool) = &mut self.tool
+            && let ToolView::Typed(TypedView::Bash {
+                status: current, ..
+            }) = &mut tool.view
+        {
+            *current = status;
+            self.invalidate_layout();
+        }
     }
 
     /// Appends streamed text and reparses the Markdown.
@@ -409,11 +465,15 @@ impl ToolView {
                 removed,
                 added,
             }) => {
-                ToolHeader::new(&format!("→ str_replace {path}")).push(width, out);
+                ToolHeader::new(&format!("→ str_replace {path}")).push_with_style(
+                    width,
+                    out,
+                    edit_header_style(),
+                );
                 // The model sends one old/new pair rather than a contextual diff,
                 // so the removed block comes first and the added block after it.
-                DiffSide::new("- ", Color::Red, removed).draw(width, out);
-                DiffSide::new("+ ", Color::Green, added).draw(width, out);
+                DiffSide::with_style("- ", edit_style(Color::Red), removed).draw(width, out);
+                DiffSide::with_style("+ ", edit_style(Color::Green), added).draw(width, out);
             }
             ToolView::Typed(TypedView::WriteFile {
                 path,
@@ -423,23 +483,33 @@ impl ToolView {
             }) => {
                 // The arguments contain the whole file, so show the path and size
                 // instead: a 4 KiB source file would otherwise fill the transcript.
-                ToolHeader::new(&format!("→ write_file {path}")).push(width, out);
+                ToolHeader::new(&format!("→ write_file {path}")).push_with_style(
+                    width,
+                    out,
+                    edit_header_style(),
+                );
                 ToolNote::new(&format!(
                     "  +{lines} {}, {} bytes",
                     if *lines == 1 { "line" } else { "lines" },
                     format_count(*bytes)
                 ))
-                .push(width, out);
+                .push_with_style(width, out, edit_style(Color::DarkGrey));
                 if show_tool_output {
                     if let Some(preview) = preview.as_deref().filter(|preview| !preview.is_empty())
                     {
-                        DiffSide::new("+ ", Color::Green, preview).draw(width, out);
+                        HardLines::with_style(preview, "+ ", edit_style(Color::Green))
+                            .draw(width, out);
                     }
                 }
             }
-            ToolView::Typed(TypedView::Bash { command }) => {
-                command.draw("bash", width, show_tool_output, expanded, out)
-            }
+            ToolView::Typed(TypedView::Bash { command, status }) => command.draw(
+                "bash",
+                width,
+                show_tool_output,
+                expanded,
+                bash_style(*status),
+                out,
+            ),
             ToolView::Typed(TypedView::Subagent { agent, task }) => {
                 task.draw_subagent(agent, width, show_tool_output, out)
             }
@@ -488,11 +558,11 @@ impl ToolView {
             HardLines::with_style(
                 &body,
                 "│ ",
-                Style {
-                    fg: Some(Color::DarkGrey),
-                    bg: Some(BASH_OUTPUT_BACKGROUND),
-                    ..Style::default()
-                },
+                bash_style(if is_error {
+                    BashStatus::Failed
+                } else {
+                    BashStatus::Success
+                }),
             )
             .draw(width, out);
         }
@@ -523,6 +593,7 @@ impl Command {
         width: usize,
         show_tool_output: bool,
         expanded: bool,
+        style: Style,
         out: &mut Vec<RenderedLine>,
     ) {
         let header = if self.first.is_empty() {
@@ -531,13 +602,13 @@ impl Command {
             format!("→ {name} {}", self.first)
         };
         let clipped = clip_to_width(&header, width) != header;
-        ToolHeader::new(&header).push(width, out);
+        ToolHeader::new(&header).push_with_style(width, out, style);
         let expanded = expanded || show_tool_output;
 
         if self.line_count == 1 {
             if clipped {
                 if expanded {
-                    HardLines::new(&[self.first.clone()], "│ ", Color::DarkGrey).draw(width, out);
+                    HardLines::with_style(&[self.first.clone()], "│ ", style).draw(width, out);
                     ToolNote::new("  Ctrl-] collapse").push(width, out);
                 } else {
                     ToolNote::new(&format!(
@@ -559,7 +630,7 @@ impl Command {
         } else {
             body.len().min(TOOL_PREVIEW_LINES.saturating_sub(1))
         };
-        HardLines::new(&body[..shown], "│ ", Color::DarkGrey).draw(width, out);
+        HardLines::with_style(&body[..shown], "│ ", style).draw(width, out);
 
         let undrawn = self.line_count.saturating_sub(1 + shown);
         if expanded {
@@ -615,15 +686,34 @@ impl<'a> ToolHeader<'a> {
     }
 
     fn push(&self, width: usize, out: &mut Vec<RenderedLine>) {
+        self.push_with_style(
+            width,
+            out,
+            Style::fg(Color::Cyan).merge(Style {
+                bold: true,
+                ..Style::default()
+            }),
+        );
+    }
+
+    fn push_with_style(&self, width: usize, out: &mut Vec<RenderedLine>, style: Style) {
         ToolRow::new(
             self.text,
-            Style::fg(Color::Cyan).merge(Style {
+            style.merge(Style {
                 bold: true,
                 ..Style::default()
             }),
         )
         .push(width, out);
     }
+}
+
+fn edit_header_style() -> Style {
+    Style::fg(Color::Cyan).merge(Style {
+        bg: Some(EDIT_BACKGROUND),
+        bold: true,
+        ..Style::default()
+    })
 }
 
 /// A dim note under a tool row: a preview, a count, or an expansion marker.
@@ -637,7 +727,11 @@ impl<'a> ToolNote<'a> {
     }
 
     fn push(&self, width: usize, out: &mut Vec<RenderedLine>) {
-        ToolRow::new(self.text, Style::fg(Color::DarkGrey)).push(width, out);
+        self.push_with_style(width, out, Style::fg(Color::DarkGrey));
+    }
+
+    fn push_with_style(&self, width: usize, out: &mut Vec<RenderedLine>, style: Style) {
+        ToolRow::new(self.text, style).push(width, out);
     }
 }
 
@@ -652,8 +746,12 @@ impl<'a> ToolRow<'a> {
     }
 
     fn push(&self, width: usize, out: &mut Vec<RenderedLine>) {
+        self.push_with_style(width, out, self.style);
+    }
+
+    fn push_with_style(&self, width: usize, out: &mut Vec<RenderedLine>, style: Style) {
         out.push(RenderedLine {
-            spans: vec![Span::new(clip_with_ellipsis(self.text, width), self.style)],
+            spans: vec![Span::new(clip_with_ellipsis(self.text, width), style)],
         });
     }
 }
@@ -661,22 +759,22 @@ impl<'a> ToolRow<'a> {
 /// One side of a `str_replace` diff, capped to [`DIFF_LINES`] rows.
 pub(crate) struct DiffSide<'a> {
     marker: &'a str,
-    color: Color,
+    style: Style,
     lines: &'a [String],
 }
 
 impl<'a> DiffSide<'a> {
-    fn new(marker: &'a str, color: Color, lines: &'a [String]) -> Self {
+    fn with_style(marker: &'a str, style: Style, lines: &'a [String]) -> Self {
         Self {
             marker,
-            color,
+            style,
             lines,
         }
     }
 
     fn draw(&self, width: usize, out: &mut Vec<RenderedLine>) {
         let shown = self.lines.len().min(DIFF_LINES);
-        HardLines::new(&self.lines[..shown], self.marker, self.color).draw(width, out);
+        HardLines::with_style(&self.lines[..shown], self.marker, self.style).draw(width, out);
         if shown < self.lines.len() {
             ToolNote::new(&format!("  … {} more lines", self.lines.len() - shown)).push(width, out);
         }

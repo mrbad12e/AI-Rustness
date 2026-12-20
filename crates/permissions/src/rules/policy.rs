@@ -231,13 +231,23 @@ impl Policy {
     }
 
     /// The verdict of the first program-level rule that matches `program`.
+    ///
+    /// Bare rules name a command independently of how it was reached, while a
+    /// rule containing `/` names an executable path. This distinction lets a
+    /// project approve `.venv/bin/python` without also approving a system
+    /// `python` (or an unrelated project-local copy).
     fn program_verdict(&self, program: &str) -> Option<Verdict> {
+        let basename = program.rsplit('/').next().unwrap_or(program);
         self.rules
             .iter()
             .find(|rule| {
                 rule.kind == ActionKind::RunCommand
                     && is_program_pattern(&rule.pattern)
-                    && glob_matches(&rule.pattern, program)
+                    && if rule.pattern.contains('/') {
+                        glob_matches(&rule.pattern, program)
+                    } else {
+                        glob_matches(&rule.pattern, basename)
+                    }
             })
             .map(|rule| rule.decision.verdict())
     }

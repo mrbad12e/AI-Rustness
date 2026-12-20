@@ -1,9 +1,14 @@
 /// A pattern that names a program, not a whole command line.
+///
+/// A path to an executable is still a program pattern. Keeping that path is
+/// important for project-local runtimes such as `.venv/bin/python`: reducing it
+/// to `python` would make an approval for the project runtime indistinguishable
+/// from an approval for a system executable with the same basename.
 pub(super) fn is_program_pattern(pattern: &str) -> bool {
     !pattern.is_empty()
-        && !pattern.chars().any(|c| {
-            c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '/')
-        })
+        && !pattern
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')'))
 }
 
 /// A pattern that describes a whole command line.
@@ -16,7 +21,7 @@ pub(super) fn is_command_pattern(pattern: &str) -> bool {
 /// *file* duplicates `read_file`/`read_lines`/`grep`.
 pub(super) fn is_output_filter(program: &str) -> bool {
     matches!(
-        program,
+        program.rsplit('/').next().unwrap_or(program),
         "head" | "tail" | "wc" | "sort" | "uniq" | "cut" | "tr" | "nl" | "grep"
     )
 }
@@ -258,20 +263,24 @@ fn collect_programs(segment: &str, out: &mut Vec<String>, depth: usize) {
         }
     }
 
-    let Some(program) = words.get(index) else {
+    let Some(word) = words.get(index) else {
         return;
     };
-    let program = basename(program);
-    if program.is_empty() {
+    // Keep the executable's spelling, including a directory. A project-local
+    // runtime such as `.venv/bin/python` must remain distinguishable from a
+    // system `python`; program rules can still match its basename below.
+    let program = word.clone();
+    let name = basename(&program);
+    if name.is_empty() {
         return;
     }
 
     // A bare number is a redirect target (`2>&1`), not a program.
-    if program.chars().all(|ch| ch.is_ascii_digit()) {
+    if name.chars().all(|ch| ch.is_ascii_digit()) {
         return;
     }
 
-    if super::action::is_interpreter(&program) {
+    if super::action::is_interpreter(&name) {
         out.push(program);
         if let Some(position) = words.iter().position(|word| word == "-c") {
             if let Some(script) = words.get(position + 1) {
@@ -283,7 +292,7 @@ fn collect_programs(segment: &str, out: &mut Vec<String>, depth: usize) {
         return;
     }
 
-    if program == "xargs" {
+    if name == "xargs" {
         let mut next = index + 1;
         while next < words.len() && words[next].starts_with('-') {
             if matches!(
@@ -295,7 +304,7 @@ fn collect_programs(segment: &str, out: &mut Vec<String>, depth: usize) {
             next += 1;
         }
         if let Some(word) = words.get(next) {
-            out.push(basename(word));
+            out.push(word.clone());
         }
         return;
     }
