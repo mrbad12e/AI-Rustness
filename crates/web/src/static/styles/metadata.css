@@ -1,18 +1,73 @@
-.editor-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; }
-.editor-heading h2 { color: var(--text); font-size: 1.1rem; text-transform: none; letter-spacing: normal; }
-.metadata-toolbar { display: flex; align-items: end; justify-content: space-between; gap: 1rem; padding-bottom: 0.75rem; border-bottom: 1px solid var(--border); }
-.metadata-toolbar label { max-width: 18rem; }
-.metadata-toolbar .hint { margin: 0; overflow-wrap: anywhere; text-align: right; }
-.metadata-layout { display: grid; grid-template-columns: minmax(12rem, 0.8fr) minmax(18rem, 1.4fr); gap: 0.75rem; }
-.metadata-layout fieldset { min-width: 0; }
-.metadata-sidebar, .metadata-model-editor { display: flex; flex-direction: column; gap: 0.65rem; }
-.metadata-sidebar > select, .metadata-model-editor > select { min-height: 10rem; padding: 0.25rem; }
-.metadata-sidebar > select option, .metadata-model-editor > select option { padding: 0.25rem; }
-.optional { font-weight: normal; }
-.effort-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr)); gap: 0.35rem; }
-.effort-option { flex-direction: row; align-items: center; gap: 0.4rem; padding: 0.35rem 0.45rem; border: 1px solid var(--border); border-radius: var(--radius); cursor: pointer; }
-.effort-option:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
-.effort-option input { width: auto; }
-.advanced-metadata { display: flex; flex-direction: column; gap: 0.5rem; }
-.advanced-metadata summary { cursor: pointer; color: var(--muted); font-size: 0.8rem; font-weight: 600; }
-.advanced-metadata textarea { width: 100%; }
+.path-line { margin: 0; font-size: 0.8rem; color: var(--muted); overflow-wrap: anywhere; }
+.metadata-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.metadata-toolbar > div { min-width: 0; flex: 1 1 16rem; }
+.format-line { margin: 0 0 2px; font-size: 0.85rem; }
+.metadata-layout {
+  display: grid;
+  grid-template-columns: minmax(13rem, 0.85fr) minmax(18rem, 1.3fr);
+  gap: var(--space-4);
+  align-items: start;
+}
+.metadata-sidebar, .metadata-model-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.metadata-sidebar > select, .metadata-model-editor > select {
+  min-height: 10rem;
+  padding: var(--space-1);
+}
+.metadata-sidebar > select option, .metadata-model-editor > select option {
+  padding: var(--space-1);
+  overflow-wrap: anywhere;
+}
+.effort-fieldset { padding: var(--space-3); }
+.effort-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(7.5rem, 1fr));
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.effort-option {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.effort-option input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  min-height: 0;
+  margin: 0;
+  accent-color: var(--accent-bg);
+}
+.effort-option:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.advanced-metadata {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.advanced-metadata summary { cursor: pointer; font-weight: 650; color: var(--text); }
+.advanced-metadata summary:hover { color: var(--accent); }
+.advanced-metadata textarea { min-height: 200px; }

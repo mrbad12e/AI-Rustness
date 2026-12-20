@@ -35,6 +35,7 @@ const WORKFLOWS_JS: &str = include_str!("static/workflows.js");
 const MCP_JS: &str = include_str!("static/mcp.js");
 const PERMISSIONS_JS: &str = include_str!("static/permissions.js");
 const METADATA_JS: &str = include_str!("static/metadata.js");
+const METADATA_FORMAT_JS: &str = include_str!("static/metadata_format.js");
 const STYLE_CSS: &str = include_str!("static/style.css");
 const BASE_CSS: &str = include_str!("static/styles/base.css");
 const LAYOUT_CSS: &str = include_str!("static/styles/layout.css");
@@ -91,6 +92,7 @@ pub fn router(config: Config) -> Router {
         .route("/mcp.js", get(mcp_js))
         .route("/permissions.js", get(permissions_js))
         .route("/metadata.js", get(metadata_js))
+        .route("/metadata_format.js", get(metadata_format_js))
         .route("/style.css", get(style_css))
         .route("/styles/base.css", get(base_css))
         .route("/styles/layout.css", get(layout_css))
@@ -131,6 +133,10 @@ async fn permissions_js() -> impl IntoResponse {
 
 async fn metadata_js() -> impl IntoResponse {
     javascript(METADATA_JS)
+}
+
+async fn metadata_format_js() -> impl IntoResponse {
+    javascript(METADATA_FORMAT_JS)
 }
 
 fn javascript(contents: &'static str) -> impl IntoResponse {
