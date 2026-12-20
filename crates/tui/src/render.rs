@@ -741,6 +741,12 @@ impl<'a> StatusBar<'a> {
                 PickerKind::Sessions => "Sessions  ·  ↑/↓ move  ·  Enter open  ·  Esc close",
                 PickerKind::Rewind => "Rewind  ·  ↑/↓ move  ·  Enter jump  ·  Esc close",
                 PickerKind::Models => "Models  ·  ↑/↓ move  ·  Enter switch  ·  Esc close",
+                PickerKind::ProviderModels => {
+                    "Choose a model  ·  ↑/↓ move  ·  Enter select  ·  Esc cancel"
+                }
+                PickerKind::Providers => {
+                    "Choose a provider  ·  ↑/↓ move  ·  Enter select  ·  Esc cancel"
+                }
                 PickerKind::Effort => "Effort  ·  ↑/↓ move  ·  Enter select  ·  Esc close",
             }));
         }

@@ -27,12 +27,16 @@ impl Picker {
             PickerKind::Sessions => "Sessions",
             PickerKind::Rewind => "Rewind",
             PickerKind::Models => "Models",
+            PickerKind::ProviderModels => "Choose a model",
+            PickerKind::Providers => "Choose a provider",
             PickerKind::Effort => "Thinking effort",
         };
         let empty = match self.kind {
             PickerKind::Sessions => "No saved sessions yet.",
             PickerKind::Rewind => "No earlier messages to rewind to.",
             PickerKind::Models => "No models available.",
+            PickerKind::ProviderModels => "No models available.",
+            PickerKind::Providers => "No providers configured.",
             PickerKind::Effort => "No effort levels available.",
         };
         let title = if self.items.is_empty() {
@@ -42,16 +46,15 @@ impl Picker {
         };
 
         let panel = Panel::new(&title, &rows, self.selected, empty, width, bottom_row);
-        let panel = if matches!(self.kind, PickerKind::Models) {
-            // Provider model catalogs can be very large. Keep this overlay
-            // compact and let Panel scroll around the selected item instead
-            // of hiding most of the transcript behind it.
-            // Count the two borders in a budget of half the transcript area,
-            // so a short terminal still leaves conversation rows visible.
-            let max_rows = (bottom_row.saturating_sub(1) / 2).saturating_sub(2).max(1);
-            panel.with_max_rows(MAX_VISIBLE_MODELS.min(max_rows))
-        } else {
-            panel
+        let panel = match self.kind {
+            PickerKind::Models | PickerKind::ProviderModels | PickerKind::Providers => {
+                // Provider and model catalogs can be very large. Keep this overlay
+                // compact and let Panel scroll around the selected item instead
+                // of hiding most of the transcript behind it.
+                let max_rows = (bottom_row.saturating_sub(1) / 2).saturating_sub(2).max(1);
+                panel.with_max_rows(MAX_VISIBLE_MODELS.min(max_rows))
+            }
+            _ => panel,
         };
         panel.draw(out)
     }

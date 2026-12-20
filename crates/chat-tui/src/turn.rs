@@ -12,6 +12,9 @@ pub(super) struct Polled {
     /// before reading it), so the caller owns it again.
     pub(super) steer_drained: Vec<String>,
     pub(super) pick_session: Option<String>,
+    pub(super) pick_provider: Option<String>,
+    pub(super) pick_provider_model: Option<String>,
+    pub(super) cancel_provider: bool,
     pub(super) pick_model: Option<String>,
     pub(super) pick_effort: Option<String>,
     pub(super) rewind: Option<i64>,
@@ -81,6 +84,18 @@ pub(super) fn poll_ui(
                     }
                     Some(Action::PickSession(id)) => {
                         polled.pick_session = Some(id);
+                        break;
+                    }
+                    Some(Action::PickProvider(provider)) => {
+                        polled.pick_provider = Some(provider);
+                        break;
+                    }
+                    Some(Action::PickProviderModel(model)) => {
+                        polled.pick_provider_model = Some(model);
+                        break;
+                    }
+                    Some(Action::CancelProvider) => {
+                        polled.cancel_provider = true;
                         break;
                     }
                     Some(Action::PickModel(model)) => {

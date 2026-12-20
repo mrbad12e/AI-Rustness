@@ -475,6 +475,26 @@ impl App {
         });
     }
 
+    /// Opens the saved-provider picker used by `/provider`.
+    pub fn open_providers(&mut self, items: Vec<SessionChoice>) {
+        self.shells_panel = None;
+        self.picker = Some(Picker {
+            kind: PickerKind::Providers,
+            items,
+            selected: 0,
+        });
+    }
+
+    /// Opens the model picker used by the `/provider` flow.
+    pub fn open_provider_models(&mut self, items: Vec<SessionChoice>) {
+        self.shells_panel = None;
+        self.picker = Some(Picker {
+            kind: PickerKind::ProviderModels,
+            items,
+            selected: 0,
+        });
+    }
+
     /// Opens the `/models` picker.
     pub fn open_models(&mut self, items: Vec<SessionChoice>) {
         self.shells_panel = None;

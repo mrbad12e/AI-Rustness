@@ -365,6 +365,32 @@ pub async fn run_chat(
             .await?;
         }
 
+        if let Some(provider) = polled.pick_provider.take() {
+            if let Some(flow) = state.provider_flow.take() {
+                state.provider_flow = chat
+                    .advance_provider_picker(flow, &provider, client)
+                    .await?;
+                dirty = true;
+            }
+        }
+
+        if let Some(model) = polled.pick_provider_model.take() {
+            if let Some(flow) = state.provider_flow.take() {
+                let previous_window = chat.row().context_window;
+                state.provider_flow = chat.advance_provider_picker(flow, &model, client).await?;
+                if chat.row().context_window != previous_window {
+                    context_alert = context::ContextAlert::default();
+                }
+                dirty = true;
+            }
+        }
+
+        if polled.cancel_provider {
+            state.provider_flow = None;
+            chat.info("Provider selection cancelled.");
+            dirty = true;
+        }
+
         if let Some(model) = polled.pick_model.take() {
             dirty |= handle_model_pick(&mut chat, model, &state.models_list, &mut context_alert);
             state.models_list.clear();

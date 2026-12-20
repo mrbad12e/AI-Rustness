@@ -1006,6 +1006,10 @@ pub enum PickerKind {
     Sessions,
     Rewind,
     Models,
+    /// Saved providers offered by `/provider`.
+    Providers,
+    /// Models fetched as the next step of `/provider`.
+    ProviderModels,
     Effort,
 }
 
@@ -1539,6 +1543,12 @@ pub enum Action {
     PickSession(String),
     /// The user chose a message to rewind to, identified by its `seq`.
     PickRewind(i64),
+    /// The user chose a provider in the `/provider` picker.
+    PickProvider(String),
+    /// The user chose a model in the `/provider` model picker.
+    PickProviderModel(String),
+    /// The user dismissed a provider selection popup with Escape.
+    CancelProvider,
     /// The user chose a model in the `/models` picker (`id` is the model name).
     PickModel(String),
     /// The user chose a level in the `/effort` picker.

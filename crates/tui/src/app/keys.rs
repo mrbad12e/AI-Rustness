@@ -3,7 +3,18 @@ use super::*;
 impl App {
     pub(super) fn handle_picker_key(&mut self, key: KeyEvent) -> Option<Action> {
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.close_picker(),
+            KeyCode::Esc | KeyCode::Char('q') => {
+                let cancel_provider = self.picker.as_ref().is_some_and(|picker| {
+                    matches!(
+                        picker.kind,
+                        PickerKind::Providers | PickerKind::ProviderModels
+                    )
+                });
+                self.close_picker();
+                if cancel_provider {
+                    return Some(Action::CancelProvider);
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 if let Some(picker) = self.picker.as_mut() {
                     picker.move_by(-1);
@@ -45,6 +56,10 @@ impl App {
                         }
                     }
                     PickerKind::Models => return Some(Action::PickModel(choice.id.clone())),
+                    PickerKind::ProviderModels => {
+                        return Some(Action::PickProviderModel(choice.id.clone()));
+                    }
+                    PickerKind::Providers => return Some(Action::PickProvider(choice.id.clone())),
                     PickerKind::Effort => return Some(Action::PickEffort(choice.id.clone())),
                 }
             }

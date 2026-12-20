@@ -63,7 +63,10 @@ impl ProviderFlow {
     }
 }
 
-/// Starts `/provider`: lists the saved providers, or prompts for the first one.
+/// Internal picker id for the add-provider row.
+const NEW_PROVIDER: &str = "\0new-provider";
+
+/// Starts `/provider`: opens a keyboard-navigable list of saved providers.
 pub(super) fn start_provider_flow(app: &mut App) -> Result<Option<ProviderFlow>> {
     let cfg = match crate::config::load_config() {
         Ok(cfg) => cfg,
@@ -78,12 +81,12 @@ pub(super) fn start_provider_flow(app: &mut App) -> Result<Option<ProviderFlow>>
 
     if cfg.is_empty() {
         app.apply(Update::Info(
-            "No saved providers found. Provider name (type 'cancel' to abort):".to_string(),
+            "No saved providers found. Add one to continue.".to_string(),
         ));
         return Ok(Some(ProviderFlow::AddName));
     }
 
-    // HashMap order is unspecified; sort so indices stay stable.
+    // HashMap order is unspecified; sort so keyboard order stays stable.
     let mut providers: Vec<(String, String, String, chat::Dialect)> = cfg
         .into_iter()
         .map(|(name, provider)| {
@@ -93,18 +96,79 @@ pub(super) fn start_provider_flow(app: &mut App) -> Result<Option<ProviderFlow>>
         .collect();
     providers.sort_by(|left, right| left.0.cmp(&right.0));
 
-    let mut text = String::from("Available providers:\n");
-    for (index, (name, _, _, dialect)) in providers.iter().enumerate() {
-        // The protocol is shown because it is no longer invisible: the same host
-        // reached as `openai` or `anthropic` produces very different requests.
-        text.push_str(&format!("  [{}] {} ({})\n", index, name, dialect.label()));
-    }
-    text.push_str("  [N] Add another provider\n\nType an index or N (type 'cancel' to abort):");
-    app.apply(Update::Info(text));
+    let mut items: Vec<SessionChoice> = providers
+        .iter()
+        .map(|(name, _, _, dialect)| SessionChoice {
+            id: name.clone(),
+            title: name.clone(),
+            detail: dialect.label().to_string(),
+        })
+        .collect();
+    items.push(SessionChoice {
+        id: NEW_PROVIDER.to_string(),
+        title: "Add a new provider".to_string(),
+        detail: String::new(),
+    });
+    app.open_providers(items);
     Ok(Some(ProviderFlow::ChooseProvider(providers)))
 }
 
 impl ChatSession<'_> {
+    /// Handles a provider or provider-model popup selection. The popup has already
+    /// consumed the key, so the selected id is converted into the same flow step
+    /// used by the old line-based implementation.
+    pub(super) async fn advance_provider_picker(
+        &mut self,
+        flow: ProviderFlow,
+        selected: &str,
+        client: &Client,
+    ) -> Result<Option<ProviderFlow>> {
+        self.app.close_picker();
+        match flow {
+            ProviderFlow::ChooseProvider(providers) => {
+                if selected == NEW_PROVIDER {
+                    self.info("Provider name (press Esc to cancel):".to_string());
+                    Ok(Some(ProviderFlow::AddName))
+                } else if let Some(index) = providers.iter().position(|(name, ..)| name == selected)
+                {
+                    self.advance_provider_flow(
+                        ProviderFlow::ChooseProvider(providers),
+                        &index.to_string(),
+                        client,
+                    )
+                    .await
+                } else {
+                    Ok(None)
+                }
+            }
+            ProviderFlow::ChooseModel {
+                provider,
+                base_url,
+                api_key,
+                dialect,
+                models,
+            } => {
+                if let Some(index) = models.iter().position(|(model, ..)| model == selected) {
+                    self.advance_provider_flow(
+                        ProviderFlow::ChooseModel {
+                            provider,
+                            base_url,
+                            api_key,
+                            dialect,
+                            models,
+                        },
+                        &index.to_string(),
+                        client,
+                    )
+                    .await
+                } else {
+                    Ok(None)
+                }
+            }
+            other => Ok(Some(other)),
+        }
+    }
+
     /// Consumes one line of input for the active `/provider` flow.
     pub(super) async fn advance_provider_flow(
         &mut self,
@@ -296,21 +360,23 @@ pub(super) async fn fetch_models_flow(
             }))
         }
         Ok(response) => {
-            let mut text = format!("Available models for provider '{}':\n", provider);
-            let mut models = Vec::with_capacity(response.data.len());
-            for (index, model) in response.data.into_iter().enumerate() {
-                let window = model.context_window();
-                text.push_str(&format!(
-                    "  [{}] {}{}\n",
-                    index,
-                    model.id,
-                    window_suffix(window)
-                ));
-                models.push((model.id, window));
-            }
-            text.push_str("\nThe next turn will share this conversation and tool results with the selected provider.");
-            text.push_str("\nChoose model index to chat (default 0, 'cancel' to abort):");
-            app.apply(Update::Info(text));
+            let models: Vec<(String, Option<usize>)> = response
+                .data
+                .into_iter()
+                .map(|model| {
+                    let window = model.context_window();
+                    (model.id, window)
+                })
+                .collect();
+            let items = models
+                .iter()
+                .map(|(model, window)| SessionChoice {
+                    id: model.clone(),
+                    title: model.clone(),
+                    detail: window_suffix(*window),
+                })
+                .collect();
+            app.open_provider_models(items);
             Ok(Some(ProviderFlow::choose_model(
                 provider, base_url, api_key, dialect, models,
             )))
