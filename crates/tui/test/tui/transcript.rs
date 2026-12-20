@@ -31,6 +31,25 @@ fn updates_are_applied_to_the_transcript() {
 }
 
 #[test]
+fn thinking_preserves_code_indentation_and_tabs() {
+    let entries = vec![Entry::new(
+        Role::Thinking,
+        "\tfn example() {\n\t    let answer = 42;\n\t}",
+    )];
+    let lines = wrapped_lines(&entries, 40, false);
+    let texts: Vec<String> = lines.0.iter().map(RenderedLine::text).collect();
+
+    assert_eq!(
+        texts,
+        vec![
+            "│     fn example() {",
+            "│         let answer = 42;",
+            "│     }",
+        ]
+    );
+}
+
+#[test]
 fn wrapping_is_word_aware_and_reflows_on_resize() {
     let entries = vec![Entry::new(Role::Assistant, "hello thinking world")];
     let lines = wrapped_lines(&entries, 12, false);

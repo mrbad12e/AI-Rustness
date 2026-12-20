@@ -736,17 +736,6 @@ pub(super) fn seed_history(app: &mut App, history: &[ChatMessage]) {
     }
 }
 
-/// First line of a folded message, clipped, for the expanded view.
-fn stub(text: &str, max: usize) -> String {
-    let flattened = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flattened.chars().count() <= max {
-        return flattened;
-    }
-    let mut clipped: String = flattened.chars().take(max).collect();
-    clipped.push('…');
-    clipped
-}
-
 /// Inserts a compacted-context boundary row for the span the session's summary
 /// covers, so the reader can expand it to see what compaction folded away.
 ///
@@ -783,38 +772,10 @@ pub(crate) fn push_compacted_boundary(store: &Store, session: &Session, app: &mu
             return;
         }
     };
-    // The expanded row is the *summary*, which is what the model was given and
-    // therefore what the reader needs to check. The raw folded rows follow as
-    // stubs: replaying the tool output here is what made the row unusable as a
-    // summary, and the full text is still in the DB if it is ever needed.
-    let mut body = format!("What the model was given instead of these turns:\n{summary}\n");
-    let mut chars = body.chars().count();
-    const MAX_CHARS: usize = 20_000;
-    const STUB_CHARS: usize = 160;
-    for message in &folded {
-        let content = message.content.clone().unwrap_or_default();
-        let line = match message.role.as_str() {
-            "user" => format!("USER: {}\n", stub(&content, STUB_CHARS)),
-            "assistant" => {
-                if content.trim().is_empty() {
-                    "ASSISTANT: [tool call only]\n".to_string()
-                } else {
-                    format!("ASSISTANT: {}\n", stub(&content, STUB_CHARS))
-                }
-            }
-            "tool" => {
-                let name = message.tool_name.as_deref().unwrap_or("tool");
-                format!("TOOL ({name}): {}…\n", stub(&content, STUB_CHARS / 2))
-            }
-            other => format!("{other}: {}\n", stub(&content, STUB_CHARS)),
-        };
-        if chars + line.chars().count() > MAX_CHARS {
-            body.push_str("… (truncated)\n");
-            break;
-        }
-        body.push_str(&line);
-        chars += line.chars().count();
-    }
+    // Show only the replacement context, not a second transcript of the folded
+    // turns. This path is shared by live compaction and resumed sessions.
+    // The original rows remain in the store.
+    let body = format!("What the model was given instead of these turns:\n{summary}\n");
     let replace_index = app
         .entries_mut()
         .iter()

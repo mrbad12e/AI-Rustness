@@ -128,7 +128,41 @@ const MAX_FILES: usize = 40;
 /// Most commands carried over as observed facts.
 const MAX_COMMANDS: usize = 20;
 
-pub const SUMMARY_SYSTEM_PROMPT: &str = "You write the resume brief that a coding assistant will continue from after its older messages are dropped. The assistant will never see the transcript again, so anything you leave out is lost. Correctness matters far more than brevity: be specific, and write facts rather than narration.\n\nReply with only the sections that apply, one item per line, no preamble, and no headings other than these:\n- GOAL: what the user is trying to achieve, including any acceptance condition they stated\n- STATE: what the work is doing right now: the current approach, the constraint that shaped it, and anything surprising learned (a wrong assumption, a version quirk, a provider limit)\n- DONE: what is finished, what verified it, and what was left unfinished or reverted\n- NEXT: the next concrete steps in order; name the file or command for each\n- FILES: where the important code lives, one per line as `path` — what it contains and why it matters. Include `file:line`, type or function names when you know them. Leave out files that were only glanced at\n- DECISION: a choice made and the reason, including approaches rejected and why\n- BLOCKER: an unresolved error, failing test or open question, with the exact error text\n- COMMAND: a command whose exact spelling matters (a filter that reproduces a failure, an unusual flag). Skip plain build, test, lint and git commands: the project's AGENTS.md or README already documents those\n\nRules: keep identifiers, paths, error strings, versions and flags verbatim. Do not describe how a tool works, do not restate the transcript, and do not mention the compaction itself. Prefer several specific lines over one vague one. A detailed brief that is correct beats a short one that loses context.";
+pub const SUMMARY_SYSTEM_PROMPT: &str = r#"You MUST use this format for your response (you may omit sections that aren't applicable). Do not include the <template> tags in your response.
+<template>
+## Objective
+- [one or two brief sentences describing what the user is trying to accomplish]
+
+## Requirements
+- [constraints, preferences, requirements, and scope boundaries stated by the user, or "(none)"]
+
+## Decisions
+- [decisions already made and why, or "(none)"]
+
+## Work State
+Break the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.
+### Completed
+- [goals that have been completed; otherwise "(none)"]
+
+### Active
+- [goals currently being worked on; otherwise "(none)"]
+
+### Blocked
+- [anything blocking progress, and why; otherwise "(none)"]
+
+## Next Move
+1. [ordered list of next actions, or "(none)"]
+
+## Relevant Files
+List the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write "(none)".
+- `[file or directory path]`: [brief reason it matters]
+
+## Important Context
+- [facts the next agent cannot continue without and cannot easily find on its own; or "(none)"]
+- Observed files: [paths, appended mechanically when any were accessed]
+- Observed commands: [non-routine commands, appended mechanically when any were run]
+</template>
+"#;
 
 /// Result of a successful compaction.
 #[derive(Debug, Clone)]
@@ -521,13 +555,27 @@ pub fn with_facts(summary: &str, messages: &[ChatMessage]) -> String {
 /// second compaction does not lose the files and commands of the first span
 /// just because the model chose not to repeat them.
 fn with_prior_facts(summary: &str, messages: &[ChatMessage], previous: &str) -> String {
+    // Preserve the structured summary while adding observed facts within its
+    // Important Context section. Legacy summaries that had top-level fact labels
+    // are still parsed by `carried_facts` and normalized here.
     let facts = fact_lines(messages, previous);
     if facts.is_empty() {
-        summary.to_string()
-    } else if summary.trim().is_empty() {
-        facts.trim_end().to_string()
+        return summary.to_string();
+    }
+    let mut summary = summary.trim().to_string();
+    let context_heading = "## Important Context";
+    if let Some(index) = summary.find(context_heading) {
+        let after_heading = index + context_heading.len();
+        let end = summary[after_heading..]
+            .find("\n## ")
+            .map(|offset| after_heading + offset)
+            .unwrap_or(summary.len());
+        summary.insert_str(end, &format!("\n{facts}"));
+        summary
+    } else if summary.is_empty() {
+        format!("## Important Context\n{facts}")
     } else {
-        format!("{}\n{}", summary.trim(), facts.trim_end())
+        format!("{summary}\n\n## Important Context\n{facts}")
     }
 }
 
@@ -594,12 +642,12 @@ fn fact_lines(messages: &[ChatMessage], previous: &str) -> String {
 
     let mut out = String::new();
     if !files.is_empty() {
-        out.push_str("FILES TOUCHED: ");
+        out.push_str("- Observed files: ");
         out.push_str(&files.join(", "));
         out.push('\n');
     }
     if !commands.is_empty() {
-        out.push_str("COMMANDS RUN: ");
+        out.push_str("- Observed commands: ");
         out.push_str(&commands.join("; "));
         out.push('\n');
     }
@@ -634,7 +682,10 @@ fn carried_facts(previous: &str) -> (Vec<String>, Vec<String>) {
     let mut commands = Vec::new();
     for line in previous.lines() {
         let line = line.trim();
-        if let Some(rest) = line.strip_prefix("FILES TOUCHED: ") {
+        if let Some(rest) = line
+            .strip_prefix("- Observed files: ")
+            .or_else(|| line.strip_prefix("FILES TOUCHED: "))
+        {
             for path in rest
                 .split(',')
                 .map(str::trim)
@@ -642,7 +693,10 @@ fn carried_facts(previous: &str) -> (Vec<String>, Vec<String>) {
             {
                 push_unique(&mut files, path.to_string(), MAX_FILES);
             }
-        } else if let Some(rest) = line.strip_prefix("COMMANDS RUN: ") {
+        } else if let Some(rest) = line
+            .strip_prefix("- Observed commands: ")
+            .or_else(|| line.strip_prefix("COMMANDS RUN: "))
+        {
             for command in rest.split(';').map(str::trim).filter(|cmd| !cmd.is_empty()) {
                 push_unique(&mut commands, command.to_string(), MAX_COMMANDS);
             }

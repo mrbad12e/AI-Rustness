@@ -46,12 +46,13 @@ fn a_session_that_ran_no_tools_has_no_fact_sections() {
 fn merging_facts_replaces_a_stale_section_instead_of_duplicating_it() {
     // A second `/clear` in the same project must not leave two `Files touched`
     // sections behind, which would still pass the checker.
-    let text = format!("# HANDOFF\n\n## Goal\n- ship it\n\n## Files touched\n- an-old-file.rs\n");
+    let text =
+        format!("# HANDOFF\n\n## Objective\n- ship it\n\n## Files touched\n- an-old-file.rs\n");
     let merged = crate::handoff::merge_facts(&text, "## Files touched\n- a-new-file.rs");
     assert_eq!(merged.matches("## Files touched").count(), 1, "{merged}");
     assert!(merged.contains("a-new-file.rs"), "{merged}");
     assert!(!merged.contains("an-old-file.rs"), "{merged}");
-    assert!(merged.contains("## Goal"), "{merged}");
+    assert!(merged.contains("## Objective"), "{merged}");
 }
 
 #[test]
@@ -66,4 +67,8 @@ fn the_clear_prompt_asks_for_edits_not_a_document() {
         "{prompt}"
     );
     assert!(prompt.contains("Files touched"), "{prompt}");
+    assert!(prompt.contains("Observed files"), "{prompt}");
+    assert!(prompt.contains("Observed commands"), "{prompt}");
+    assert!(prompt.contains("## Objective"), "{prompt}");
+    assert!(prompt.contains("### Completed"), "{prompt}");
 }

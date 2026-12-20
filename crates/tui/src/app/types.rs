@@ -298,7 +298,7 @@ impl Entry {
         let text = text.into();
         let blocks = match role {
             Role::Assistant => markdown::parse(&text),
-            Role::Tool => markdown::preformatted(&text),
+            Role::Thinking | Role::Tool => markdown::preformatted(&text),
             _ => markdown::plain(&text),
         };
         Self {
@@ -338,8 +338,8 @@ impl Entry {
         self.text.push_str(text);
         if self.role == Role::Assistant {
             self.blocks = markdown::parse(&self.text);
-        } else if self.role == Role::Thinking {
-            self.blocks = markdown::plain(&self.text);
+        } else if matches!(self.role, Role::Thinking | Role::Tool) {
+            self.blocks = markdown::preformatted(&self.text);
         }
     }
 

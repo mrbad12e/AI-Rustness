@@ -25,7 +25,10 @@
 5. **Persist and compact.** The store appends messages immediately. Usage is recorded
    per request in `usage_events`, not per turn. Compaction retains raw rows and records
    a summary and cutoff. Use `context::thresholds()` for both the UI gauge and the
-   compaction decision. `/export` renders live history; `/import` creates a new session.
+   compaction decision. The TUI's expanded compacted-context block shows only the
+   saved summary, not raw message previews, both after compaction and on resume
+   (`-c` / `--resume`). Original messages remain stored.
+   `/export` renders live history; `/import` creates a new session.
 
 ## Add a slash command
 

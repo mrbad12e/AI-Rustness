@@ -329,7 +329,7 @@ fn prompt_parts_surface_a_handoff_written_by_an_earlier_session() {
 
     std::fs::write(
         dir.join(crate::handoff::HANDOFF_FILE),
-        "## Goal\n- ship the memory rework\n",
+        "## Objective\n- ship the memory rework\n",
     )
     .unwrap();
     let (launch_dir, _, handoff) = crate::prompt_parts_for(&store, &dir_of(&dir));

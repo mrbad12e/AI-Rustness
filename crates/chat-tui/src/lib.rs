@@ -93,6 +93,10 @@ mod approver_tests;
 #[path = "../test/schedule_report.rs"]
 mod schedule_report_tests;
 
+#[cfg(test)]
+#[path = "../test/compaction.rs"]
+mod compaction_tests;
+
 /// What the event loop carries between passes: the steering queue shared with a
 /// running turn, the confirmations waiting for a `y`, and the repaint flag.
 #[derive(Default)]

@@ -6,7 +6,7 @@ fn prepare_seeds_the_template_only_once() {
     let launch = dir_of(&dir);
     let (first, seeded) = crate::handoff::clear_prepare(&launch).unwrap();
     assert!(seeded, "a project with no handoff gets the template");
-    assert!(first.contains("## Goal"), "{first}");
+    assert!(first.contains("## Objective"), "{first}");
 
     let (second, seeded_again) = crate::handoff::clear_prepare(&launch).unwrap();
     assert!(
@@ -37,7 +37,14 @@ fn finish_appends_the_facts_and_reports_the_size() {
     crate::handoff::clear_prepare(&launch).unwrap();
     let mut text = String::from("# HANDOFF\n\n");
     for section in handoff::SECTIONS {
-        text.push_str(&format!("## {section}\n- real content\n\n"));
+        text.push_str(&format!("## {section}\n"));
+        if *section == "Work State" {
+            for nested in handoff::WORK_STATE_SECTIONS {
+                text.push_str(&format!("### {nested}\n- real content\n\n"));
+            }
+        } else {
+            text.push_str(&format!("- real content\n\n"));
+        }
     }
     handoff::write(&handoff::path_for(&launch), &text).unwrap();
 
@@ -94,7 +101,14 @@ fn discarding_never_removes_a_handoff_that_was_written() {
     let launch = dir_of(&dir);
     let mut text = String::from("# HANDOFF\n\n");
     for section in handoff::SECTIONS {
-        text.push_str(&format!("## {section}\n- real content\n\n"));
+        text.push_str(&format!("## {section}\n"));
+        if *section == "Work State" {
+            for nested in handoff::WORK_STATE_SECTIONS {
+                text.push_str(&format!("### {nested}\n- real content\n\n"));
+            }
+        } else {
+            text.push_str(&format!("- real content\n\n"));
+        }
     }
     handoff::write(&handoff::path_for(&launch), &text).unwrap();
     assert!(!handoff::discard_unwritten(&launch).unwrap());
@@ -110,7 +124,7 @@ fn a_leftover_template_is_still_a_file_to_edit_rather_than_reseeded() {
     handoff::clear_prepare(&launch).unwrap();
     let (existing, seeded) = handoff::clear_prepare(&launch).unwrap();
     assert!(!seeded);
-    assert!(existing.contains("## Goal"), "{existing}");
+    assert!(existing.contains("## Objective"), "{existing}");
     // It is served as `read` sees it — empty — so the prompt does not claim content
     // the next session would never receive.
     assert!(handoff::read(&launch).is_empty());
@@ -122,7 +136,14 @@ fn only_an_unwritten_body_is_called_unwritten() {
     assert!(handoff::is_unwritten(&handoff::template()));
     let mut filled = String::from("# HANDOFF\n\n");
     for section in handoff::SECTIONS {
-        filled.push_str(&format!("## {section}\n- something real\n\n"));
+        filled.push_str(&format!("## {section}\n"));
+        if *section == "Work State" {
+            for nested in handoff::WORK_STATE_SECTIONS {
+                filled.push_str(&format!("### {nested}\n- something real\n\n"));
+            }
+        } else {
+            filled.push_str("- something real\n\n");
+        }
     }
     assert!(!handoff::is_unwritten(&filled));
 }
