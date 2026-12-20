@@ -64,6 +64,9 @@ async fn a_denied_call_that_repeats_still_leaves_the_transcript_valid() {
     let second = tool_rows[1].content.as_deref().unwrap();
     assert!(first.contains("not a transient failure"), "{first}");
     assert!(second.contains("already refused this turn"), "{second}");
+    // A repeat still names what was refused; the bare shortcut left the model
+    // (and the terminal) with no idea which target the cache matched.
+    assert!(second.contains("permission denied"), "{second}");
 
     // History must be balanced: every assistant tool call has a tool reply.
     for (index, message) in history.iter().enumerate() {

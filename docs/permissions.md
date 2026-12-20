@@ -781,6 +781,18 @@ The intended fix is not to approve it but to use `str_replace`, `read_lines`, or
 `grep`. The rules encode that preference; approving `sed` for the session works
 but goes against the grain of the profile.
 
+### "Why was an outside path refused when the user named it?"
+
+The default profile's `deny_read("/**")`/`deny_write("/**")` rejects every
+absolute path outside the launch directory, `/tmp`, and the skills directory;
+`request_access` is how the model turns that into an approval. A path denial
+therefore names the path the model wrote (plus its resolved target when `~` or a
+symlink changed it) and tells the model to call `request_access` — except for
+`~/.agents/credential`, which stays denied even after a grant. A repeated
+refusal carries the original reason forward, and the repeat cache is cleared
+whenever a user approval or a successful `request_access` grows the rules: a
+path refused earlier in the same turn can become allowed afterwards.
+
 ### "Why did it ask before writing, when reads are fine?"
 
 Reads and writes are gated on different axes. Write *targets* are broadly

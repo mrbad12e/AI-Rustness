@@ -16,7 +16,7 @@ pub(super) const GREP_LINE_MAX_CHARS: usize = 400;
 /// Refusing an oversized file up front matters because the whole file is loaded
 /// before the output is clipped: a 500 MB log or a multi-GB dump spikes RSS and
 /// can trigger the OOM killer (often on the user's editor). Slice such a file
-/// with `bash` (`head`/`tail`/`sed`) or search it with `grep`.
+/// with `bash` (`head`/`tail`) or search it with `grep`.
 pub(super) const MAX_READ_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// A tool the dispatcher can run: name, description and JSON Schema.

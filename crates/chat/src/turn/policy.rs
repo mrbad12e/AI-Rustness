@@ -388,7 +388,11 @@ pub(crate) enum DenialCause<'a> {
     Tool,
     /// The tool is allowed; a program inside its command line was not.
     Programs(&'a [String]),
-    /// Anything else: a target path, a URL, a todo target.
+    /// The tool is allowed but the path it touches is not. Unlike the other
+    /// target denials this can become allowed mid-turn through `request_access`,
+    /// so the message names that next step.
+    Path,
+    /// Anything else: a URL or a todo target.
     Target,
 }
 
@@ -405,6 +409,20 @@ pub(crate) enum DenialCause<'a> {
 pub(crate) fn denied_result(tool_name: &str, reason: &str, cause: DenialCause<'_>) -> String {
     let mut text = refused_result(tool_name, reason);
     if tool_name != "bash" {
+        if cause == DenialCause::Path {
+            // The default profile denies absolute paths outside the launch
+            // directory and /tmp with no way to know the model could ask. Only
+            // say this for ordinary paths: credentials stay denied even after a
+            // grant, so sending the model to request_access for them would just
+            // burn a prompt that cannot succeed.
+            if !reason.contains("/.agents/credential") {
+                text.push_str(
+                    "\nIf this path is outside the launch directory and /tmp, call \
+                     request_access with the directory (and `read` or `write` access) so the \
+                     user can grant it; the built-in tools and bash both need that grant.",
+                );
+            }
+        }
         return text;
     }
     match cause {
@@ -422,7 +440,9 @@ pub(crate) fn denied_result(tool_name: &str, reason: &str, cause: DenialCause<'_
             text.push_str(&format!(
                 "\nThe shell itself is available: only these programs are denied — {} — because a \
                  built-in tool replaces each one. Use read_file, read_lines, grep, list_dir or \
-                 find_files for reading, and str_replace or write_file for editing.",
+                 find_files for reading, and str_replace or write_file for editing. If the file \
+                 is outside the launch directory and /tmp, call request_access with its directory \
+                 first.",
                 names.join(", ")
             ));
         }

@@ -86,3 +86,22 @@ fn a_repeated_denial_is_worded_differently_from_the_first() {
     assert!(repeat.contains("not a transient failure"), "{repeat}");
     assert_ne!(first, repeat);
 }
+
+#[test]
+fn a_denied_path_points_at_request_access_without_offering_it_for_credentials() {
+    let text = crate::turn::denied_result(
+        "list_dir",
+        "permission denied: read /mnt/my_drive/nghia/myenv/bin",
+        crate::turn::DenialCause::Path,
+    );
+    assert!(text.contains("request_access"), "{text}");
+    assert!(text.contains("/mnt/my_drive/nghia/myenv/bin"), "{text}");
+    // The vault stays denied even with a grant, so suggesting request_access for
+    // it would spend a prompt that cannot succeed.
+    let vault = crate::turn::denied_result(
+        "read_file",
+        "permission denied: read /home/user/.agents/credential/config.json",
+        crate::turn::DenialCause::Path,
+    );
+    assert!(!vault.contains("request_access"), "{vault}");
+}

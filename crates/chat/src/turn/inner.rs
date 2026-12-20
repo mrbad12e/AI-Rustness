@@ -583,15 +583,23 @@ pub(super) async fn run_turn_inner<'a>(
             // both arrive as a command-target denial otherwise. `combine` makes
             // either denial final, so testing `tool_verdict` alone is enough.
             let mut verdict = tool_verdict.combine(target_verdict);
+            let path_target = target_action.as_ref().is_some_and(|action| {
+                matches!(
+                    action.kind,
+                    permissions::ActionKind::ReadFile | permissions::ActionKind::WriteFile
+                ) && !action.target.starts_with("todo:")
+            });
             let cause = if verdict != Verdict::Denied {
                 DenialCause::Target
             } else if tool_verdict == Verdict::Denied {
                 DenialCause::Tool
-            } else if denied_programs.is_empty() {
-                // A target that is not a program: a path, a URL, a todo.
-                DenialCause::Target
-            } else {
+            } else if !denied_programs.is_empty() {
                 DenialCause::Programs(&denied_programs)
+            } else if path_target {
+                DenialCause::Path
+            } else {
+                // A target that is not a path or a program: a URL, a todo.
+                DenialCause::Target
             };
             // What the approver is shown, and what a session approval grants.
             // A network grant has no path, so it is shown as the network target
@@ -637,15 +645,25 @@ pub(super) async fn run_turn_inner<'a>(
             // Answered "allow for this project" on a directory request. The
             // grant goes to the user's approvals file, not the session row.
             let mut project_grant = false;
+            // A user allowance inserts a rule (or, for request_access, a
+            // directory grant) that can turn an earlier denial into an allow in
+            // this same turn. Refusals remembered before it are stale.
+            let mut rules_widened = false;
             let denial = match verdict {
                 Verdict::Allowed => None,
-                Verdict::Denied => Some(match &target_action {
-                    Some(action) => format!(
+                Verdict::Denied => Some(match (&target_action, &raw_target_action) {
+                    (Some(action), Some(raw)) if raw.target != action.target => format!(
+                        "permission denied: {} {} (resolved to {})",
+                        action.kind_label(),
+                        raw.target,
+                        action.target
+                    ),
+                    (Some(action), _) => format!(
                         "permission denied: {} {}",
                         action.kind_label(),
                         action.target
                     ),
-                    None => format!("permission denied: tool {}", tool_name),
+                    (None, _) => format!("permission denied: tool {}", tool_name),
                 }),
                 Verdict::Ask => {
                     let request = ApprovalRequest {
@@ -670,8 +688,12 @@ pub(super) async fn run_turn_inner<'a>(
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     };
                     match answer {
-                        Some(Approval::Once) => None,
+                        Some(Approval::Once) => {
+                            rules_widened = true;
+                            None
+                        }
                         Some(Approval::Session) => {
+                            rules_widened = true;
                             if access_request {
                                 // The grant itself becomes the session's
                                 // permission (see `policy_for_session`), so no
@@ -699,6 +721,7 @@ pub(super) async fn run_turn_inner<'a>(
                             request.summary()
                         )),
                         Some(Approval::Project) => {
+                            rules_widened = true;
                             // Both halves: the live rule lets this turn continue
                             // without re-asking, and the file makes the next
                             // session start already approved.
@@ -741,13 +764,21 @@ pub(super) async fn run_turn_inner<'a>(
                     }
                 }
             };
-            // A denial is a policy decision and cannot flip inside a turn: the
-            // rules only grow (an approval inserts one), and the tool axis is
-            // never relaxed here. So a second identical call is already known to
-            // fail, and letting the model ask again costs a full request for
-            // nothing. Measured: one delegation burned four requests in three
-            // seconds re-issuing a denied `ls`, and the burst tripped the
-            // provider's rate limit and killed the run.
+            if rules_widened {
+                denied_tools.clear();
+            }
+            // A denial is a policy decision and normally cannot flip inside a
+            // turn: the rules only grow on approval, and the tool axis is never
+            // relaxed here. So a second identical call against an unchanged
+            // policy is already known to fail, and letting the model ask again
+            // costs a full request for nothing. Measured: one delegation burned
+            // four requests in three seconds re-issuing a denied `ls`, and the
+            // burst tripped the provider's rate limit and killed the run.
+            //
+            // "Only grow" is why the cache is cleared whenever the user allows
+            // something above: approval inserts rules at the front (or a
+            // request_access grant adds a binding), so a path refused before
+            // that can legitimately become allowed afterwards.
             //
             // The refusal is still *recorded* per call, because every tool call
             // needs a result row. It is also still pushed to history: the
@@ -789,7 +820,10 @@ pub(super) async fn run_turn_inner<'a>(
             if let Some((_, _, reason)) = denial_key {
                 guidance.reset_streak();
                 let result_str = if repeat {
-                    refused_result(&call.function.name, "already refused this turn")
+                    refused_result(
+                        &call.function.name,
+                        &format!("already refused this turn: {reason}"),
+                    )
                 } else {
                     denied_result(&call.function.name, &reason, cause)
                 };
@@ -803,9 +837,9 @@ pub(super) async fn run_turn_inner<'a>(
                 *next_seq += 1;
                 if repeat {
                     observer.warning(&format!(
-                        "{} was already refused this turn; telling the model not to \
+                        "{} was already refused this turn ({}); telling the model not to \
                          ask again",
-                        call.function.name
+                        call.function.name, reason
                     ));
                 }
                 history.push(ChatMessage::tool_result(call.id, result_str));
@@ -977,6 +1011,10 @@ pub(super) async fn run_turn_inner<'a>(
                 );
             }
             observer.tool_result(&call.function.name, &result_str, is_error);
+            if tool_name == REQUEST_ACCESS_TOOL && !is_error {
+                // The grant is installed now; a path refused before it is stale.
+                denied_tools.clear();
+            }
 
             // The tool has validated the directory and installed the grant in the
             // process-wide sandbox registry. Only a session approval makes it
