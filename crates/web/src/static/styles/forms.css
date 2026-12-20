@@ -1,0 +1,21 @@
+button { cursor: pointer; padding: 0.3rem 0.7rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+button:hover { border-color: var(--accent); color: var(--accent); }
+button:active { transform: translateY(1px); }
+button.danger { border-color: var(--danger); color: var(--danger); background: transparent; }
+button.danger:hover { background: var(--danger-soft); }
+button[type="submit"] { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 500; }
+button[type="submit"]:hover { filter: brightness(1.1); color: #fff; }
+form { display: flex; flex-direction: column; gap: 0.75rem; }
+label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.8rem; font-weight: 500; color: var(--muted); }
+input, textarea, select { width: 100%; padding: 0.35rem 0.5rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); font-weight: normal; }
+input:focus, textarea:focus, select:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+input[readonly] { opacity: 0.7; cursor: not-allowed; }
+input::placeholder { color: var(--muted); opacity: 0.8; }
+textarea { font-family: ui-monospace, monospace; font-size: 0.85rem; resize: vertical; }
+.buttons { display: flex; gap: 0.5rem; }
+.row { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
+fieldset { border: 1px solid var(--border); border-radius: var(--radius); padding: 0.5rem 0.75rem 0.75rem; margin: 0; }
+legend { font-size: 0.8rem; font-weight: 500; padding: 0 0.25rem; color: var(--muted); }
+.hint { font-size: 0.75rem; color: var(--muted); margin: 0 0 0.5rem; }
+.rule-row { display: grid; grid-template-columns: 8.5rem minmax(0, 1fr) 5.5rem auto; gap: 0.35rem; margin-bottom: 0.35rem; }
+.rule-row button.remove { padding: 0.25rem 0.5rem; }

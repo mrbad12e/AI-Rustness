@@ -30,7 +30,11 @@ If `HARNESS_WEB_TOKEN` is set, every `/api` request must send it in the
 for the token when a request returns 401. If the variable is not set, no token
 is checked. A token is recommended on shared machines.
 
-## Endpoints
+If you are changing the dashboard, keep browser code in the feature modules under
+`crates/web/src/static/`: shared HTTP helpers in `api.js`, editors in `agents.js`,
+`workflows.js`, `mcp.js`, and `metadata.js`, shared permission rows in
+`permissions.js`, and focused CSS files under `styles/`. `app.js` only initializes
+modules. The Rust server embeds each file, so the binary remains self-contained.
 
 All endpoints use JSON. Errors have the shape `{ "error": "...", "detail": "..." }`.
 

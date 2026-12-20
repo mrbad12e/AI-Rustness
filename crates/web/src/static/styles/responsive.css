@@ -1,0 +1,8 @@
+@media (max-width: 800px) {
+  main { grid-template-columns: 1fr; }
+  main > section { border-right: none; border-bottom: 1px solid var(--border); }
+  .metadata-layout { grid-template-columns: 1fr; }
+  .metadata-toolbar { align-items: stretch; flex-direction: column; }
+  .metadata-toolbar .hint { text-align: left; }
+  .rule-row { grid-template-columns: 1fr 1fr; }
+}
