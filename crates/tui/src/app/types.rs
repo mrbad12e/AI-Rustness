@@ -417,32 +417,61 @@ impl Entry {
 
     /// Draws this entry's rows at `width`, or `None` when the caller should
     /// fall back to its blocks.
-    ///
-    /// The tool view was prepared when the update arrived, so nothing here parses
-    /// JSON: re-parsing a `write_file` body or a `bash` script on every frame was
-    /// the most expensive part of a repaint.
     pub(crate) fn draw_rows(
         &self,
         width: usize,
         show_tool_output: bool,
         out: &mut Vec<RenderedLine>,
     ) -> Option<()> {
-        match self.role {
-            Role::ToolCall => {
-                self.tool
-                    .as_ref()?
-                    .view
-                    .draw_request(width, show_tool_output, self.expanded, out)
-            }
+        let frame_style = self.tool_frame_style();
+        let content_width = if frame_style.is_some() && width >= 3 {
+            width - 2
+        } else {
+            width
+        };
+        let start = out.len();
+        let result = match self.role {
+            Role::ToolCall => self.tool.as_ref()?.view.draw_request(
+                content_width,
+                show_tool_output,
+                self.expanded,
+                out,
+            ),
             Role::Tool | Role::Error if self.tool_preview_name().is_some() => {
                 self.tool.as_ref()?.view.draw_result(
-                    width,
+                    content_width,
                     show_tool_output,
                     self.expanded,
                     &self.text,
                     self.role == Role::Error,
                     out,
                 )
+            }
+            _ => None,
+        };
+        if result.is_some()
+            && let Some(style) = frame_style
+        {
+            frame_tool_rows(out, start, width, style);
+        }
+        result
+    }
+
+    fn tool_frame_style(&self) -> Option<Style> {
+        let tool = self.tool.as_ref()?;
+        match (&tool.view, self.role) {
+            (ToolView::Typed(TypedView::Bash { status, .. }), Role::ToolCall) => {
+                Some(bash_style(*status))
+            }
+            (ToolView::Typed(TypedView::StrReplace { .. }), Role::ToolCall)
+            | (ToolView::Typed(TypedView::WriteFile { .. }), Role::ToolCall) => {
+                Some(edit_style(Color::DarkGrey))
+            }
+            (ToolView::Result { name }, Role::Tool) if name == "bash" => {
+                Some(bash_style(BashStatus::Success))
+            }
+            (ToolView::Result { name }, Role::Error) if name == "bash" => {
+                Some(bash_style(BashStatus::Failed))
             }
             _ => None,
         }
@@ -549,7 +578,15 @@ impl ToolView {
             lines.len().min(TOOL_PREVIEW_LINES)
         };
         if shown == 0 {
-            ToolNote::new("  │ (no output)").push(width, out);
+            ToolNote::new("  │ (no output)").push_with_style(
+                width,
+                out,
+                bash_style(if is_error {
+                    BashStatus::Failed
+                } else {
+                    BashStatus::Success
+                }),
+            );
         } else {
             let body: Vec<String> = lines[..shown]
                 .iter()
@@ -753,6 +790,10 @@ impl<'a> ToolRow<'a> {
         out.push(RenderedLine {
             spans: vec![Span::new(clip_with_ellipsis(self.text, width), style)],
         });
+        if style.bg.is_some() {
+            let line = out.last_mut().expect("just pushed tool row");
+            fill_background(&mut line.spans, width, style);
+        }
     }
 }
 
@@ -776,7 +817,8 @@ impl<'a> DiffSide<'a> {
         let shown = self.lines.len().min(DIFF_LINES);
         HardLines::with_style(&self.lines[..shown], self.marker, self.style).draw(width, out);
         if shown < self.lines.len() {
-            ToolNote::new(&format!("  … {} more lines", self.lines.len() - shown)).push(width, out);
+            ToolNote::new(&format!("  … {} more lines", self.lines.len() - shown))
+                .push_with_style(width, out, self.style);
         }
     }
 }
@@ -833,6 +875,42 @@ impl<'a> HardLines<'a> {
             }
         }
     }
+}
+
+fn frame_tool_rows(out: &mut Vec<RenderedLine>, start: usize, width: usize, style: Style) {
+    let inner_width = width.saturating_sub(2);
+    for line in &mut out[start..] {
+        let used = spans_width(&line.spans);
+        if used < inner_width {
+            push_span_merged(
+                &mut line.spans,
+                Span::new(" ".repeat(inner_width - used), style),
+            );
+        }
+        let mut spans = Vec::with_capacity(line.spans.len() + 2);
+        spans.push(Span::new("│", style));
+        spans.extend(std::mem::take(&mut line.spans));
+        spans.push(Span::new("│", style));
+        line.spans = spans;
+    }
+    let horizontal = "─".repeat(inner_width);
+    out.insert(
+        start,
+        RenderedLine {
+            spans: vec![
+                Span::new("┌", style),
+                Span::new(horizontal.clone(), style),
+                Span::new("┐", style),
+            ],
+        },
+    );
+    out.push(RenderedLine {
+        spans: vec![
+            Span::new("└", style),
+            Span::new(horizontal, style),
+            Span::new("┘", style),
+        ],
+    });
 }
 
 fn fill_background(spans: &mut Vec<Span>, width: usize, style: Style) {

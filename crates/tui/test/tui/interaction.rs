@@ -165,6 +165,7 @@ fn clicking_the_todos_pane_title_collapses_and_expands_it() {
 fn mouse_wheel_over_the_pane_scrolls_its_list_not_the_transcript() {
     let mut app = App::new("t");
     let items = (0..20)
+        .rev()
         .map(|index| format!(r#"{{"id":"id{index:08}","title":"task {index}","completed":false}}"#))
         .collect::<Vec<_>>()
         .join(",");

@@ -110,6 +110,24 @@ fn todo_pane_draws_items_titles_and_progress_beside_the_transcript() {
 }
 
 #[test]
+fn todo_pane_draws_items_in_queue_order() {
+    let mut app = App::new("t");
+    app.apply(Update::Todos(todos(&[
+        // Snapshots arrive newest-first from the TODO store; the pane reverses
+        // them so the queue head (the oldest pending item) is shown first.
+        ("bbbb2222", "second queued task", false),
+        ("aaaa1111", "first queued task", false),
+    ])));
+
+    let mut buffer = Vec::new();
+    draw(&mut buffer, &mut app, 120, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&buffer);
+    let first = rendered.find("first queued task").expect("first task");
+    let second = rendered.find("second queued task").expect("second task");
+    assert!(first < second, "TODOs must be FIFO, not LIFO: {rendered}");
+}
+
+#[test]
 fn todo_gauge_leads_the_status_line_and_survives_narrow_terminals() {
     let mut app = App::new("t");
     app.apply(Update::Todos(todos(&[

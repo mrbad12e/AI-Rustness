@@ -19,7 +19,7 @@ use super::draw_text_at;
 use super::progress::ProgressBar;
 use super::wrap::wrap_spans;
 
-/// One owner's slice of the list, in the order its items first appeared.
+/// One owner's slice of the list, in queue order (oldest item first).
 struct Group<'a> {
     owner: &'a str,
     label: &'a str,
@@ -32,7 +32,7 @@ impl Todos {
     /// Owner groups, with the presented session's group first.
     fn groups(&self) -> Vec<Group<'_>> {
         let mut grouped: Vec<Group<'_>> = Vec::new();
-        for item in &self.items {
+        for item in self.items.iter().rev() {
             let index = match grouped.iter().position(|group| group.owner == item.owner) {
                 Some(index) => index,
                 None => {
@@ -71,7 +71,7 @@ impl Todos {
         })
     }
 
-    /// Every row the pane draws for the list, in display order.
+    /// Every row the pane draws for the list, in queue order.
     fn content_lines(&self, width: usize) -> Vec<RenderedLine> {
         let grouped = self.groups();
         let multi = grouped.len() > 1;

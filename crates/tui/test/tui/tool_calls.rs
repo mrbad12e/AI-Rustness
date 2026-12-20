@@ -239,6 +239,44 @@ fn edit_tool_sections_use_the_yellow_background() {
 }
 
 #[test]
+fn tool_sections_are_wrapped_to_the_full_main_width() {
+    let mut app = App::new("t");
+    app.apply(Update::ToolCall {
+        name: "bash".to_string(),
+        arguments: serde_json::json!({"command": "cargo test"}).to_string(),
+    });
+    app.apply(Update::Tool {
+        name: "bash".to_string(),
+        text: "[tool result: bash]\nlong command output".to_string(),
+        is_error: false,
+    });
+    app.apply(Update::ToolCall {
+        name: "str_replace".to_string(),
+        arguments: serde_json::json!({
+            "path": "src/lib.rs",
+            "old_str": "old",
+            "new_str": "new",
+        })
+        .to_string(),
+    });
+
+    let lines = wrapped_lines(app.entries(), 40, app.shows_tool_output()).0;
+    for needle in [
+        "→ bash cargo test",
+        "long command output",
+        "→ str_replace src/lib.rs",
+    ] {
+        let line = lines
+            .iter()
+            .find(|line| line.text().contains(needle))
+            .expect("tool row");
+        assert_eq!(line.width(), 40, "{needle}");
+        assert!(line.text().starts_with('│'), "{needle}: {}", line.text());
+        assert!(line.text().ends_with('│'), "{needle}: {}", line.text());
+    }
+}
+
+#[test]
 fn bash_result_previews_four_lines_then_ctrl_bracket_expands() {
     let mut app = App::new("t");
     app.apply(Update::ToolCall {
@@ -362,7 +400,7 @@ fn long_single_line_bash_expands_below_the_header() {
     assert!(text.contains("Ctrl-] expand"), "{}", text);
     let wrapped = |text: &str| {
         text.lines()
-            .filter(|line| line.starts_with("│ ") && line.contains('x'))
+            .filter(|line| line.starts_with("││ ") && line.contains('x'))
             .count()
     };
     assert_eq!(
