@@ -125,6 +125,13 @@ pub(crate) const TOOL_PREVIEW_LINES: usize = 4;
 /// remainder instead of pinning an unbounded script in memory.
 pub(crate) const TOOL_EXPAND_LINES: usize = 200;
 
+/// The background used to distinguish shell output from reasoning text.
+const BASH_OUTPUT_BACKGROUND: Color = Color::Rgb {
+    r: 128,
+    g: 128,
+    b: 128,
+};
+
 /// Character budget for the retained command body. A command can be one huge
 /// line, so the line cap alone does not bound it.
 const TOOL_BODY_MAX_CHARS: usize = 16 * 1024;
@@ -478,7 +485,16 @@ impl ToolView {
                 .iter()
                 .map(|line| (*line).to_string())
                 .collect();
-            HardLines::new(&body, "│ ", Color::DarkGrey).draw(width, out);
+            HardLines::with_style(
+                &body,
+                "│ ",
+                Style {
+                    fg: Some(Color::DarkGrey),
+                    bg: Some(BASH_OUTPUT_BACKGROUND),
+                    ..Style::default()
+                },
+            )
+            .draw(width, out);
         }
 
         let hidden = lines.len().saturating_sub(shown);
@@ -671,23 +687,26 @@ impl<'a> DiffSide<'a> {
 pub(crate) struct HardLines<'a> {
     lines: &'a [String],
     marker: &'a str,
-    color: Color,
+    style: Style,
 }
 
 impl<'a> HardLines<'a> {
     pub(crate) fn new(lines: &'a [String], marker: &'a str, color: Color) -> Self {
+        Self::with_style(lines, marker, Style::fg(color))
+    }
+
+    pub(crate) fn with_style(lines: &'a [String], marker: &'a str, style: Style) -> Self {
         Self {
             lines,
             marker,
-            color,
+            style,
         }
     }
 
     pub(crate) fn draw(&self, width: usize, out: &mut Vec<RenderedLine>) {
-        let style = Style::fg(self.color);
         let prefix = vec![Span::new(
             clip_to_width(self.marker, width.saturating_sub(1).max(1)),
-            style,
+            self.style,
         )];
         let prefix_width = spans_width(&prefix);
         let available = width.saturating_sub(prefix_width).max(1);
@@ -695,9 +714,9 @@ impl<'a> HardLines<'a> {
         for line in self.lines {
             let expanded = expand_tabs(line);
             if expanded.is_empty() {
-                out.push(RenderedLine {
-                    spans: prefix.clone(),
-                });
+                let mut spans = prefix.clone();
+                fill_background(&mut spans, width, self.style);
+                out.push(RenderedLine { spans });
                 continue;
             }
             let mut rest = expanded;
@@ -705,14 +724,24 @@ impl<'a> HardLines<'a> {
                 let (head, tail) = split_str_at_width(&rest, available);
                 let mut spans = prefix.clone();
                 if !head.is_empty() {
-                    push_span_merged(&mut spans, Span::new(head, style));
+                    push_span_merged(&mut spans, Span::new(head, self.style));
                 }
+                fill_background(&mut spans, width, self.style);
                 out.push(RenderedLine { spans });
                 if tail.is_empty() {
                     break;
                 }
                 rest = tail;
             }
+        }
+    }
+}
+
+fn fill_background(spans: &mut Vec<Span>, width: usize, style: Style) {
+    if style.bg.is_some() {
+        let used = spans_width(spans);
+        if used < width {
+            push_span_merged(spans, Span::new(" ".repeat(width - used), style));
         }
     }
 }

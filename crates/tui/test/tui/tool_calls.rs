@@ -1,4 +1,5 @@
 use super::*;
+use crossterm::style::Color;
 
 #[test]
 fn str_replace_is_drawn_as_a_diff_instead_of_json() {
@@ -108,6 +109,37 @@ fn long_bash_tool_call_previews_four_lines_then_ctrl_bracket_expands() {
     // Clicking again returns to the four-line preview.
     app.toggle_collapse(entry);
     assert!(!rendered(&app).contains("│ echo step-4"));
+}
+
+#[test]
+fn bash_result_uses_a_gray_background_without_changing_thinking_style() {
+    let mut app = App::new("t");
+    app.apply(Update::Thinking("reasoning".to_string()));
+    app.apply(Update::Tool {
+        name: "bash".to_string(),
+        text: "[tool result: bash]\ncommand output".to_string(),
+        is_error: false,
+    });
+
+    let lines = wrapped_lines(app.entries(), 40, app.shows_tool_output()).0;
+    let output = lines
+        .iter()
+        .find(|line| line.text().contains("command output"))
+        .expect("bash output row");
+    assert!(output.spans.iter().all(|span| {
+        span.style.bg
+            == Some(Color::Rgb {
+                r: 128,
+                g: 128,
+                b: 128,
+            })
+    }));
+
+    let thinking = lines
+        .iter()
+        .find(|line| line.text().contains("reasoning"))
+        .expect("thinking row");
+    assert!(thinking.spans.iter().all(|span| span.style.bg.is_none()));
 }
 
 #[test]
