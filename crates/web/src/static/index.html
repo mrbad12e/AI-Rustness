@@ -22,16 +22,72 @@
 
     <section id="editor-panel" aria-label="Editor">
       <form id="metadata-form" class="editor" hidden>
-        <h2>API metadata</h2>
-        <p class="hint">Edit <code>~/.agents/api.json</code>. This file holds provider/model metadata such as supported reasoning effort levels; API keys are stored separately and are never shown here.</p>
-        <label>JSON
-          <textarea id="metadata-contents" rows="24" spellcheck="false" aria-label="API metadata JSON"></textarea>
-        </label>
-        <div class="buttons">
-          <button type="submit">Save metadata</button>
+        <div class="editor-heading">
+          <div>
+            <h2>API metadata</h2>
+            <p class="hint">Describe which reasoning levels each provider/model supports. API keys are stored separately and are never shown here.</p>
+          </div>
           <button id="reload-metadata" type="button">Reload</button>
         </div>
-        <p id="metadata-path" class="hint"></p>
+
+        <div class="metadata-toolbar">
+          <label>Document format
+            <select id="metadata-format">
+              <option value="direct">Direct provider map</option>
+              <option value="wrapped">Wrapped under providers</option>
+            </select>
+          </label>
+          <p id="metadata-path" class="hint"></p>
+        </div>
+
+        <div class="metadata-layout">
+          <fieldset class="metadata-sidebar">
+            <legend>Provider</legend>
+            <select id="metadata-provider" size="7" aria-label="Provider"></select>
+            <button id="new-metadata-provider" type="button">New provider</button>
+
+            <label>Provider name
+              <input id="metadata-provider-name" type="text" placeholder="e.g. openai">
+            </label>
+            <div class="buttons">
+              <button id="save-metadata-provider" type="button">Save provider</button>
+              <button id="delete-metadata-provider" type="button" class="danger">Delete</button>
+            </div>
+          </fieldset>
+
+          <fieldset class="metadata-model-editor">
+            <legend>Model capability</legend>
+            <label>Model
+              <select id="metadata-model" size="6" aria-label="Model"></select>
+            </label>
+            <div class="buttons">
+              <button id="new-metadata-model" type="button">New model</button>
+              <button id="delete-metadata-model" type="button" class="danger">Delete</button>
+            </div>
+            <label>Model ID
+              <input id="metadata-model-id" type="text" placeholder="Exact ID returned by the provider">
+            </label>
+            <label>Documentation URL <span class="optional">(optional)</span>
+              <input id="metadata-model-docs" type="url" placeholder="https://…">
+            </label>
+            <fieldset>
+              <legend>Supported thinking effort</legend>
+              <p class="hint">Select the named levels this model accepts. The order is normalized when saved.</p>
+              <div id="metadata-efforts" class="effort-options"></div>
+            </fieldset>
+            <button id="save-metadata-model" type="button">Save model</button>
+          </fieldset>
+        </div>
+
+        <details class="advanced-metadata">
+          <summary>Advanced JSON</summary>
+          <p class="hint">Use this for metadata fields not represented by the form. Apply JSON to load it into the editor before saving.</p>
+          <textarea id="metadata-contents" rows="12" spellcheck="false" aria-label="API metadata JSON"></textarea>
+          <button id="apply-metadata-json" type="button">Apply JSON to form</button>
+        </details>
+        <div class="buttons">
+          <button type="submit">Save metadata</button>
+        </div>
       </form>
       <form id="agent-form" class="editor">
         <h2 id="agent-title">New agent</h2>
@@ -133,7 +189,10 @@
 
     <section id="side-panel" aria-label="Workflows and MCP servers">
       <div class="panel-head">
-        <h2>API metadata</h2>
+        <div>
+          <h2>API metadata</h2>
+          <p class="panel-hint">Provider/model thinking capabilities</p>
+        </div>
         <button id="edit-metadata" type="button">Edit</button>
       </div>
       <div class="panel-head">

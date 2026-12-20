@@ -548,6 +548,248 @@
 
   // ---------------------------------------------------------- API metadata
 
+  const EFFORTS = [
+    { value: "none", label: "None" },
+    { value: "minimal", label: "Minimal" },
+    { value: "low", label: "Low" },
+    { value: "medium", label: "Medium" },
+    { value: "high", label: "High" },
+    { value: "xhigh", label: "Extra high" },
+    { value: "max", label: "Maximum" },
+  ];
+  let metadataValue = {};
+  let metadataWrapped = false;
+  let selectedMetadataProvider = null;
+  let selectedMetadataModel = null;
+
+  function metadataProviders() {
+    if (metadataWrapped) {
+      if (!metadataValue.providers || typeof metadataValue.providers !== "object" || Array.isArray(metadataValue.providers)) {
+        metadataValue.providers = {};
+      }
+      return metadataValue.providers;
+    }
+    return metadataValue;
+  }
+
+  function providerModels(name) {
+    const providersByName = metadataProviders();
+    const provider = providersByName[name];
+    if (!provider || typeof provider !== "object" || Array.isArray(provider)) {
+      providersByName[name] = { models: {} };
+    } else if (!provider.models || typeof provider.models !== "object" || Array.isArray(provider.models)) {
+      provider.models = {};
+    }
+    return providersByName[name].models;
+  }
+
+  function metadataJson() {
+    return JSON.stringify(metadataValue, null, 2) + "\n";
+  }
+
+  function loadMetadataValue(contents) {
+    const parsed = JSON.parse(contents);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("api.json must contain a JSON object.");
+    }
+    metadataValue = parsed;
+    metadataWrapped = Object.prototype.hasOwnProperty.call(parsed, "providers") &&
+      parsed.providers && typeof parsed.providers === "object" && !Array.isArray(parsed.providers);
+    selectedMetadataProvider = null;
+    selectedMetadataModel = null;
+    renderMetadata();
+  }
+
+  function renderEfforts(values) {
+    const selected = new Set(Array.isArray(values) ? values : []);
+    const container = $("metadata-efforts");
+    container.textContent = "";
+    for (const effort of EFFORTS) {
+      const label = document.createElement("label");
+      label.className = "effort-option";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.value = effort.value;
+      checkbox.checked = selected.has(effort.value);
+      label.appendChild(checkbox);
+      label.appendChild(document.createTextNode(effort.label));
+      container.appendChild(label);
+    }
+  }
+
+  function selectedEfforts() {
+    return Array.from($("metadata-efforts").querySelectorAll("input:checked"), (input) => input.value);
+  }
+
+  function renderMetadataProviders() {
+    const select = $("metadata-provider");
+    select.textContent = "";
+    for (const name of Object.keys(metadataProviders()).sort()) {
+      const option = document.createElement("option");
+      option.value = name;
+      option.textContent = name;
+      select.appendChild(option);
+    }
+    if (selectedMetadataProvider && metadataProviders()[selectedMetadataProvider]) {
+      select.value = selectedMetadataProvider;
+    } else {
+      selectedMetadataProvider = null;
+      select.selectedIndex = -1;
+    }
+    $("metadata-provider-name").value = selectedMetadataProvider || "";
+  }
+
+  function renderMetadataModels() {
+    const select = $("metadata-model");
+    select.textContent = "";
+    const models = selectedMetadataProvider ? providerModels(selectedMetadataProvider) : {};
+    for (const name of Object.keys(models).sort()) {
+      const option = document.createElement("option");
+      option.value = name;
+      option.textContent = name;
+      select.appendChild(option);
+    }
+    if (selectedMetadataModel && models[selectedMetadataModel]) {
+      select.value = selectedMetadataModel;
+      fillMetadataModelForm();
+    } else {
+      selectedMetadataModel = null;
+      select.selectedIndex = -1;
+      clearMetadataModelForm();
+    }
+  }
+
+  function clearMetadataModelForm() {
+    $("metadata-model-id").value = "";
+    $("metadata-model-docs").value = "";
+    renderEfforts([]);
+  }
+
+  function fillMetadataModelForm() {
+    const model = providerModels(selectedMetadataProvider)[selectedMetadataModel] || {};
+    $("metadata-model-id").value = selectedMetadataModel || "";
+    $("metadata-model-docs").value = model.docs || "";
+    renderEfforts(model.efforts || []);
+  }
+
+  function renderMetadata() {
+    $("metadata-format").value = metadataWrapped ? "wrapped" : "direct";
+    renderMetadataProviders();
+    renderMetadataModels();
+    $("metadata-contents").value = metadataJson();
+  }
+
+  function selectMetadataProvider(name) {
+    selectedMetadataProvider = name || null;
+    selectedMetadataModel = null;
+    renderMetadataProviders();
+    renderMetadataModels();
+  }
+
+  function selectMetadataModel(name) {
+    selectedMetadataModel = name || null;
+    renderMetadataModels();
+  }
+
+  function newMetadataProvider() {
+    selectedMetadataProvider = null;
+    selectedMetadataModel = null;
+    renderMetadataProviders();
+    renderMetadataModels();
+    $("metadata-provider-name").focus();
+  }
+
+  function saveMetadataProvider() {
+    const name = $("metadata-provider-name").value.trim();
+    if (!name) {
+      setStatus("Provider name is required.", true);
+      return;
+    }
+    const providersByName = metadataProviders();
+    const oldName = selectedMetadataProvider;
+    if (oldName && oldName !== name) {
+      if (providersByName[name]) {
+        setStatus("A provider with that name already exists.", true);
+        return;
+      }
+      providersByName[name] = providersByName[oldName];
+      delete providersByName[oldName];
+    } else if (!providersByName[name]) {
+      providersByName[name] = { models: {} };
+    }
+    selectedMetadataProvider = name;
+    selectedMetadataModel = null;
+    renderMetadata();
+    setStatus("Provider ready. Add a model capability.");
+  }
+
+  function deleteMetadataProvider() {
+    if (!selectedMetadataProvider) {
+      setStatus("Select a provider to delete.", true);
+      return;
+    }
+    if (!confirm("Delete provider '" + selectedMetadataProvider + "' and all its model metadata?")) return;
+    delete metadataProviders()[selectedMetadataProvider];
+    selectedMetadataProvider = null;
+    selectedMetadataModel = null;
+    renderMetadata();
+    setStatus("Deleted provider metadata.");
+  }
+
+  function newMetadataModel() {
+    if (!selectedMetadataProvider) {
+      setStatus("Select or create a provider first.", true);
+      return;
+    }
+    selectedMetadataModel = null;
+    $("metadata-model").selectedIndex = -1;
+    clearMetadataModelForm();
+    $("metadata-model-id").focus();
+  }
+
+  function saveMetadataModel() {
+    if (!selectedMetadataProvider) {
+      setStatus("Select or create a provider first.", true);
+      return;
+    }
+    const name = $("metadata-model-id").value.trim();
+    if (!name) {
+      setStatus("Model ID is required.", true);
+      return;
+    }
+    const models = providerModels(selectedMetadataProvider);
+    const oldName = selectedMetadataModel;
+    if (oldName && oldName !== name) {
+      if (models[name]) {
+        setStatus("A model with that ID already exists.", true);
+        return;
+      }
+      models[name] = models[oldName];
+      delete models[oldName];
+    }
+    const old = models[name] && typeof models[name] === "object" ? models[name] : {};
+    const model = Object.assign({}, old, { efforts: selectedEfforts() });
+    const docs = $("metadata-model-docs").value.trim();
+    if (docs) model.docs = docs;
+    else delete model.docs;
+    models[name] = model;
+    selectedMetadataModel = name;
+    renderMetadata();
+    setStatus("Saved model capability.");
+  }
+
+  function deleteMetadataModel() {
+    if (!selectedMetadataProvider || !selectedMetadataModel) {
+      setStatus("Select a model to delete.", true);
+      return;
+    }
+    if (!confirm("Delete metadata for '" + selectedMetadataModel + "'?")) return;
+    delete providerModels(selectedMetadataProvider)[selectedMetadataModel];
+    selectedMetadataModel = null;
+    renderMetadata();
+    setStatus("Deleted model metadata.");
+  }
+
   async function loadMetadata() {
     const response = await api("/api/metadata");
     if (!response.ok) {
@@ -555,33 +797,28 @@
       return;
     }
     const document = await response.json();
-    $("metadata-contents").value = document.contents;
+    try {
+      loadMetadataValue(document.contents);
+    } catch (error) {
+      setStatus("Invalid metadata from disk: " + error.message, true);
+      return;
+    }
     $("metadata-path").textContent = document.path;
   }
 
   function editMetadata() {
     showEditor("metadata-form");
-    loadMetadata().then(() => $("metadata-contents").focus());
+    loadMetadata().then(() => $("metadata-provider").focus());
     setStatus("");
   }
 
   async function saveMetadata(event) {
     event.preventDefault();
-    let parsed;
-    try {
-      parsed = JSON.parse($("metadata-contents").value);
-    } catch (error) {
-      setStatus("Invalid JSON: " + error.message, true);
-      return;
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      setStatus("api.json must contain a JSON object.", true);
-      return;
-    }
+    const contents = metadataJson();
     const response = await api("/api/metadata", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ contents: $("metadata-contents").value }),
+      body: JSON.stringify({ contents: contents }),
     });
     if (!response.ok) {
       setStatus(await errorMessage(response), true);
@@ -589,7 +826,17 @@
     }
     const document = await response.json();
     $("metadata-contents").value = document.contents;
+    $("metadata-path").textContent = document.path;
     setStatus("Saved API metadata.");
+  }
+
+  function applyMetadataJson() {
+    try {
+      loadMetadataValue($("metadata-contents").value);
+      setStatus("Applied JSON to the form. Save metadata to write it to disk.");
+    } catch (error) {
+      setStatus("Invalid JSON: " + error.message, true);
+    }
   }
 
   // --------------------------------------------------------------- wiring
@@ -624,7 +871,29 @@
   $("edit-metadata").addEventListener("click", editMetadata);
   $("metadata-form").addEventListener("submit", saveMetadata);
   $("reload-metadata").addEventListener("click", loadMetadata);
+  $("metadata-provider").addEventListener("change", (event) => selectMetadataProvider(event.target.value));
+  $("metadata-model").addEventListener("change", (event) => selectMetadataModel(event.target.value));
+  $("new-metadata-provider").addEventListener("click", newMetadataProvider);
+  $("save-metadata-provider").addEventListener("click", saveMetadataProvider);
+  $("delete-metadata-provider").addEventListener("click", deleteMetadataProvider);
+  $("new-metadata-model").addEventListener("click", newMetadataModel);
+  $("save-metadata-model").addEventListener("click", saveMetadataModel);
+  $("delete-metadata-model").addEventListener("click", deleteMetadataModel);
+  $("apply-metadata-json").addEventListener("click", applyMetadataJson);
+  $("metadata-format").addEventListener("change", (event) => {
+    metadataWrapped = event.target.value === "wrapped";
+    if (metadataWrapped) {
+      const direct = metadataValue;
+      metadataValue = { providers: direct };
+    } else {
+      metadataValue = metadataValue.providers || {};
+    }
+    selectedMetadataProvider = null;
+    selectedMetadataModel = null;
+    renderMetadata();
+  });
 
+  renderEfforts([]);
   clearAgentForm();
   Promise.all([loadProviders(), loadAgents(), loadWorkflows(), loadMcp()]).catch((error) =>
     setStatus(String(error), true)
