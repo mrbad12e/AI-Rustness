@@ -1,16 +1,16 @@
 # `/skill` — installed skills
 
-Project skills live at `<project>/.agents/skills/<name>/SKILL.md`; global
-skills remain at `~/.agents/skills/<name>/SKILL.md`. Invocation and mention
-resolution use project-first precedence: a project skill shadows a same-named
-global skill. `/skill list`, show, edit, remove, palettes and child-agent hints
-use the effective visible set. Management currently targets the resolved project
-copy when one exists, otherwise the global copy. Explicit `--global` management
-and project-default skill creation are not yet exposed by `/skill`.
+`/skill add <name>` creates a skill after choosing a scope. Project
+skills live at `<project>/.agents/skills/<name>/SKILL.md`; global skills remain
+at `~/.agents/skills/<name>/SKILL.md`. Invocation and mention resolution use
+project-first precedence: a project skill shadows a same-named global skill.
+`/skill list`, show, edit, remove, palettes and child-agent hints use the
+ effective visible set.
 
-The session launch directory is the project root. Project-local skill files are
-project data; creating one means creating the directory and `SKILL.md` there.
-Global skill reads remain narrowly permissioned to the global skills subtree.
+`/skill add <name>` creates the chosen scope's skill directory and starter
+`SKILL.md`, then opens it in the editor. The TUI uses a two-row picker like
+`/provider`; the line REPL asks for `p` or `g`. Existing names in either scope
+are not overwritten.
 
 `/skill` runs a task under an installed skill, and lists, reads, edits, or
 removes one. A skill is a directory at `~/.agents/skills/<name>/` (or the
@@ -31,6 +31,7 @@ the last word on the line**.
 | Form | Meaning |
 | --- | --- |
 | `/skill` or `/skill list` | List installed skills (name + `description:` front matter). |
+| `/skill add <name>` | Choose Project or Global in the TUI picker (or enter `p`/`g` in the REPL), create `SKILL.md`, and open it in the editor. |
 | `/skill:<name>` or `/skill <name>` | Read `SKILL.md` into the transcript. |
 | `/skill:<name> <task>` | **Run one turn under the skill** with `task`. |
 | `/skill:<name> show\|use\|load` | Aliases of reading the skill. |

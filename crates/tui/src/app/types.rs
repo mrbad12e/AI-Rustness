@@ -1008,6 +1008,8 @@ pub enum PickerKind {
     Models,
     /// Saved providers offered by `/provider`.
     Providers,
+    /// Storage scope picker for `/skill add`.
+    SkillScope,
     /// Models fetched as the next step of `/provider`.
     ProviderModels,
     Effort,
@@ -1565,6 +1567,9 @@ pub enum Action {
     PickModel(String),
     /// The user chose a level in the `/effort` picker.
     PickEffort(String),
+    /// The user chose a skill storage scope.
+    PickSkillScope(String),
+
     /// The agent creation form reached Done and the user pressed a key to
     /// confirm saving. The caller saves the agent and clears the form.
     AgentFormDone,

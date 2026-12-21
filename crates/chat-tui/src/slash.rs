@@ -84,18 +84,25 @@ impl ChatSession<'_> {
                 match subcommand.report_scoped(&project, &global) {
                     commands::SkillReport::Info(text) => self.info(text),
                     commands::SkillReport::Error(text) => self.error(text),
+                    commands::SkillReport::Add(name) => {
+                        if name.trim().is_empty() {
+                            self.error("Usage: /skill add <name>".to_string());
+                        } else if project.skill_path(&name).is_ok_and(|p| p.exists()) || global.skill_path(&name).is_ok_and(|p| p.exists()) {
+                            self.error(format!("Skill '{}' already exists.", name));
+                        } else {
+                            self.info(format!("Choose storage scope for skill '{}' in the picker.", name));
+                            self.app().open_skill_scopes();
+                            return Ok(CommandOutcome::SkillAdd(name));
+                        }
+                    }
                     commands::SkillReport::Edit(name, scope) => {
-                        return Ok(CommandOutcome::SkillEdit(name, scope))
+                        return Ok(CommandOutcome::SkillEdit(name, scope));
                     }
                     commands::SkillReport::Remove(name, scope) => {
                         self.info(format!("Remove skill '{}' [{} scope]? Type 'y' to confirm, anything else to cancel.", name, if scope == commands::SkillScope::Project { "project" } else { "global" }));
                         return Ok(CommandOutcome::SkillRemove(name, scope));
                     }
-                    // The skill file is already read and the prompt composed; the
-                    // caller runs the turn, because it owns the client and the loop.
-                    commands::SkillReport::Invoke(invocation) => {
-                        return Ok(CommandOutcome::SkillInvoke(invocation));
-                    }
+                    commands::SkillReport::Invoke(invocation) => return Ok(CommandOutcome::SkillInvoke(invocation)),
                 }
             }
             Command::Agent(subcommand) => match subcommand {
@@ -298,6 +305,8 @@ pub(super) enum CommandOutcome {
     Review(Option<String>),
     /// Run the task across several turns; the caller owns the turn runner.
     Loop(commands::LoopRequest),
+    /// `/skill add <name>` is waiting for a project/global choice.
+    SkillAdd(String),
     SkillRemove(String, commands::SkillScope),
     /// Open a skill's `SKILL.md` in `$EDITOR`; the caller owns the terminal.
     SkillEdit(String, commands::SkillScope),

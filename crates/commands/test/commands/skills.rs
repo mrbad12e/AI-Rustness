@@ -35,6 +35,32 @@ fn skill_store_resolves_project_copy_before_global_copy() -> anyhow::Result<()> 
 }
 
 #[test]
+fn creating_a_skill_refuses_to_overwrite_an_existing_skill() -> anyhow::Result<()> {
+    let root = std::env::temp_dir().join(format!("skill-create-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let store = SkillStore::at(root.clone());
+    let path = store.create("demo", "instructions")?;
+    assert_eq!(fs::read_to_string(path)?, "instructions");
+    assert!(store.create("demo", "overwrite").is_err());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn scope_specific_skill_stores_write_to_independent_roots() -> anyhow::Result<()> {
+    let root = std::env::temp_dir().join(format!("skill-scopes-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let project = SkillStore::for_project(root.join("project"));
+    let global = SkillStore::at(root.join("global").join(".agents").join("skills"));
+    let project_path = project.create("local", "project instructions")?;
+    let global_path = global.create("shared", "global instructions")?;
+    assert!(project_path.ends_with("project/.agents/skills/local/SKILL.md"));
+    assert!(global_path.ends_with("global/.agents/skills/shared/SKILL.md"));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn skill_description_reads_front_matter() {
     let content = "---\nname: demo\ndescription: Does the thing\n---\n\n# Demo\n";
     assert_eq!(SkillStore::skill_description(content), "Does the thing");

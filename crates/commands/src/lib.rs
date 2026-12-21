@@ -128,7 +128,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/skill",
         arguments: "<skill-name> [<task>|show|edit|remove]",
-        description: "run a task under an installed skill; /skill list, /skill:<name> shows one",
+        description: "add, run, or manage project/global skills; /skill add asks where to store it",
     },
     CommandSpec {
         name: "/workflow",
@@ -999,14 +999,14 @@ pub enum Command {
 pub enum SkillSubcommand {
     /// `/skill list` — every installed skill.
     List,
+    /// `/skill add <name>` — create a skill after selecting its scope.
+    Add(String),
     /// `/skill:<name>` (or `show`/`use`/`load`) — read a skill's `SKILL.md`.
     Show(String),
     /// `/skill:<name> edit` — open it in `$EDITOR`.
     Edit(String),
     /// `/skill:<name> remove` — delete it after confirmation.
     Remove(String),
-    /// `/skill:<name> <task>` — run the task with the skill's instructions in
-    /// force. Carries the requested name and the task text verbatim.
     Invoke(String, String),
 }
 
@@ -1029,6 +1029,8 @@ pub enum Handled {
     /// Show or prune curated memory; the caller owns the store.
     Memory(MemoryAction),
     New,
+    /// Create a skill after the front end asks for project/global scope.
+    SkillAdd(String),
     /// Activate an agent; the caller applies its system prompt (and possibly
     /// recreates the session if model/provider differ). Carries the agent name.
     AgentActivated(String),
@@ -1194,6 +1196,14 @@ impl SkillSubcommand {
     /// breaks.
     pub fn parse(input: &str, head: &str) -> Self {
         let rest = input[head.len()..].trim_start();
+        if head == "/skill" {
+            if rest.eq_ignore_ascii_case("add") {
+                return SkillSubcommand::Add(String::new());
+            }
+            if let Some(tail) = rest.strip_prefix("add ") {
+                return SkillSubcommand::Add(tail.trim().to_string());
+            }
+        }
         let (name, rest) = match head.strip_prefix("/skill:") {
             Some(attached) if !attached.is_empty() => (attached.to_string(), rest),
             _ => match rest.split_once(char::is_whitespace) {
@@ -1354,6 +1364,7 @@ fn defuse(text: &str, closing_tags: &[&str]) -> String {
 pub enum SkillReport {
     Info(String),
     Error(String),
+    Add(String),
     Edit(String, SkillScope),
     Remove(String, SkillScope),
     Invoke(SkillInvocation),
@@ -1362,6 +1373,7 @@ pub enum SkillReport {
 impl SkillSubcommand {
     pub fn report_scoped(&self, project: &SkillStore, global: &SkillStore) -> SkillReport {
         match self {
+            SkillSubcommand::Add(name) => SkillReport::Add(name.clone()),
             SkillSubcommand::Invoke(requested, task) => {
                 SkillStore::resolve_invocation_scoped(project, global, requested, task)
                     .map(SkillReport::Invoke)
@@ -1440,6 +1452,9 @@ impl SkillSubcommand {
     /// TUI can present the result their own way.
     pub fn report(&self, skills: &SkillStore) -> SkillReport {
         match self {
+            SkillSubcommand::Add(_) => SkillReport::Error(
+                "Skill creation requires choosing a scope in the front end.".to_string(),
+            ),
             SkillSubcommand::List => match skills.list() {
                 Ok(listed) => SkillReport::Info(skills.list_text(&listed)),
                 Err(error) => SkillReport::Error(format!("Could not list skills: {:#}", error)),
@@ -1814,6 +1829,9 @@ impl SkillStore {
     /// Creates project-local skills under `<project>/.agents/skills/<name>/`.
     pub fn create(&self, name: &str, content: &str) -> Result<PathBuf> {
         let path = self.skill_path(name)?;
+        if path.exists() {
+            anyhow::bail!("skill '{}' already exists at {}", name, path.display());
+        }
         let dir = path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("invalid skill path"))?;
@@ -2402,6 +2420,10 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
             match subcommand.report_scoped(&project, &cx.skills) {
                 SkillReport::Info(text) => println!("{}", text),
                 SkillReport::Error(text) => println!("{}", text),
+                SkillReport::Add(name) => println!(
+                    "Skill creation is available in the interactive REPL/TUI: /skill add <name> (then choose project or global). Name: {}",
+                    name
+                ),
                 SkillReport::Edit(name, scope) => {
                     let selected = if scope == SkillScope::Project {
                         &project

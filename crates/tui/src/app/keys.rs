@@ -59,6 +59,9 @@ impl App {
                     PickerKind::ProviderModels => {
                         return Some(Action::PickProviderModel(choice.id.clone()));
                     }
+                    PickerKind::SkillScope => {
+                        return Some(Action::PickSkillScope(choice.id.clone()));
+                    }
                     PickerKind::Providers => return Some(Action::PickProvider(choice.id.clone())),
                     PickerKind::Effort => return Some(Action::PickEffort(choice.id.clone())),
                 }

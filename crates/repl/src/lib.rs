@@ -1246,6 +1246,46 @@ pub async fn run_chat(
                 Handled::Models => ctx.models().await?,
                 Handled::Review(path) => ctx.review(path.as_deref()).await?,
                 Handled::Loop(request) => ctx.run_loop(request).await?,
+                Handled::SkillAdd(name) => {
+                    println!(
+                        "Choose where to store skill '{}': [p]roject or [g]lobal?",
+                        name
+                    );
+                    let choice = prompt("Scope [p/g]: ")?;
+                    let (root, label) = if choice.trim().eq_ignore_ascii_case("g")
+                        || choice.trim().eq_ignore_ascii_case("global")
+                    {
+                        (commands::SkillStore::default()?, "global")
+                    } else {
+                        (
+                            commands::SkillStore::for_project(&current_session.cwd),
+                            "project",
+                        )
+                    };
+                    if root.skill_path(&name)?.exists() {
+                        eprintln!("Skill '{}' already exists in {} scope.", name, label);
+                    } else {
+                        let content = format!(
+                            "---\nname: {}\ndescription: \"\"\n---\n\n# {}\n\nAdd your instructions here.\n",
+                            name, name
+                        );
+                        let path = root.create(&name, &content)?;
+                        println!(
+                            "Created {} skill at {}. Opening editor...",
+                            label,
+                            path.display()
+                        );
+                        let editor = std::env::var("VISUAL")
+                            .or_else(|_| std::env::var("EDITOR"))
+                            .unwrap_or_else(|_| "vi".to_string());
+                        std::process::Command::new("sh")
+                            .arg("-c")
+                            .arg(format!("{} \\\"$1\\\"", editor))
+                            .arg("sh")
+                            .arg(path)
+                            .status()?;
+                    }
+                }
                 Handled::SkillInvoke(invocation) => ctx.skill(invocation).await?,
                 Handled::WorkflowDraft { name, draft } => ctx.workflow_draft(&name, &draft)?,
                 Handled::WorkflowEdit(workflow) => ctx.workflow_edit(&workflow)?,

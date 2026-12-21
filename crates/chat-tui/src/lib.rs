@@ -111,6 +111,8 @@ pub(crate) struct LoopState {
     generation: Option<AgentGeneration>,
     pending_skill_remove: Option<(String, commands::SkillScope)>,
     pending_skill_edit: Option<(String, commands::SkillScope)>,
+    /// `/skill add` waiting on the project/global picker.
+    pending_skill_add: Option<String>,
     /// A `/workflow add` draft waiting for a `y` confirmation.
     pending_workflow_draft: Option<(String, commands::WorkflowDraft)>,
     /// A `/workflow edit` waiting for `$EDITOR`.
@@ -420,6 +422,18 @@ pub async fn run_chat(
             dirty |= handle_rewind(&mut chat, seq, &mut context_alert);
         }
 
+        if let Some(scope) = polled.pick_skill_scope.take() {
+            if let Some(name) = state.pending_skill_add.take() {
+                let scope = if scope == commands::SkillScope::Global {
+                    "global"
+                } else {
+                    "project"
+                };
+                create_skill(&mut chat, &name, scope, &reader);
+                dirty = true;
+            }
+        }
+
         if let Some((name, scope)) = state.pending_skill_edit.take() {
             run_editor(&name, scope, &mut chat, &reader);
             dirty = true;
@@ -654,6 +668,50 @@ fn handle_rewind(
         Err(error) => chat.error(format!("Could not rewind: {:#}", error)),
     }
     true
+}
+
+fn create_skill(chat: &mut ChatSession<'_>, name: &str, scope: &str, reader: &EventReader) {
+    let store = if scope == "global" {
+        match commands::SkillStore::default() {
+            Ok(store) => store,
+            Err(error) => {
+                chat.error(format!("Could not open global skill store: {error:#}"));
+                return;
+            }
+        }
+    } else {
+        commands::SkillStore::for_project(
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        )
+    };
+    let content = format!(
+        "---\nname: {name}\ndescription: \"\"\n---\n\n# {name}\n\nAdd your instructions here.\n"
+    );
+    match store.create(name, &content) {
+        Ok(path) => match store.edit_command(name) {
+            Ok((mut command, _)) => {
+                reader.pause();
+                let result = chat.terminal().run_external(&mut command);
+                reader.resume();
+                match result {
+                    Ok(true) => chat.info(format!("Created {scope} skill at {}.", path.display())),
+                    Ok(false) => chat.warning(format!(
+                        "Created skill at {}, but the editor exited with an error.",
+                        path.display()
+                    )),
+                    Err(error) => chat.error(format!(
+                        "Created skill at {}, but could not run editor: {error}",
+                        path.display()
+                    )),
+                }
+            }
+            Err(error) => chat.error(format!(
+                "Created skill at {}, but could not open editor: {error:#}",
+                path.display()
+            )),
+        },
+        Err(error) => chat.error(format!("Could not create skill '{}': {error:#}", name)),
+    }
 }
 
 /// Opens a skill's `SKILL.md` in the user's editor.

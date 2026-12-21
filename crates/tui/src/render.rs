@@ -747,6 +747,9 @@ impl<'a> StatusBar<'a> {
                 PickerKind::Providers => {
                     "Choose a provider  ·  ↑/↓ move  ·  Enter select  ·  Esc cancel"
                 }
+                PickerKind::SkillScope => {
+                    "Skill scope  ·  ↑/↓ move  ·  Enter select  ·  Esc cancel"
+                }
                 PickerKind::Effort => "Effort  ·  ↑/↓ move  ·  Enter select  ·  Esc close",
             }));
         }

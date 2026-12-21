@@ -386,6 +386,11 @@ async fn run_command(
             )
             .await
         }
+        CommandOutcome::SkillAdd(name) => {
+            state.pending_skill_add = Some(name);
+            chat.app().open_skill_scopes();
+            Ok(SubmissionResult::Continue)
+        }
         CommandOutcome::SkillRemove(name, scope) => {
             state.pending_skill_remove = Some((name, scope));
             Ok(SubmissionResult::Continue)
