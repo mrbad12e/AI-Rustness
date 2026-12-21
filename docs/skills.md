@@ -1,12 +1,16 @@
 # `/skill` — installed skills
 
-Project skills can also live at `<project>/.agents/skills/<name>/SKILL.md`.
-The project root is the session launch directory. `SkillStore::for_project`
-provides an explicit project-local store, while existing slash-command and
-mention flows still use the global store. This storage helper does not yet make
-project skills resolvable from every invocation path; global behavior remains
-unchanged until those callers are migrated. Project data should be managed as
-files rather than through slash commands for now.
+Project skills live at `<project>/.agents/skills/<name>/SKILL.md`; global
+skills remain at `~/.agents/skills/<name>/SKILL.md`. Invocation and mention
+resolution use project-first precedence: a project skill shadows a same-named
+global skill. `/skill list`, show, edit, remove, palettes and child-agent hints
+use the effective visible set. Management currently targets the resolved project
+copy when one exists, otherwise the global copy. Explicit `--global` management
+and project-default skill creation are not yet exposed by `/skill`.
+
+The session launch directory is the project root. Project-local skill files are
+project data; creating one means creating the directory and `SKILL.md` there.
+Global skill reads remain narrowly permissioned to the global skills subtree.
 
 `/skill` runs a task under an installed skill, and lists, reads, edits, or
 removes one. A skill is a directory at `~/.agents/skills/<name>/` (or the

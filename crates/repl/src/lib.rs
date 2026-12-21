@@ -80,24 +80,24 @@ async fn handle_mcp(action: commands::McpAction) -> Result<String, String> {
 /// meaning in `--prompt` (a literal message), and widening that here would make
 /// `--prompt "/help"` a different program from today's.
 fn skill_invocation_from_line(text: &str) -> Option<commands::SkillInvocation> {
-    let store = commands::SkillStore::default().ok()?;
+    let global = commands::SkillStore::default().ok()?;
+    let project = commands::SkillStore::for_project(std::env::current_dir().ok()?);
     match commands::Command::parse(text) {
-        Some(commands::Command::Skill(subcommand)) => match subcommand.report(&store) {
-            commands::SkillReport::Invoke(invocation) => Some(invocation),
-            commands::SkillReport::Error(message) => {
-                eprintln!("{}", message);
-                None
+        Some(commands::Command::Skill(commands::SkillSubcommand::Invoke(name, task))) => {
+            match commands::SkillStore::resolve_invocation_scoped(&project, &global, &name, &task) {
+                Ok(invocation) => Some(invocation),
+                Err(message) => {
+                    eprintln!("{}", message);
+                    None
+                }
             }
-            // `list`, `show`, `edit`, `remove`: management, not a turn. Leaving
-            // them as text would send `/skill list` to the model as prose.
-            _ => {
-                eprintln!(
-                    "--prompt: only /skill:<name> <task> runs a skill; use the interactive \
-                     session for /skill list, show, edit, and remove."
-                );
-                None
-            }
-        },
+        }
+        Some(commands::Command::Skill(_)) => {
+            eprintln!(
+                "--prompt: only /skill:<name> <task> runs a skill; use the interactive session for management."
+            );
+            None
+        }
         _ => None,
     }
 }

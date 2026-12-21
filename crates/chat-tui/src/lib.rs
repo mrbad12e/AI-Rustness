@@ -109,8 +109,8 @@ pub(crate) struct LoopState {
     cancel: CancelToken,
     /// An in-flight agent-form system-prompt generation.
     generation: Option<AgentGeneration>,
-    pending_skill_remove: Option<String>,
-    pending_skill_edit: Option<String>,
+    pending_skill_remove: Option<(String, commands::SkillScope)>,
+    pending_skill_edit: Option<(String, commands::SkillScope)>,
     /// A `/workflow add` draft waiting for a `y` confirmation.
     pending_workflow_draft: Option<(String, commands::WorkflowDraft)>,
     /// A `/workflow edit` waiting for `$EDITOR`.
@@ -420,8 +420,8 @@ pub async fn run_chat(
             dirty |= handle_rewind(&mut chat, seq, &mut context_alert);
         }
 
-        if let Some(name) = state.pending_skill_edit.take() {
-            run_editor(&name, &mut chat, &reader);
+        if let Some((name, scope)) = state.pending_skill_edit.take() {
+            run_editor(&name, scope, &mut chat, &reader);
             dirty = true;
         }
 
@@ -660,8 +660,26 @@ fn handle_rewind(
 ///
 /// The editor needs raw mode off and stdin, so the background reader is paused
 /// for the duration or it steals the editor's keystrokes.
-fn run_editor(name: &str, chat: &mut ChatSession<'_>, reader: &EventReader) {
-    let outcome = match commands::SkillStore::default().and_then(|store| store.edit_command(name)) {
+fn run_editor(
+    name: &str,
+    scope: commands::SkillScope,
+    chat: &mut ChatSession<'_>,
+    reader: &EventReader,
+) {
+    let store = if scope == commands::SkillScope::Project {
+        commands::SkillStore::for_project(
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        )
+    } else {
+        match commands::SkillStore::default() {
+            Ok(store) => store,
+            Err(error) => {
+                chat.error(format!("Could not open skill store: {error:#}"));
+                return;
+            }
+        }
+    };
+    let outcome = match store.edit_command(name) {
         Ok((mut command, path)) => {
             // The editor needs raw mode off and stdin, so the background reader is
             // paused for the duration or it steals the editor's keystrokes.

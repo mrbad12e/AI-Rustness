@@ -20,11 +20,7 @@ fn check_file_size(path: &str, tool: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn read_file(
-    path: &str,
-    start: usize,
-    end: Option<usize>,
-) -> Result<String, String> {
+pub(super) fn read_file(path: &str, start: usize, end: Option<usize>) -> Result<String, String> {
     check_file_size(path, "read_file")?;
     let content = fs::read_to_string(path).map_err(|e| format!("read_file({}): {}", path, e))?;
     let total = content.lines().count();

@@ -1354,12 +1354,88 @@ fn defuse(text: &str, closing_tags: &[&str]) -> String {
 pub enum SkillReport {
     Info(String),
     Error(String),
-    Edit(String),
-    Remove(String),
+    Edit(String, SkillScope),
+    Remove(String, SkillScope),
     Invoke(SkillInvocation),
 }
 
 impl SkillSubcommand {
+    pub fn report_scoped(&self, project: &SkillStore, global: &SkillStore) -> SkillReport {
+        match self {
+            SkillSubcommand::Invoke(requested, task) => {
+                SkillStore::resolve_invocation_scoped(project, global, requested, task)
+                    .map(SkillReport::Invoke)
+                    .unwrap_or_else(SkillReport::Error)
+            }
+            SkillSubcommand::List => {
+                let mut list = project.list().unwrap_or_default();
+                let project_names: Vec<_> = list.iter().map(|s| s.name.clone()).collect();
+                list.extend(
+                    global
+                        .list()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|s| !project_names.contains(&s.name)),
+                );
+                list.sort_by(|a, b| a.name.cmp(&b.name));
+                SkillReport::Info(global.list_text(&list))
+            }
+            _ => {
+                let requested = match self {
+                    SkillSubcommand::Show(n)
+                    | SkillSubcommand::Edit(n)
+                    | SkillSubcommand::Remove(n) => n,
+                    _ => unreachable!(),
+                };
+                let found = project.matches(requested).unwrap_or_default();
+                let (store, scope, matches) = if !found.is_empty() {
+                    (project, SkillScope::Project, found)
+                } else {
+                    (
+                        global,
+                        SkillScope::Global,
+                        global.matches(requested).unwrap_or_default(),
+                    )
+                };
+                if matches.len() != 1 {
+                    return SkillReport::Error(if matches.is_empty() {
+                        format!("No skill named '{}'. Run /skill list.", requested)
+                    } else {
+                        format!(
+                            "'{}' matches {} skills: {}",
+                            requested,
+                            matches.len(),
+                            matches.join(", ")
+                        )
+                    });
+                }
+                let name = matches[0].clone();
+                match self {
+                    SkillSubcommand::Show(_) => store
+                        .read(&name)
+                        .map(|body| {
+                            SkillReport::Info(format!(
+                                "\\n=== Skill: {} [{}] ===\\n{}",
+                                name,
+                                if scope == SkillScope::Project {
+                                    "project"
+                                } else {
+                                    "global"
+                                },
+                                body
+                            ))
+                        })
+                        .unwrap_or_else(|e| {
+                            SkillReport::Error(format!("Could not read skill: {e:#}"))
+                        }),
+                    SkillSubcommand::Edit(_) => SkillReport::Edit(name, scope),
+                    SkillSubcommand::Remove(_) => SkillReport::Remove(name, scope),
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
     /// Applies this subcommand against `skills`. Never prints, so the REPL and the
     /// TUI can present the result their own way.
     pub fn report(&self, skills: &SkillStore) -> SkillReport {
@@ -1381,11 +1457,11 @@ impl SkillSubcommand {
             },
             SkillSubcommand::Edit(requested) => match skills.resolve(requested) {
                 Err(message) => SkillReport::Error(message),
-                Ok(name) => SkillReport::Edit(name),
+                Ok(name) => SkillReport::Edit(name, SkillScope::Global),
             },
             SkillSubcommand::Remove(requested) => match skills.resolve(requested) {
                 Err(message) => SkillReport::Error(message),
-                Ok(name) => SkillReport::Remove(name),
+                Ok(name) => SkillReport::Remove(name, SkillScope::Global),
             },
             SkillSubcommand::Invoke(requested, task) => {
                 match skills.resolve_invocation(requested, task) {
@@ -1655,7 +1731,66 @@ impl SkillStore {
         Self::at(project_root.as_ref().join(".agents").join("skills"))
     }
 
-    /// Resolves an exact name project-first, falling back to the global store.
+    /// Resolves a requested name against the effective project/global set.
+    /// Project names shadow global names, including during loose matching.
+    pub fn resolve_invocation_scoped(
+        project: &Self,
+        global: &Self,
+        requested: &str,
+        task: &str,
+    ) -> std::result::Result<SkillInvocation, String> {
+        let project_names: Vec<String> = project
+            .list()
+            .map_err(|e| format!("{e:#}"))?
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        let global_names: Vec<String> = global
+            .list()
+            .map_err(|e| format!("{e:#}"))?
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        let mut names = project_names.clone();
+        names.extend(
+            global_names
+                .into_iter()
+                .filter(|name| !project_names.contains(name)),
+        );
+        let matches = match_skill_names(&names, requested);
+        if matches.is_empty() {
+            return Err(format!(
+                "No skill named '{}'. Run /skill list to see what is installed.",
+                requested
+            ));
+        }
+        if matches.len() != 1 {
+            return Err(format!(
+                "'{}' matches {} skills: {}. Use the full name.",
+                requested,
+                matches.len(),
+                matches.join(", ")
+            ));
+        }
+        let name = matches[0].clone();
+        let store = if project_names.contains(&name) {
+            project
+        } else {
+            global
+        };
+        let path = store.skill_path(&name).map_err(|e| format!("{e:#}"))?;
+        let instructions = store
+            .read(&name)
+            .map_err(|e| format!("Could not read skill '{}': {e:#}", name))?;
+        Ok(SkillInvocation {
+            name,
+            task: task.to_string(),
+            path,
+            instructions,
+        })
+    }
+
+    /// Exact name project-first then global; returned store names the source.
     /// The returned store identifies the scope that reads/edits/removes must use.
     pub fn resolve_store(
         project: &Self,
@@ -1674,6 +1809,17 @@ impl SkillStore {
 
     pub fn at(root: PathBuf) -> Self {
         Self { root }
+    }
+
+    /// Creates project-local skills under `<project>/.agents/skills/<name>/`.
+    pub fn create(&self, name: &str, content: &str) -> Result<PathBuf> {
+        let path = self.skill_path(name)?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("invalid skill path"))?;
+        fs::create_dir_all(dir)?;
+        fs::write(&path, content)?;
+        Ok(path)
     }
 
     /// Where installed skills live.
@@ -1763,25 +1909,9 @@ impl SkillStore {
     /// Resolves a partial skill name (or a case-insensitive match) to installed
     /// skill names: an exact name wins, otherwise a unique prefix/segment match is
     /// accepted. This keeps a long list of long names from forcing exact typing.
-    pub fn matches(&self, skill: &str) -> Result<Vec<String>> {
-        let needle = skill.to_ascii_lowercase();
-        let skills = self.list()?;
-        let names: Vec<String> = skills.into_iter().map(|skill| skill.name).collect();
-        if names.iter().any(|name| name == skill) {
-            return Ok(vec![skill.to_string()]);
-        }
-        let prefix: Vec<String> = names
-            .iter()
-            .filter(|name| name.to_ascii_lowercase().starts_with(&needle))
-            .cloned()
-            .collect();
-        if !prefix.is_empty() {
-            return Ok(prefix);
-        }
-        Ok(names
-            .into_iter()
-            .filter(|name| name.to_ascii_lowercase().contains(&needle))
-            .collect())
+    fn matches(&self, skill: &str) -> Result<Vec<String>> {
+        let names: Vec<String> = self.list()?.into_iter().map(|info| info.name).collect();
+        Ok(match_skill_names(&names, skill))
     }
 
     /// Resolves a typed name to a single installed skill, listing candidates when
@@ -1917,6 +2047,26 @@ impl SkillStore {
     }
 }
 
+fn match_skill_names(names: &[String], skill: &str) -> Vec<String> {
+    let needle = skill.to_ascii_lowercase();
+    if names.iter().any(|name| name == skill) {
+        return vec![skill.to_string()];
+    }
+    let prefix: Vec<String> = names
+        .iter()
+        .filter(|name| name.to_ascii_lowercase().starts_with(&needle))
+        .cloned()
+        .collect();
+    if !prefix.is_empty() {
+        return prefix;
+    }
+    names
+        .iter()
+        .filter(|name| name.to_ascii_lowercase().contains(&needle))
+        .cloned()
+        .collect()
+}
+
 /// Picks the editor for `/skill:<name> edit`: `$VISUAL`, then `$EDITOR`, then
 /// `vi`.
 pub fn editor_command() -> String {
@@ -2015,6 +2165,7 @@ pub struct CommandContext<'a> {
     pub session: &'a Session,
     pub history: &'a [ChatMessage],
     pub skills: SkillStore,
+    pub project_skills: SkillStore,
     pub workflows: WorkflowStore,
 }
 
@@ -2032,6 +2183,7 @@ impl<'a> CommandContext<'a> {
             session,
             history,
             skills: SkillStore::default()?,
+            project_skills: SkillStore::for_project(&session.cwd),
             workflows: WorkflowStore::default()?,
         })
     }
@@ -2246,24 +2398,43 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
             Ok(Handled::Done)
         }
         Some(Command::Skill(subcommand)) => {
-            match subcommand.report(&cx.skills) {
+            let project = SkillStore::for_project(&cx.session.cwd);
+            match subcommand.report_scoped(&project, &cx.skills) {
                 SkillReport::Info(text) => println!("{}", text),
                 SkillReport::Error(text) => println!("{}", text),
-                SkillReport::Edit(name) => match cx.skills.edit(&name) {
-                    Ok(path) => println!("Edited {}.", path.display()),
-                    Err(error) => println!("Could not edit skill '{}': {:#}", name, error),
-                },
-                SkillReport::Remove(name) => {
-                    if confirm(&format!("Remove skill '{}'? [y/N]: ", name))? {
-                        match cx.skills.remove(&name) {
+                SkillReport::Edit(name, scope) => {
+                    let selected = if scope == SkillScope::Project {
+                        &project
+                    } else {
+                        &cx.skills
+                    };
+                    match selected.edit(&name) {
+                        Ok(path) => println!("Edited {}.", path.display()),
+                        Err(error) => println!("Could not edit skill '{}': {:#}", name, error),
+                    }
+                }
+                SkillReport::Remove(name, scope) => {
+                    let selected = if scope == SkillScope::Project {
+                        &project
+                    } else {
+                        &cx.skills
+                    };
+                    if confirm(&format!(
+                        "Remove skill '{}' ({} scope)? [y/N]: ",
+                        name,
+                        if scope == SkillScope::Project {
+                            "project"
+                        } else {
+                            "global"
+                        }
+                    ))? {
+                        match selected.remove(&name) {
                             Ok(true) => println!("Skill '{}' removed.", name),
                             Ok(false) => println!("Skill '{}' not found.", name),
                             Err(error) => {
                                 println!("Could not remove skill '{}': {:#}", name, error)
                             }
                         }
-                    } else {
-                        println!("Skill '{}' kept.", name);
                     }
                 }
                 // A skill invocation is a turn, and this function has no chat
@@ -2325,7 +2496,9 @@ fn handle_agent(subcommand: AgentSubcommand, project_root: &std::path::Path) -> 
         if let Some(agent) = project_store.get(name)? {
             Ok(Some((project_store.clone(), agent)))
         } else {
-            Ok(global_store.get(name)?.map(|agent| (global_store.clone(), agent)))
+            Ok(global_store
+                .get(name)?
+                .map(|agent| (global_store.clone(), agent)))
         }
     };
     match subcommand {
@@ -2344,8 +2517,15 @@ fn handle_agent(subcommand: AgentSubcommand, project_root: &std::path::Path) -> 
                 for agent in &agents {
                     let model = agent.model.as_deref().unwrap_or("-");
                     let provider = agent.provider.as_deref().unwrap_or("-");
-                    let scope = if project_store.get(&agent.name)?.is_some() { "project" } else { "global" };
-                    println!("  {} [{}] — {} (model: {}, provider: {})", agent.name, scope, agent.description, model, provider);
+                    let scope = if project_store.get(&agent.name)?.is_some() {
+                        "project"
+                    } else {
+                        "global"
+                    };
+                    println!(
+                        "  {} [{}] — {} (model: {}, provider: {})",
+                        agent.name, scope, agent.description, model, provider
+                    );
                 }
             }
             Ok(Handled::Done)
@@ -2375,7 +2555,11 @@ fn handle_agent(subcommand: AgentSubcommand, project_root: &std::path::Path) -> 
         }
         AgentSubcommand::Add(name) => Ok(Handled::AgentAdd(name)),
         AgentSubcommand::Remove(name) => {
-            let store = if project_store.get(&name)?.is_some() { &project_store } else { &global_store };
+            let store = if project_store.get(&name)?.is_some() {
+                &project_store
+            } else {
+                &global_store
+            };
             match store.delete(&name) {
                 Ok(true) => println!("Agent '{}' deleted.", name),
                 Ok(false) => println!("Agent '{}' not found.", name),

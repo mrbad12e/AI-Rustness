@@ -41,9 +41,15 @@ fn project_agent_shadows_global_agent_without_mutating_global_store() -> Result<
     let resolved = AgentStore::resolve(&project.0, &global_store, "reviewer")?.unwrap();
     assert_eq!(resolved.0.system_prompt, "project");
     assert_eq!(resolved.1, AgentScope::Project);
-    assert_eq!(global_store.get("reviewer")?.unwrap().system_prompt, "global");
+    assert_eq!(
+        global_store.get("reviewer")?.unwrap().system_prompt,
+        "global"
+    );
     assert!(project_store.delete("reviewer")?);
-    assert_eq!(global_store.get("reviewer")?.unwrap().system_prompt, "global");
+    assert_eq!(
+        global_store.get("reviewer")?.unwrap().system_prompt,
+        "global"
+    );
     Ok(())
 }
 

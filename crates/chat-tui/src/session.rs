@@ -640,17 +640,16 @@ impl ChatSession<'_> {
 /// Registers the installed skill names with the input palette so `/skill:<name>`
 /// can be completed instead of typed from a long list of long names.
 pub(super) fn set_skill_entries(app: &mut App) {
-    let entries = match commands::SkillStore::default().and_then(|store| store.list()) {
-        Ok(skills) => skills
-            .into_iter()
-            .map(|skill| CommandEntry {
-                name: skill.name,
-                arguments: String::new(),
-                description: skill.description,
-            })
-            .collect(),
-        Err(_) => Vec::new(),
-    };
+    let entries = app::mentions::installed_skills_for(
+        &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+    )
+    .into_iter()
+    .map(|skill| CommandEntry {
+        name: skill.name,
+        arguments: String::new(),
+        description: skill.description,
+    })
+    .collect();
     app.set_skills(entries);
 }
 

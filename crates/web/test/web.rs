@@ -757,4 +757,3 @@ async fn mcp_masked_value_without_stored_secret_is_rejected() {
     assert!(body.get("detail").is_some());
     assert!(!project_mcp.join("fresh.json").exists());
 }
-

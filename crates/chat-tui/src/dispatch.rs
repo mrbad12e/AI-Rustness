@@ -32,8 +32,8 @@ pub(super) async fn run_submission(
     if let Some((plan, memory)) = state.pending_memorize.take() {
         return Ok(apply_memorize_confirmation(chat, &plan, &memory, &text));
     }
-    if let Some(name) = state.pending_skill_remove.take() {
-        return Ok(confirm_skill_remove(chat, &name, &text));
+    if let Some((name, scope)) = state.pending_skill_remove.take() {
+        return Ok(confirm_skill_remove(chat, &name, scope, &text));
     }
     if let Some((name, draft)) = state.pending_workflow_draft.take() {
         return Ok(confirm_workflow_draft(chat, &name, &draft, &text));
@@ -386,12 +386,12 @@ async fn run_command(
             )
             .await
         }
-        CommandOutcome::SkillRemove(name) => {
-            state.pending_skill_remove = Some(name);
+        CommandOutcome::SkillRemove(name, scope) => {
+            state.pending_skill_remove = Some((name, scope));
             Ok(SubmissionResult::Continue)
         }
-        CommandOutcome::SkillEdit(name) => {
-            state.pending_skill_edit = Some(name);
+        CommandOutcome::SkillEdit(name, scope) => {
+            state.pending_skill_edit = Some((name, scope));
             Ok(SubmissionResult::Continue)
         }
         CommandOutcome::SkillInvoke(invocation) => {
@@ -467,9 +467,27 @@ fn apply_memorize_confirmation(
     SubmissionResult::Continue
 }
 
-fn confirm_skill_remove(chat: &mut ChatSession<'_>, name: &str, text: &str) -> SubmissionResult {
+fn confirm_skill_remove(
+    chat: &mut ChatSession<'_>,
+    name: &str,
+    scope: commands::SkillScope,
+    text: &str,
+) -> SubmissionResult {
     if text.trim().eq_ignore_ascii_case("y") {
-        match commands::SkillStore::default().and_then(|store| store.remove(name)) {
+        let store = if scope == commands::SkillScope::Project {
+            commands::SkillStore::for_project(
+                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+            )
+        } else {
+            match commands::SkillStore::default() {
+                Ok(store) => store,
+                Err(error) => {
+                    chat.error(format!("Could not open skill store: {error:#}"));
+                    return SubmissionResult::Continue;
+                }
+            }
+        };
+        match store.remove(name) {
             Ok(true) => chat.info(format!("Skill '{}' removed.", name)),
             Ok(false) => chat.warning(format!("Skill '{}' not found.", name)),
             Err(error) => chat.error(format!("Could not remove skill '{}': {:#}", name, error)),

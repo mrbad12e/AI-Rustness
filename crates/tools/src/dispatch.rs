@@ -48,9 +48,11 @@ impl<'a> Args<'a> {
     /// `"start": "500"` must not silently fall back to line 1.
     pub(crate) fn positive(&self, key: &str) -> Option<usize> {
         let value = self.value.get(key)?;
-        let n = value
-            .as_u64()
-            .or_else(|| value.as_str().and_then(|text| text.trim().parse::<u64>().ok()))?;
+        let n = value.as_u64().or_else(|| {
+            value
+                .as_str()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+        })?;
         usize::try_from(n).ok().filter(|n| *n > 0)
     }
 }
