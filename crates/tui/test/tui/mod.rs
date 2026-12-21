@@ -209,6 +209,7 @@ fn draw_screen(app: &mut App, width: u16, height: u16) -> String {
 mod admin_prompt;
 mod agent_form;
 mod attribution;
+mod background_jobs;
 mod column_layout;
 mod commands_palette;
 mod decision_prompt;

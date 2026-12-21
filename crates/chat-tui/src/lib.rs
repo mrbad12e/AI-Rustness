@@ -314,6 +314,7 @@ pub async fn run_chat(
         .await?
     {
         tools::set_background_job_listener(None);
+        tools::clear_background_session(&chat.row().id);
         return Ok(());
     }
 
@@ -341,6 +342,16 @@ pub async fn run_chat(
         if polled.interrupt {
             chat.app().apply(Update::Busy(false));
             chat.info("Interrupted.");
+            dirty = true;
+        }
+
+        if let Some(id) = polled.kill_managed_job.take() {
+            match tools::with_background_owner(Some(&chat.row().id), || {
+                tools::kill_background_job(&id)
+            }) {
+                Ok(message) => chat.info(message),
+                Err(error) => chat.warning(error),
+            }
             dirty = true;
         }
 
@@ -472,7 +483,18 @@ pub async fn run_chat(
 
         // A background shell finishes without any chat update, so the loop has to
         // poll for it; `tick` reports whether reaping one changed the screen.
-        dirty |= chat.app().tick();
+        let model_jobs: Vec<_> = tools::list_background_jobs_for(&chat.row().id)
+            .into_iter()
+            .map(|job| tui::ManagedJobRow {
+                id: job.id,
+                command: job.command,
+                status: job.status,
+                log: job.log,
+            })
+            .collect();
+        let app = chat.app();
+        app.apply(Update::BackgroundJobs(model_jobs));
+        dirty |= app.tick();
 
         // Only the open shells panel needs periodic repaints: a running job
         // can append output without sending an update. The shell count, form
@@ -489,6 +511,7 @@ pub async fn run_chat(
     }
 
     tools::set_background_job_listener(None);
+    tools::clear_background_session(&chat.row().id);
     Ok(())
 }
 /// Builds the `/`-command and `@`-mention palettes from installed commands,

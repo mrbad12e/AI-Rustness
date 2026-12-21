@@ -62,8 +62,10 @@ pub struct App {
     context_usage: Option<ContextUsage>,
     /// Whether successful tool output is drawn under its request row.
     show_tool_output: bool,
-    /// Background shells started with `Ctrl-B`; they outlive chat turns.
+    /// User background shells; model-managed jobs live alongside them below.
     shells: Shells,
+    /// Model-managed background jobs refreshed from tools.
+    managed_jobs: Vec<ManagedJobRow>,
     /// Set while the shells panel is open.
     shells_panel: Option<ShellPicker>,
     /// The model's TODO list, pushed by the binary after every change.
@@ -149,6 +151,7 @@ impl App {
             context_usage: None,
             show_tool_output: false,
             shells: Shells::new(),
+            managed_jobs: Vec::new(),
             shells_panel: None,
             agent_form: None,
             permission: None,

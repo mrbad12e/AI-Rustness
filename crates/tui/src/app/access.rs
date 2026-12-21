@@ -89,13 +89,34 @@ impl App {
         self.show_tool_output
     }
 
+    /// Synchronized model-job view; local user shells remain owned by `Shells`.
+    pub fn set_managed_jobs(&mut self, jobs: Vec<ManagedJobRow>) {
+        self.managed_jobs = jobs;
+        let total = self.shells.shells().len() + self.managed_jobs.len();
+        if let Some(panel) = self.shells_panel.as_mut() {
+            panel.selected = panel.selected.min(total.saturating_sub(1));
+        }
+    }
+
+    pub fn total_background_jobs(&self) -> usize {
+        self.shells.shells().len() + self.managed_jobs.len()
+    }
+
+    pub fn managed_jobs(&self) -> &[ManagedJobRow] {
+        &self.managed_jobs
+    }
+
     pub fn shells(&self) -> &Shells {
         &self.shells
     }
 
-    /// How many background shells are still running.
     pub fn running_shells(&self) -> usize {
         self.shells.running()
+            + self
+                .managed_jobs
+                .iter()
+                .filter(|job| job.status == "running")
+                .count()
     }
 
     /// The model's TODO list as last pushed by the binary.

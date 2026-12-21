@@ -80,7 +80,8 @@ impl App {
         self.entries.clear();
         self.view.reset();
         self.picker = None;
-        self.shells_panel = None;
+        self.shells = Shells::new();
+        self.managed_jobs.clear();
         self.todos = Todos::default();
         self.agent_form = None;
         self.permission = None;
@@ -166,13 +167,12 @@ impl App {
             self.toggle_shells_panel();
             return;
         }
-
         match self.shells.start(&command) {
             Ok(_) => {
                 self.clear_input();
                 self.picker = None;
                 self.shells_panel = Some(ShellPicker {
-                    selected: self.shells.shells().len().saturating_sub(1),
+                    selected: self.total_background_jobs().saturating_sub(1),
                 });
             }
             Err(error) => self.push(Role::Warning, error),
@@ -187,12 +187,12 @@ impl App {
         self.shells.poll();
         self.picker = None;
         self.shells_panel = Some(ShellPicker {
-            selected: self.shells.shells().len().saturating_sub(1),
+            selected: self.total_background_jobs().saturating_sub(1),
         });
     }
 
     pub(super) fn move_shell(&mut self, delta: isize) {
-        let count = self.shells.shells().len();
+        let count = self.total_background_jobs();
         if count == 0 {
             return;
         }
@@ -214,14 +214,18 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q') => self.shells_panel = None,
             KeyCode::Char('b') if control => self.shells_panel = None,
             KeyCode::Char('d') if control => {
-                let id = self.shells_panel.as_ref().and_then(|picker| {
-                    self.shells
-                        .shells()
-                        .get(picker.selected)
-                        .map(|shell| shell.id())
-                });
-                if let Some(id) = id {
-                    self.shells.kill(id);
+                let selected = self
+                    .shells_panel
+                    .as_ref()
+                    .map(|picker| picker.selected)
+                    .unwrap_or(0);
+                let user_count = self.shells.shells().len();
+                if selected < user_count {
+                    if let Some(shell) = self.shells.shells().get(selected) {
+                        self.shells.kill(shell.id());
+                    }
+                } else if let Some(job) = self.managed_jobs.get(selected - user_count) {
+                    return Some(Action::KillManagedJob(job.id.clone()));
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => self.move_shell(-1),
@@ -229,7 +233,7 @@ impl App {
             KeyCode::PageUp => self.move_shell(-10),
             KeyCode::PageDown => self.move_shell(10),
             KeyCode::Home => self.select_shell(0),
-            KeyCode::End => self.select_shell(self.shells.shells().len().saturating_sub(1)),
+            KeyCode::End => self.select_shell(self.total_background_jobs().saturating_sub(1)),
             _ => {}
         }
         None
@@ -541,6 +545,9 @@ impl App {
             .iter()
             .zip(&running_before)
             .any(|(shell, was_running)| (shell.state() == State::Running) != *was_running);
+        self.managed_jobs.retain(|job| {
+            job.status == "running" || job.status.starts_with("exited") || job.status == "killed"
+        });
         changed
     }
 }

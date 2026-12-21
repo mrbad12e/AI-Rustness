@@ -1020,6 +1020,15 @@ pub struct Picker {
     pub selected: usize,
 }
 
+/// A model-managed background process shown in the same panel as user shells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedJobRow {
+    pub id: String,
+    pub command: String,
+    pub status: String,
+    pub log: String,
+}
+
 /// Selection state for the background shells panel.
 #[derive(Debug, Clone, Default)]
 pub struct ShellPicker {
@@ -1216,6 +1225,7 @@ pub enum Update {
     },
     CloseSessions,
     Busy(bool),
+    BackgroundJobs(Vec<ManagedJobRow>),
     Todos(Todos),
     /// A steering message reached the model; rendered where it landed.
     Steered {
@@ -1537,6 +1547,8 @@ pub enum Action {
     /// a stop — the work keeps running and the turn carries on, so the caller must
     /// not touch the cancel token.
     Background,
+    /// Stop the selected managed background job.
+    KillManagedJob(String),
     /// Toggle collapse of a thinking entry at the given index.
     ToggleCollapse(usize),
     /// The user chose a session in the picker.

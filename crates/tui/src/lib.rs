@@ -19,8 +19,8 @@ mod terminal;
 
 pub use app::{
     Action, AdminPrompt, AdminStage, AgentForm, AgentFormStep, App, CommandEntry, CommandMenu,
-    ContextLevel, ContextUsage, DecisionPrompt, DecisionRow, Decisions, Entry, MentionMenu,
-    MentionSuggestion, PermissionPrompt, Picker, PickerKind, Role, SessionChoice,
+    ContextLevel, ContextUsage, DecisionPrompt, DecisionRow, Decisions, Entry, ManagedJobRow,
+    MentionMenu, MentionSuggestion, PermissionPrompt, Picker, PickerKind, Role, SessionChoice,
     SubagentEventView, SubagentRow, SubagentStatus, TodoRow, Todos, Update,
 };
 pub use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};

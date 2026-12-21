@@ -616,7 +616,7 @@ fn job_listener_slot() -> &'static Mutex<Option<JobListener>> {
 
 /// Installs a process-wide callback notified exactly once when a background job
 /// reaches a terminal state. Listener callbacks run outside the job registry lock.
-pub(super) fn set_job_listener(listener: Option<JobListener>) {
+pub fn set_job_listener(listener: Option<JobListener>) {
     *job_listener_slot()
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = listener;
@@ -1228,6 +1228,33 @@ fn unknown_id(tool: &str, id: &str, jobs: &Jobs, owner: &str) -> String {
             known.join(", ")
         )
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundJobView {
+    pub id: String,
+    pub command: String,
+    pub status: String,
+    pub log: String,
+}
+
+pub fn list_jobs() -> Vec<BackgroundJobView> {
+    list_jobs_for(&BackgroundOwnerGuard::current())
+}
+
+pub fn list_jobs_for(owner: &str) -> Vec<BackgroundJobView> {
+    let mut jobs = lock_jobs();
+    jobs.reap();
+    notify_finished(&mut jobs);
+    jobs.for_owner(owner)
+        .into_iter()
+        .map(|job| BackgroundJobView {
+            id: job.id.clone(),
+            command: job.command.clone(),
+            status: job.state.label(),
+            log: job.log.clone(),
+        })
+        .collect()
 }
 
 /// Reports one job, or every job in this session when `id` is empty.

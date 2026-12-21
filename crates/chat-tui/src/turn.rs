@@ -23,6 +23,7 @@ pub(super) struct Polled {
     pub(super) background: bool,
     pub(super) toggle_collapse: Option<usize>,
     pub(super) agent_form_done: bool,
+    pub(super) kill_managed_job: Option<String>,
     pub(super) quit: bool,
     /// Any key event or chat update changed what should be on screen.
     pub(super) changed: bool,
@@ -112,6 +113,10 @@ pub(super) fn poll_ui(
                     }
                     Some(Action::AgentFormDone) => {
                         polled.agent_form_done = true;
+                        break;
+                    }
+                    Some(Action::KillManagedJob(id)) => {
+                        polled.kill_managed_job = Some(id);
                         break;
                     }
                     Some(Action::Permission(_)) | Some(Action::Admin(_)) => {}
@@ -283,6 +288,7 @@ pub(super) async fn run_ui_turn(
     let decision_responder = TuiDecisionResponder::new(updates_tx.clone());
     let decision_tx = decision_responder.1.clone();
     decision::decision_api().set_responder(Some(decision_responder.0.clone()));
+    let owner_id = session.id.clone();
     let turn = async {
         match submission {
             Submission::Init => repl::init_project(
@@ -420,6 +426,17 @@ pub(super) async fn run_ui_turn(
                                 }
                                 Some(Action::ToggleCollapse(index)) => {
                                     app.toggle_collapse(index);
+                                    dirty = true;
+                                }
+                                Some(Action::KillManagedJob(id)) => {
+                                    let owner = owner_id.clone();
+                                    let result = tools::with_background_owner(Some(&owner), || {
+                                        tools::kill_background_job(&id)
+                                    });
+                                    match result {
+                                        Ok(report) => app.apply(Update::Info(report)),
+                                        Err(error) => app.apply(Update::Warning(error)),
+                                    }
                                     dirty = true;
                                 }
                                 Some(Action::Permission(answer)) => {

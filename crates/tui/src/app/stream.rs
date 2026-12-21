@@ -232,6 +232,7 @@ impl App {
             Update::Effort { items, selected } => self.open_effort(items, selected),
             Update::CloseSessions => self.close_picker(),
             Update::Busy(busy) => self.set_busy(busy),
+            Update::BackgroundJobs(jobs) => self.set_managed_jobs(jobs),
             Update::Todos(todos) => self.set_todos(todos),
             Update::Permission {
                 tool,
