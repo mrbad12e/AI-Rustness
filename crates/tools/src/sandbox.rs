@@ -874,6 +874,21 @@ impl SandboxedCommand {
         &self.masked_runtime
     }
 
+    pub fn set_workdir(&mut self, path: &Path) {
+        self.command.current_dir(path);
+        #[cfg(target_os = "linux")]
+        if self
+            .command
+            .get_program()
+            .to_str()
+            .is_some_and(|p| p.contains("bwrap"))
+        {
+            let path = path.to_string_lossy().to_string();
+            self.command
+                .args(["--bind", &path, &path, "--chdir", &path]);
+        }
+    }
+
     pub fn command_mut(&mut self) -> &mut Command {
         &mut self.command
     }

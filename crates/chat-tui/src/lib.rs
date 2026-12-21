@@ -292,6 +292,10 @@ pub async fn run_chat(
     configure_palette(&mut app);
     publish_todos(updates_tx.clone());
     publish_decisions(updates_tx.clone());
+    let jobs_tx = updates_tx.clone();
+    tools::set_background_job_listener(Some(std::sync::Arc::new(move |message| {
+        let _ = jobs_tx.send(Update::Info(message));
+    })));
     adopt_todos_for(&session, &mut app);
     seed_history(&mut app, &history);
     // A resumed session may already carry a compaction summary; show the span it
@@ -309,6 +313,7 @@ pub async fn run_chat(
         .auto_compact_on_threshold(client, &updates_tx, &events, &updates, &mut context_alert)
         .await?
     {
+        tools::set_background_job_listener(None);
         return Ok(());
     }
 
@@ -483,10 +488,10 @@ pub async fn run_chat(
         tokio::time::sleep(Duration::from_millis(33)).await;
     }
 
+    tools::set_background_job_listener(None);
     Ok(())
 }
-
-/// Builds the `/`-command and `@`-mention palettes from the installed commands,
+/// Builds the `/`-command and `@`-mention palettes from installed commands,
 /// skills and agents.
 fn configure_palette(app: &mut App) {
     app.set_commands(

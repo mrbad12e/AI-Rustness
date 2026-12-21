@@ -30,8 +30,70 @@ fn bash_background_flag_starts_a_managed_logged_job() {
     clear_background_session("");
 }
 
-/// A job must not be a way around the sandbox's environment allowlist: the child
-/// is spawned by `SandboxedCommand`, so the harness's own variables never reach
+#[test]
+fn bash_workdir_is_used_for_foreground_and_background_commands() {
+    let _guard = background_guard();
+    let workdir = temp_dir("bash-workdir");
+    let workdir = workdir.to_str().expect("utf-8 path");
+    let output = execute_tool(
+        "bash",
+        &serde_json::json!({
+            "command": "pwd",
+            "workdir": workdir,
+        }),
+    )
+    .expect("foreground bash");
+    assert!(output.contains(workdir), "{output}");
+
+    clear_background_session("");
+    let started = with_background_owner(None, || {
+        execute_tool(
+            "bash",
+            &serde_json::json!({
+                "command": "pwd",
+                "workdir": workdir,
+                "background": true,
+            }),
+        )
+    })
+    .expect("background bash");
+    let report = poll_until_settled(&id_from_started(&started));
+    assert!(report.contains(workdir), "{report}");
+    clear_background_session("");
+}
+
+#[test]
+fn completion_listener_is_notified_once_after_job_exit() {
+    let _guard = background_guard();
+    let (tx, rx) = std::sync::mpsc::channel();
+    set_background_job_listener(Some(std::sync::Arc::new(move |message| {
+        let _ = tx.send(message);
+    })));
+    clear_background_session("");
+    let started = with_background_owner(None, || {
+        execute_tool(
+            "bash",
+            &serde_json::json!({
+                "command": "echo done",
+                "background": true,
+            }),
+        )
+    })
+    .expect("background bash");
+    let id = id_from_started(&started);
+    let notification = rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("completion notification");
+    assert!(notification.contains(&id), "{notification}");
+    assert!(notification.contains("exited 0"), "{notification}");
+    assert!(
+        rx.try_recv().is_err(),
+        "notification should be exactly once"
+    );
+    set_background_job_listener(None);
+    clear_background_session("");
+}
+
 /// it. (The harness runs with at least one distinctive variable set.)
 #[test]
 fn background_exec_does_not_leak_the_harness_environment() {

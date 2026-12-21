@@ -292,6 +292,8 @@ struct Job {
     archived: (Option<Archive>, Option<Archive>),
     /// Why the job moved to the background, when it did not start there.
     adopted: Option<Adoption>,
+    /// Whether its terminal status has already been announced to listeners.
+    notified: bool,
 }
 
 /// Why a bounded call stopped waiting for its command.
@@ -336,6 +338,7 @@ impl Job {
             replayed: (None, None),
             archived: (None, None),
             adopted: None,
+            notified: false,
         })
     }
 
@@ -367,6 +370,7 @@ impl Job {
             replayed: (Some(stdout), Some(stderr)),
             archived: (Some(archived.0), Some(archived.1)),
             adopted: Some(adopted),
+            notified: false,
         })
     }
 
@@ -604,9 +608,64 @@ impl Jobs {
     }
 }
 
+type JobListener = Arc<dyn Fn(String) + Send + Sync>;
+fn job_listener_slot() -> &'static Mutex<Option<JobListener>> {
+    static LISTENER: OnceLock<Mutex<Option<JobListener>>> = OnceLock::new();
+    LISTENER.get_or_init(|| Mutex::new(None))
+}
+
+/// Installs a process-wide callback notified exactly once when a background job
+/// reaches a terminal state. Listener callbacks run outside the job registry lock.
+pub(super) fn set_job_listener(listener: Option<JobListener>) {
+    *job_listener_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = listener;
+}
+
+fn notify_finished(jobs: &mut Jobs) {
+    let listener = job_listener_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let Some(listener) = listener else {
+        return;
+    };
+    for job in &mut jobs.0 {
+        if job.notified || job.state.is_running() {
+            continue;
+        }
+        job.notified = true;
+        let message = format!(
+            "Background job {} finished: {} — `{}`. Full output: {}",
+            job.id,
+            job.state.label(),
+            job.command,
+            job.log
+        );
+        listener(message);
+    }
+}
+
 fn jobs_slot() -> &'static Mutex<Jobs> {
     static JOBS: OnceLock<Mutex<Jobs>> = OnceLock::new();
-    JOBS.get_or_init(|| Mutex::new(Jobs(Vec::new())))
+    JOBS.get_or_init(|| {
+        start_completion_monitor();
+        Mutex::new(Jobs(Vec::new()))
+    })
+}
+
+fn start_completion_monitor() {
+    static MONITOR: OnceLock<()> = OnceLock::new();
+    MONITOR.get_or_init(|| {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let mut jobs = lock_jobs();
+                jobs.reap();
+                notify_finished(&mut jobs);
+            }
+        });
+    });
 }
 
 fn lock_jobs() -> MutexGuard<'static, Jobs> {
@@ -778,7 +837,61 @@ fn spawn_archiver(
 /// is a deliberate, narrow trade (the same command was already running in it, and
 /// the alternative is losing the work) and it is why the report says so out loud
 /// rather than leaving it implicit.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn validate_workdir(workdir: &str) -> Result<String, String> {
+    let workdir = workdir.trim();
+    if workdir.is_empty() {
+        return Ok(String::new());
+    }
+    let path = std::fs::canonicalize(workdir)
+        .map_err(|error| format!("bash: workdir '{workdir}' cannot be used: {error}"))?;
+    if !path.is_dir() {
+        return Err(format!(
+            "bash: workdir '{}' is not a directory",
+            path.display()
+        ));
+    }
+    let grants = sandbox::access_grants();
+    let launch = std::env::current_dir()
+        .ok()
+        .and_then(|p| p.canonicalize().ok());
+    let temp = std::env::temp_dir().canonicalize().ok();
+    let allowed = launch.as_ref().is_some_and(|root| path.starts_with(root))
+        || temp.as_ref().is_some_and(|root| path.starts_with(root))
+        || grants
+            .iter()
+            .any(|grant| !grant.network && grant.write && path.starts_with(&grant.path));
+    if !allowed {
+        return Err(format!(
+            "bash: workdir '{}' is outside the launch directory and writable grants; call request_access with write access first",
+            path.display()
+        ));
+    }
+    Ok(path.to_string_lossy().to_string())
+}
+
 pub fn run_bash(command: &str, deadline: Instant, escalate_after: Option<Duration>) -> String {
+    run_bash_in(command, deadline, escalate_after, "")
+}
+
+pub fn run_bash_in(
+    command: &str,
+    deadline: Instant,
+    escalate_after: Option<Duration>,
+    workdir: &str,
+) -> String {
+    let workdir = match validate_workdir(workdir) {
+        Ok(path) => path,
+        Err(error) => return format!("[tool error: bash] {error}"),
+    };
+    let command = if workdir.is_empty() {
+        command.to_string()
+    } else {
+        format!("cd -- {} && {{ {command}; }}", shell_quote(&workdir))
+    };
     // Hold the in-flight slot for the whole wait, so `request_hand_off` can tell a
     // keystroke aimed at this call from one that arrived during a model request.
     // The number is this wait's identity: it is what a request stamps, and what a
@@ -786,10 +899,13 @@ pub fn run_bash(command: &str, deadline: Instant, escalate_after: Option<Duratio
     let _in_flight = InFlight::begin();
     let epoch = next_epoch();
     let started = Instant::now();
-    let mut sandboxed = match sandbox::SandboxedCommand::new("bash", &["-c", command]) {
+    let mut sandboxed = match sandbox::SandboxedCommand::new("bash", &["-c", &command]) {
         Ok(sandboxed) => sandboxed,
         Err(error) => return format!("[tool error: bash] {error}"),
     };
+    if !workdir.is_empty() {
+        sandboxed.set_workdir(std::path::Path::new(&workdir));
+    }
 
     let ended = sandboxed.run_or_hand_off(deadline, || {
         if hand_off_requested(epoch) {
@@ -999,7 +1115,20 @@ fn output_sections(mut report: String, stdout: &str, stderr: &str, label: &str) 
 
 /// Starts `command` in the background and returns the id.
 pub fn start(command: &str, log: &str) -> Result<String, String> {
+    start_in(command, log, "")
+}
+
+pub fn start_in(command: &str, log: &str, workdir: &str) -> Result<String, String> {
     let command = command.trim();
+    if command.is_empty() {
+        return Err("background_exec: 'command' must not be empty".to_string());
+    }
+    let workdir = validate_workdir(workdir)?;
+    let command = if workdir.is_empty() {
+        command.to_string()
+    } else {
+        format!("cd -- {} && {{ {command}; }}", shell_quote(&workdir))
+    };
     if command.is_empty() {
         return Err("background_exec: 'command' must not be empty".to_string());
     }
@@ -1040,6 +1169,7 @@ pub fn start(command: &str, log: &str) -> Result<String, String> {
     {
         let mut jobs = lock_jobs();
         jobs.reap();
+        notify_finished(&mut jobs);
         let running = jobs.running_count(&owner);
         if running >= MAX_BACKGROUND_JOBS {
             return Err(format!(
@@ -1057,12 +1187,16 @@ pub fn start(command: &str, log: &str) -> Result<String, String> {
     let logged_command = format!("{{ {command}; }} >> {} 2>&1", shell_quote(log));
     let mut sandboxed = sandbox::SandboxedCommand::new("bash", &["-c", &logged_command])
         .map_err(|error| format!("background_exec: the sandbox is unavailable: {error}"))?;
+    if !workdir.is_empty() {
+        sandboxed.set_workdir(std::path::Path::new(&workdir));
+    }
     let child = sandboxed
         .spawn_output()
         .map_err(|error| format!("background_exec: could not start `{command}`: {error}"))?;
 
     let id = next_id();
-    lock_jobs().push(Job::new(id.clone(), owner, command, log, child));
+    let mut jobs = lock_jobs();
+    jobs.push(Job::new(id.clone(), owner, &command, log, child));
     Ok(id)
 }
 
@@ -1105,6 +1239,7 @@ pub fn poll(id: &str) -> Result<String, String> {
     let id = id.trim();
     let mut jobs = lock_jobs();
     jobs.reap();
+    notify_finished(&mut jobs);
 
     if id.is_empty() {
         let visible = jobs.for_owner(&owner);
@@ -1188,6 +1323,7 @@ pub fn kill(id: &str) -> Result<String, String> {
     let id = id.trim();
     let mut jobs = lock_jobs();
     jobs.reap();
+    notify_finished(&mut jobs);
 
     let Some(job) = jobs.get_mut(id, &owner) else {
         return Err(unknown_id("background_kill", id, &jobs, &owner));

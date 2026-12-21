@@ -133,6 +133,7 @@ fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
             let command = args.text("command")?;
             // OpenCode-style explicit background execution. The legacy Ctrl-B and
             // long-timeout hand-off paths remain available when this is omitted.
+            let workdir = args.text_or("workdir", "");
             if args.flag("background") {
                 let log = args.text_or("log", "");
                 let log = if log.trim().is_empty() {
@@ -140,7 +141,8 @@ fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
                 } else {
                     log.to_string()
                 };
-                background::start(command, &log).map(|id| background::started_message(&id, &log))?
+                background::start_in(command, &log, workdir)
+                    .map(|id| background::started_message(&id, &log))?
             } else {
                 // The model decides per call, and `command_timeout` keeps the value
                 // bounded so a typo cannot stall a turn for hours.
@@ -151,7 +153,12 @@ fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
                 // blocking the turn. A default call (no `timeout_secs`) is expected to
                 // finish and is waited for, with Ctrl-B as the explicit way out.
                 let escalate = background::escalation(args.positive("timeout_secs"));
-                background::run_bash(command, std::time::Instant::now() + timeout, escalate)
+                background::run_bash_in(
+                    command,
+                    std::time::Instant::now() + timeout,
+                    escalate,
+                    workdir,
+                )
             }
         }
         "background_exec" => {

@@ -82,6 +82,9 @@ pub use background::{
     clear_session as clear_background_session, escalation, hand_off_pending, request_hand_off,
     session_ids as background_session_ids, with_background_owner,
 };
+pub fn set_background_job_listener(listener: Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>) {
+    background::set_job_listener(listener);
+}
 pub use decisions::with_decision_owner;
 pub use disabled::{disabled_tools, is_tool_disabled, set_disabled_tools};
 pub use memory::{set_memory_roots, set_system_memory_root};

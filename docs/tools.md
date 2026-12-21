@@ -256,9 +256,12 @@ complete output is captured in a managed log.
 
 ### Background jobs
 
-`bash` accepts `background: true` and returns a job ID immediately. Poll jobs with
-`background_poll` (omit `id` to list jobs), or stop one with `background_kill`.
-The optional `log` argument overrides the managed `.log` path.
+`bash` accepts `background: true` and returns a job ID immediately. The optional
+`log` argument overrides its managed `.log` path. For long commands that can overlap
+other work, `workdir` selects another existing directory; it must be inside the launch
+directory, `/tmp`, or a writable directory grant. Background jobs send a one-time
+completion notification to the TUI and retain full output in the managed log. Use
+`background_poll` (omit `id` to list jobs) or `background_kill` as needed.
 
 - **the child is spawned by `SandboxedCommand`**, so background execution cannot
   drift from foreground `bash`: same sandbox argv, environment allowlist, home
