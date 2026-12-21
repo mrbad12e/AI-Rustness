@@ -44,12 +44,14 @@ impl<'a> Args<'a> {
         self.positive(key).unwrap_or(default)
     }
 
+    /// Accepts a JSON number and a numeric string, because a model that sends
+    /// `"start": "500"` must not silently fall back to line 1.
     pub(crate) fn positive(&self, key: &str) -> Option<usize> {
-        self.value
-            .get(key)
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .filter(|n| *n > 0)
+        let value = self.value.get(key)?;
+        let n = value
+            .as_u64()
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse::<u64>().ok()))?;
+        usize::try_from(n).ok().filter(|n| *n > 0)
     }
 }
 
@@ -75,7 +77,11 @@ pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
 /// this is the table.
 fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
     let result = match name {
-        "read_file" => read_file(args.text("path")?)?,
+        "read_file" => read_file(
+            args.text("path")?,
+            args.count("start", 1),
+            args.positive("end"),
+        )?,
         "read_image" => read_image(args.text("path")?)?,
         "generate_image" => generate_image(
             args.text("prompt")?,

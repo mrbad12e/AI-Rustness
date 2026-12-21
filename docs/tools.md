@@ -145,7 +145,7 @@ goes back to the model as tool output, so it should read as an explanation.
 
 | Tool | Arguments | Notes |
 | --- | --- | --- |
-| `read_file` | `path` | UTF-8 only; the whole file, paged only above ~39k chars |
+| `read_file` | `path`, `start`, `end` | UTF-8 only; the whole file, paged only above ~39k chars; `start`/`end` read a line range |
 | `read_lines` | `path`, `start`, `end` | 1-based, inclusive; prefers over `sed -n`/`head`/`tail` |
 | `read_image` | `path` | PNG/JPEG/GIF/WebP up to 8 MB; the turn attaches the bytes as a user part |
 
@@ -157,7 +157,10 @@ larger than the envelope is paged, and then the footer names the range shown,
 the total line count, and the `start` that continues it. A single line larger
 than the entire envelope is shown clipped with a `grep` pointer, since no
 `start` can make it fit. `read_lines` returns complete numbered lines and names
-the next `start` when the range did not fit. `read_file`'s body is unnumbered so
+the next `start` when the range did not fit. `read_file` also accepts `start`
+and `end` so one call can read any line range of a long file. Numeric strings
+such as `"start": "500"` are read like numbers, not treated as missing.
+`read_file`'s body is unnumbered so
 it can be copied into `str_replace`; `read_lines` prints `N: line` per line. An
 empty file returns `"<path>: (empty)"`.
 

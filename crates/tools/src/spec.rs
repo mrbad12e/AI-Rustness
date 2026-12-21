@@ -68,8 +68,8 @@ pub fn tools() -> &'static [ToolSpec] {
 		vec![
 			ToolSpec::new(
 				"read_file",
-				"Read a UTF-8 text file. Returns the whole file when it fits in one tool result (about 39k characters); a larger file comes back as the first page plus a footer naming the total line count and the `read_lines` start that continues it.",
-				json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to read. A leading `~` is expanded to the home directory."}},"required":["path"],"additionalProperties":false}),
+				"Read a UTF-8 text file. Returns the whole file when it fits in one tool result (about 39k characters); a larger file comes back as the first page plus a footer naming the total line count and the `start` that continues it. Pass start and end to read any line range of a long file.",
+				json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file to read. A leading `~` is expanded to the home directory."},"start":{"type":"integer","description":"First line to return (1-based). Defaults to 1."},"end":{"type":"integer","description":"Last line to return (inclusive). Defaults to end of file."}},"required":["path"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"read_lines",
