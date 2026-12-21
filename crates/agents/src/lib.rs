@@ -22,6 +22,13 @@ pub fn agent_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Origin of a resolved agent definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentScope {
+    Project,
+    Global,
+}
+
 /// A named assistant persona.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Agent {
@@ -124,6 +131,26 @@ impl AgentStore {
         fs::create_dir_all(&dir)
             .with_context(|| format!("could not create agent directory {}", dir.display()))?;
         Ok(Self { dir })
+    }
+
+    /// Opens a store in the project's `.agents/agents` directory.
+    /// The path is explicit so storage does not infer context from process cwd.
+    pub fn for_project(project_root: &Path) -> Self {
+        Self::at(project_root.join(".agents").join("agents"))
+    }
+
+    /// Resolves project-first for activation while preserving explicit stores for
+    /// all writes. Project definitions shadow global definitions of the same name.
+    pub fn resolve(
+        project_root: &Path,
+        global: &AgentStore,
+        name: &str,
+    ) -> Result<Option<(Agent, AgentScope)>> {
+        validate_name(name)?;
+        if let Some(agent) = Self::for_project(project_root).get(name)? {
+            return Ok(Some((agent, AgentScope::Project)));
+        }
+        Ok(global.get(name)?.map(|agent| (agent, AgentScope::Global)))
     }
 
     /// Opens a store rooted at an explicit directory, without reading `$HOME`.

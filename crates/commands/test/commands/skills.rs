@@ -18,6 +18,23 @@ fn skill_names_must_not_escape_the_skills_directory() {
 }
 
 #[test]
+fn skill_store_resolves_project_copy_before_global_copy() -> anyhow::Result<()> {
+    let scratch = std::env::temp_dir().join(format!("project-skills-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    let project = SkillStore::for_project(&scratch);
+    let global = SkillStore::at(scratch.join("global-skills"));
+    fs::create_dir_all(project.dir().join("review"))?;
+    fs::write(project.skill_path("review")?, "project skill")?;
+    fs::create_dir_all(global.dir().join("review"))?;
+    fs::write(global.skill_path("review")?, "global skill")?;
+    let (resolved, scope) = SkillStore::resolve_store(&project, &global, "review")?.unwrap();
+    assert_eq!(scope, SkillScope::Project);
+    assert_eq!(resolved.read("review")?, "project skill");
+    fs::remove_dir_all(scratch)?;
+    Ok(())
+}
+
+#[test]
 fn skill_description_reads_front_matter() {
     let content = "---\nname: demo\ndescription: Does the thing\n---\n\n# Demo\n";
     assert_eq!(SkillStore::skill_description(content), "Does the thing");

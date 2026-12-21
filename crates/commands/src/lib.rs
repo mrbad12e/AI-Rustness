@@ -1623,6 +1623,13 @@ pub struct SkillInfo {
     pub description: String,
 }
 
+/// Scope of an installed skill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillScope {
+    Project,
+    Global,
+}
+
 /// The installed skills, rooted at one directory (`~/.agents/skills/` by default).
 ///
 /// The root belongs to the store rather than being re-derived per call: the
@@ -1640,6 +1647,29 @@ impl SkillStore {
         let home = std::env::home_dir()
             .ok_or_else(|| anyhow::anyhow!("could not determine home directory"))?;
         Ok(Self::at(home.join(".agents").join("skills")))
+    }
+
+    /// Explicit project skills root. The caller chooses the project directory;
+    /// store operations do not depend on process cwd.
+    pub fn for_project(project_root: impl AsRef<std::path::Path>) -> Self {
+        Self::at(project_root.as_ref().join(".agents").join("skills"))
+    }
+
+    /// Resolves an exact name project-first, falling back to the global store.
+    /// The returned store identifies the scope that reads/edits/removes must use.
+    pub fn resolve_store(
+        project: &Self,
+        global: &Self,
+        skill: &str,
+    ) -> Result<Option<(Self, SkillScope)>> {
+        agents::validate_name(skill).with_context(|| format!("invalid skill name '{}'", skill))?;
+        if project.skill_path(skill)?.is_file() {
+            return Ok(Some((project.clone(), SkillScope::Project)));
+        }
+        if global.skill_path(skill)?.is_file() {
+            return Ok(Some((global.clone(), SkillScope::Global)));
+        }
+        Ok(None)
     }
 
     pub fn at(root: PathBuf) -> Self {
@@ -2242,7 +2272,7 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
             }
             Ok(Handled::Done)
         }
-        Some(Command::Agent(agent)) => handle_agent(agent),
+        Some(Command::Agent(agent)) => handle_agent(agent, std::path::Path::new(&cx.session.cwd)),
         Some(Command::Mcp(action)) => Ok(Handled::Mcp(action)),
         Some(Command::Schedule(action)) => Ok(Handled::Schedule(action)),
         Some(Command::Cost(action)) => Ok(Handled::Cost(action)),
@@ -2281,7 +2311,7 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
 
 /// Handles an `/agents` subcommand. Returns `Handled::AgentActivated(name)` when
 /// the caller should apply the agent to the current session.
-fn handle_agent(subcommand: AgentSubcommand) -> Result<Handled> {
+fn handle_agent(subcommand: AgentSubcommand, project_root: &std::path::Path) -> Result<Handled> {
     if let Some(name) = agent_name(&subcommand)
         && let Err(error) = agents::validate_name(name)
     {
@@ -2289,28 +2319,40 @@ fn handle_agent(subcommand: AgentSubcommand) -> Result<Handled> {
         return Ok(Handled::Done);
     }
 
-    let agent_store = AgentStore::open()?;
+    let global_store = AgentStore::open()?;
+    let project_store = AgentStore::for_project(project_root);
+    let resolved_store = |name: &str| -> Result<Option<(AgentStore, agents::Agent)>> {
+        if let Some(agent) = project_store.get(name)? {
+            Ok(Some((project_store.clone(), agent)))
+        } else {
+            Ok(global_store.get(name)?.map(|agent| (global_store.clone(), agent)))
+        }
+    };
     match subcommand {
         AgentSubcommand::List => {
-            let agents = agent_store.list()?;
+            let mut agents = global_store.list()?;
+            let project_agents = project_store.list()?;
+            for project_agent in project_agents {
+                agents.retain(|agent| agent.name != project_agent.name);
+                agents.push(project_agent);
+            }
+            agents.sort_by(|a, b| a.name.cmp(&b.name));
             if agents.is_empty() {
                 println!("No agents found. Create one with /agents add <name>.");
             } else {
-                println!("Agents:");
+                println!("Agents (project definitions shadow global):");
                 for agent in &agents {
                     let model = agent.model.as_deref().unwrap_or("-");
                     let provider = agent.provider.as_deref().unwrap_or("-");
-                    println!(
-                        "  {} — {} (model: {}, provider: {})",
-                        agent.name, agent.description, model, provider
-                    );
+                    let scope = if project_store.get(&agent.name)?.is_some() { "project" } else { "global" };
+                    println!("  {} [{}] — {} (model: {}, provider: {})", agent.name, scope, agent.description, model, provider);
                 }
             }
             Ok(Handled::Done)
         }
         AgentSubcommand::Show(name) => {
-            match agent_store.get(&name) {
-                Ok(Some(agent)) => {
+            match resolved_store(&name)? {
+                Some((_store, agent)) => {
                     println!("\n=== Agent: {} ===", agent.name);
                     println!("Description: {}", agent.description);
                     println!("System prompt:\n{}", agent.system_prompt);
@@ -2325,43 +2367,33 @@ fn handle_agent(subcommand: AgentSubcommand) -> Result<Handled> {
                     println!("Created: {}", agent.created_at);
                     println!("Updated: {}", agent.updated_at);
                 }
-                Ok(None) => {
+                None => {
                     println!("Agent '{}' not found.", name);
-                }
-                Err(error) => {
-                    println!("Could not read agent '{}': {}", name, error);
                 }
             }
             Ok(Handled::Done)
         }
         AgentSubcommand::Add(name) => Ok(Handled::AgentAdd(name)),
         AgentSubcommand::Remove(name) => {
-            match agent_store.delete(&name) {
+            let store = if project_store.get(&name)?.is_some() { &project_store } else { &global_store };
+            match store.delete(&name) {
                 Ok(true) => println!("Agent '{}' deleted.", name),
                 Ok(false) => println!("Agent '{}' not found.", name),
                 Err(error) => println!("Could not delete agent '{}': {}", name, error),
             }
             Ok(Handled::Done)
         }
-        AgentSubcommand::Edit(name) => match agent_store.get(&name) {
-            Ok(Some(_)) => Ok(Handled::AgentEdit(name)),
-            Ok(None) => {
+        AgentSubcommand::Edit(name) => match resolved_store(&name)? {
+            Some(_) => Ok(Handled::AgentEdit(name)),
+            None => {
                 println!("Agent '{}' not found.", name);
-                Ok(Handled::Done)
-            }
-            Err(error) => {
-                println!("Could not read agent '{}': {}", name, error);
                 Ok(Handled::Done)
             }
         },
-        AgentSubcommand::Activate(name) => match agent_store.get(&name) {
-            Ok(Some(_)) => Ok(Handled::AgentActivated(name)),
-            Ok(None) => {
+        AgentSubcommand::Activate(name) => match resolved_store(&name)? {
+            Some(_) => Ok(Handled::AgentActivated(name)),
+            None => {
                 println!("Agent '{}' not found.", name);
-                Ok(Handled::Done)
-            }
-            Err(error) => {
-                println!("Could not read agent '{}': {}", name, error);
                 Ok(Handled::Done)
             }
         },

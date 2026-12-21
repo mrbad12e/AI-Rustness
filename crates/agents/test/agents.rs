@@ -30,6 +30,24 @@ impl Drop for TempDir {
 }
 
 #[test]
+fn project_agent_shadows_global_agent_without_mutating_global_store() -> Result<()> {
+    let global = TempDir::new("global");
+    let project = TempDir::new("project");
+    let global_store = global.store();
+    let project_store = AgentStore::for_project(&project.0);
+    global_store.save(&Agent::new("reviewer", "global", "global")?)?;
+    project_store.save(&Agent::new("reviewer", "project", "project")?)?;
+
+    let resolved = AgentStore::resolve(&project.0, &global_store, "reviewer")?.unwrap();
+    assert_eq!(resolved.0.system_prompt, "project");
+    assert_eq!(resolved.1, AgentScope::Project);
+    assert_eq!(global_store.get("reviewer")?.unwrap().system_prompt, "global");
+    assert!(project_store.delete("reviewer")?);
+    assert_eq!(global_store.get("reviewer")?.unwrap().system_prompt, "global");
+    Ok(())
+}
+
+#[test]
 fn validate_name_rejects_bad_names() {
     assert!(validate_name("").is_err());
     assert!(validate_name("../etc/passwd").is_err());

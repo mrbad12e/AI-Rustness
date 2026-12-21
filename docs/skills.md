@@ -1,8 +1,16 @@
 # `/skill` — installed skills
 
+Project skills can also live at `<project>/.agents/skills/<name>/SKILL.md`.
+The project root is the session launch directory. `SkillStore::for_project`
+provides an explicit project-local store, while existing slash-command and
+mention flows still use the global store. This storage helper does not yet make
+project skills resolvable from every invocation path; global behavior remains
+unchanged until those callers are migrated. Project data should be managed as
+files rather than through slash commands for now.
+
 `/skill` runs a task under an installed skill, and lists, reads, edits, or
-removes one. A skill is a directory at `~/.agents/skills/<name>/` containing
-`SKILL.md`, and the point of the command is `/skill:<name> <task>`: it puts that
+removes one. A skill is a directory at `~/.agents/skills/<name>/` (or the
+project-local path above) containing `SKILL.md`, and the point of the command is `/skill:<name> <task>`: it puts that
 file in front of the model and runs one ordinary turn, so the model follows the
 procedure while it does the work.
 

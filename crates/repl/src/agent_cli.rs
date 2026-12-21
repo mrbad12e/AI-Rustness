@@ -63,9 +63,10 @@ pub fn activate_agent(
     store: &mut Store,
     observer: &mut dyn ChatObserver,
 ) -> Result<bool> {
-    let agent_store = AgentStore::open()?;
-    let agent = match agent_store.get(agent_name)? {
-        Some(agent) => agent,
+    let project_root = std::path::Path::new(&current_session.cwd);
+    let global_store = AgentStore::open()?;
+    let agent = match AgentStore::resolve(project_root, &global_store, agent_name)? {
+        Some((agent, _scope)) => agent,
         None => {
             observer.warning(&format!("Agent '{}' not found.", agent_name));
             return Ok(false);
