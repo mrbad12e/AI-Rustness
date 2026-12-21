@@ -1,39 +1,32 @@
 use super::*;
 
-/// The whole point of the feature: a command that outlives its own tool call is
-/// started, reported running, and later observed to have finished.
+/// The unified bash interface accepts OpenCode-style `background: true` and
+/// creates the full-output log itself.
 #[test]
-fn background_exec_starts_a_job_that_outlives_the_call_and_is_polled_to_completion() {
+fn bash_background_flag_starts_a_managed_logged_job() {
     let _guard = background_guard();
-    let dir = temp_dir("bg-basic");
-    let log = dir.join("job.log");
-    let log = log.to_str().expect("utf-8 path");
-
     clear_background_session("");
     let started = with_background_owner(None, || {
         execute_tool(
-            "background_exec",
+            "bash",
             &serde_json::json!({
-                "command": format!("sleep 0.3; echo finished >> {log}"),
-                "log": log,
+                "command": "echo managed-output",
+                "background": true,
             }),
         )
     })
-    .expect("background_exec should start a job");
-    // The result has to tell the model how long it may run and how to read it.
+    .expect("background bash should start");
     let id = id_from_started(&started);
-    assert!(id.starts_with("bg"), "{started}");
-    assert!(started.contains(log), "{started}");
-    assert!(started.contains("45 min"), "{started}");
+    assert!(started.contains(".log"), "{started}");
     assert!(started.contains("background_poll"), "{started}");
-
     let report = poll_until_settled(&id);
     assert!(report.contains("exited 0"), "{report}");
-    assert!(report.contains(log), "{report}");
-
-    // The command really ran, which is what makes the log worth reading.
-    let written = fs::read_to_string(&log).expect("log written by the job");
-    assert!(written.contains("finished"), "{written}");
+    let log = report
+        .lines()
+        .find_map(|line| line.strip_prefix("log: "))
+        .expect("poll includes managed log path");
+    let written = fs::read_to_string(log).expect("managed log exists");
+    assert!(written.contains("managed-output"), "{written}");
     clear_background_session("");
 }
 

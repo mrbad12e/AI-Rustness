@@ -107,8 +107,8 @@ impl<'a> Guidance<'a> {
         if !self.ready.is_empty() {
             lines.push(format!("If wording differs, try semantic_search for indexed knowledge (kind: {}), not source code or run-scoped searches.", self.ready.join(", ")));
         }
-        if self.names.contains("background_exec") && self.names.contains("background_poll") {
-            lines.push("Prefer background_exec for long jobs when independent work remains; verify completion with background_poll.".into());
+        if self.names.contains("bash") && self.names.contains("background_poll") {
+            lines.push("For long jobs that can overlap other work, call bash with background:true. It returns a job id; check background_poll before reporting completion.".into());
         }
         if !child && self.names.contains("subagent") {
             lines.push("Use subagent for independent investigations; verify reports against current sources.".into());

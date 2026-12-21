@@ -640,14 +640,15 @@ fn is_log_path(path: &str) -> bool {
         .any(|extension| lower.ends_with(&format!(".{extension}")))
 }
 
-/// Where an *adopted* job's output goes.
-///
-/// `background_exec` requires a `.log`/`.txt` path because a poll reports only a
-/// tail, and the shape of an adopted job cannot change that. But a `bash` call has
-/// no log argument — its command line was written by a model that did not know it
-/// was going to be backgrounded — so the path is derived rather than demanded. It
-/// lands in the temp directory, which is bound read-write into every sandbox, so
-/// the model can `read_file` it afterwards.
+/// Managed `.log` path for an explicitly backgrounded command.
+pub fn managed_log_path() -> String {
+    static NEXT_MANAGED_LOG: AtomicUsize = AtomicUsize::new(1);
+    let id = NEXT_MANAGED_LOG.fetch_add(1, Ordering::Relaxed);
+    job_log_path(&format!("auto{id}"))
+}
+
+/// Where a background job's output goes. It lands in the temp directory, which is
+/// bound read-write into every sandbox, so the model can read it afterwards.
 fn job_log_path(id: &str) -> String {
     let dir = std::env::temp_dir();
     dir.join(format!("my-rust-harness-{}-{id}.log", process_tag()))
@@ -889,8 +890,7 @@ pub fn run_bash(command: &str, deadline: Instant, escalate_after: Option<Duratio
 /// directory, which is the one action that makes it visible.
 fn masked_path_hint(report: String, masked_home: &[String]) -> String {
     if masked_home.is_empty()
-        || !(report.contains("No such file or directory")
-            || report.contains("command not found"))
+        || !(report.contains("No such file or directory") || report.contains("command not found"))
     {
         return report;
     }
@@ -1050,9 +1050,12 @@ pub fn start(command: &str, log: &str) -> Result<String, String> {
         }
     }
 
-    // Same constructor `bash` uses, so the bwrap argv cannot drift between a
-    // bounded call and an unbounded one.
-    let mut sandboxed = sandbox::SandboxedCommand::new("bash", &["-c", command])
+    // Capture the command's complete output in the managed log as well as in the
+    // job's bounded in-memory stream. Quote the path because callers may supply
+    // spaces or shell metacharacters.
+    let shell_quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+    let logged_command = format!("{{ {command}; }} >> {} 2>&1", shell_quote(log));
+    let mut sandboxed = sandbox::SandboxedCommand::new("bash", &["-c", &logged_command])
         .map_err(|error| format!("background_exec: the sandbox is unavailable: {error}"))?;
     let child = sandboxed
         .spawn_output()
@@ -1068,7 +1071,7 @@ pub fn start(command: &str, log: &str) -> Result<String, String> {
 pub fn started_message(id: &str, log: &str) -> String {
     format!(
         "background job {id} started; this call did not wait for it.\n\
-		 - log: {log} (write the command's output there, then read it with read_file)\n\
+		 - log: {log} (complete stdout/stderr is captured here; read it with read_file)\n\
 		 - poll with background_poll {{\"id\":\"{id}\"}} every 5-10 minutes, not in a tight loop, \
 		 and do other work in between\n\
 		 - it is killed after {} min; if the command needs longer, stop it and tell the user to run \
