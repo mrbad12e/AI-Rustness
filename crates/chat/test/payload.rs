@@ -38,7 +38,10 @@ fn a_streamed_429_before_any_delta_is_a_rate_limit() {
         },
         false,
     );
-    assert!(matches!(failure, Failure::RateLimited { .. }), "{failure:?}");
+    assert!(
+        matches!(failure, Failure::RateLimited { .. }),
+        "{failure:?}"
+    );
     assert!(failure.is_retryable());
 }
 

@@ -184,12 +184,37 @@ pub struct Signal {
 /// every transcript ever stored.
 fn task_terms(task: &str) -> Vec<String> {
     const STOP: &[&str] = &[
-        "the", "and", "for", "with", "that", "this", "from", "into", "about", "them",
-        "remember", "memorize", "consolidate", "memory", "prune", "gather", "orient",
-        "please", "make", "into", "what", "when", "where", "which", "should", "would",
+        "the",
+        "and",
+        "for",
+        "with",
+        "that",
+        "this",
+        "from",
+        "into",
+        "about",
+        "them",
+        "remember",
+        "memorize",
+        "consolidate",
+        "memory",
+        "prune",
+        "gather",
+        "orient",
+        "please",
+        "make",
+        "into",
+        "what",
+        "when",
+        "where",
+        "which",
+        "should",
+        "would",
     ];
     let mut terms: Vec<String> = task
-        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == ':' || c == '/' || c == '.'))
+        .split(|c: char| {
+            !(c.is_alphanumeric() || c == '_' || c == '-' || c == ':' || c == '/' || c == '.')
+        })
         .filter(|word| word.chars().count() >= 4)
         .map(|word| word.trim_matches(['.', '/', ':']).to_string())
         .filter(|word| !word.is_empty())
@@ -312,7 +337,11 @@ pub fn build_prompt(task: &str, orientation: &Orientation, signal: &Signal) -> S
             entry.id,
             entry.kind,
             entry.scope,
-            if entry.subject.is_empty() { "-" } else { &entry.subject },
+            if entry.subject.is_empty() {
+                "-"
+            } else {
+                &entry.subject
+            },
             entry.injected_line(),
             entry.body.replace('\n', " "),
         ));
@@ -322,7 +351,10 @@ pub fn build_prompt(task: &str, orientation: &Orientation, signal: &Signal) -> S
     }
 
     if !signal.summary.trim().is_empty() {
-        out.push_str(&format!("\nSession summary so far:\n{}\n", signal.summary.trim()));
+        out.push_str(&format!(
+            "\nSession summary so far:\n{}\n",
+            signal.summary.trim()
+        ));
     }
     if !signal.notes.is_empty() {
         out.push_str("\nNotes that mention this task (uncurated, may be wrong):\n");
@@ -418,9 +450,7 @@ fn parse_line(line: &str, orientation: &Orientation) -> Option<Verdict> {
 
     if upper.starts_with("KEEP") {
         let rest = &line["KEEP".len()..];
-        return Some(Verdict::Keep {
-            id: resolve(rest)?,
-        });
+        return Some(Verdict::Keep { id: resolve(rest)? });
     }
     if upper.starts_with("PROMOTE") {
         let rest = &line["PROMOTE".len()..];
@@ -553,7 +583,9 @@ pub fn apply(store: &Store, memory: &MemoryStore, plan: &Plan) -> Result<Applied
                     subject: subject.clone(),
                     merged_from: Vec::new(),
                 };
-                memory.update_full(id, &edit).map(|_| applied.rewritten += 1)
+                memory
+                    .update_full(id, &edit)
+                    .map(|_| applied.rewritten += 1)
             }
             Verdict::Merge {
                 ids,
@@ -662,7 +694,11 @@ pub async fn run_memorize(
     observer.info(&format!(
         "Memorizing: {} entr{} using {} / {} chars of the prompt budget.",
         orientation.entries.len(),
-        if orientation.entries.len() == 1 { "y" } else { "ies" },
+        if orientation.entries.len() == 1 {
+            "y"
+        } else {
+            "ies"
+        },
         orientation.block_chars,
         orientation.budget
     ));
@@ -695,7 +731,11 @@ pub fn plan_lines(plan: &Plan, orientation: &Orientation) -> Vec<String> {
     let mut lines = vec![format!(
         "{} entr{}, {} / {} chars of budget. Proposed plan ({} decision(s)):",
         orientation.entries.len(),
-        if orientation.entries.len() == 1 { "y" } else { "ies" },
+        if orientation.entries.len() == 1 {
+            "y"
+        } else {
+            "ies"
+        },
         orientation.block_chars,
         orientation.budget,
         plan.verdicts.len()
@@ -713,7 +753,9 @@ pub fn plan_lines(plan: &Plan, orientation: &Orientation) -> Vec<String> {
             } => lines.push(format!(
                 "  rewrite  {} {}{} — {}",
                 handle(id),
-                kind.as_deref().map(|k| format!("[{k}] ")).unwrap_or_default(),
+                kind.as_deref()
+                    .map(|k| format!("[{k}] "))
+                    .unwrap_or_default(),
                 subject.as_deref().unwrap_or(""),
                 summary
             )),
@@ -724,7 +766,10 @@ pub fn plan_lines(plan: &Plan, orientation: &Orientation) -> Vec<String> {
                 ..
             } => lines.push(format!(
                 "  merge    {} → {} ({}) — {}",
-                ids.iter().map(|id| handle(id)).collect::<Vec<_>>().join(", "),
+                ids.iter()
+                    .map(|id| handle(id))
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 handle(&ids[0]),
                 subject,
                 summary
@@ -759,7 +804,10 @@ pub fn report_lines(applied: &Applied) -> Vec<String> {
         applied.kept
     )];
     if !applied.failed.is_empty() {
-        lines.push(format!("{} decision(s) could not be applied:", applied.failed.len()));
+        lines.push(format!(
+            "{} decision(s) could not be applied:",
+            applied.failed.len()
+        ));
         for failure in &applied.failed {
             lines.push(format!("  - {failure}"));
         }

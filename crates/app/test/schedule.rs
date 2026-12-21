@@ -125,7 +125,11 @@ fn a_rule_set_given_to_a_propose_job_is_reported_not_silently_dropped() {
     let created = schedule::create(&store, &job).unwrap();
     assert_eq!(created.schedule.rules_json, "[]");
     assert_eq!(created.warnings.len(), 1);
-    assert!(created.warnings[0].contains("ignored"), "{:?}", created.warnings);
+    assert!(
+        created.warnings[0].contains("ignored"),
+        "{:?}",
+        created.warnings
+    );
 }
 
 #[test]
@@ -209,7 +213,10 @@ fn the_listing_shows_the_last_three_runs_and_no_more() {
             .unwrap();
     }
     let lines = schedule::report_lines(&store).unwrap();
-    let run_lines: Vec<_> = lines.iter().filter(|line| line.starts_with("    ")).collect();
+    let run_lines: Vec<_> = lines
+        .iter()
+        .filter(|line| line.starts_with("    "))
+        .collect();
     assert_eq!(run_lines.len(), 3, "{lines:?}");
 }
 
@@ -259,7 +266,10 @@ fn the_log_prints_the_whole_record_not_one_clipped_line() {
     let lines = schedule::log_lines(&store, &created.schedule, 5).unwrap();
     let text = lines.join("\n");
     assert!(text.contains("second line of the failure"), "{text}");
-    assert!(text.contains("crates/**"), "the rules are part of the record: {text}");
+    assert!(
+        text.contains("crates/**"),
+        "the rules are part of the record: {text}"
+    );
     assert!(text.contains("01234567"), "{text}");
     // The run id is shortened but the summary is not clipped to one line.
     assert_eq!(
@@ -282,10 +292,8 @@ fn the_log_says_so_when_a_job_has_never_run() {
 
 #[test]
 fn a_rule_file_is_re_serialized_so_a_typo_cannot_create_an_inert_policy() {
-    let scratch = Scratch(std::env::temp_dir().join(format!(
-        "harness-apprules-{}",
-        std::process::id()
-    )));
+    let scratch =
+        Scratch(std::env::temp_dir().join(format!("harness-apprules-{}", std::process::id())));
     std::fs::create_dir_all(&*scratch).unwrap();
     let good = scratch.join("good.json");
     std::fs::write(&good, RULES).unwrap();
@@ -317,7 +325,9 @@ fn a_rule_file_is_re_serialized_so_a_typo_cannot_create_an_inert_policy() {
         r#"[{"kind":"WriteFile","pattern":"**","allow":false}]"#,
     )
     .unwrap();
-    let error = schedule::load_rule_file(&deny_only).unwrap_err().to_string();
+    let error = schedule::load_rule_file(&deny_only)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("no allow rule"), "{error}");
 
     // An empty set is refused for the same reason: it means unrestricted.

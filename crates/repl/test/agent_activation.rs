@@ -3,8 +3,8 @@
 //! spawn explorers and builders.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agents::{Agent, AgentStore};
 use app::config::AgentsConfig;
@@ -153,12 +153,18 @@ fn activating_swarm_god_keeps_the_main_session_and_subagent_tool() {
     let system = history.first().expect("system prompt present");
     assert!(system.is_system());
     assert!(
-        system.content.as_deref().unwrap_or_default().contains(prompt),
+        system
+            .content
+            .as_deref()
+            .unwrap_or_default()
+            .contains(prompt),
         "the live history must carry the activated persona"
     );
     let policy = permissions::Policy::new().with_rules(session.permissions.clone());
     assert_eq!(
-        policy.allows(&permissions::Action::tool("subagent")).unwrap(),
+        policy
+            .allows(&permissions::Action::tool("subagent"))
+            .unwrap(),
         permissions::Verdict::Allowed,
         "the main orchestrator keeps the delegation tool"
     );
@@ -182,8 +188,11 @@ fn activating_swarm_god_keeps_the_main_session_and_subagent_tool() {
     // Delegation hangs off the orchestrator's session rules: an explorer child
     // must keep the project read grant even though the persona only spells it
     // relatively.
-    let child_rules =
-        permissions::bounded_rules(&session.permissions, &explorer_rules(), session.cwd.as_str());
+    let child_rules = permissions::bounded_rules(
+        &session.permissions,
+        &explorer_rules(),
+        session.cwd.as_str(),
+    );
     let child = permissions::Policy::new().with_rules(child_rules);
     assert_eq!(
         child

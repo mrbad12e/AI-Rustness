@@ -4,134 +4,352 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Harness dashboard</title>
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/styles/base.css">
+  <link rel="stylesheet" href="/styles/layout.css">
+  <link rel="stylesheet" href="/styles/forms.css">
+  <link rel="stylesheet" href="/styles/metadata.css">
+  <link rel="stylesheet" href="/styles/responsive.css">
 </head>
 <body>
-  <header>
-    <h1>Harness dashboard</h1>
-    <span id="status" role="status"></span>
+  <header class="app-header">
+    <div class="brand">
+      <h1>Harness dashboard</h1>
+      <p class="brand-context">Local configuration files · this dashboard does not run commands</p>
+    </div>
+    <div class="status-area">
+      <p id="status" class="status" role="status" aria-live="polite"></p>
+      <p id="status-alert" class="status status-error" role="alert"></p>
+    </div>
   </header>
-  <main>
-    <section id="agents-panel" aria-label="Agents">
+
+  <nav class="section-nav" aria-label="Configuration sections">
+    <button type="button" class="nav-item" data-section="agents" aria-current="true">Agents</button>
+    <button type="button" class="nav-item" data-section="workflows">Workflows</button>
+    <button type="button" class="nav-item" data-section="mcp">MCP servers</button>
+    <button type="button" class="nav-item" data-section="metadata">API metadata</button>
+  </nav>
+
+  <main id="main">
+    <section id="resources-panel" class="resources-panel" aria-labelledby="list-heading">
       <div class="panel-head">
-        <h2>Agents</h2>
-        <button id="new-agent" type="button">New</button>
+        <h2 id="list-heading">Agents</h2>
+        <button id="new-item" type="button" class="primary">New agent</button>
       </div>
-      <ul id="agent-list"></ul>
+      <div id="list-state" class="list-state" hidden></div>
+      <ul id="resource-list" class="resource-list" aria-label="Agents"></ul>
     </section>
 
-    <section id="editor-panel" aria-label="Editor">
-      <form id="agent-form" class="editor">
-        <h2 id="agent-title">New agent</h2>
-        <label>Name
-          <input id="agent-name" name="name" type="text" required>
-        </label>
-        <label>Description
+    <section id="editor-panel" class="editor-panel" aria-label="Editor">
+      <button id="back-to-list" type="button" class="back-button">Back to list</button>
+
+      <form id="agent-form" class="editor" novalidate>
+        <div class="editor-head">
+          <p id="agent-mode" class="eyebrow">Agents</p>
+          <h2 id="agent-title" tabindex="-1">New agent</h2>
+        </div>
+        <div class="field">
+          <label for="agent-name">Name <span class="required-marker" aria-hidden="true">*</span></label>
+          <input id="agent-name" name="name" type="text" required aria-required="true" aria-describedby="agent-name-hint">
+          <p id="agent-name-hint" class="hint">Use up to 64 ASCII letters, digits, '-', or '_'. The server validates names, and names cannot be changed after creation.</p>
+        </div>
+        <div class="field">
+          <label for="agent-description">Description</label>
           <input id="agent-description" name="description" type="text">
-        </label>
-        <label>Model
-          <input id="agent-model" name="model" type="text">
-        </label>
-        <label>Provider
-          <input id="agent-provider" name="provider" type="text">
-        </label>
-        <label>System prompt
+        </div>
+        <div class="field">
+          <label for="agent-provider">Provider</label>
+          <select id="agent-provider" aria-describedby="agent-provider-hint"></select>
+          <p id="agent-provider-hint" class="hint">Providers come from your local harness configuration. API keys are never shown.</p>
+          <div class="field-actions">
+            <button id="agent-retry-providers" type="button" hidden>Retry provider list</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="agent-model">Model</label>
+          <div class="field-inline">
+            <select id="agent-model" disabled aria-describedby="agent-model-hint"></select>
+            <button id="agent-retry-models" type="button" hidden>Retry model list</button>
+          </div>
+          <p id="agent-model-hint" class="hint">Models are discovered from the selected provider. A saved model that is not currently listed stays available.</p>
+        </div>
+        <div class="field">
+          <label for="agent-system-prompt">System prompt</label>
           <textarea id="agent-system-prompt" name="system_prompt" rows="8"></textarea>
-        </label>
-        <div class="row">
-          <label>Thinking
-            <select id="agent-thinking">
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="agent-thinking">Thinking</label>
+            <select id="agent-thinking" aria-describedby="agent-inherit-hint">
               <option value="">Inherit from parent</option>
               <option value="true">On</option>
               <option value="false">Off</option>
             </select>
-          </label>
-          <label>Thinking effort
-            <select id="agent-effort">
+          </div>
+          <div class="field">
+            <label for="agent-effort">Thinking effort</label>
+            <select id="agent-effort" aria-describedby="agent-inherit-hint">
               <option value="">Inherit from parent</option>
+              <option value="none">None</option>
+              <option value="minimal">Minimal</option>
               <option value="low">Low</option>
               <option value="medium">Medium</option>
               <option value="high">High</option>
+              <option value="xhigh">Extra high</option>
+              <option value="max">Maximum</option>
             </select>
-          </label>
+          </div>
         </div>
-        <fieldset>
+        <p id="agent-inherit-hint" class="hint">Blank thinking and effort settings inherit from the parent agent. Supported levels vary by provider and model.</p>
+        <fieldset class="permissions">
           <legend>Permissions</legend>
-          <p class="hint">Each rule matches an action kind and a glob pattern. First match wins.
-            No rules means no restriction.</p>
-          <div id="agent-rules"></div>
-          <button id="add-agent-rule" type="button">Add rule</button>
+          <p class="hint">Rules are checked in order; the first matching rule wins. No rules means no restriction, not deny-all. This edits the agent definition, not live session permissions.</p>
+          <div id="agent-rules" class="rules"></div>
+          <button id="add-agent-rule" type="button">Add permission rule</button>
         </fieldset>
-        <div class="buttons">
-          <button id="save-agent" type="submit">Save</button>
-          <button id="delete-agent" type="button" class="danger">Delete</button>
+        <div class="actions">
+          <button id="save-agent" type="submit" class="primary">Save agent</button>
+          <button id="delete-agent" type="button" class="danger push-right" hidden>Delete agent</button>
         </div>
       </form>
 
-      <form id="workflow-form" class="editor" hidden>
-        <h2 id="workflow-title">New workflow</h2>
-        <label>Name
-          <input id="workflow-name" type="text" required>
-        </label>
-        <label>Description
+      <form id="workflow-form" class="editor" novalidate hidden>
+        <div class="editor-head">
+          <p id="workflow-mode" class="eyebrow">Workflows</p>
+          <h2 id="workflow-title" tabindex="-1">New workflow</h2>
+        </div>
+        <p class="notice">This dashboard stores workflow steps as configuration. It does not run them.</p>
+        <div class="field">
+          <label for="workflow-name">Name <span class="required-marker" aria-hidden="true">*</span></label>
+          <input id="workflow-name" type="text" required aria-required="true" aria-describedby="workflow-name-hint">
+          <p id="workflow-name-hint" class="hint">Use up to 64 ASCII letters, digits, '-', or '_'. The server validates names, and names cannot be changed after creation.</p>
+        </div>
+        <div class="field">
+          <label for="workflow-description">Description</label>
           <input id="workflow-description" type="text">
-        </label>
-        <label>Steps (one command per line)
-          <textarea id="workflow-steps" rows="10"></textarea>
-        </label>
-        <div class="buttons">
-          <button type="submit">Save</button>
-          <button id="delete-workflow" type="button" class="danger">Delete</button>
+        </div>
+        <div class="field">
+          <label for="workflow-steps">Steps <span class="required-marker" aria-hidden="true">*</span></label>
+          <textarea id="workflow-steps" class="mono" rows="10" required aria-required="true" aria-describedby="workflow-steps-hint"></textarea>
+          <p id="workflow-steps-hint" class="hint">One command per line. Blank lines are ignored; other lines are stored exactly as written. Commands are not executed here.</p>
+        </div>
+        <div class="actions">
+          <button id="save-workflow" type="submit" class="primary">Save workflow</button>
+          <button id="delete-workflow" type="button" class="danger push-right" hidden>Delete workflow</button>
         </div>
       </form>
 
-      <form id="mcp-form" class="editor" hidden>
-        <h2 id="mcp-title">New MCP server</h2>
-        <div class="row">
-          <label>Name
-            <input id="mcp-name" type="text" required>
-          </label>
-          <label>Scope
-            <select id="mcp-scope">
+      <form id="mcp-form" class="editor" novalidate hidden>
+        <div class="editor-head">
+          <p id="mcp-mode" class="eyebrow">MCP servers</p>
+          <h2 id="mcp-title" tabindex="-1">New MCP server</h2>
+        </div>
+        <p class="notice">MCP manifests configure servers for the harness. This dashboard stores the manifest and does not launch the command.</p>
+        <div class="field-row">
+          <div class="field">
+            <label for="mcp-name">Name <span class="required-marker" aria-hidden="true">*</span></label>
+            <input id="mcp-name" type="text" required aria-required="true" aria-describedby="mcp-name-hint">
+            <p id="mcp-name-hint" class="hint">Use up to 64 ASCII letters, digits, '-', '_', or '.'. The server validates names, and names cannot be changed after creation.</p>
+          </div>
+          <div class="field">
+            <label for="mcp-scope">Scope</label>
+            <select id="mcp-scope" aria-describedby="mcp-scope-hint">
               <option value="project">Project (.agents/mcp)</option>
               <option value="global">Global (~/.agents/mcp)</option>
             </select>
-          </label>
+            <p id="mcp-scope-hint" class="hint">Project saves under the project's .agents/mcp directory. Global saves under ~/.agents/mcp.</p>
+          </div>
         </div>
-        <label>Command
-          <input id="mcp-command" type="text" required>
-        </label>
-        <label>Arguments (one per line)
-          <textarea id="mcp-args" rows="4"></textarea>
-        </label>
-        <label>Environment (one KEY=VALUE per line; *** keeps the stored value)
-          <textarea id="mcp-env" rows="5"></textarea>
-        </label>
-        <fieldset>
-          <legend>Permissions (a manifest may only deny or ask)</legend>
-          <div id="mcp-rules"></div>
-          <button id="add-mcp-rule" type="button">Add rule</button>
+        <div class="field">
+          <label for="mcp-command">Command <span class="required-marker" aria-hidden="true">*</span></label>
+          <input id="mcp-command" type="text" required aria-required="true">
+        </div>
+        <div class="field">
+          <label for="mcp-args">Arguments</label>
+          <textarea id="mcp-args" class="mono" rows="4" aria-describedby="mcp-args-hint"></textarea>
+          <p id="mcp-args-hint" class="hint">One argument per line. Blank lines are ignored.</p>
+        </div>
+        <div class="field">
+          <label for="mcp-env">Environment</label>
+          <textarea id="mcp-env" class="mono" rows="5" aria-describedby="mcp-env-hint"></textarea>
+          <p id="mcp-env-hint" class="hint">One KEY=VALUE per line. A value of <code>***</code> is a masked stored secret: saving keeps the stored value, it is not a literal replacement. Text after the first <code>=</code> is preserved. Secret-like keys are shown as <code>***</code>.</p>
+        </div>
+        <fieldset class="permissions">
+          <legend>Permissions (deny or ask only)</legend>
+          <p class="hint">MCP manifests may only deny or ask; allow rules are not accepted. Rules use first-match order, and no rules means no restriction.</p>
+          <div id="mcp-rules" class="rules"></div>
+          <button id="add-mcp-rule" type="button">Add permission rule</button>
         </fieldset>
-        <div class="buttons">
-          <button type="submit">Save</button>
-          <button id="delete-mcp" type="button" class="danger">Delete</button>
+        <div class="actions">
+          <button id="save-mcp" type="submit" class="primary">Save MCP server</button>
+          <button id="delete-mcp" type="button" class="danger push-right" hidden>Delete MCP server</button>
+        </div>
+      </form>
+
+      <form id="metadata-form" class="editor editor-wide" novalidate hidden>
+        <div class="editor-head editor-head-row">
+          <div>
+            <p class="eyebrow">API metadata</p>
+            <h2 id="metadata-title" tabindex="-1">API metadata</h2>
+          </div>
+          <div class="head-actions">
+            <button id="reload-metadata" type="button">Reload from disk</button>
+          </div>
+        </div>
+        <p class="notice">This edits capability metadata only. It is not provider credentials; API keys are stored separately and never shown here. Changes update this form until you use Save metadata.</p>
+        <p class="path-line">File: <code id="metadata-path">loading…</code></p>
+        <div class="metadata-toolbar">
+          <div>
+            <p class="format-line">Current format: <strong id="metadata-format-label">Direct provider map</strong></p>
+            <p id="metadata-format-hint" class="hint"></p>
+          </div>
+          <button id="convert-metadata" type="button">Convert format…</button>
+        </div>
+        <div class="metadata-layout">
+          <fieldset class="metadata-sidebar">
+            <legend>Provider</legend>
+            <label class="field-label" for="metadata-provider">Providers</label>
+            <select id="metadata-provider" size="7" aria-describedby="metadata-provider-empty"></select>
+            <p id="metadata-provider-empty" class="hint" hidden>No providers yet. Use New provider to add one.</p>
+            <button id="new-metadata-provider" type="button">New provider</button>
+            <fieldset class="configured-provider">
+              <legend>Add configured provider</legend>
+              <p class="hint">Provider names come from the harness credential config. Credentials stay on the server and are never sent to the page.</p>
+              <div class="field-inline">
+                <select id="configured-provider-select" aria-label="Configured provider"></select>
+                <button id="add-configured-provider" type="button">Add to metadata</button>
+              </div>
+            </fieldset>
+            <div class="field">
+              <label for="metadata-provider-name">Provider name</label>
+              <input id="metadata-provider-name" type="text" placeholder="e.g. openai" aria-describedby="metadata-provider-name-hint">
+              <p id="metadata-provider-name-hint" class="hint">Save provider updates the form only. Save metadata writes api.json.</p>
+            </div>
+            <div class="button-row">
+              <button id="save-metadata-provider" type="button">Save provider</button>
+              <button id="delete-metadata-provider" type="button" class="danger">Delete provider</button>
+            </div>
+          </fieldset>
+
+          <fieldset class="metadata-model-editor">
+            <legend>Model capability</legend>
+            <label class="field-label" for="metadata-model">Models</label>
+            <select id="metadata-model" size="6" aria-describedby="metadata-model-empty"></select>
+            <p id="metadata-model-empty" class="hint" hidden></p>
+            <div class="button-row">
+              <button id="new-metadata-model" type="button">New model</button>
+              <button id="delete-metadata-model" type="button" class="danger">Delete model</button>
+            </div>
+            <div class="field">
+              <label for="metadata-model-id">Model ID <span class="required-marker" aria-hidden="true">*</span></label>
+              <input id="metadata-model-id" type="text" placeholder="Exact ID returned by the provider" aria-describedby="metadata-model-id-hint">
+              <p id="metadata-model-id-hint" class="hint">Use the exact ID returned by the provider; similar names may differ.</p>
+            </div>
+            <div class="field">
+              <label for="metadata-model-docs">Documentation URL <span class="optional">(optional)</span></label>
+              <input id="metadata-model-docs" type="url" placeholder="https://…">
+            </div>
+            <fieldset class="effort-fieldset">
+              <legend>Supported thinking effort</legend>
+              <p class="hint">Select the named levels this model accepts. The order is normalized when saved. These notes do not change which provider or model you can configure.</p>
+              <div id="metadata-efforts" class="effort-options"></div>
+            </fieldset>
+            <div class="button-row">
+              <button id="save-metadata-model" type="button">Save model</button>
+            </div>
+            <button id="save-metadata-model" type="button">Save model</button>
+            <button id="fetch-metadata-models" type="button">Fetch model IDs from configured provider</button>
+            <div class="field" id="fetched-models-field" hidden>
+              <label for="fetched-models">Discovered models</label>
+              <div class="field-inline">
+                <select id="fetched-models"></select>
+                <button id="use-fetched-model" type="button" disabled>Use model ID</button>
+              </div>
+              <p id="fetched-models-hint" class="hint">Choosing a model only fills its ID. Save model and Save metadata to add it.</p>
+            </div>
+            <fieldset class="copy-capability">
+              <legend>Copy capability from another model</legend>
+              <p class="hint">Copy effort levels and optional metadata into the model above. This only updates the form; Save model and Save metadata write the changes.</p>
+              <div class="field-row">
+                <div class="field">
+                  <label for="metadata-copy-provider">Source provider</label>
+                  <select id="metadata-copy-provider"></select>
+                </div>
+                <div class="field">
+                  <label for="metadata-copy-model">Source model</label>
+                  <select id="metadata-copy-model"></select>
+                </div>
+              </div>
+              <button id="copy-metadata-model" type="button" disabled>Copy capability</button>
+            </fieldset>
+          </fieldset>
+        </div>
+
+        <details class="advanced-metadata">
+          <summary>Advanced JSON</summary>
+          <p class="hint">Edit the full metadata document. Apply JSON updates the form only; Save metadata writes api.json to disk.</p>
+          <label class="field-label" for="metadata-contents">Metadata JSON</label>
+          <textarea id="metadata-contents" class="mono" rows="12" spellcheck="false"></textarea>
+          <div class="button-row">
+            <button id="apply-metadata-json" type="button">Apply JSON to form</button>
+          </div>
+        </details>
+        <div class="actions">
+          <button id="save-metadata" type="submit" class="primary">Save metadata</button>
         </div>
       </form>
     </section>
-
-    <section id="side-panel" aria-label="Workflows and MCP servers">
-      <div class="panel-head">
-        <h2>Workflows</h2>
-        <button id="new-workflow" type="button">New</button>
-      </div>
-      <ul id="workflow-list"></ul>
-      <div class="panel-head">
-        <h2>MCP servers</h2>
-        <button id="new-mcp" type="button">New</button>
-      </div>
-      <ul id="mcp-list"></ul>
-    </section>
   </main>
-  <script src="/app.js"></script>
+
+  <dialog id="confirm-dialog" class="dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <div class="dialog-body">
+      <h2 id="confirm-title" tabindex="-1">Confirm</h2>
+      <p id="confirm-message"></p>
+      <div class="dialog-actions">
+        <button id="confirm-cancel" type="button">Cancel</button>
+        <button id="confirm-accept" type="button" class="danger-solid">Confirm</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="token-dialog" class="dialog" aria-labelledby="token-title" aria-describedby="token-hint">
+    <form id="token-form" class="dialog-body" novalidate>
+      <h2 id="token-title" tabindex="-1">Enter access token</h2>
+      <p id="token-hint" class="hint">This dashboard is protected by HARNESS_WEB_TOKEN. The token is kept in this tab only and sent in the Authorization header.</p>
+      <div class="field">
+        <label for="token-input">Access token</label>
+        <input id="token-input" name="token" type="password" autocomplete="off" required aria-describedby="token-error">
+      </div>
+      <p id="token-error" class="field-error" hidden></p>
+      <div class="dialog-actions">
+        <button id="token-cancel" type="button">Cancel</button>
+        <button id="token-submit" type="submit" class="primary">Use token</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="convert-dialog" class="dialog dialog-wide" aria-labelledby="convert-title">
+    <div class="dialog-body">
+      <h2 id="convert-title" tabindex="-1">Convert metadata format</h2>
+      <div class="field">
+        <label for="convert-target">Target format</label>
+        <select id="convert-target">
+          <option value="wrapped">Wrapped under "providers"</option>
+          <option value="direct">Direct provider map</option>
+        </select>
+      </div>
+      <p id="convert-message" class="hint"></p>
+      <div class="field">
+        <p class="field-label" id="convert-preview-label">Result preview</p>
+        <pre id="convert-preview" tabindex="0" aria-labelledby="convert-preview-label"></pre>
+      </div>
+      <p class="hint">This changes the document in the form only. Cancel leaves the document unchanged. Save metadata writes it to disk.</p>
+      <div class="dialog-actions">
+        <button id="convert-cancel" type="button">Cancel</button>
+        <button id="convert-apply" type="button" class="primary">Convert in form</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
 </body>
 </html>

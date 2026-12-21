@@ -93,9 +93,11 @@ pub struct NoWorkerHost;
 
 impl WorkerHost for NoWorkerHost {
     fn resolve(&self, _spec: &WorkerSpec) -> Result<WorkerTarget, String> {
-        Err("no swarm worker host is installed, so this run cannot start a worker: \
+        Err(
+            "no swarm worker host is installed, so this run cannot start a worker: \
              the binary installs one at startup"
-            .to_string())
+                .to_string(),
+        )
     }
 }
 
@@ -157,7 +159,10 @@ fn task_message(task: &SwarmTask, wake_reason: Option<&str>, handoff: Option<&st
 
 /// The tool names a worker attempt may use.
 pub fn worker_tool_names() -> Vec<String> {
-    let available: Vec<&str> = tools::tools().iter().map(|spec| spec.name.as_ref()).collect();
+    let available: Vec<&str> = tools::tools()
+        .iter()
+        .map(|spec| spec.name.as_ref())
+        .collect();
     tools::worker_tools(&available)
         .into_iter()
         .map(str::to_string)
@@ -190,8 +195,12 @@ pub async fn run_attempt(
         .with_context(|| format!("task {} names capability {:?}", task.id, task.capability))?;
     // One compile, two surfaces. A failure here is a plan the validator should have
     // refused; the attempt fails rather than running with an unset scope.
-    let compiled = compile(capability, &task.write_scopes, std::path::Path::new(project_root))
-        .map_err(|error| anyhow::anyhow!("task {}: {error}", task.id))?;
+    let compiled = compile(
+        capability,
+        &task.write_scopes,
+        std::path::Path::new(project_root),
+    )
+    .map_err(|error| anyhow::anyhow!("task {}: {error}", task.id))?;
     let run = store.get_run(run_id)?.context("missing worker run")?;
     // Row only: an attempt can start while the orchestrator's own turn is still
     // running, and `load_session` would repair that live transcript (see
@@ -363,7 +372,10 @@ pub async fn run_attempt(
     let (report_text, clipped) = clip_report(&answer, limits.max_report_chars);
 
     let (status, reason) = if cancelled {
-        (AttemptStatus::Cancelled, "the run was cancelled".to_string())
+        (
+            AttemptStatus::Cancelled,
+            "the run was cancelled".to_string(),
+        )
     } else {
         match failure {
             Some(failure) => (AttemptStatus::Failed, failure),
@@ -436,7 +448,10 @@ pub(crate) fn attempt_policy(
         // A tool the agent does not mention is left to the capability; only a rule it
         // states can narrow the offer.
         let agent_allows = agent.is_empty()
-            || matches!(agent_policy.allows(&Action::tool(name)), Ok(Verdict::Allowed));
+            || matches!(
+                agent_policy.allows(&Action::tool(name)),
+                Ok(Verdict::Allowed)
+            );
         if available.contains(name) && !parent_refuses && agent_allows {
             offered.push(name.clone());
             true

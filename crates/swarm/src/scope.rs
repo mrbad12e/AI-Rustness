@@ -20,7 +20,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use permissions::{basic_command_rules, AccessGrant, Rule};
+use permissions::{AccessGrant, Rule, basic_command_rules};
 
 use crate::plan::Capability;
 

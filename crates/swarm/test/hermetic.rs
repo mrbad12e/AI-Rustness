@@ -92,10 +92,8 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "swarm-hermetic-{tag}-{}",
-            uuid::Uuid::now_v7()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("swarm-hermetic-{tag}-{}", uuid::Uuid::now_v7()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("creating the scratch directory");
         Self(dir)
@@ -114,18 +112,31 @@ impl Drop for Scratch {
 
 #[tokio::test]
 async fn writable_review_is_rejected_before_confirmation() {
-    let _lock = HERMETIC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = HERMETIC
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let scratch = Scratch::new("refused");
     let (mut store, seed, provider) = setup(&scratch).await;
-    let owner = store.get_run(&seed).unwrap().unwrap().orchestrator_session_id;
+    let owner = store
+        .get_run(&seed)
+        .unwrap()
+        .unwrap()
+        .orchestrator_session_id;
     let mut session = store.load_session(&owner).unwrap().session;
     session.base_url = provider.url;
     let result = crate::review(
-        &reqwest::Client::new(), &mut store, &session, "fake-key", "/tmp/project",
-        "writable-fixture", &std::collections::BTreeMap::new(),
-        &mut chat::PrintObserver::default(), &chat::CancelToken::default(),
+        &reqwest::Client::new(),
+        &mut store,
+        &session,
+        "fake-key",
+        "/tmp/project",
+        "writable-fixture",
+        &std::collections::BTreeMap::new(),
+        &mut chat::PrintObserver::default(),
+        &chat::CancelToken::default(),
         async |_| panic!("a writable plan must never reach confirmation"),
-    ).await;
+    )
+    .await;
     assert!(result.is_err());
     assert_eq!(store.list_swarm_runs(10).unwrap().len(), 2);
     let run = store.latest_run_for_session(&owner).unwrap().unwrap();
@@ -135,28 +146,54 @@ async fn writable_review_is_rejected_before_confirmation() {
 
 #[tokio::test]
 async fn review_drives_only_the_confirmed_run() {
-    let _lock = HERMETIC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = HERMETIC
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     for accept in [false, true] {
         let scratch = Scratch::new("review");
         let (mut store, seed, provider) = setup(&scratch).await;
-        let owner = store.get_run(&seed).unwrap().unwrap().orchestrator_session_id;
+        let owner = store
+            .get_run(&seed)
+            .unwrap()
+            .unwrap()
+            .orchestrator_session_id;
         let mut session = store.load_session(&owner).unwrap().session;
         session.base_url = provider.url.clone();
         let result = crate::review(
-            &reqwest::Client::new(), &mut store, &session, "fake-key", "/tmp/project",
-            "Review parser", &std::collections::BTreeMap::new(),
-            &mut chat::PrintObserver::default(), &chat::CancelToken::default(),
+            &reqwest::Client::new(),
+            &mut store,
+            &session,
+            "fake-key",
+            "/tmp/project",
+            "Review parser",
+            &std::collections::BTreeMap::new(),
+            &mut chat::PrintObserver::default(),
+            &chat::CancelToken::default(),
             async |summary| {
                 assert!(summary.contains("Inspect"));
                 assert_eq!(provider.requests.lock().unwrap().len(), 1);
                 accept
             },
-        ).await.unwrap();
-        assert_eq!(store.list_swarm_runs(10).unwrap().len(), 2, "seed plus one review");
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            store.list_swarm_runs(10).unwrap().len(),
+            2,
+            "seed plus one review"
+        );
         let status = if accept { "completed" } else { "cancelled" };
         assert_eq!(result.outcome, status);
         assert_eq!(result.tasks[0].status, status);
-        assert_eq!(store.get_run(&result.run_id).unwrap().unwrap().status.as_str(), status);
+        assert_eq!(
+            store
+                .get_run(&result.run_id)
+                .unwrap()
+                .unwrap()
+                .status
+                .as_str(),
+            status
+        );
         if accept {
             assert!(crate::render(&result).contains("report #3"));
         } else {
@@ -308,7 +345,11 @@ fn add_task(
             agent: "",
             provider: "",
             model: "",
-            capability: if matches!(id, "t2" | "t3") { "none" } else { "repo_readonly" },
+            capability: if matches!(id, "t2" | "t3") {
+                "none"
+            } else {
+                "repo_readonly"
+            },
             write_scopes: &[],
             depends_on: &depends,
             exclusive,
@@ -328,7 +369,9 @@ fn bind_worker_for_test(store: &mut Store, run_id: &str, role: &str) {
 
 #[tokio::test]
 async fn a_run_executes_in_order_reuses_a_workers_session_and_finishes() {
-    let _lock = HERMETIC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = HERMETIC
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let scratch = Scratch::new("run");
 
     let (mut store, run_id, provider) = setup(&scratch).await;
@@ -360,23 +403,38 @@ async fn a_run_executes_in_order_reuses_a_workers_session_and_finishes() {
     assert_eq!(finished.outcome, RunOutcome::Completed);
     assert_eq!(finished.reports.len(), 4, "one report per task");
     assert!(
-        finished.reports.iter().all(|report| report.contains("[report clipped")),
+        finished
+            .reports
+            .iter()
+            .all(|report| report.contains("[report clipped")),
         "a truncated report says so: {:?}",
         finished.reports
     );
     let requests = provider.requests.lock().unwrap();
     assert_eq!(requests.len(), 6);
     let offered = requests[0]["tools"].as_array().unwrap();
-    assert!(offered.iter().any(|tool| tool["function"]["name"] == "read_file"));
+    assert!(
+        offered
+            .iter()
+            .any(|tool| tool["function"]["name"] == "read_file")
+    );
     for forbidden in ["grep", "write_file", "spawn", "web_search"] {
-        assert!(!offered.iter().any(|tool| tool["function"]["name"] == forbidden));
+        assert!(
+            !offered
+                .iter()
+                .any(|tool| tool["function"]["name"] == forbidden)
+        );
     }
     // t2 reuses the builder; t3 starts a fresh docs session.
     for index in [1, 3] {
         for request in &requests[index..=index + 1] {
             assert!(request["tools"].is_null() || request["tools"] == serde_json::json!([]));
         }
-        let result = requests[index + 1]["messages"].as_array().unwrap().last().unwrap();
+        let result = requests[index + 1]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
         assert_eq!(result["role"], "tool");
         let content = result["content"].as_str().unwrap();
         assert!(
@@ -388,9 +446,14 @@ async fn a_run_executes_in_order_reuses_a_workers_session_and_finishes() {
     // Every task completed, in dependency order.
     let tasks = store.list_tasks(&run_id).expect("tasks");
     assert!(
-        tasks.iter().all(|task| task.status == TaskStatus::Completed),
+        tasks
+            .iter()
+            .all(|task| task.status == TaskStatus::Completed),
         "{:?}",
-        tasks.iter().map(|task| (&task.id, task.status)).collect::<Vec<_>>()
+        tasks
+            .iter()
+            .map(|task| (&task.id, task.status))
+            .collect::<Vec<_>>()
     );
     let started: Vec<String> = store
         .list_events(&run_id, 0, 1000)
@@ -432,7 +495,9 @@ async fn a_run_executes_in_order_reuses_a_workers_session_and_finishes() {
     // (`mailbox_send`) resolves the worker to the run instead of "no run".
     let run = store.get_run(&run_id).expect("the run").expect("it exists");
     for session_id in [builder_sessions[0], docs_session.as_str()] {
-        let row = store.load_session_row(session_id).expect("reading a worker session");
+        let row = store
+            .load_session_row(session_id)
+            .expect("reading a worker session");
         assert_eq!(
             row.parent_id, run.orchestrator_session_id,
             "worker session {session_id} must name the orchestrator as parent"
@@ -461,7 +526,9 @@ async fn a_run_executes_in_order_reuses_a_workers_session_and_finishes() {
 
 #[tokio::test]
 async fn a_reused_worker_reports_this_attempt_not_the_previous_one() {
-    let _lock = HERMETIC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = HERMETIC
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let scratch = Scratch::new("report-isolation");
 
     let (mut store, run_id, _provider) = setup(&scratch).await;
@@ -533,7 +600,11 @@ async fn an_interrupted_run_recovers_and_reports_waiting() {
 
     // A second recovery changes nothing: no repeated execution, no occupied slot.
     let again = crate::recover(&mut store, &run_id).expect("recovering twice");
-    assert!(again.interrupted.is_empty(), "no repeat: {:?}", again.interrupted);
+    assert!(
+        again.interrupted.is_empty(),
+        "no repeat: {:?}",
+        again.interrupted
+    );
     assert_eq!(store.provider_in_flight(&run_id, "fake").unwrap(), 0);
 }
 
@@ -571,7 +642,9 @@ impl chat_protocol::ChatObserver for RecordingObserver {
 
 #[tokio::test]
 async fn every_attempt_is_labelled_with_its_plan_position() {
-    let _lock = HERMETIC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = HERMETIC
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let scratch = Scratch::new("progress");
 
     let (mut store, run_id, _provider) = setup(&scratch).await;
@@ -610,7 +683,10 @@ async fn every_attempt_is_labelled_with_its_plan_position() {
     // The label is what the worker's tool calls are attributed to, so the TUI
     // transcript says which task produced a line. `repo_readonly` offers read_file,
     // so there is at least one call to attribute.
-    assert!(!observer.calls.is_empty(), "the fake provider should call tools");
+    assert!(
+        !observer.calls.is_empty(),
+        "the fake provider should call tools"
+    );
     for (owner, tool) in &observer.calls {
         assert!(
             owner.starts_with("task "),
@@ -631,10 +707,7 @@ struct ScriptedDecisionResolver {
 }
 
 impl DecisionEndpointResolver for ScriptedDecisionResolver {
-    fn resolve(
-        &self,
-        selection: &EndpointSelection,
-    ) -> anyhow::Result<ResolvedEndpoint> {
+    fn resolve(&self, selection: &EndpointSelection) -> anyhow::Result<ResolvedEndpoint> {
         Ok(ResolvedEndpoint {
             session: session_for(selection, &self.url, "openai", "/tmp/project"),
             api_key: "fake-decision-key".to_string(),
@@ -825,7 +898,9 @@ async fn serve_decision(
 
 #[tokio::test]
 async fn decision_layer_blocks_dependents_until_revision_is_accepted() {
-    let _lock = HERMETIC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = HERMETIC
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let scratch = Scratch::new("decision");
     let (url, requests, _script) = decision_provider().await;
     point_host_at(&url);
@@ -913,10 +988,7 @@ async fn decision_layer_blocks_dependents_until_revision_is_accepted() {
                 task_msg.contains("parser findings"),
                 "t2 must see the accepted report: {task_msg}"
             );
-            assert!(
-                t1_accept_seen,
-                "t2 started before t1 was accepted"
-            );
+            assert!(t1_accept_seen, "t2 started before t1 was accepted");
         }
         if format_name == "swarm_decision_v1" {
             let snapshot_text = request["messages"]
@@ -956,8 +1028,7 @@ async fn decision_layer_blocks_dependents_until_revision_is_accepted() {
                 .find(|text| text.starts_with("Snapshot "))
             {
                 if let Some(start) = text.find('{') {
-                    if let Ok(snapshot) =
-                        serde_json::from_str::<serde_json::Value>(&text[start..])
+                    if let Ok(snapshot) = serde_json::from_str::<serde_json::Value>(&text[start..])
                     {
                         let t1_active = snapshot["tasks"][0]["evidence_ids"]
                             .as_array()
@@ -980,19 +1051,36 @@ async fn decision_layer_blocks_dependents_until_revision_is_accepted() {
     assert!(t1_accept_seen, "t1 was never accepted");
 
     let run = store.get_run(&result.run_id).unwrap().unwrap();
-    assert_ne!(run.orchestrator_session_id, root.id, "decision session is distinct");
+    assert_ne!(
+        run.orchestrator_session_id, root.id,
+        "decision session is distinct"
+    );
     let decisions = store.list_decisions(&result.run_id).unwrap();
     assert_eq!(decisions.len(), 4, "{decisions:?}");
     assert_eq!(decisions[0].applied_event, "request_revision");
     assert_eq!(decisions[1].applied_event, "accept_result");
     assert_eq!(decisions[2].applied_event, "accept_result");
     assert_eq!(decisions[3].applied_event, "finish");
-    assert!(decisions.iter().all(|decision| decision.model == "nvidia/nemotron-3.5-decision-8b"));
+    assert!(
+        decisions
+            .iter()
+            .all(|decision| decision.model == "nvidia/nemotron-3.5-decision-8b")
+    );
     let evidence = store.list_evidence(&result.run_id).unwrap();
-    assert_eq!(evidence.len(), 3, "one superseded revision, two accepted results");
+    assert_eq!(
+        evidence.len(),
+        3,
+        "one superseded revision, two accepted results"
+    );
     let accepted: Vec<_> = evidence.iter().filter(|entry| entry.accepted).collect();
     assert_eq!(accepted.len(), 2);
-    assert_eq!(accepted.iter().map(|entry| entry.task_id.as_str()).collect::<Vec<_>>(), vec!["t1", "t2"]);
+    assert_eq!(
+        accepted
+            .iter()
+            .map(|entry| entry.task_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["t1", "t2"]
+    );
     let superseded = evidence.iter().find(|entry| entry.superseded).unwrap();
     assert_eq!(superseded.task_id, "t1");
 }
@@ -1086,9 +1174,7 @@ async fn serve_decisions_wire(
                         .as_array()
                         .unwrap()
                         .iter()
-                        .filter(|entry| {
-                            entry["accepted"] == true && entry["superseded"] == false
-                        })
+                        .filter(|entry| entry["accepted"] == true && entry["superseded"] == false)
                         .map(|entry| entry["id"].as_str().unwrap().to_string())
                         .collect();
                     script.lock().unwrap().accepted = ids;
@@ -1169,7 +1255,9 @@ async fn serve_decisions_wire(
 
 #[tokio::test]
 async fn decisions_wire_selects_candidates_and_maps_them_to_actions() {
-    let _lock = HERMETIC.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = HERMETIC
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let scratch = Scratch::new("decisions-wire");
     let (url, requests, _script) = decisions_wire_provider().await;
     point_host_at(&url);
@@ -1213,7 +1301,11 @@ async fn decisions_wire_selects_candidates_and_maps_them_to_actions() {
     .expect("the decided review should finish");
 
     assert_eq!(result.outcome, "completed", "{:?}", result.tasks);
-    assert!(result.answer.contains("parser findings"), "{}", result.answer);
+    assert!(
+        result.answer.contains("parser findings"),
+        "{}",
+        result.answer
+    );
 
     let logged = requests.lock().unwrap();
     let mut decision_requests = 0;
@@ -1226,8 +1318,15 @@ async fn decisions_wire_selects_candidates_and_maps_them_to_actions() {
                 request["model"].as_str(),
                 Some("nvidia/nemotron-3.5-decision-8b")
             );
-            assert!(request.get("messages").is_none(), "decisions wire must not send messages");
-            assert!(request["input"].as_str().is_some_and(|text| text.contains("Snapshot ")));
+            assert!(
+                request.get("messages").is_none(),
+                "decisions wire must not send messages"
+            );
+            assert!(
+                request["input"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Snapshot "))
+            );
             let questions = request["questions"].as_array().unwrap();
             assert_eq!(questions.len(), 1);
             assert_eq!(questions[0]["type"], "choice");
@@ -1247,9 +1346,15 @@ async fn decisions_wire_selects_candidates_and_maps_them_to_actions() {
             chat_decision_requests += 1;
         }
     }
-    assert_eq!(planning_requests, 1, "planning uses the chat session endpoint");
+    assert_eq!(
+        planning_requests, 1,
+        "planning uses the chat session endpoint"
+    );
     assert_eq!(decision_requests, 4, "revision, two accepts and finish");
-    assert_eq!(chat_decision_requests, 0, "no chat-completions decision turns");
+    assert_eq!(
+        chat_decision_requests, 0,
+        "no chat-completions decision turns"
+    );
     let decisions = store.list_decisions(&result.run_id).unwrap();
     assert_eq!(decisions.len(), 4, "{decisions:?}");
     assert_eq!(decisions[0].applied_event, "request_revision");
@@ -1268,10 +1373,7 @@ struct LiveCredentialResolver {
 }
 
 impl DecisionEndpointResolver for LiveCredentialResolver {
-    fn resolve(
-        &self,
-        selection: &EndpointSelection,
-    ) -> anyhow::Result<ResolvedEndpoint> {
+    fn resolve(&self, selection: &EndpointSelection) -> anyhow::Result<ResolvedEndpoint> {
         Ok(ResolvedEndpoint {
             session: session_for(selection, &self.base_url, "openai", "/tmp/project"),
             api_key: self.api_key.clone(),
@@ -1288,8 +1390,7 @@ async fn live_decisions_endpoint_maps_a_choice_to_an_action() {
         eprintln!("skipping live decisions check: no saved credential file");
         return;
     };
-    let config: serde_json::Value =
-        serde_json::from_str(&text).expect("credential config is JSON");
+    let config: serde_json::Value = serde_json::from_str(&text).expect("credential config is JSON");
     let Some(nvidia) = config.get("nvidia") else {
         eprintln!("skipping live decisions check: no saved nvidia provider");
         return;
@@ -1342,7 +1443,10 @@ async fn live_decisions_endpoint_maps_a_choice_to_an_action() {
     .expect("live decisions request");
     eprintln!("usage: {:?}", response.usage);
     let reply = response.reply.expect("mapped decision reply");
-    eprintln!("snapshot={} reason={} action={:?}", reply.snapshot_id, reply.reason, reply.action);
+    eprintln!(
+        "snapshot={} reason={} action={:?}",
+        reply.snapshot_id, reply.reason, reply.action
+    );
     assert_eq!(reply.snapshot_id, "live-r1-d1");
     assert!(!reply.reason.is_empty());
     assert!(matches!(

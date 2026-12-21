@@ -164,9 +164,11 @@ impl AdminCommand {
                 }
             }
             Some(_) => {
-                return Err("'args' must be an array of strings, not a single string: pass one \
+                return Err(
+                    "'args' must be an array of strings, not a single string: pass one \
                             array entry per argument"
-                    .to_string())
+                        .to_string(),
+                );
             }
         }
         Self::validated(program, &words)?;
@@ -219,9 +221,11 @@ impl AdminCommand {
             ));
         }
         if program.contains('/') {
-            return Err("'command' must be a bare program name (no '/'): the host resolves it, so \
+            return Err(
+                "'command' must be a bare program name (no '/'): the host resolves it, so \
                  a path you supply can never be executed"
-                .to_string());
+                    .to_string(),
+            );
         }
         if program.starts_with('-') {
             return Err("'command' must not start with '-'; name the program".to_string());
@@ -370,7 +374,10 @@ impl AdminRequest {
                 "'reason' is longer than {ADMIN_REASON_MAX_CHARS} characters; summarize it"
             ));
         }
-        if reason.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        if reason
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+        {
             return Err("'reason' contains control characters".to_string());
         }
         Ok(reason.to_string())
@@ -399,16 +406,16 @@ impl AdminRequest {
         // "change how the install behaves".
         if target.starts_with('-') {
             return Err("'target' must not start with '-';
-                 give the bare package or service name".to_string());
+                 give the bare package or service name"
+                .to_string());
         }
-        let bad = target
-            .chars()
-            .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '@' | ':' | '/')));
+        let bad = target.chars().find(|c| {
+            !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '@' | ':' | '/'))
+        });
         match bad {
             Some(bad) => Err(format!(
                 "'target' contains {:?}, which is not allowed; give the bare {} name",
-                bad,
-                "package or service"
+                bad, "package or service"
             )),
             None => Ok(()),
         }
@@ -699,7 +706,9 @@ impl AdminOutcome {
             Self::OsManagedCompleted | Self::OsManagedFailed => "os_managed",
             // These three *were* reviewed: a person read the exact command line
             // and said yes before the harness ran anything.
-            Self::UserApprovedRun | Self::PrivilegedCompleted | Self::PrivilegedFailed => "reviewed",
+            Self::UserApprovedRun | Self::PrivilegedCompleted | Self::PrivilegedFailed => {
+                "reviewed"
+            }
         }
     }
 

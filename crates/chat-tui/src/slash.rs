@@ -154,22 +154,20 @@ impl ChatSession<'_> {
             }
             Command::Help => {
                 self.info(format!(
-                    "{}\n\nTUI: Enter send · Shift-Enter newline · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-C quit · type / for commands\nMouse: /mouse off (or Ctrl-G) releases capture so drag selects and copies; Shift+drag always bypasses capture, including inside tmux",
+                    "{}\n\nTUI: Enter send · Shift-Enter newline · ↑↓/PgUp/PgDn scroll · Shift-↑/↓ half page · Ctrl-Home/End top/bottom · Ctrl-C quit · type / for commands\nDrag the main transcript to select and copy on release (OSC 52); Shift-drag keeps the terminal's native selection, and the side pane and scrollbar are excluded.",
                     help_text()
                 ));
             }
             Command::Stream(request) => return self.toggle_stream(request),
             Command::Thinking(request) => return self.toggle_thinking(request),
             Command::Effort(level) => {
-                let mut options = self.options.clone();
-                options.set_effort(&level).map_err(anyhow::Error::msg)?;
-                let id = self.session.id.clone();
-                self.store().update_options(&id, &options.to_json())?;
-                self.options = options;
-                self.app().set_thinking(true);
-                self.info(format!("Thinking effort: {level}."));
+                if level.is_empty() {
+                    self.open_effort_picker();
+                    return Ok(CommandOutcome::None);
+                }
+
+                self.set_effort(&level)?;
             }
-            Command::Mouse(request) => self.set_mouse_capture(request),
             Command::Provider => return Ok(CommandOutcome::Provider),
             Command::Models => return Ok(CommandOutcome::Models),
             Command::Mcp(action) => return Ok(CommandOutcome::Mcp(action)),
@@ -197,20 +195,41 @@ impl ChatSession<'_> {
         self.store().update_options(&id, &json)?;
         if thinking {
             self.app().set_thinking(desired);
+            self.sync_effort_status();
         } else {
             self.app().set_stream(desired);
         }
-        let (name, mode) = (
-            if thinking { "Thinking" } else { "Streaming" },
-            if desired { "ON" } else { "OFF" },
-        );
-        self.info(format!("{} mode {}.", name, mode));
+        if !thinking {
+            self.info(format!(
+                "Streaming mode {}.",
+                if desired { "ON" } else { "OFF" }
+            ));
+            return Ok(());
+        }
+        let note = if desired {
+            self.options.effort.map(|level| format!(" at {level}"))
+        } else {
+            None
+        };
+        self.info(match (desired, note) {
+            (true, Some(note)) => format!("Thinking mode ON{}.", note),
+            (true, None) => "Thinking mode ON (provider default effort).".to_string(),
+            (false, Some(note)) => {
+                format!("Thinking mode OFF; saved effort{note} will be restored when turned on.")
+            }
+            (false, None) => "Thinking mode OFF.".to_string(),
+        });
         Ok(())
     }
 
     /// Resolve a `[on|off]` toggle argument against the current flag, refusing an
     /// unknown value rather than silently ignoring it.
-    fn resolve_toggle(&mut self, request: ToggleArg, thinking: bool, usage: &str) -> Result<Option<bool>> {
+    fn resolve_toggle(
+        &mut self,
+        request: ToggleArg,
+        thinking: bool,
+        usage: &str,
+    ) -> Result<Option<bool>> {
         match request {
             ToggleArg::Toggle => Ok(Some(if thinking {
                 !self.options().thinking
@@ -226,48 +245,6 @@ impl ChatSession<'_> {
         }
     }
 
-    /// Reconciles the terminal's mouse reporting with the app's flag and says
-    /// what changed.
-    ///
-    /// Ctrl-G and `/mouse` both end up here, so the app flag, the terminal mode
-    /// and the message can never disagree: the flag is the single source of truth
-    /// and the terminal is only ever told what the app already believes.
-    pub(super) fn apply_mouse_capture(&mut self) {
-        let enabled = self.app.mouse_capture();
-        match self.terminal.set_mouse_capture(enabled) {
-            Ok(()) => self.info(if enabled {
-                "Mouse capture ON: wheel scroll and click-to-collapse work; Ctrl-G or /mouse off releases the mouse for text selection."
-            } else {
-                // The bypass matters: most terminals select natively while a
-                // modifier is held, which never collides with an editor binding.
-                // Inside tmux the harness's requests are proxied and tmux keeps
-                // the drag for its own copy-mode, so Shift is required there.
-                "Mouse capture OFF: drag to select and copy with the terminal; inside tmux hold Shift (tmux keeps the drag). /mouse on or Ctrl-G restores wheel/click handling."
-            }),
-            Err(error) => {
-                // Keep the UI flag in step with a terminal that refused the change.
-                self.app.set_mouse_capture(!enabled);
-                self.error(format!("Could not change mouse capture: {}", error));
-            }
-        }
-    }
-
-    /// Resolves a `/mouse [on|off]` argument against the current state and
-    /// applies it.
-    pub(super) fn set_mouse_capture(&mut self, request: ToggleArg) {
-        let desired = match request {
-            ToggleArg::Toggle => !self.app.mouse_capture(),
-            ToggleArg::On => true,
-            ToggleArg::Off => false,
-            ToggleArg::Invalid(value) => {
-                self.error(format!("Unknown value '{}'. Usage: /mouse [on|off]", value));
-                return;
-            }
-        };
-        self.app.set_mouse_capture(desired);
-        self.apply_mouse_capture();
-    }
-
     fn toggle_stream(&mut self, request: ToggleArg) -> Result<CommandOutcome> {
         if let Some(desired) = self.resolve_toggle(request, false, "/stream [on|off]")? {
             self.set_flag(desired, false)?;
@@ -276,7 +253,11 @@ impl ChatSession<'_> {
     }
 
     fn toggle_thinking(&mut self, request: ToggleArg) -> Result<CommandOutcome> {
-        if let Some(desired) = self.resolve_toggle(request, true, "/thinking [on|off|low|medium|high|default]")? {
+        if let Some(desired) = self.resolve_toggle(
+            request,
+            true,
+            "/thinking [on|off|none|minimal|low|medium|high|xhigh|max|default]",
+        )? {
             self.set_flag(desired, true)?;
         }
         Ok(CommandOutcome::None)
@@ -327,7 +308,10 @@ pub(super) enum CommandOutcome {
     SkillEdit(String),
     /// `/workflow add` proposed a draft; the caller shows the review and takes
     /// the confirmation from the input line.
-    WorkflowDraft { name: String, draft: commands::WorkflowDraft },
+    WorkflowDraft {
+        name: String,
+        draft: commands::WorkflowDraft,
+    },
     /// `/workflow edit` wants `$EDITOR` on the saved TOML; the caller owns the
     /// terminal release.
     WorkflowEdit(commands::Workflow),
@@ -354,4 +338,3 @@ pub(super) enum CommandOutcome {
     /// `decision::decision_api().answer_by_number(n)`.
     Decide(usize),
 }
-

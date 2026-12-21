@@ -95,10 +95,7 @@ fn the_palette_offers_installed_workflows_as_the_namespaced_form() {
     // it does not require rewriting the token (the same rule `@mcp:` and
     // `@skill:` follow).
     let dir = scratch_dir("palette-workflows");
-    let workflows = [WorkflowInfo::new(
-        "smoke",
-        "run the smoke checks",
-    )];
+    let workflows = [WorkflowInfo::new("smoke", "run the smoke checks")];
 
     let entries = collect_entries(&dir, &[], &[], &workflows, 100);
 
@@ -115,10 +112,7 @@ fn the_palette_offers_installed_workflows_as_the_namespaced_form() {
 #[test]
 fn a_workflow_mention_resolves_through_the_turn_path() {
     let dir = scratch_dir("turn-workflow");
-    let workflows = [WorkflowInfo::new(
-        "smoke",
-        "run the smoke checks",
-    )];
+    let workflows = [WorkflowInfo::new("smoke", "run the smoke checks")];
 
     let expanded = expand_mentions_all(
         "@workflow:smoke fix the flaky test",
@@ -140,7 +134,12 @@ fn a_workflow_mention_resolves_through_the_turn_path() {
 #[test]
 fn a_skill_and_workflow_mention_together_warns_that_the_workflow_is_ignored() {
     let dir = scratch_dir("turn-skill-and-workflow");
-    let skills = [SkillInfo::new("swarm", "fan out", "# Swarm", "/skills/swarm/SKILL.md")];
+    let skills = [SkillInfo::new(
+        "swarm",
+        "fan out",
+        "# Swarm",
+        "/skills/swarm/SKILL.md",
+    )];
     let workflows = [WorkflowInfo::new("smoke", "run the smoke checks")];
 
     let expanded = expand_mentions_all(
@@ -159,7 +158,6 @@ fn a_skill_and_workflow_mention_together_warns_that_the_workflow_is_ignored() {
     assert!(!expanded.text.contains("swarm") && !expanded.text.contains("smoke"));
     let _ = fs::remove_dir_all(&dir);
 }
-
 
 #[test]
 fn a_skill_mention_resolves_through_the_turn_path() {
@@ -269,7 +267,11 @@ async fn an_mcp_mention_grants_the_session_and_persists_it() {
         "{}",
         expanded.text
     );
-    assert!(expanded.text.contains("mcp__fake__echo"), "{}", expanded.text);
+    assert!(
+        expanded.text.contains("mcp__fake__echo"),
+        "{}",
+        expanded.text
+    );
 
     // The session now allows those aliases, ahead of `ask_tool("*")`.
     let allowed = |name: &str| {
@@ -280,10 +282,7 @@ async fn an_mcp_mention_grants_the_session_and_persists_it() {
     };
     assert_eq!(allowed("mcp__fake__echo"), permissions::Verdict::Allowed);
     // A tool the server does not expose is still not granted.
-    assert_eq!(
-        allowed("mcp__fake__not_listed"),
-        permissions::Verdict::Ask
-    );
+    assert_eq!(allowed("mcp__fake__not_listed"), permissions::Verdict::Ask);
 
     // And the grant survives a resume, because it was written to the row.
     let reloaded = store.load_session(&session.id).unwrap();
@@ -312,8 +311,10 @@ fn manifest_deny_survives_the_prepend_in_first_match_position() {
     let denied = permissions::Rule::deny_tool("mcp__fm__echo_denied");
     let allow = permissions::Rule::allow_tool("mcp__fm__echo_denied");
     // What `session_rules` builds: narrowing, then the per-tool grant.
-    let activation =
-        mcp::Activation { rules: vec![denied.clone(), allow.clone()], aliases: vec!["mcp__fm__echo_denied".to_string()] };
+    let activation = mcp::Activation {
+        rules: vec![denied.clone(), allow.clone()],
+        aliases: vec!["mcp__fm__echo_denied".to_string()],
+    };
 
     // What `expand_and_activate` does to the session.
     let mut rules: Vec<permissions::Rule> = vec![permissions::Rule::ask_tool("*")];
@@ -361,10 +362,7 @@ fn swarm_god_goal_parses_leading_mention() {
 #[test]
 fn swarm_god_goal_reserves_empty_but_not_unrelated_mentions() {
     // Not at the start: plain `@swarm-god` in the middle is not an entry point.
-    assert_eq!(
-        swarm_god_goal("review @swarm-god something"),
-        None
-    );
+    assert_eq!(swarm_god_goal("review @swarm-god something"), None);
     // Empty goal is refused locally.
     assert_eq!(swarm_god_goal("@swarm-god").as_deref(), Some(""));
     assert_eq!(swarm_god_goal("@swarm-god   ").as_deref(), Some(""));

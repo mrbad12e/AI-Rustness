@@ -26,36 +26,36 @@ use std::path::{Component, Path, PathBuf};
 /// one, so a caller needs both and cannot afford to lose either.
 #[derive(Debug, Clone)]
 pub struct PathTarget {
-	requested: String,
-	resolved: String,
+    requested: String,
+    resolved: String,
 }
 
 impl PathTarget {
-	/// Expands `~`, folds `.`/`..`, makes the result absolute and canonicalizes
-	/// it. Nothing is created and no rule is consulted.
-	pub fn new(requested: &str) -> Self {
-		Self {
-			requested: requested.to_string(),
-			resolved: resolve(requested),
-		}
-	}
+    /// Expands `~`, folds `.`/`..`, makes the result absolute and canonicalizes
+    /// it. Nothing is created and no rule is consulted.
+    pub fn new(requested: &str) -> Self {
+        Self {
+            requested: requested.to_string(),
+            resolved: resolve(requested),
+        }
+    }
 
-	/// The path as it was asked for.
-	pub fn requested(&self) -> &str {
-		&self.requested
-	}
+    /// The path as it was asked for.
+    pub fn requested(&self) -> &str {
+        &self.requested
+    }
 
-	/// The path in the form the filesystem will actually use, for the policy to
-	/// judge.
-	pub fn resolved(&self) -> &str {
-		&self.resolved
-	}
+    /// The path in the form the filesystem will actually use, for the policy to
+    /// judge.
+    pub fn resolved(&self) -> &str {
+        &self.resolved
+    }
 }
 
 impl std::fmt::Display for PathTarget {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str(&self.resolved)
-	}
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.resolved)
+    }
 }
 
 /// Expands a leading `~` and folds `.`/`..`, without touching the filesystem.

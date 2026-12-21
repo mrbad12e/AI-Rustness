@@ -21,10 +21,16 @@ fn compiled(scopes: &[&str]) -> crate::Compiled {
 fn no_tools_denies_even_unlisted_tools() {
     use permissions::{Action, Policy, Verdict};
 
-    let rules = compile_scope(Capability::NoTools, &[], &root()).unwrap().rules();
+    let rules = compile_scope(Capability::NoTools, &[], &root())
+        .unwrap()
+        .rules();
     let policy = Policy::allow_all().with_rules(rules);
     for name in ["read_file", "bash", "mailbox_send", "future_tool"] {
-        assert_eq!(policy.allows(&Action::tool(name)).unwrap(), Verdict::Denied, "{name}");
+        assert_eq!(
+            policy.allows(&Action::tool(name)).unwrap(),
+            Verdict::Denied,
+            "{name}"
+        );
     }
 }
 
@@ -54,13 +60,12 @@ fn a_write_scope_becomes_a_rule_and_a_mount() {
 #[test]
 fn a_read_only_capability_mounts_nothing_and_refuses_scopes() {
     let plan = compile_scope(Capability::RepoReadonly, &[], &root()).unwrap();
-    assert!(plan.mounts().is_empty(), "the project is already bound read-only");
-    let error = compile_scope(
-        Capability::RepoReadonly,
-        &["src/**".to_string()],
-        &root(),
-    )
-    .unwrap_err();
+    assert!(
+        plan.mounts().is_empty(),
+        "the project is already bound read-only"
+    );
+    let error =
+        compile_scope(Capability::RepoReadonly, &["src/**".to_string()], &root()).unwrap_err();
     assert_eq!(error.code, "write-without-scope");
 }
 
@@ -68,17 +73,39 @@ fn a_read_only_capability_mounts_nothing_and_refuses_scopes() {
 fn a_read_only_capability_reads_the_root_relatively_and_runs_basic_commands() {
     use permissions::{Action, Policy, Verdict};
 
-    let rules = compile_scope(Capability::RepoReadonly, &[], &root()).unwrap().rules();
+    let rules = compile_scope(Capability::RepoReadonly, &[], &root())
+        .unwrap()
+        .rules();
     let policy = Policy::new().with_rules(rules);
     // The three denials a worker without a named agent used to hit.
-    assert_eq!(policy.allows(&Action::read_file("/project")).unwrap(), Verdict::Allowed);
-    assert_eq!(policy.allows(&Action::read_file("/project/src/main.rs")).unwrap(), Verdict::Allowed);
-    assert_eq!(policy.allows(&Action::read_file("src/main.rs")).unwrap(), Verdict::Allowed);
-    assert_eq!(policy.allows_bash("git diff -- src").unwrap().verdict, Verdict::Allowed);
+    assert_eq!(
+        policy.allows(&Action::read_file("/project")).unwrap(),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        policy
+            .allows(&Action::read_file("/project/src/main.rs"))
+            .unwrap(),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        policy.allows(&Action::read_file("src/main.rs")).unwrap(),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        policy.allows_bash("git diff -- src").unwrap().verdict,
+        Verdict::Allowed
+    );
     // The relative twin is behind the blanket deny, so it cannot reach outside.
-    assert_eq!(policy.allows(&Action::read_file("/etc/passwd")).unwrap(), Verdict::Denied);
+    assert_eq!(
+        policy.allows(&Action::read_file("/etc/passwd")).unwrap(),
+        Verdict::Denied
+    );
     // A language runtime is not in the basic list, and a worker has no approver.
-    assert_eq!(policy.allows_bash("cargo test").unwrap().verdict, Verdict::Ask);
+    assert_eq!(
+        policy.allows_bash("cargo test").unwrap().verdict,
+        Verdict::Ask
+    );
 }
 
 #[test]
@@ -90,18 +117,9 @@ fn a_write_capability_with_no_scope_is_refused_rather_than_unlimited() {
 
 #[test]
 fn a_scope_that_escapes_the_root_is_refused() {
-    for escape in [
-        "/etc/**",
-        "../sibling/**",
-        "src/../../sibling/**",
-        "",
-    ] {
-        let error = compile_scope(
-            Capability::RepoWrite,
-            &[escape.to_string()],
-            &root(),
-        )
-        .unwrap_err();
+    for escape in ["/etc/**", "../sibling/**", "src/../../sibling/**", ""] {
+        let error =
+            compile_scope(Capability::RepoWrite, &[escape.to_string()], &root()).unwrap_err();
         assert_eq!(error.code, "write-scope-escape", "{escape:?}: {error}");
     }
 }

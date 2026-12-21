@@ -9,8 +9,8 @@
 use super::*;
 
 use chat_protocol::ChatObserver;
-use permissions::admin::{AdminOutcome, AdminRequest};
 use permissions::AdminSettings;
+use permissions::admin::{AdminOutcome, AdminRequest};
 use permissions::{Approval, ApprovalRequest, Approver};
 
 use crate::turn::admin::answer;
@@ -416,7 +416,10 @@ async fn a_privileged_command_the_user_did_not_list_never_reaches_a_prompt() {
     .await
     .expect_err("an unlisted program is a refusal, not a request");
     assert!(error.contains("privileged_programs"), "{error}");
-    assert!(error.contains("systemctl"), "it must name what is allowed: {error}");
+    assert!(
+        error.contains("systemctl"),
+        "it must name what is allowed: {error}"
+    );
     // Not even audited: nothing was asked of anyone.
     assert!(store.admin_history(10).unwrap().is_empty());
 }

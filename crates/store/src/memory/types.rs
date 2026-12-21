@@ -100,4 +100,3 @@ pub struct MemoryHit {
     pub memory: Memory,
     pub score: f64,
 }
-

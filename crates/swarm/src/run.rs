@@ -118,8 +118,7 @@ pub async fn drive(
             // Closed before the `?`: an error must not leave the next entry stamped
             // with a task that has already stopped running.
             observer.attribution_end();
-            let outcome =
-                outcome.with_context(|| format!("running task {}", start.task.id))?;
+            let outcome = outcome.with_context(|| format!("running task {}", start.task.id))?;
 
             record_outcome(
                 store,
@@ -164,8 +163,7 @@ pub async fn drive(
             )
             .await;
             observer.attribution_end();
-            let outcome =
-                outcome.with_context(|| format!("resuming task {}", wake.task.id))?;
+            let outcome = outcome.with_context(|| format!("resuming task {}", wake.task.id))?;
 
             record_outcome(
                 store,

@@ -1,7 +1,7 @@
 //! Unit tests for provider model metadata parsing.
 
 use super::*;
-use chat::retry::{clip_body, is_retryable_status, retry_delay, ERROR_BODY_LIMIT};
+use chat::retry::{ERROR_BODY_LIMIT, clip_body, is_retryable_status, retry_delay};
 use std::time::Duration;
 
 fn parse(json: &str) -> ModelsResponse {
@@ -34,7 +34,8 @@ fn reads_nested_top_provider_context_length() {
 
 #[test]
 fn conflicting_fields_take_the_smallest_window() {
-    let json = r#"{"data":[{"id":"m","context_length":128000,"top_provider":{"context_length":8192}}]}"#;
+    let json =
+        r#"{"data":[{"id":"m","context_length":128000,"top_provider":{"context_length":8192}}]}"#;
     assert_eq!(first_window(json), Some(8_192));
 }
 
@@ -192,7 +193,10 @@ fn clips_long_error_bodies() {
     // provider error page into the transcript.
     let body = "x".repeat(2_000);
     let clipped = clip_body(&body);
-    assert_eq!(clipped.chars().count(), ERROR_BODY_LIMIT + "… (body truncated)".chars().count());
+    assert_eq!(
+        clipped.chars().count(),
+        ERROR_BODY_LIMIT + "… (body truncated)".chars().count()
+    );
     assert!(clipped.ends_with("… (body truncated)"));
     assert_eq!(clip_body("  short  "), "short");
 }

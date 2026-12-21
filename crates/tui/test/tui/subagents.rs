@@ -32,10 +32,12 @@ fn subagent_start_event_finish_yields_one_row() {
     assert_eq!(rows[0].agent, "explorer");
     assert_eq!(rows[0].steps, 1);
     assert_eq!(rows[0].last, "read_file: src/lib.rs");
-    assert!(matches!(rows[0].status, SubagentStatus::Finished { stopped: None }));
+    assert!(matches!(
+        rows[0].status,
+        SubagentStatus::Finished { stopped: None }
+    ));
     assert!(app.has_running_subagent() == false);
 }
-
 
 #[test]
 fn subagent_event_for_unknown_id_is_ignored() {
@@ -62,7 +64,6 @@ fn subagent_event_for_unknown_id_is_ignored() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].steps, 0);
 }
-
 
 #[test]
 fn duplicate_subagent_start_replaces_row() {
@@ -95,7 +96,6 @@ fn duplicate_subagent_start_replaces_row() {
     assert_eq!(rows[0].steps, 3);
 }
 
-
 #[test]
 fn set_busy_false_marks_running_rows_interrupted() {
     let mut app = App::new("t");
@@ -118,7 +118,6 @@ fn set_busy_false_marks_running_rows_interrupted() {
     assert!(!app.has_running_subagent());
 }
 
-
 #[test]
 fn reset_clears_subagent_rows() {
     let mut app = App::new("t");
@@ -135,7 +134,6 @@ fn reset_clears_subagent_rows() {
     app.reset("new session");
     assert!(app.subagents().is_empty());
 }
-
 
 #[test]
 fn subagent_output_is_kept_out_of_the_main_transcript() {
@@ -186,7 +184,10 @@ fn subagent_output_is_kept_out_of_the_main_transcript() {
         "child thinking leaked into the main transcript: {:?}",
         main.iter().map(|e| e.text.as_str()).collect::<Vec<_>>()
     );
-    assert!(main.iter().all(|entry| !entry.text.contains("child answer")));
+    assert!(
+        main.iter()
+            .all(|entry| !entry.text.contains("child answer"))
+    );
     assert_eq!(main.last().unwrap().role, Role::Tool);
 
     let child_len = {
@@ -194,11 +195,11 @@ fn subagent_output_is_kept_out_of_the_main_transcript() {
         assert!(child.iter().any(|e| e.text.contains("child plan")));
         assert!(child.iter().any(|e| e.text.contains("child answer")));
         // The delegation observer's name prefix is stripped in the child's view.
-        assert!(child.iter().any(|e| {
-            e.tool
-                .as_ref()
-                .is_some_and(|tool| tool.name == "read_file")
-        }));
+        assert!(
+            child
+                .iter()
+                .any(|e| { e.tool.as_ref().is_some_and(|tool| tool.name == "read_file") })
+        );
         child.len()
     };
 
@@ -211,7 +212,6 @@ fn subagent_output_is_kept_out_of_the_main_transcript() {
     assert_eq!(app.focused_child(), None);
     assert_eq!(app.transcript_entries_mut().len(), 3);
 }
-
 
 #[test]
 fn clicking_a_subagent_row_focuses_it_and_esc_goes_back() {
@@ -228,7 +228,10 @@ fn clicking_a_subagent_row_focuses_it_and_esc_goes_back() {
     // Rendering records the pane's clickable rows; find one and click it.
     draw_screen(&mut app, 120, 24);
     let hit = (1..24u16)
-        .find_map(|row| app.subagent_hit_at(row as usize, 100).map(|id| (row, id.to_string())))
+        .find_map(|row| {
+            app.subagent_hit_at(row as usize, 100)
+                .map(|id| (row, id.to_string()))
+        })
         .expect("the drawn pane must expose a clickable row");
     assert_eq!(hit.1, "child-1");
 
@@ -255,7 +258,6 @@ fn clicking_a_subagent_row_focuses_it_and_esc_goes_back() {
     assert_eq!(app.focused_child(), None);
 }
 
-
 #[test]
 fn new_turn_returns_to_the_session_transcript() {
     let mut app = App::new("t");
@@ -270,7 +272,6 @@ fn new_turn_returns_to_the_session_transcript() {
     app.set_busy(true);
     assert_eq!(app.focused_child(), None, "a new turn must show its answer");
 }
-
 
 #[test]
 fn subagent_cap_drops_oldest() {
@@ -290,9 +291,11 @@ fn subagent_cap_drops_oldest() {
     let rows = app.subagents();
     assert_eq!(rows.len(), MAX_SUBAGENT_ROWS);
     assert_eq!(rows[0].id, format!("child-{}", 3));
-    assert_eq!(rows.last().unwrap().id, format!("child-{}", MAX_SUBAGENT_ROWS + 2));
+    assert_eq!(
+        rows.last().unwrap().id,
+        format!("child-{}", MAX_SUBAGENT_ROWS + 2)
+    );
 }
-
 
 /// Returns the column index of the separator (`│`) drawn at body_width, or
 /// None if there is no right-hand column.
@@ -313,7 +316,6 @@ fn running_subagent_row_draws_agent_and_steps() {
         "running row must show glyph + agent + steps: {screen}"
     );
 }
-
 
 #[test]
 fn finished_subagent_row_shows_check_mark() {
@@ -337,7 +339,6 @@ fn finished_subagent_row_shows_check_mark() {
         "finished row must show ✓: {screen}"
     );
 }
-
 
 #[test]
 fn stopped_subagent_row_shows_stop_reason() {
@@ -366,7 +367,6 @@ fn stopped_subagent_row_shows_stop_reason() {
     );
 }
 
-
 #[test]
 fn interrupted_row_shows_circle_slash() {
     let mut app = App::new("t");
@@ -385,7 +385,6 @@ fn interrupted_row_shows_circle_slash() {
         "interrupted row must show ⊘: {screen}"
     );
 }
-
 
 #[test]
 fn last_line_is_clipped_to_pane_width() {
@@ -411,7 +410,6 @@ fn last_line_is_clipped_to_pane_width() {
         "text beyond the clip must not appear: {screen}"
     );
 }
-
 
 #[test]
 fn pane_never_pushes_wider_than_pane_width() {
@@ -440,5 +438,3 @@ fn pane_never_pushes_wider_than_pane_width() {
         "separator at column 80 (1-based = body_width 79): {screen}"
     );
 }
-
-

@@ -9,7 +9,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
+use chat_protocol::ThinkingEffort;
 use permissions::Rule;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -19,6 +20,13 @@ pub fn agent_dir() -> Result<PathBuf> {
     let home = std::env::var("HOME").context("HOME is not set")?;
     let dir = PathBuf::from(home).join(".agents").join("agents");
     Ok(dir)
+}
+
+/// Origin of a resolved agent definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentScope {
+    Project,
+    Global,
 }
 
 /// A named assistant persona.
@@ -42,10 +50,9 @@ pub struct Agent {
     /// thinking off, `None` keeps the parent's setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
-    /// Reasoning effort override for sub-agents: "low", "medium", or "high".
-    /// `None` keeps the parent's setting.
+    /// Reasoning effort override for sub-agents. `None` keeps the parent's level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
+    pub effort: Option<ThinkingEffort>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -124,6 +131,26 @@ impl AgentStore {
         fs::create_dir_all(&dir)
             .with_context(|| format!("could not create agent directory {}", dir.display()))?;
         Ok(Self { dir })
+    }
+
+    /// Opens a store in the project's `.agents/agents` directory.
+    /// The path is explicit so storage does not infer context from process cwd.
+    pub fn for_project(project_root: &Path) -> Self {
+        Self::at(project_root.join(".agents").join("agents"))
+    }
+
+    /// Resolves project-first for activation while preserving explicit stores for
+    /// all writes. Project definitions shadow global definitions of the same name.
+    pub fn resolve(
+        project_root: &Path,
+        global: &AgentStore,
+        name: &str,
+    ) -> Result<Option<(Agent, AgentScope)>> {
+        validate_name(name)?;
+        if let Some(agent) = Self::for_project(project_root).get(name)? {
+            return Ok(Some((agent, AgentScope::Project)));
+        }
+        Ok(global.get(name)?.map(|agent| (agent, AgentScope::Global)))
     }
 
     /// Opens a store rooted at an explicit directory, without reading `$HOME`.

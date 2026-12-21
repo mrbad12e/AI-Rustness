@@ -1,6 +1,8 @@
-//! Reasoning controls vary independently of the Chat Completions transport.
+//! OpenAI-compatible reasoning wire shapes. Supported effort values come from
+//! metadata; adapters encode the already-resolved selection without a second clamp.
+
 use chat_protocol::ThinkingEffort;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -12,14 +14,17 @@ enum Mode {
 impl Mode {
     fn new(thinking: bool, effort: Option<ThinkingEffort>) -> Self {
         match (thinking, effort) {
-            (false, _) => Self::Off,
+            (false, _) | (true, Some(ThinkingEffort::None)) => Self::Off,
             (true, None) => Self::Default,
             (true, Some(level)) => Self::Effort(level),
         }
     }
 }
 
-#[derive(Debug)]
+const CHAT_TEMPLATE: &str = "chat_template_kwargs";
+const REASONING_EFFORT: &str = "reasoning_effort";
+
+#[derive(Debug, Clone, Copy)]
 enum Adapter {
     Legacy,
     OpenAi,
@@ -30,20 +35,36 @@ enum Adapter {
 }
 
 impl Adapter {
-    fn resolve(base_url: &str, model: &str) -> Self {
-        // A gateway hosting an OpenAI model need not support native `none`.
-        if base_url.trim_end_matches('/') == "https://api.openai.com/v1" {
-            return match model {
-                "gpt-5.1" | "gpt-5.2" | "gpt-5.4" => Self::OpenAi,
-                "gpt-4.1" | "gpt-4.1-mini" | "gpt-4.1-nano" | "gpt-4o" | "gpt-4o-mini" => {
-                    Self::Unsupported
-                }
-                _ => Self::Legacy,
+    /// Select a wire shape, not a model's supported effort vocabulary.
+    fn resolve(
+        base_url: &str,
+        model: &str,
+        explicit: Option<chat_protocol::ReasoningAdapter>,
+    ) -> Self {
+        if let Some(adapter) = explicit {
+            return match adapter {
+                chat_protocol::ReasoningAdapter::Legacy => Self::Legacy,
+                chat_protocol::ReasoningAdapter::ReasoningEffort => Self::OpenAi,
+                chat_protocol::ReasoningAdapter::EnableThinking => Self::EnableThinking,
+                chat_protocol::ReasoningAdapter::Thinking => Self::Thinking,
+                chat_protocol::ReasoningAdapter::Nemotron => Self::Nemotron35,
+                chat_protocol::ReasoningAdapter::Unsupported => Self::Unsupported,
             };
         }
-
-        // Match complete template IDs, not families: later releases can change
-        // switches or ship separate thinking-only and instruct templates.
+        if base_url.trim_end_matches('/') == "https://api.openai.com/v1" {
+            // Whether a model accepts named effort is metadata, not a model-name
+            // list. The native wire shape remains useful for every model: with no
+            // configured effort the request uses the provider's default.
+            return Self::OpenAi;
+        }
+        let host = base_url.to_ascii_lowercase();
+        if host.contains("deepseek") {
+            return Self::Thinking;
+        }
+        if host.contains("nvidia") {
+            return Self::Nemotron35;
+        }
+        // Template selection is protocol knowledge, independent of effort metadata.
         match model.to_ascii_lowercase().as_str() {
             "nvidia/nemotron-3.5-super-vl-120b-a12b"
             | "nemotron-3.5-super-vl-120b-a12b"
@@ -66,21 +87,20 @@ impl Adapter {
         let enabled = !matches!(mode, Mode::Off);
         match self {
             Self::Legacy | Self::Thinking => {
-                body["chat_template_kwargs"]["thinking"] = json!(enabled);
-                if let (Self::Legacy, Mode::Effort(level)) = (self, mode) {
-                    body["reasoning_effort"] = json!(level);
+                body[CHAT_TEMPLATE]["thinking"] = json!(enabled);
+                if let Mode::Effort(level) = mode {
+                    body[REASONING_EFFORT] = json!(level);
                 }
             }
             Self::OpenAi => match mode {
-                Mode::Off => body["reasoning_effort"] = json!("none"),
+                Mode::Off => body[REASONING_EFFORT] = json!("none"),
                 Mode::Default => (),
-                Mode::Effort(level) => body["reasoning_effort"] = json!(level),
+                Mode::Effort(level) => body[REASONING_EFFORT] = json!(level),
             },
             Self::EnableThinking | Self::Nemotron35 => {
-                let kwargs = &mut body["chat_template_kwargs"];
+                let kwargs = &mut body[CHAT_TEMPLATE];
                 kwargs["enable_thinking"] = json!(enabled);
                 if let (Self::Nemotron35, Mode::Effort(level)) = (self, mode) {
-                    // This template has one efficient mode, not three budgets.
                     kwargs["medium_effort"] = json!(matches!(
                         level,
                         ThinkingEffort::Low | ThinkingEffort::Medium
@@ -92,11 +112,19 @@ impl Adapter {
     }
 }
 
-pub(crate) fn adapter_name(base_url: &str, model: &str) -> String {
-    format!("{:?}", Adapter::resolve(base_url, model))
+pub(crate) fn adapter_name(
+    base_url: &str,
+    model: &str,
+    explicit: Option<chat_protocol::ReasoningAdapter>,
+) -> String {
+    format!("{:?}", Adapter::resolve(base_url, model, explicit))
 }
 
 pub(super) fn apply(body: &mut Value, request: &super::Request<'_>) {
-    Adapter::resolve(request.base_url, request.model)
-        .apply(body, Mode::new(request.thinking, request.effort));
+    let adapter = Adapter::resolve(request.base_url, request.model, request.reasoning_adapter);
+    adapter.apply(body, Mode::new(request.thinking, request.effort));
 }
+
+#[cfg(test)]
+#[path = "../../../test/reasoning_adapter.rs"]
+mod tests;

@@ -1,518 +1,325 @@
-// Plain browser code for the local dashboard. No build step.
-(function () {
-  "use strict";
+import {
+  $,
+  setStatus,
+  confirmDialog,
+  showListLoading,
+  showListMessage,
+  renderResourceList,
+  setListSelection,
+  showEditor,
+  focusEditorHeading,
+} from "./api.js";
+import * as agents from "./agents.js";
+import * as workflows from "./workflows.js";
+import * as mcp from "./mcp.js";
+import * as metadata from "./metadata.js";
 
-  const $ = (id) => document.getElementById(id);
-  let selectedAgent = null;
-  let selectedWorkflow = null;
-  let selectedMcp = null;
+const SECTIONS = {
+  agents: {
+    heading: "Agents",
+    newLabel: "New agent",
+    loading: "Loading agents…",
+    empty: "No agents yet. Use New agent to create the first one.",
+    formId: "agent-form",
+    controller: agents,
+    hasList: true,
+  },
+  workflows: {
+    heading: "Workflows",
+    newLabel: "New workflow",
+    loading: "Loading workflows…",
+    empty: "No workflows yet. Use New workflow to create the first one.",
+    formId: "workflow-form",
+    controller: workflows,
+    hasList: true,
+  },
+  mcp: {
+    heading: "MCP servers",
+    newLabel: "New MCP server",
+    loading: "Loading MCP servers…",
+    empty: "No MCP servers yet. Use New MCP server to create the first one.",
+    formId: "mcp-form",
+    controller: mcp,
+    hasList: true,
+  },
+  metadata: {
+    heading: "API metadata",
+    formId: "metadata-form",
+    controller: metadata,
+    hasList: false,
+  },
+};
 
-  const KINDS = [
-    { value: "ReadFile", label: "Read file" },
-    { value: "WriteFile", label: "Write file" },
-    { value: "RunCommand", label: "Run command" },
-    { value: "Network", label: "Network" },
-    { value: "Tool", label: "Tool" },
-  ];
+let current = "agents";
+let navSeq = 0;
+let sectionSeq = 0;
+let listItems = { agents: [], workflows: [], mcp: [] };
+let selected = { agents: null, workflows: null, mcp: null };
+let creating = { agents: false, workflows: false, mcp: false };
 
-  function token() {
-    return sessionStorage.getItem("harness-web-token") || "";
-  }
+function isNarrow() {
+  return window.matchMedia("(max-width: 820px)").matches;
+}
 
-  function setStatus(text, isError) {
-    const el = $("status");
-    el.textContent = text || "";
-    el.className = isError ? "error" : "";
-  }
+function setEditorView(show) {
+  $("main").classList.toggle("show-editor", Boolean(show));
+}
 
-  async function api(path, options) {
-    const opts = Object.assign({ method: "GET" }, options || {});
-    opts.headers = Object.assign({}, opts.headers || {});
-    const bearer = token();
-    if (bearer) opts.headers["Authorization"] = "Bearer " + bearer;
-    let response = await fetch(path, opts);
-    if (response.status === 401) {
-      const entered = prompt("This dashboard needs HARNESS_WEB_TOKEN. Enter the token:");
-      if (entered) {
-        sessionStorage.setItem("harness-web-token", entered);
-        return api(path, options);
-      }
-    }
-    return response;
-  }
-
-  async function errorMessage(response) {
-    try {
-      const body = await response.json();
-      return [body.error, body.detail].filter(Boolean).join(": ");
-    } catch (_) {
-      return "HTTP " + response.status;
-    }
-  }
-
-  // ---------------------------------------------------------------- editors
-
-  function showEditor(which) {
-    for (const id of ["agent-form", "workflow-form", "mcp-form"]) {
-      $(id).hidden = id !== which;
-    }
-  }
-
-  // A rule is stored as { kind, pattern, allow } where allow is true, false,
-  // or "ask". The rows below edit that shape directly.
-  function decisionOf(rule) {
-    if (rule.allow === true) return "allow";
-    if (rule.allow === "ask") return "ask";
-    return "deny";
-  }
-
-  function addRuleRow(containerId, rule, allowAskOnly) {
-    const ruleValue = rule && rule.kind ? rule.kind : "ReadFile";
-    const pattern = rule && rule.pattern ? rule.pattern : "";
-    const decision = rule ? decisionOf(rule) : allowAskOnly ? "deny" : "allow";
-
-    const row = document.createElement("div");
-    row.className = "rule-row";
-
-    const kind = document.createElement("select");
-    kind.className = "rule-kind";
-    for (const item of KINDS) {
-      const option = document.createElement("option");
-      option.value = item.value;
-      option.textContent = item.label;
-      kind.appendChild(option);
-    }
-    kind.value = ruleValue;
-
-    const patternInput = document.createElement("input");
-    patternInput.className = "rule-pattern";
-    patternInput.type = "text";
-    patternInput.placeholder = "glob pattern, e.g. /** or cargo *";
-    patternInput.value = pattern;
-
-    const decisionSelect = document.createElement("select");
-    decisionSelect.className = "rule-decision";
-    const choices = allowAskOnly
-      ? [
-          { value: "deny", label: "Deny" },
-          { value: "ask", label: "Ask" },
-        ]
-      : [
-          { value: "allow", label: "Allow" },
-          { value: "ask", label: "Ask" },
-          { value: "deny", label: "Deny" },
-        ];
-    for (const choice of choices) {
-      const option = document.createElement("option");
-      option.value = choice.value;
-      option.textContent = choice.label;
-      decisionSelect.appendChild(option);
-    }
-    decisionSelect.value = allowAskOnly && decision === "allow" ? "deny" : decision;
-
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.className = "remove";
-    remove.textContent = "Remove";
-    remove.addEventListener("click", () => row.remove());
-
-    row.appendChild(kind);
-    row.appendChild(patternInput);
-    row.appendChild(decisionSelect);
-    row.appendChild(remove);
-    $(containerId).appendChild(row);
-  }
-
-  function fillRules(containerId, rules, allowAskOnly) {
-    $(containerId).textContent = "";
-    for (const rule of rules || []) addRuleRow(containerId, rule, allowAskOnly);
-  }
-
-  function collectRules(containerId) {
-    const rules = [];
-    for (const row of $(containerId).children) {
-      const pattern = row.querySelector(".rule-pattern").value.trim();
-      if (!pattern) continue;
-      const decision = row.querySelector(".rule-decision").value;
-      const allow = decision === "allow" ? true : decision === "ask" ? "ask" : false;
-      rules.push({
-        kind: row.querySelector(".rule-kind").value,
-        pattern: pattern,
-        allow: allow,
-      });
-    }
-    return rules;
-  }
-
-  // ----------------------------------------------------------------- agents
-
-  async function loadAgents() {
-    const response = await api("/api/agents");
-    if (!response.ok) {
-      setStatus(await errorMessage(response), true);
-      return;
-    }
-    const list = $("agent-list");
-    const agents = await response.json();
-    list.textContent = "";
-    if (!agents.length) {
-      const item = document.createElement("li");
-      item.textContent = "(none)";
-      item.className = "empty";
-      list.appendChild(item);
-    }
-    for (const agent of agents) {
-      const item = document.createElement("li");
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = agent.name;
-      button.title = agent.description || "";
-      button.addEventListener("click", () => selectAgent(agent.name));
-      item.appendChild(button);
-      list.appendChild(item);
+function updateNav(section) {
+  for (const button of document.querySelectorAll(".nav-item")) {
+    if (button.dataset.section === section) {
+      button.setAttribute("aria-current", "true");
+    } else {
+      button.removeAttribute("aria-current");
     }
   }
+}
 
-  function clearAgentForm() {
-    selectedAgent = null;
-    $("agent-title").textContent = "New agent";
-    $("agent-form").reset();
-    $("agent-name").readOnly = false;
-    $("agent-thinking").value = "";
-    $("agent-effort").value = "";
-    fillRules("agent-rules", [], false);
-    showEditor("agent-form");
+function setSectionChrome(section) {
+  const config = SECTIONS[section];
+  const main = $("main");
+  main.classList.toggle("section-metadata", !config.hasList);
+  showEditor(config.formId);
+  if (config.hasList) {
+    $("list-heading").textContent = config.heading;
+    $("new-item").textContent = config.newLabel;
+    $("new-item").hidden = false;
+    $("resource-list").setAttribute("aria-label", config.heading);
+  } else {
+    $("new-item").hidden = true;
   }
+}
 
-  async function selectAgent(name) {
-    const response = await api("/api/agents/" + encodeURIComponent(name));
-    if (!response.ok) {
-      setStatus(await errorMessage(response), true);
-      return;
-    }
-    const agent = await response.json();
-    selectedAgent = agent.name;
-    $("agent-title").textContent = "Edit " + agent.name;
-    $("agent-name").value = agent.name;
-    $("agent-name").readOnly = true;
-    $("agent-description").value = agent.description || "";
-    $("agent-model").value = agent.model || "";
-    $("agent-provider").value = agent.provider || "";
-    $("agent-system-prompt").value = agent.system_prompt || "";
-    $("agent-thinking").value =
-      agent.thinking === true ? "true" : agent.thinking === false ? "false" : "";
-    $("agent-effort").value = agent.effort || "";
-    fillRules("agent-rules", agent.permissions || [], false);
-    showEditor("agent-form");
-    setStatus("");
-  }
-
-  function collectAgent() {
-    const thinkingRaw = $("agent-thinking").value;
-    return {
-      name: $("agent-name").value.trim(),
-      description: $("agent-description").value,
-      model: $("agent-model").value.trim() || null,
-      provider: $("agent-provider").value.trim() || null,
-      system_prompt: $("agent-system-prompt").value,
-      thinking: thinkingRaw === "" ? null : thinkingRaw === "true",
-      effort: $("agent-effort").value || null,
-      permissions: collectRules("agent-rules"),
-    };
-  }
-
-  async function saveAgent(event) {
-    event.preventDefault();
-    const body = collectAgent();
-    const name = selectedAgent || body.name;
-    if (!name) {
-      setStatus("Name is required.", true);
-      return;
-    }
-    const response = await api("/api/agents/" + encodeURIComponent(name), {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    if (!response.ok) {
-      setStatus(await errorMessage(response), true);
-      return;
-    }
-    const saved = await response.json();
-    setStatus("Saved agent " + saved.name + ".");
-    await loadAgents();
-    await selectAgent(saved.name);
-  }
-
-  async function deleteAgent() {
-    if (!selectedAgent) {
-      setStatus("Select an agent to delete.", true);
-      return;
-    }
-    if (!confirm("Delete agent '" + selectedAgent + "'?")) return;
-    const response = await api("/api/agents/" + encodeURIComponent(selectedAgent), {
-      method: "DELETE",
-    });
-    if (!response.ok) {
-      setStatus(await errorMessage(response), true);
-      return;
-    }
-    setStatus("Deleted agent " + selectedAgent + ".");
-    clearAgentForm();
-    await loadAgents();
-  }
-
-  // -------------------------------------------------------------- workflows
-
-  function linkList(id, items, onOpen) {
-    const list = $(id);
-    list.textContent = "";
-    if (!items.length) {
-      const item = document.createElement("li");
-      item.textContent = "(none)";
-      item.className = "empty";
-      list.appendChild(item);
-      return;
-    }
-    for (const entry of items) {
-      const item = document.createElement("li");
-      const link = document.createElement("a");
-      link.href = "#";
-      link.textContent = entry.name;
-      link.title = entry.description || entry.command_line || "";
-      link.addEventListener("click", (event) => {
-        event.preventDefault();
-        onOpen(entry.name);
-      });
-      item.appendChild(link);
-      list.appendChild(item);
-    }
-  }
-
-  async function loadWorkflows() {
-    const response = await api("/api/workflows");
-    if (!response.ok) {
-      setStatus(await errorMessage(response), true);
-      return;
-    }
-    linkList("workflow-list", await response.json(), (name) => selectWorkflow(name));
-  }
-
-  function clearWorkflowForm() {
-    selectedWorkflow = null;
-    $("workflow-title").textContent = "New workflow";
-    $("workflow-form").reset();
-    $("workflow-name").readOnly = false;
-    showEditor("workflow-form");
-  }
-
-  async function selectWorkflow(name) {
-    const response = await api("/api/workflows/" + encodeURIComponent(name));
-    if (!response.ok) {
-      setStatus(await errorMessage(response), true);
-      return;
-    }
-    const workflow = await response.json();
-    selectedWorkflow = workflow.name;
-    $("workflow-title").textContent = "Edit " + workflow.name;
-    $("workflow-name").value = workflow.name;
-    $("workflow-name").readOnly = true;
-    $("workflow-description").value = workflow.description || "";
-    $("workflow-steps").value = (workflow.steps || [])
-      .map((step) => step.command)
-      .join("\n");
-    showEditor("workflow-form");
-    setStatus("");
-  }
-
-  async function saveWorkflow(event) {
-    event.preventDefault();
-    const name = selectedWorkflow || $("workflow-name").value.trim();
-    if (!name) {
-      setStatus("Name is required.", true);
-      return;
-    }
-    const steps = $("workflow-steps")
-      .value.split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
-    const response = await api("/api/workflows/" + encodeURIComponent(name), {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: name,
-        description: $("workflow-description").value,
-        steps: steps,
-      }),
-    });
-    if (!response.ok) {
-      setStatus(await errorMessage(response), true);
-      return;
-    }
-    const saved = await response.json();
-    setStatus("Saved workflow " + saved.name + ".");
-    await loadWorkflows();
-    await selectWorkflow(saved.name);
-  }
-
-  async function deleteWorkflow() {
-    if (!selectedWorkflow) {
-      setStatus("Select a workflow to delete.", true);
-      return;
-    }
-    if (!confirm("Delete workflow '" + selectedWorkflow + "'?")) return;
-    const response = await api("/api/workflows/" + encodeURIComponent(selectedWorkflow), {
-      method: "DELETE",
-    });
-    if (!response.ok) {
-      setStatus(await errorMessage(response), true);
-      return;
-    }
-    setStatus("Deleted workflow " + selectedWorkflow + ".");
-    clearWorkflowForm();
-    await loadWorkflows();
-  }
-
-  // -------------------------------------------------------------------- MCP
-
-  async function loadMcp() {
-    const response = await api("/api/mcp");
-    if (!response.ok) {
-      setStatus(await errorMessage(response), true);
-      return;
-    }
-    linkList("mcp-list", await response.json(), (name) => selectMcp(name));
-  }
-
-  function clearMcpForm() {
-    selectedMcp = null;
-    $("mcp-title").textContent = "New MCP server";
-    $("mcp-form").reset();
-    $("mcp-name").readOnly = false;
-    $("mcp-scope").value = "project";
-    fillRules("mcp-rules", [], true);
-    showEditor("mcp-form");
-  }
-
-  async function selectMcp(name) {
-    const response = await api("/api/mcp/" + encodeURIComponent(name));
-    if (!response.ok) {
-      setStatus(await errorMessage(response), true);
-      return;
-    }
-    const server = await response.json();
-    selectedMcp = server.name;
-    $("mcp-title").textContent = "Edit " + server.name;
-    $("mcp-name").value = server.name;
-    $("mcp-name").readOnly = true;
-    $("mcp-scope").value = server.origin || "project";
-    $("mcp-command").value = server.command || "";
-    $("mcp-args").value = (server.args || []).join("\n");
-    $("mcp-env").value = Object.entries(server.env || {})
-      .map(([key, value]) => key + "=" + value)
-      .join("\n");
-    fillRules("mcp-rules", server.permissions || [], true);
-    showEditor("mcp-form");
-    setStatus("");
-  }
-
-  function parseEnv(text) {
-    const env = {};
-    for (const line of text.split("\n")) {
-      if (!line.trim()) continue;
-      const index = line.indexOf("=");
-      if (index <= 0) throw new Error("Env line must be KEY=VALUE: " + line);
-      env[line.slice(0, index).trim()] = line.slice(index + 1).trim();
-    }
-    return env;
-  }
-
-  async function saveMcp(event) {
-    event.preventDefault();
-    const name = selectedMcp || $("mcp-name").value.trim();
-    if (!name) {
-      setStatus("Name is required.", true);
-      return;
-    }
-    let env;
-    try {
-      env = parseEnv($("mcp-env").value);
-    } catch (error) {
-      setStatus(error.message, true);
-      return;
-    }
-    const response = await api("/api/mcp/" + encodeURIComponent(name), {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        command: $("mcp-command").value.trim(),
-        args: $("mcp-args")
-          .value.split("\n")
-          .map((line) => line.trim())
-          .filter((line) => line.length > 0),
-        env: env,
-        permissions: collectRules("mcp-rules"),
-        scope: $("mcp-scope").value,
-      }),
-    });
-    if (!response.ok) {
-      setStatus(await errorMessage(response), true);
-      return;
-    }
-    const saved = await response.json();
-    setStatus("Saved MCP server " + saved.name + ".");
-    await loadMcp();
-    await selectMcp(saved.name);
-  }
-
-  async function deleteMcp() {
-    if (!selectedMcp) {
-      setStatus("Select an MCP server to delete.", true);
-      return;
-    }
-    if (!confirm("Delete MCP server '" + selectedMcp + "'?")) return;
-    const response = await api("/api/mcp/" + encodeURIComponent(selectedMcp), {
-      method: "DELETE",
-    });
-    if (!response.ok) {
-      setStatus(await errorMessage(response), true);
-      return;
-    }
-    setStatus("Deleted MCP server " + selectedMcp + ".");
-    clearMcpForm();
-    await loadMcp();
-  }
-
-  // --------------------------------------------------------------- wiring
-
-  $("new-agent").addEventListener("click", () => {
-    clearAgentForm();
-    $("agent-name").focus();
-    setStatus("");
+async function confirmDiscard() {
+  const controller = SECTIONS[current].controller;
+  if (!controller || !controller.isDirty || !controller.isDirty()) return true;
+  const discard = await confirmDialog({
+    title: "Discard unsaved changes?",
+    message: `You have unsaved changes to ${controller.describeDirty()}. If you continue, those changes will be lost.`,
+    confirmLabel: "Discard changes",
+    cancelLabel: "Keep editing",
+    danger: true,
   });
-  $("agent-form").addEventListener("submit", saveAgent);
-  $("delete-agent").addEventListener("click", deleteAgent);
-  $("add-agent-rule").addEventListener("click", () => addRuleRow("agent-rules", null, false));
+  if (!discard) return false;
+  if (controller.discard) await controller.discard();
+  return true;
+}
 
-  $("new-workflow").addEventListener("click", () => {
-    clearWorkflowForm();
-    $("workflow-name").focus();
-    setStatus("");
+function renderListFor(section) {
+  const config = SECTIONS[section];
+  renderResourceList(listItems[section], {
+    selectedName: selected[section],
+    onOpen: (name) => selectResource(section, name),
+    describe: config.controller.describe,
+    label: config.heading,
   });
-  $("workflow-form").addEventListener("submit", saveWorkflow);
-  $("delete-workflow").addEventListener("click", deleteWorkflow);
+}
 
-  $("new-mcp").addEventListener("click", () => {
-    clearMcpForm();
-    $("mcp-name").focus();
-    setStatus("");
+function focusSelectedResource() {
+  const button = $("resource-list").querySelector('.resource-button[aria-current="true"]');
+  if (button) {
+    button.focus();
+    return true;
+  }
+  return false;
+}
+
+function retryList(section) {
+  return loadAndShowList(section, { autoSelect: true }).then((items) => {
+    if (current !== section) return;
+    if (items && !items.length) {
+      $("new-item").focus();
+    } else if (!focusSelectedResource()) {
+      $("new-item").focus();
+    }
   });
-  $("mcp-form").addEventListener("submit", saveMcp);
-  $("delete-mcp").addEventListener("click", deleteMcp);
-  $("add-mcp-rule").addEventListener("click", () => addRuleRow("mcp-rules", null, true));
+}
 
-  clearAgentForm();
-  Promise.all([loadAgents(), loadWorkflows(), loadMcp()]).catch((error) =>
-    setStatus(String(error), true)
-  );
-})();
+async function loadAndShowList(section, options) {
+  const config = SECTIONS[section];
+  const controller = config.controller;
+  const opts = options || {};
+  const mySeq = ++sectionSeq;
+  showListLoading(config.loading);
+  const result = await controller.loadList();
+  if (mySeq !== sectionSeq || current !== section) return null;
+  if (!result.ok) {
+    showListMessage(result.message, {
+      error: true,
+      retry: () => retryList(section),
+      retryLabel: "Retry",
+    });
+    return null;
+  }
+  listItems[section] = result.items;
+  let currentSelection = selected[section];
+  if (
+    currentSelection &&
+    !result.items.some((item) => item.name === currentSelection)
+  ) {
+    currentSelection = null;
+    selected[section] = null;
+  }
+  if (!result.items.length) {
+    selected[section] = null;
+    creating[section] = true;
+    showListMessage(config.empty, {});
+    controller.startNew();
+    if (isNarrow()) setEditorView(false);
+    return result.items;
+  }
+  renderListFor(section);
+  if (!currentSelection && opts.autoSelect && !creating[section]) {
+    await openResource(section, result.items[0].name, {
+      focus: false,
+      openEditor: false,
+    });
+  }
+  return result.items;
+}
+
+async function openResource(section, name, options) {
+  const opts = options || {};
+  if (current !== section) return false;
+  const controller = SECTIONS[section].controller;
+  const mySeq = ++navSeq;
+  setStatus("");
+  const ok = await controller.open(name);
+  if (!ok || mySeq !== navSeq || current !== section) return false;
+  selected[section] = name;
+  creating[section] = false;
+  setListSelection(name);
+  if (opts.openEditor !== false) setEditorView(true);
+  if (isNarrow() && opts.focus !== false && opts.openEditor !== false) {
+    focusEditorHeading(SECTIONS[section].formId);
+  }
+  return true;
+}
+
+async function selectResource(section, name) {
+  if (current !== section) return;
+  if (selected[section] === name) {
+    setEditorView(true);
+    if (isNarrow()) focusEditorHeading(SECTIONS[section].formId);
+    return;
+  }
+  if (!(await confirmDiscard())) return;
+  await openResource(section, name, { focus: true });
+}
+
+async function requestNew() {
+  const section = current;
+  const config = SECTIONS[section];
+  if (!config.hasList) return;
+  if (!(await confirmDiscard())) return;
+  setStatus("");
+  navSeq++;
+  config.controller.startNew();
+  selected[section] = null;
+  creating[section] = true;
+  setListSelection(null);
+  setEditorView(true);
+  config.controller.focusFirstField();
+}
+
+async function enterSection(section) {
+  setStatus("");
+  navSeq++;
+  sectionSeq++;
+  current = section;
+  updateNav(section);
+  setSectionChrome(section);
+  if (section === "metadata") {
+    setEditorView(true);
+    await metadata.enter();
+    return;
+  }
+  creating[section] = false;
+  setEditorView(false);
+  await loadAndShowList(section, { autoSelect: true });
+}
+
+async function requestSection(section) {
+  if (section === current) return;
+  if (!(await confirmDiscard())) return;
+  await enterSection(section);
+}
+
+async function handleSaved(section, name) {
+  if (section === "metadata") return;
+  selected[section] = name;
+  creating[section] = false;
+  if (current !== section) return;
+  await loadAndShowList(section, { autoSelect: false });
+}
+
+async function handleDeleted(section, name) {
+  if (section === "metadata") return;
+  selected[section] = null;
+  creating[section] = false;
+  if (current !== section) return;
+  const items = await loadAndShowList(section, { autoSelect: false });
+  if (current !== section) return;
+  if (items === null) {
+    SECTIONS[section].controller.startNew();
+    creating[section] = true;
+    if (isNarrow()) setEditorView(false);
+    const retry = $("list-state").querySelector("button");
+    if (retry) retry.focus();
+    return;
+  }
+  if (!items.length) {
+    if (isNarrow()) setEditorView(false);
+    $("new-item").focus();
+    return;
+  }
+  const next = items[0].name;
+  const ok = await openResource(section, next, { focus: false });
+  if (!ok) return;
+  if (isNarrow()) {
+    focusEditorHeading(SECTIONS[section].formId);
+  } else {
+    focusSelectedResource();
+  }
+}
+
+function init() {
+  agents.init({
+    onSaved: (name) => handleSaved("agents", name),
+    onDeleted: (name) => handleDeleted("agents", name),
+  });
+  workflows.init({
+    onSaved: (name) => handleSaved("workflows", name),
+    onDeleted: (name) => handleDeleted("workflows", name),
+  });
+  mcp.init({
+    onSaved: (name) => handleSaved("mcp", name),
+    onDeleted: (name) => handleDeleted("mcp", name),
+  });
+  metadata.init({
+    onSaved: async () => {},
+  });
+
+  for (const button of document.querySelectorAll(".nav-item")) {
+    button.addEventListener("click", () => requestSection(button.dataset.section));
+  }
+  $("new-item").addEventListener("click", requestNew);
+  $("back-to-list").addEventListener("click", () => {
+    setEditorView(false);
+    if (!focusSelectedResource()) $("new-item").focus();
+  });
+
+  window.addEventListener("beforeunload", (event) => {
+    const controller = SECTIONS[current].controller;
+    if (controller && controller.isDirty && controller.isDirty()) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  });
+
+  enterSection("agents").catch((error) => {
+    setStatus(error instanceof Error ? error.message : String(error), true);
+  });
+}
+
+init();

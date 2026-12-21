@@ -53,7 +53,6 @@ fn loop_command_parses_an_optional_iteration_cap() {
     );
 }
 
-
 #[test]
 fn loop_done_only_counts_on_the_last_line() {
     assert!(loop_is_done("All tests pass.\nLOOP_DONE"));
@@ -68,15 +67,16 @@ fn loop_done_only_counts_on_the_last_line() {
     assert!(!loop_is_done(""));
 }
 
-
 #[test]
 fn loop_stuck_ignores_whitespace_and_case() {
     assert!(loop_is_stuck(Some("Still working."), "  still   WORKING. "));
-    assert!(!loop_is_stuck(Some("Still working."), "Now the tests pass."));
+    assert!(!loop_is_stuck(
+        Some("Still working."),
+        "Now the tests pass."
+    ));
     // The first answer has nothing to compare against.
     assert!(!loop_is_stuck(None, "Still working."));
 }
-
 
 #[test]
 fn loop_continuation_names_the_iteration_and_the_marker() {
@@ -84,7 +84,6 @@ fn loop_continuation_names_the_iteration_and_the_marker() {
     assert!(text.contains("[loop 2/5]"), "{text}");
     assert!(text.contains(LOOP_DONE), "{text}");
 }
-
 
 #[test]
 fn loop_requires_a_task_and_reaches_the_binary() {
@@ -103,5 +102,3 @@ fn loop_requires_a_task_and_reaches_the_binary() {
         Handled::Loop(request)
     );
 }
-
-

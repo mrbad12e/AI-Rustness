@@ -7,7 +7,14 @@ impl App {
 
     pub(super) fn push_entry(&mut self, mut entry: Entry) {
         let routed = self.route_child.is_some();
-        entry.owner = if routed { None } else { self.current_owner.clone() };
+        if entry.role == Role::Thinking && self.collapse_thinking {
+            entry.collapsed = true;
+        }
+        entry.owner = if routed {
+            None
+        } else {
+            self.current_owner.clone()
+        };
         {
             let entries = self.target_entries();
             entries.push(entry);
@@ -62,13 +69,9 @@ impl App {
     /// the last transcript row.
     pub(super) fn push_info_block(&mut self, text: impl Into<String>) {
         let text = text.into();
-        let supersedes_previous = self
-            .entries
-            .last()
-            .is_some_and(|last| {
-                last.role == Role::Info
-                    && self.last_info_block.as_deref() == Some(last.text.as_str())
-            });
+        let supersedes_previous = self.entries.last().is_some_and(|last| {
+            last.role == Role::Info && self.last_info_block.as_deref() == Some(last.text.as_str())
+        });
         if supersedes_previous {
             self.entries.pop();
         }
@@ -183,12 +186,19 @@ impl App {
                 is_error,
             } => {
                 let name = self.routed_tool_name(&name);
-                let text = if text.is_empty() {
-                    name.clone()
-                } else {
-                    text
-                };
+                let text = if text.is_empty() { name.clone() } else { text };
                 let role = if is_error { Role::Error } else { Role::Tool };
+                if name == "bash"
+                    && let Some(request) = self.target_entries().iter_mut().rev().find(|entry| {
+                        entry.role == Role::ToolCall && entry.tool_preview_name() == Some("bash")
+                    })
+                {
+                    request.set_bash_status(if is_error {
+                        BashStatus::Failed
+                    } else {
+                        BashStatus::Success
+                    });
+                }
                 let entry =
                     Entry::new(role, text).with_tool(name.clone(), ToolView::Result { name });
                 self.push_entry(entry);
@@ -219,8 +229,10 @@ impl App {
             Update::Sessions(items) => self.open_sessions(items),
             Update::Rewind(items) => self.open_rewind(items),
             Update::Models(items) => self.open_models(items),
+            Update::Effort { items, selected } => self.open_effort(items, selected),
             Update::CloseSessions => self.close_picker(),
             Update::Busy(busy) => self.set_busy(busy),
+            Update::BackgroundJobs(jobs) => self.set_managed_jobs(jobs),
             Update::Todos(todos) => self.set_todos(todos),
             Update::Permission {
                 tool,
@@ -250,5 +262,4 @@ impl App {
             }
         }
     }
-
 }

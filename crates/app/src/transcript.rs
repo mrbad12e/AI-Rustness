@@ -97,9 +97,11 @@ pub fn export(
     if path.extension().is_none() {
         path.set_extension(format.extension());
     }
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     fs::write(&path, &text).with_context(|| format!("writing {}", path.display()))?;
     Ok(ExportOutcome {
@@ -124,8 +126,7 @@ pub fn import(
     path: &Path,
 ) -> Result<ImportOutcome> {
     let path = expand_tilde(path);
-    let text = fs::read_to_string(&path)
-        .with_context(|| format!("reading {}", path.display()))?;
+    let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let mut decoded = decode(&text).map_err(|error| anyhow!("{error}"))?;
     let mut warnings = std::mem::take(&mut decoded.warnings);
 
@@ -168,13 +169,15 @@ pub fn import(
         let mut assets = Vec::new();
         for url in &message.images {
             match decode_data_url(url) {
-                Some((mime, data)) => match store.put_asset(&data, &mime, &path.display().to_string()) {
-                    Ok(asset) => assets.push(asset),
-                    Err(error) => warnings.push(format!(
-                        "could not store an image from {}: {error:#}",
-                        path.display()
-                    )),
-                },
+                Some((mime, data)) => {
+                    match store.put_asset(&data, &mime, &path.display().to_string()) {
+                        Ok(asset) => assets.push(asset),
+                        Err(error) => warnings.push(format!(
+                            "could not store an image from {}: {error:#}",
+                            path.display()
+                        )),
+                    }
+                }
                 None => warnings.push(format!(
                     "skipped an image from {}: not a base64 data URL",
                     path.display()
@@ -302,7 +305,11 @@ fn render_markdown(session: &Session, messages: &[&ChatMessage]) -> String {
             "tool" => {
                 let content = message.content.as_deref().unwrap_or("");
                 let (name, is_error) = tool_metadata(content);
-                let label = if is_error { "Tool error" } else { "Tool result" };
+                let label = if is_error {
+                    "Tool error"
+                } else {
+                    "Tool result"
+                };
                 out.push_str(&format!(
                     "### {label}: {}\n\n",
                     name.as_deref().unwrap_or("tool")
@@ -446,8 +453,7 @@ fn render_json(session: &Session, messages: &[&ChatMessage]) -> Result<String> {
         .map(|message| {
             let (tool_name, is_error) = match message.role.as_str() {
                 "tool" => {
-                    let (name, is_error) =
-                        tool_metadata(message.content.as_deref().unwrap_or(""));
+                    let (name, is_error) = tool_metadata(message.content.as_deref().unwrap_or(""));
                     (name, is_error)
                 }
                 _ => (None, false),
@@ -586,7 +592,10 @@ fn decode_markdown(text: &str) -> Result<Decoded, String> {
     }
 
     let mut warnings = Vec::new();
-    if text.lines().any(|line| line.trim_start().starts_with("### Tool ")) {
+    if text
+        .lines()
+        .any(|line| line.trim_start().starts_with("### Tool "))
+    {
         warnings.push(
             "Markdown import keeps only the user and assistant text; tool calls and \
              results were skipped. Use the JSON export to keep them."
@@ -600,10 +609,7 @@ fn flush(current: &mut Option<(&'static str, String)>, messages: &mut Vec<Import
     let Some((role, body)) = current.take() else {
         return;
     };
-    let content = body
-        .trim_start_matches(['\n', '\r'])
-        .trim_end()
-        .to_string();
+    let content = body.trim_start_matches(['\n', '\r']).trim_end().to_string();
     if content.is_empty() {
         return;
     }
@@ -667,9 +673,7 @@ fn validate(messages: &[ImportedMessage]) -> Result<(), String> {
                     .is_some_and(|content| !content.trim().is_empty());
                 let calls = message.tool_calls.as_deref().unwrap_or_default();
                 if !has_content && calls.is_empty() {
-                    return Err(format!(
-                        "message {position} is an empty assistant message"
-                    ));
+                    return Err(format!("message {position} is an empty assistant message"));
                 }
                 for call in calls {
                     if call.id.trim().is_empty() || call.function.name.trim().is_empty() {
@@ -694,9 +698,7 @@ fn validate(messages: &[ImportedMessage]) -> Result<(), String> {
                 pending.retain(|pending_id| *pending_id != id);
             }
             other => {
-                return Err(format!(
-                    "message {position} has unsupported role '{other}'"
-                ));
+                return Err(format!("message {position} has unsupported role '{other}'"));
             }
         }
     }

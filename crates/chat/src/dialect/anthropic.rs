@@ -21,12 +21,14 @@
 //! The API reference this follows is `platform.claude.com/docs/en/api/messages`.
 
 use chat_protocol::{ChatMessage, ChatObserver, ContentPart, Role, TokenUsage, ToolCall};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use tools::ToolSpec;
 
 use super::{Authorization, Conversation, Plan, Request, Turn, Wire};
 use crate::retry::Failure;
-use crate::stream::{split_data_url, Assembled, ChatResponseMessage, PayloadError, StreamedOutput, Streamer};
+use crate::stream::{
+    Assembled, ChatResponseMessage, PayloadError, StreamedOutput, Streamer, split_data_url,
+};
 
 /// The `anthropic-version` this module speaks.
 ///
@@ -51,6 +53,50 @@ pub(crate) const MAX_TOKENS: u64 = 64_000;
 /// it. The two are therefore coupled: a budget larger than [`MAX_TOKENS`] would make
 /// every request a 400, so it is clamped.
 pub(crate) const THINKING_BUDGET: u64 = 8_000;
+
+/// Per-level extended-thinking budgets for models that still accept that shape.
+pub(crate) fn budget_for(level: chat_protocol::ThinkingEffort) -> u64 {
+    use chat_protocol::ThinkingEffort;
+    match level {
+        ThinkingEffort::None | ThinkingEffort::Minimal | ThinkingEffort::Low => 1_024,
+        ThinkingEffort::Medium => 8_192,
+        ThinkingEffort::High | ThinkingEffort::Xhigh | ThinkingEffort::Max => 16_384,
+    }
+}
+/// This API's spelling of one effort level, for the models that take one.
+///
+/// `none` and `minimal` have no level of their own: the cheapest accepted level
+/// is how a request for "almost no reasoning" is expressed, and `None` (no
+/// effort at all) leaves the field out so the model's own default applies.
+pub(crate) fn effort_name(level: chat_protocol::ThinkingEffort) -> Option<&'static str> {
+    use chat_protocol::ThinkingEffort;
+    Some(match level {
+        ThinkingEffort::None | ThinkingEffort::Minimal => "low",
+        ThinkingEffort::Low => "low",
+        ThinkingEffort::Medium => "medium",
+        ThinkingEffort::High => "high",
+        ThinkingEffort::Xhigh => "xhigh",
+        ThinkingEffort::Max => "max",
+    })
+}
+/// Whether this model takes `thinking: {type: "adaptive"}` plus an effort.
+///
+/// Claude 5 introduced the shape and rejects the legacy budget alongside it.
+/// The generation is read from the model name (`claude-<family>-<n>…`), and an
+/// unrecognised name keeps the budget: it is the shape every older model
+/// accepts, and a wrong guess there is a soft limit rather than a 400.
+pub(crate) fn uses_adaptive_thinking(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    let Some(rest) = model.strip_prefix("claude-") else {
+        return false;
+    };
+    // `claude-opus-5`, `claude-sonnet-5-1`, `claude-mythos-1`: the generation is
+    // the first number that follows the family name.
+    let generation = rest
+        .split(['-', '_', '.'])
+        .find_map(|part| part.parse::<u32>().ok());
+    matches!(generation, Some(generation) if generation >= 5)
+}
 
 /// The endpoint: `{base}/messages`.
 ///
@@ -112,21 +158,50 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
         };
         body.insert("tool_choice".into(), json!({"type": kind}));
     }
-    if request.thinking {
-        // Only the two fields the API requires; `enabled` with a budget. A budget
-        // at or above `max_tokens` is rejected, so the clamp is not optional.
-        body.insert(
-            "thinking".into(),
-            json!({
-                "type": "enabled",
-                // A budget at or above `max_tokens` is a 400, so the cap (when one
-                // was set) wins over the effort.
-                "budget_tokens": request
-                    .effort
-                    .map_or(THINKING_BUDGET, |e| e.budget())
-                    .min(max_tokens / 2)
-            }),
-        );
+    if request.thinking && request.effort != Some(chat_protocol::ThinkingEffort::None) {
+        // Two shapes, and the model generation decides which:
+        //
+        // - Claude 5 and later take `thinking: {type: "adaptive"}` and express
+        //   effort as `output_config.effort`. The old budget shape is a 400
+        //   there, which is why this is not one code path for every model.
+        // - Opus/Sonnet/Haiku 4.5 and earlier take only the budget shape, with
+        //   `enabled` and a token count; a budget at or above `max_tokens` is a
+        //   400, so the clamp is not optional.
+        //
+        // `disabled` is omitted rather than sent: several models reject it, and
+        // omitting the field is the documented way to leave thinking off.
+        if uses_adaptive_thinking(&request.model) {
+            let mut output_config = Map::new();
+            if let Some(level) = request.effort {
+                output_config.insert(
+                    "effort".into(),
+                    json!(effort_name(level).expect("adaptive models accept every level")),
+                );
+            }
+            body.insert("thinking".into(), json!({"type": "adaptive"}));
+            if !output_config.is_empty() {
+                // `format` may already own this object: merge, never replace.
+                match body.get_mut("output_config").and_then(Value::as_object_mut) {
+                    Some(existing) => existing.extend(output_config),
+                    None => {
+                        body.insert("output_config".into(), Value::Object(output_config));
+                    }
+                }
+            }
+        } else {
+            body.insert(
+                "thinking".into(),
+                json!({
+                    "type": "enabled",
+                    // A budget at or above `max_tokens` is a 400, so the cap (when one
+                    // was set) wins over the effort.
+                    "budget_tokens": request
+                        .effort
+                        .map_or(THINKING_BUDGET, budget_for)
+                        .min(max_tokens / 2)
+                }),
+            );
+        }
     }
     if let Some(format) = request.format {
         // `output_config.format` — *not* `output_format`, which is the SDK helper
@@ -177,7 +252,9 @@ pub(crate) fn json_schema_for(schema: &Value) -> Value {
             harden(&mut out);
             out
         }
-        _ => json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false}),
+        _ => {
+            json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false})
+        }
     }
 }
 
@@ -387,10 +464,15 @@ fn fold_blocks(blocks: &[Value]) -> ChatResponseMessage {
     let mut reasoning = String::new();
     let mut calls: Vec<ToolCall> = Vec::new();
     for block in blocks {
-        match block.get("type").and_then(Value::as_str).unwrap_or_default() {
+        match block
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+        {
             "text" => content.push_str(block.get("text").and_then(Value::as_str).unwrap_or("")),
-            "thinking" => reasoning
-                .push_str(block.get("thinking").and_then(Value::as_str).unwrap_or("")),
+            "thinking" => {
+                reasoning.push_str(block.get("thinking").and_then(Value::as_str).unwrap_or(""))
+            }
             "tool_use" => {
                 let id = block
                     .get("id")
@@ -492,7 +574,10 @@ impl Streamer for AnthropicStream<'_> {
             });
         }
 
-        let event = parsed.get("type").and_then(Value::as_str).unwrap_or_default();
+        let event = parsed
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         match event {
             "message_start" => {
                 // The prompt count is only ever here; the closing `message_delta`
@@ -506,7 +591,11 @@ impl Streamer for AnthropicStream<'_> {
             "content_block_start" => {
                 let index = parsed.get("index").and_then(Value::as_u64).unwrap_or(0);
                 if let Some(block) = parsed.get("content_block") {
-                    match block.get("type").and_then(Value::as_str).unwrap_or_default() {
+                    match block
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                    {
                         "tool_use" => {
                             let call = self.assembled.tool_calls.len();
                             self.call_for_block.insert(index, call);
@@ -535,11 +624,8 @@ impl Streamer for AnthropicStream<'_> {
                             if let Some(text) = block.get("thinking").and_then(Value::as_str) {
                                 let thinking = self.thinking;
                                 let text = text.to_string();
-                                self.assembled.push_reasoning(
-                                    &text,
-                                    thinking,
-                                    self.observer,
-                                );
+                                self.assembled
+                                    .push_reasoning(&text, thinking, self.observer);
                             }
                         }
                         _ => {}
@@ -551,7 +637,11 @@ impl Streamer for AnthropicStream<'_> {
                 let Some(delta) = parsed.get("delta") else {
                     return Ok(());
                 };
-                match delta.get("type").and_then(Value::as_str).unwrap_or_default() {
+                match delta
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                {
                     "text_delta" => {
                         if let Some(text) = delta.get("text").and_then(Value::as_str) {
                             let text = text.to_string();
@@ -570,9 +660,7 @@ impl Streamer for AnthropicStream<'_> {
                         // The arguments arrive as a fragmented JSON *string*, which
                         // is what the harness stores and replays, so the fragments
                         // concatenate verbatim.
-                        if let Some(slice) =
-                            delta.get("partial_json").and_then(Value::as_str)
-                        {
+                        if let Some(slice) = delta.get("partial_json").and_then(Value::as_str) {
                             let call = self.call_for_block.get(&index).copied().unwrap_or(0);
                             let slot = self.assembled.call_slot(call);
                             slot.function.arguments.push_str(slice);

@@ -145,7 +145,10 @@ mod tests {
         assert_eq!(settings.provider.as_deref(), Some("nvidia"));
         assert_eq!(settings.model.as_deref(), Some(DEFAULT_MODEL));
         assert_eq!(settings.wire(DEFAULT_MODEL), DecisionWire::Decisions);
-        assert_eq!(settings.wire("nvidia/nemotron-3.5-bolt-e4b"), DecisionWire::Chat);
+        assert_eq!(
+            settings.wire("nvidia/nemotron-3.5-bolt-e4b"),
+            DecisionWire::Chat
+        );
         let forced_chat = DecisionSettings {
             wire: Some(DecisionWire::Chat),
             ..settings.clone()

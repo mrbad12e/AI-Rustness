@@ -1,8 +1,8 @@
 //! Swarm decision-engine persistence: bounded evidence, decision rounds and the
 //! run revision a snapshot is tied to.
 
-use anyhow::{ensure, Context, Result};
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::connection::Store;
 
@@ -59,12 +59,10 @@ fn evidence_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SwarmEvidence>
     })
 }
 
-const EVIDENCE_COLUMNS: &str =
-    "id, run_id, task_id, attempt_id, status, content, output_chars, clipped, accepted, \
+const EVIDENCE_COLUMNS: &str = "id, run_id, task_id, attempt_id, status, content, output_chars, clipped, accepted, \
      superseded, created_at";
 
-const DECISION_COLUMNS: &str =
-    "run_id, round, trigger, snapshot_id, provider, model, status, proposal_json, parse_error, \
+const DECISION_COLUMNS: &str = "run_id, round, trigger, snapshot_id, provider, model, status, proposal_json, parse_error, \
      verdict, reason, applied_event, usage_input, usage_output, created_at, updated_at";
 
 fn decision_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SwarmDecision> {
@@ -245,7 +243,11 @@ impl Store {
         usage_input: i64,
         usage_output: i64,
     ) -> Result<()> {
-        let status = if parse_error.is_empty() { "decoded" } else { "error" };
+        let status = if parse_error.is_empty() {
+            "decoded"
+        } else {
+            "error"
+        };
         let changed = self.conn.execute(
             "UPDATE swarm_decisions
              SET proposal_json = ?3, parse_error = ?4, usage_input = ?5,

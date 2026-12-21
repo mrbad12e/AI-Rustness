@@ -16,13 +16,15 @@ fn steering_queue_takes_messages_once_and_ignores_blanks() {
     // Queue order is the order the user typed in; text is trimmed.
     assert_eq!(
         steering.drain(),
-        vec!["use tabs, not spaces".to_string(), "and add a test".to_string()]
+        vec![
+            "use tabs, not spaces".to_string(),
+            "and add a test".to_string()
+        ]
     );
     // Draining is destructive: the turn must not see the same message twice.
     assert!(steering.is_empty());
     assert!(steering.drain().is_empty());
 }
-
 
 #[test]
 fn steering_handle_is_shared_between_clones() {
@@ -32,5 +34,3 @@ fn steering_handle_is_shared_between_clones() {
     // The turn holds a different handle but sees the same mailbox.
     assert_eq!(turn_side.drain(), vec!["focus on the parser".to_string()]);
 }
-
-

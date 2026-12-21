@@ -295,8 +295,9 @@ prompt token estimates (sum): instructions 900; notes 160; tool schemas 1800; hi
 
 The completion notice and tool result summarize the child loop, including tool time.
 Completed requests count decoded chat replies, not HTTP retries or failed attempts.
-If fallback changes adapters, each appears once in order of first use. Effort is
-the child's requested setting, not a claim that the provider honored it.
+Effort is the child's requested setting, not a claim that the provider honored it;
+levels are a common vocabulary, and the provider/model adapter may map a requested
+level to its nearest supported value or to a switch-only behavior.
 
 Reasoning characters count Unicode scalar values received even with display off.
 No reasoning text is included in the diagnostic. A positive character or reasoning

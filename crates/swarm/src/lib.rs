@@ -36,23 +36,23 @@ pub mod validate;
 pub mod worker;
 
 pub use budget::Budget;
-pub use coordinator::{RunRequest, StartedRun, start, system_prompt};
 pub use candidates::Candidates;
+pub use coordinator::{RunRequest, StartedRun, start, system_prompt};
+pub use decision::{DecisionAction, DecisionReply, DecisionSettings, DecisionWire};
 pub use format::{extract_json, plan_format};
 pub use limits::Limits;
 pub use plan::{Capability, ProposedPlan, ProposedTask, WorkspaceMode};
-pub use review::{render, review, review_with_decision, ReviewResult, TaskReport};
-pub use scope::{Compiled, Scope, ScopeError, compile as compile_scope};
 pub use recover::{Recovery, recover};
+pub use review::{ReviewResult, TaskReport, render, review, review_with_decision};
 pub use run::{Finished, drive};
 pub use scheduler::{Decision, RunOutcome, Start, Wake, decide};
+pub use scope::{Compiled, Scope, ScopeError, compile as compile_scope};
+pub use validate::{
+    AcceptedPlan, AcceptedTask, Context, Refused, Rejection, parse_plan, validate_plan,
+};
 pub use worker::{
     AttemptOutcome, NoWorkerHost, WorkerHost, WorkerSpec, WorkerTarget, run_attempt,
     set_worker_host, worker_host,
-};
-pub use decision::{DecisionAction, DecisionReply, DecisionSettings, DecisionWire};
-pub use validate::{
-    AcceptedPlan, AcceptedTask, Context, Refused, Rejection, parse_plan, validate_plan,
 };
 
 #[cfg(test)]

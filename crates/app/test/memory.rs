@@ -9,9 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::dream::DreamReport;
-use crate::memory::{
-    edit_memory_by_prefix, memory_report, remove_memory_by_prefix, short_id,
-};
+use crate::memory::{edit_memory_by_prefix, memory_report, remove_memory_by_prefix, short_id};
 
 /// A scene directory that deletes itself when the test ends. Memory is per-project
 /// files, so these tests need real directories; without the guard each run left one
@@ -74,7 +72,11 @@ fn memory_report_names_the_budget_and_every_entry() {
     let (dir, ids) = project_with_memory(&["first fact", "second fact"]);
     let lines = memory_report(&memory_for(&dir)).unwrap();
     assert!(lines[0].contains("2 memories"), "{:?}", lines);
-    assert!(lines[0].contains("chars of the prompt budget"), "{:?}", lines);
+    assert!(
+        lines[0].contains("chars of the prompt budget"),
+        "{:?}",
+        lines
+    );
     assert!(
         lines.iter().any(|line| line.contains("first fact")),
         "{:?}",
@@ -145,7 +147,10 @@ fn edit_by_prefix_rewrites_the_same_entry() {
     let edited = edit_memory_by_prefix(&memory, &short_id(&ids[0]), "port is 9090").unwrap();
     assert_eq!(edited, ids[0]);
     let lines = memory_report(&memory).unwrap();
-    assert!(lines.iter().any(|line| line.contains("port is 9090")), "{lines:?}");
+    assert!(
+        lines.iter().any(|line| line.contains("port is 9090")),
+        "{lines:?}"
+    );
     assert!(!lines.iter().any(|line| line.contains("8080")), "{lines:?}");
     assert!(lines[0].contains("1 memory "), "{lines:?}");
 }
@@ -188,11 +193,7 @@ fn short_handles_stay_distinct_within_one_millisecond() {
     // The printed handle resolves back to exactly the row it was printed for.
     let removed = remove_memory_by_prefix(&memory, &handles[1]).unwrap();
     assert_eq!(removed, ids[1]);
-    let remaining: Vec<String> = memory
-        .all()
-        .into_iter()
-        .map(|entry| entry.id)
-        .collect();
+    let remaining: Vec<String> = memory.all().into_iter().map(|entry| entry.id).collect();
     assert_eq!(remaining.len(), 2);
     assert!(!remaining.contains(&ids[1]), "{remaining:?}");
 }
@@ -296,8 +297,18 @@ fn dream_report_summarizes_counts_and_failures() {
     assert!(lines[0].contains("1 merged"), "{:?}", lines);
     assert!(lines[0].contains("2 discarded"), "{:?}", lines);
     // A failure must be visible, not folded into the summary: it looks like success.
-    assert!(lines.iter().any(|line| line.contains("could not be applied")), "{:?}", lines);
-    assert!(lines.iter().any(|line| line.contains("note-1")), "{:?}", lines);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("could not be applied")),
+        "{:?}",
+        lines
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("note-1")),
+        "{:?}",
+        lines
+    );
 }
 
 #[test]
@@ -318,7 +329,7 @@ fn prompt_parts_surface_a_handoff_written_by_an_earlier_session() {
 
     std::fs::write(
         dir.join(crate::handoff::HANDOFF_FILE),
-        "## Goal\n- ship the memory rework\n",
+        "## Objective\n- ship the memory rework\n",
     )
     .unwrap();
     let (launch_dir, _, handoff) = crate::prompt_parts_for(&store, &dir_of(&dir));

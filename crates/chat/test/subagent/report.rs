@@ -16,19 +16,33 @@ fn hidden_streamed_reasoning_counts_without_exposing_text() {
     }
     let mut observer = Hidden;
     let mut stream = crate::dialect::openai::wire().streamer(false, &mut observer);
-    stream.payload(r#"{"choices":[{"delta":{"reasoning":"ø🦀"}}]}"#).unwrap();
-    stream.payload(r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":7}}"#).unwrap();
-    stream.payload(r#"{"choices":[],"usage":{"completion_tokens_details":{"reasoning_tokens":3}}}"#).unwrap();
+    stream
+        .payload(r#"{"choices":[{"delta":{"reasoning":"ø🦀"}}]}"#)
+        .unwrap();
+    stream
+        .payload(r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":7}}"#)
+        .unwrap();
+    stream
+        .payload(r#"{"choices":[],"usage":{"completion_tokens_details":{"reasoning_tokens":3}}}"#)
+        .unwrap();
     let (msg, streamed) = stream.finish();
     assert!(!streamed.reasoning);
     let mut metrics = RequestMetrics::default();
-    metrics.record(&session, msg.reasoning_content.as_deref(), streamed.usage, PromptSample::default(), 0);
+    metrics.record(
+        &session,
+        msg.reasoning_content.as_deref(),
+        streamed.usage,
+        PromptSample::default(),
+        0,
+    );
     session.model = "other".into();
     metrics.record(&session, None, None, PromptSample::default(), 0);
     let summary = metrics.summary(&options, Duration::from_millis(1500));
     assert!(summary.contains("adapter: Nemotron35,Legacy; effort: off; duration: 1.50s"));
     assert!(summary.contains("completed requests: 2; reasoning chars: 2"));
-    assert!(summary.contains("tokens in/out: 10/7 (1/2 replies); reasoning tokens: 3 (1/2 replies)"));
+    assert!(
+        summary.contains("tokens in/out: 10/7 (1/2 replies); reasoning tokens: 3 (1/2 replies)")
+    );
     assert!(!summary.contains("ø🦀"));
     assert!(metrics.unexpected_reasoning(&options));
     options.set_effort("low").unwrap();
@@ -51,7 +65,11 @@ fn reported_reasoning_is_independent_of_visible_text_and_billing() {
         assert_eq!(usage.unwrap().total(), 15);
         metrics.record(&session, None, usage, PromptSample::default(), 0);
         assert_eq!(metrics.unexpected_reasoning(&options), tokens > 0);
-        assert!(metrics.summary(&options, Duration::ZERO).contains(&format!("reasoning tokens: {tokens}\n")));
+        assert!(
+            metrics
+                .summary(&options, Duration::ZERO)
+                .contains(&format!("reasoning tokens: {tokens}\n"))
+        );
     }
     let mut text_only = RequestMetrics::default();
     text_only.record(&session, Some("x"), None, PromptSample::default(), 0);
@@ -75,11 +93,14 @@ fn prompt_estimates_sum_repeated_sections_and_track_history_growth() {
         messages.push(ChatMessage::tool_result("id", result));
     }
     let summary = metrics.summary(&SessionOptions::default(), Duration::ZERO);
-    assert!(summary.contains(&format!(
-        "prompt token estimates (sum): instructions 14; notes 4; tool schemas {}; \
+    assert!(
+        summary.contains(&format!(
+            "prompt token estimates (sum): instructions 14; notes 4; tool schemas {}; \
          history 15 (first 5 → last 10); tool calls per reply: [2, 0]",
-        schema_tokens * 2,
-    )), "{summary}");
+            schema_tokens * 2,
+        )),
+        "{summary}"
+    );
     assert!(!summary.contains("NOTES123"));
 }
 
@@ -109,7 +130,6 @@ fn a_report_names_the_session_and_carries_the_answer() {
     assert!(text.ends_with("Found three call sites."));
 }
 
-
 #[test]
 fn an_empty_answer_says_so_instead_of_looking_blank() {
     let report = SubagentReport {
@@ -130,7 +150,6 @@ fn an_empty_answer_says_so_instead_of_looking_blank() {
     assert!(text.contains("no final message"));
 }
 
-
 #[test]
 fn a_cancelled_run_reports_cancelled_before_the_answer() {
     let report = SubagentReport {
@@ -150,9 +169,11 @@ fn a_cancelled_run_reports_cancelled_before_the_answer() {
     assert!(text.contains("cancelled by the user"));
     let caveat = text.find("[stopped:").expect("caveat");
     let answer = text.find("partial").expect("answer");
-    assert!(caveat < answer, "the caveat must come before the answer: {text}");
+    assert!(
+        caveat < answer,
+        "the caveat must come before the answer: {text}"
+    );
 }
-
 
 #[test]
 fn a_stopped_run_reports_its_caveat_before_the_answer() {
@@ -172,14 +193,16 @@ fn a_stopped_run_reports_its_caveat_before_the_answer() {
     let text = report.to_tool_text();
     let caveat = text.find("[stopped: provider failed]").expect("caveat");
     let answer = text.find("partial").expect("answer");
-    assert!(caveat < answer, "the caveat must come before the answer: {text}");
+    assert!(
+        caveat < answer,
+        "the caveat must come before the answer: {text}"
+    );
     // A permanent-looking reason must not tell the parent to burn another turn.
     assert!(
         !text.contains("[retryable:"),
         "a non-transient stop must not invite a retry: {text}"
     );
 }
-
 
 /// A rate limit is the common way a delegation stops early, and the parent model
 /// has no other way to know that trying again is reasonable. Left unsaid, a `429`
@@ -216,7 +239,6 @@ fn a_throttled_run_tells_the_parent_it_is_worth_another_attempt() {
     );
 }
 
-
 /// A cancelled run is not retryable advice: the user asked for it to stop.
 #[test]
 fn a_cancelled_run_never_invites_a_retry() {
@@ -237,9 +259,10 @@ fn a_cancelled_run_never_invites_a_retry() {
     };
     let text = report.to_tool_text();
     assert!(text.contains("cancelled by the user"), "{text}");
-    assert!(!text.contains("[retryable:"), "do not retry a user's Esc: {text}");
+    assert!(
+        !text.contains("[retryable:"),
+        "do not retry a user's Esc: {text}"
+    );
 }
 
 // ------------------------------------------------- the established-notes digest
-
-

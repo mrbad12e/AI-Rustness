@@ -78,15 +78,16 @@ fn a_project_settings_file_can_deny_and_ask_but_never_grant() {
         1,
         "the project deny was loaded once"
     );
-    let position = |pattern: &str, kind: permissions::ActionKind, decision: permissions::Decision| {
-        policy
-            .rules()
-            .iter()
-            .position(|rule| {
-                rule.pattern == pattern && rule.kind == kind && rule.decision == decision
-            })
-            .unwrap_or_else(|| panic!("{pattern} ({kind:?}) is in the policy"))
-    };
+    let position =
+        |pattern: &str, kind: permissions::ActionKind, decision: permissions::Decision| {
+            policy
+                .rules()
+                .iter()
+                .position(|rule| {
+                    rule.pattern == pattern && rule.kind == kind && rule.decision == decision
+                })
+                .unwrap_or_else(|| panic!("{pattern} ({kind:?}) is in the policy"))
+        };
     let vault_deny = position(
         &format!("**/{}", permissions::VAULT_DIR_SUFFIX),
         permissions::ActionKind::ReadFile,
@@ -112,5 +113,3 @@ fn a_project_settings_file_can_deny_and_ask_but_never_grant() {
     );
     crate::turn::forget_project_settings(session.cwd.as_str());
 }
-
-

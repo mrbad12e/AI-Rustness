@@ -2,14 +2,17 @@
 //! transcript summary shared with `--resume`.
 
 mod workflow;
-pub use workflow::{Workflow, WorkflowCommand, WorkflowDraft, WorkflowInfo, WorkflowInvocation, WorkflowReport, WorkflowStep, WorkflowStore, draft_from_history, render_workflow};
+pub use workflow::{
+    Workflow, WorkflowCommand, WorkflowDraft, WorkflowInfo, WorkflowInvocation, WorkflowReport,
+    WorkflowStep, WorkflowStore, draft_from_history, render_workflow,
+};
 
 use std::fs;
 use std::path::PathBuf;
 
 use agents::AgentStore;
 use anyhow::{Context, Result};
-use chat_protocol::{ChatMessage, SessionOptions};
+use chat_protocol::{ChatMessage, Dialect, SessionOptions};
 use store::{Session, Store};
 
 const HISTORY_LIMIT: usize = 20;
@@ -69,13 +72,13 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/thinking",
-        arguments: "[on|off|low|medium|high|default]",
-        description: "toggle thinking or set reasoning effort",
+        arguments: "[on|off]",
+        description: "turn reasoning on or off",
     },
     CommandSpec {
-        name: "/mouse",
-        arguments: "[on|off]",
-        description: "toggle terminal mouse capture (off = drag to select and copy)",
+        name: "/effort",
+        arguments: "[none|minimal|low|medium|high|xhigh|max|default]",
+        description: "set reasoning effort level",
     },
     CommandSpec {
         name: "/history",
@@ -631,7 +634,10 @@ pub enum ScheduleAction {
     /// Run a job now, ignoring whether it is due. Carries the job name.
     Run(String),
     /// Show a job's recorded runs; `limit` is how many.
-    Log { name: String, limit: usize },
+    Log {
+        name: String,
+        limit: usize,
+    },
     /// A verb this version does not know, with the text the user typed.
     Unknown(String),
 }
@@ -912,7 +918,10 @@ pub enum McpAction {
     Inspect(String),
     /// Install, into the tree named by `global`: `~/.agents/mcp/` when true and
     /// the project's `.agents/mcp/` when false.
-    Add { name: String, global: bool },
+    Add {
+        name: String,
+        global: bool,
+    },
     List,
     Remove(String),
     Unknown(String),
@@ -952,9 +961,6 @@ pub enum Command {
     Stream(ToggleArg),
     Thinking(ToggleArg),
     Effort(String),
-    /// Release or re-acquire terminal mouse capture. The terminal itself owns
-    /// the state, so `commands` only parses the request.
-    Mouse(ToggleArg),
     History,
     Sessions,
     Skill(SkillSubcommand),
@@ -1142,11 +1148,8 @@ impl Command {
             "/review" => Command::Review(parts.next().map(|p| p.to_string())),
             "/loop" => Command::Loop(LoopRequest::parse(input[name.len()..].trim_start())),
             "/stream" => Command::Stream(ToggleArg::parse(parts.next())),
-            "/thinking" => match parts.next() {
-                Some(level @ ("low" | "medium" | "high" | "default")) => Command::Effort(level.into()),
-                arg => Command::Thinking(ToggleArg::parse(arg)),
-            },
-            "/mouse" => Command::Mouse(ToggleArg::parse(parts.next())),
+            "/thinking" => Command::Thinking(ToggleArg::parse(parts.next())),
+            "/effort" => Command::Effort(parts.next().unwrap_or_default().to_string()),
             "/history" => Command::History,
             "/sessions" => Command::Sessions,
             n if n == "/skill" || n.starts_with("/skill:") => {
@@ -1424,7 +1427,7 @@ impl McpAction {
                             return McpAction::Unknown(format!(
                                 "/mcp add: unexpected '{other}'. Usage: \
                                  /mcp add <name> [--global]"
-                            ))
+                            ));
                         }
                     }
                 }
@@ -1440,8 +1443,13 @@ impl McpAction {
                 Some(name) => McpAction::Remove(name.to_string()),
                 None => McpAction::Unknown("/mcp remove <name>: missing server name".to_string()),
             },
-            Some(other) => McpAction::Unknown(format!("/mcp: unknown subcommand '{other}'. Usage: /mcp <search|inspect|add|list|remove> <name>")),
-            None => McpAction::Unknown("/mcp: missing subcommand. Usage: /mcp <search|inspect|add|list|remove> <name>".to_string()),
+            Some(other) => McpAction::Unknown(format!(
+                "/mcp: unknown subcommand '{other}'. Usage: /mcp <search|inspect|add|list|remove> <name>"
+            )),
+            None => McpAction::Unknown(
+                "/mcp: missing subcommand. Usage: /mcp <search|inspect|add|list|remove> <name>"
+                    .to_string(),
+            ),
         }
     }
 }
@@ -1492,7 +1500,9 @@ impl MemoryAction {
                 // the list, which is the only useful answer to a bare `/memory edit`.
                 None if rest.is_empty() => MemoryAction::List,
                 None => MemoryAction::EditFile(rest.to_string()),
-                Some((id, body)) if id.is_empty() => MemoryAction::EditFile(body.trim().to_string()),
+                Some((id, body)) if id.is_empty() => {
+                    MemoryAction::EditFile(body.trim().to_string())
+                }
                 Some((id, body)) => MemoryAction::Edit(id.to_string(), body.trim().to_string()),
             },
             _ => MemoryAction::List,
@@ -1552,7 +1562,8 @@ pub fn loop_is_done(answer: &str) -> bool {
         .find(|line| !line.trim().is_empty())
         .is_some_and(|line| {
             let trimmed = line.trim().trim_matches(|c: char| {
-                c.is_whitespace() || matches!(c, '*' | '_' | '`' | '#' | '"' | '\'' | '.' | '!' | ':')
+                c.is_whitespace()
+                    || matches!(c, '*' | '_' | '`' | '#' | '"' | '\'' | '.' | '!' | ':')
             });
             trimmed.eq_ignore_ascii_case(LOOP_DONE)
         })
@@ -1612,6 +1623,13 @@ pub struct SkillInfo {
     pub description: String,
 }
 
+/// Scope of an installed skill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillScope {
+    Project,
+    Global,
+}
+
 /// The installed skills, rooted at one directory (`~/.agents/skills/` by default).
 ///
 /// The root belongs to the store rather than being re-derived per call: the
@@ -1631,6 +1649,29 @@ impl SkillStore {
         Ok(Self::at(home.join(".agents").join("skills")))
     }
 
+    /// Explicit project skills root. The caller chooses the project directory;
+    /// store operations do not depend on process cwd.
+    pub fn for_project(project_root: impl AsRef<std::path::Path>) -> Self {
+        Self::at(project_root.as_ref().join(".agents").join("skills"))
+    }
+
+    /// Resolves an exact name project-first, falling back to the global store.
+    /// The returned store identifies the scope that reads/edits/removes must use.
+    pub fn resolve_store(
+        project: &Self,
+        global: &Self,
+        skill: &str,
+    ) -> Result<Option<(Self, SkillScope)>> {
+        agents::validate_name(skill).with_context(|| format!("invalid skill name '{}'", skill))?;
+        if project.skill_path(skill)?.is_file() {
+            return Ok(Some((project.clone(), SkillScope::Project)));
+        }
+        if global.skill_path(skill)?.is_file() {
+            return Ok(Some((global.clone(), SkillScope::Global)));
+        }
+        Ok(None)
+    }
+
     pub fn at(root: PathBuf) -> Self {
         Self { root }
     }
@@ -1643,8 +1684,7 @@ impl SkillStore {
     /// The `SKILL.md` path for a skill, rejecting names that could escape the
     /// skills directory (the same rule agent names use).
     pub fn skill_path(&self, skill: &str) -> Result<PathBuf> {
-        agents::validate_name(skill)
-            .with_context(|| format!("invalid skill name '{}'", skill))?;
+        agents::validate_name(skill).with_context(|| format!("invalid skill name '{}'", skill))?;
         Ok(self.root.join(skill).join("SKILL.md"))
     }
 
@@ -1774,7 +1814,9 @@ impl SkillStore {
         task: &str,
     ) -> std::result::Result<SkillInvocation, String> {
         let name = self.resolve(requested)?;
-        let path = self.skill_path(&name).map_err(|error| format!("{:#}", error))?;
+        let path = self
+            .skill_path(&name)
+            .map_err(|error| format!("{:#}", error))?;
         let instructions = self
             .read(&name)
             .map_err(|error| format!("Could not read skill '{}': {:#}", name, error))?;
@@ -2005,7 +2047,21 @@ impl<'a> CommandContext<'a> {
         set(self.options);
         self.store
             .update_options(&self.session.id, &self.options.to_json())?;
-        println!("{} mode {}.", label, if desired { "ON" } else { "OFF" });
+        println!(
+            "{}",
+            if label == "Thinking" {
+                match (desired, self.options.effort) {
+                    (true, Some(level)) => format!("Thinking mode ON at {level}."),
+                    (true, None) => "Thinking mode ON (provider default effort).".to_string(),
+                    (false, Some(level)) => format!(
+                        "Thinking mode OFF; saved effort {level} will be restored when turned on."
+                    ),
+                    (false, None) => "Thinking mode OFF.".to_string(),
+                }
+            } else {
+                format!("{} mode {}.", label, if desired { "ON" } else { "OFF" })
+            }
+        );
         Ok(())
     }
 
@@ -2035,16 +2091,32 @@ impl<'a> CommandContext<'a> {
                 let desired = !self.options.thinking;
                 self.set_option(&|options| options.thinking = desired, "Thinking", desired)
             }
-            ToggleArg::On => {
-                self.set_option(&|options| options.thinking = true, "Thinking", true)
-            }
+            ToggleArg::On => self.set_option(&|options| options.thinking = true, "Thinking", true),
+            // The level is kept, not cleared: `/thinking off` is a kill switch, and
+            // `/thinking on` has to restore what it interrupted.
             ToggleArg::Off => {
                 self.set_option(&|options| options.thinking = false, "Thinking", false)
             }
             ToggleArg::Invalid(value) => {
-                println!("Unknown value '{}'. Usage: /thinking [on|off|low|medium|high|default]", value);
+                println!("Unknown value '{}'. Usage: /thinking [on|off]", value);
                 Ok(())
             }
+        }
+    }
+}
+
+pub fn effort_confirmation(requested: &str, thinking: bool, note: Option<&str>) -> String {
+    match requested {
+        "default" => "Thinking effort reset to provider default.".to_string(),
+        _ => {
+            let mut message = format!("Thinking effort set to {requested}.");
+            if !thinking {
+                message.push_str(" Thinking is OFF.");
+            }
+            if let Some(note) = note {
+                message.push_str(&format!(" {note}."));
+            }
+            message
         }
     }
 }
@@ -2076,7 +2148,10 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
         Some(Command::Init) => Ok(Handled::Init),
         Some(Command::Doctor) => Ok(Handled::Doctor),
         Some(Command::Workflow(action)) => match action.report(&cx.workflows, cx.history) {
-            WorkflowReport::Info(text) | WorkflowReport::Error(text) => { println!("{text}"); Ok(Handled::Done) }
+            WorkflowReport::Info(text) | WorkflowReport::Error(text) => {
+                println!("{text}");
+                Ok(Handled::Done)
+            }
             WorkflowReport::Draft { name, draft } => Ok(Handled::WorkflowDraft { name, draft }),
             WorkflowReport::Edit(workflow) => Ok(Handled::WorkflowEdit(workflow)),
             WorkflowReport::Remove(name) => Ok(Handled::WorkflowRemove(name)),
@@ -2099,25 +2174,65 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
             Ok(Handled::Done)
         }
         Some(Command::Effort(level)) => {
+            if level.is_empty() {
+                println!(
+                    "Effort: {} (thinking {}).",
+                    cx.options.effort.map_or_else(
+                        || "provider default".to_string(),
+                        |effort| effort.to_string()
+                    ),
+                    if cx.options.thinking { "ON" } else { "OFF" }
+                );
+                return Ok(Handled::Done);
+            }
             let mut options = cx.options.clone();
             options.set_effort(&level).map_err(anyhow::Error::msg)?;
-            cx.store.update_options(&cx.session.id, &options.to_json())?;
+            let supported = chat::supported_efforts(
+                Dialect::parse(&cx.session.dialect),
+                &cx.session.provider,
+                &cx.session.base_url,
+                &cx.session.model,
+                options.reasoning_adapter,
+            );
+            if let Some(level) = options.effort
+                && options.thinking
+                && !supported.contains(&level)
+            {
+                anyhow::bail!(
+                    "effort '{}' is not configured for provider '{}' model '{}'; choose from {} or use the TUI effort picker",
+                    level,
+                    cx.session.provider,
+                    cx.session.model,
+                    supported
+                        .iter()
+                        .map(|item| item.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            cx.store
+                .update_options(&cx.session.id, &options.to_json())?;
             *cx.options = options;
-            println!("Thinking effort: {level}.");
+            let note = chat::effective_effort_note(
+                Dialect::parse(&cx.session.dialect),
+                &cx.session.provider,
+                &cx.session.base_url,
+                &cx.session.model,
+                cx.options.reasoning_adapter,
+                cx.options,
+            );
+            println!(
+                "{}",
+                effort_confirmation(
+                    &level.to_ascii_lowercase(),
+                    cx.options.thinking,
+                    note.as_deref()
+                )
+            );
             Ok(Handled::Done)
         }
         Some(Command::Thinking(arg)) => {
             cx.toggle_thinking(arg)?;
-            Ok(Handled::Done)
-        }
-        // The REPL owns the mouse for its whole lifetime, so there is nothing to
-        // toggle here; saying so beats silently doing nothing.
-        Some(Command::Mouse(ToggleArg::Invalid(value))) => {
-            println!("Unknown value '{}'. Usage: /mouse [on|off]", value);
-            Ok(Handled::Done)
-        }
-        Some(Command::Mouse(_)) => {
-            println!("Mouse capture is only meaningful in the full-screen UI.");
             Ok(Handled::Done)
         }
         Some(Command::History) => {
@@ -2157,7 +2272,7 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
             }
             Ok(Handled::Done)
         }
-        Some(Command::Agent(agent)) => handle_agent(agent),
+        Some(Command::Agent(agent)) => handle_agent(agent, std::path::Path::new(&cx.session.cwd)),
         Some(Command::Mcp(action)) => Ok(Handled::Mcp(action)),
         Some(Command::Schedule(action)) => Ok(Handled::Schedule(action)),
         Some(Command::Cost(action)) => Ok(Handled::Cost(action)),
@@ -2196,7 +2311,7 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
 
 /// Handles an `/agents` subcommand. Returns `Handled::AgentActivated(name)` when
 /// the caller should apply the agent to the current session.
-fn handle_agent(subcommand: AgentSubcommand) -> Result<Handled> {
+fn handle_agent(subcommand: AgentSubcommand, project_root: &std::path::Path) -> Result<Handled> {
     if let Some(name) = agent_name(&subcommand)
         && let Err(error) = agents::validate_name(name)
     {
@@ -2204,28 +2319,40 @@ fn handle_agent(subcommand: AgentSubcommand) -> Result<Handled> {
         return Ok(Handled::Done);
     }
 
-    let agent_store = AgentStore::open()?;
+    let global_store = AgentStore::open()?;
+    let project_store = AgentStore::for_project(project_root);
+    let resolved_store = |name: &str| -> Result<Option<(AgentStore, agents::Agent)>> {
+        if let Some(agent) = project_store.get(name)? {
+            Ok(Some((project_store.clone(), agent)))
+        } else {
+            Ok(global_store.get(name)?.map(|agent| (global_store.clone(), agent)))
+        }
+    };
     match subcommand {
         AgentSubcommand::List => {
-            let agents = agent_store.list()?;
+            let mut agents = global_store.list()?;
+            let project_agents = project_store.list()?;
+            for project_agent in project_agents {
+                agents.retain(|agent| agent.name != project_agent.name);
+                agents.push(project_agent);
+            }
+            agents.sort_by(|a, b| a.name.cmp(&b.name));
             if agents.is_empty() {
                 println!("No agents found. Create one with /agents add <name>.");
             } else {
-                println!("Agents:");
+                println!("Agents (project definitions shadow global):");
                 for agent in &agents {
                     let model = agent.model.as_deref().unwrap_or("-");
                     let provider = agent.provider.as_deref().unwrap_or("-");
-                    println!(
-                        "  {} — {} (model: {}, provider: {})",
-                        agent.name, agent.description, model, provider
-                    );
+                    let scope = if project_store.get(&agent.name)?.is_some() { "project" } else { "global" };
+                    println!("  {} [{}] — {} (model: {}, provider: {})", agent.name, scope, agent.description, model, provider);
                 }
             }
             Ok(Handled::Done)
         }
         AgentSubcommand::Show(name) => {
-            match agent_store.get(&name) {
-                Ok(Some(agent)) => {
+            match resolved_store(&name)? {
+                Some((_store, agent)) => {
                     println!("\n=== Agent: {} ===", agent.name);
                     println!("Description: {}", agent.description);
                     println!("System prompt:\n{}", agent.system_prompt);
@@ -2240,43 +2367,33 @@ fn handle_agent(subcommand: AgentSubcommand) -> Result<Handled> {
                     println!("Created: {}", agent.created_at);
                     println!("Updated: {}", agent.updated_at);
                 }
-                Ok(None) => {
+                None => {
                     println!("Agent '{}' not found.", name);
-                }
-                Err(error) => {
-                    println!("Could not read agent '{}': {}", name, error);
                 }
             }
             Ok(Handled::Done)
         }
         AgentSubcommand::Add(name) => Ok(Handled::AgentAdd(name)),
         AgentSubcommand::Remove(name) => {
-            match agent_store.delete(&name) {
+            let store = if project_store.get(&name)?.is_some() { &project_store } else { &global_store };
+            match store.delete(&name) {
                 Ok(true) => println!("Agent '{}' deleted.", name),
                 Ok(false) => println!("Agent '{}' not found.", name),
                 Err(error) => println!("Could not delete agent '{}': {}", name, error),
             }
             Ok(Handled::Done)
         }
-        AgentSubcommand::Edit(name) => match agent_store.get(&name) {
-            Ok(Some(_)) => Ok(Handled::AgentEdit(name)),
-            Ok(None) => {
+        AgentSubcommand::Edit(name) => match resolved_store(&name)? {
+            Some(_) => Ok(Handled::AgentEdit(name)),
+            None => {
                 println!("Agent '{}' not found.", name);
-                Ok(Handled::Done)
-            }
-            Err(error) => {
-                println!("Could not read agent '{}': {}", name, error);
                 Ok(Handled::Done)
             }
         },
-        AgentSubcommand::Activate(name) => match agent_store.get(&name) {
-            Ok(Some(_)) => Ok(Handled::AgentActivated(name)),
-            Ok(None) => {
+        AgentSubcommand::Activate(name) => match resolved_store(&name)? {
+            Some(_) => Ok(Handled::AgentActivated(name)),
+            None => {
                 println!("Agent '{}' not found.", name);
-                Ok(Handled::Done)
-            }
-            Err(error) => {
-                println!("Could not read agent '{}': {}", name, error);
                 Ok(Handled::Done)
             }
         },

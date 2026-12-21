@@ -135,7 +135,11 @@ output_per_million = 0.2
 "#,
     );
     let loaded = load(&project, Some(&home));
-    assert_eq!(loaded.prices().price.len(), 1, "the project replaces, not appends");
+    assert_eq!(
+        loaded.prices().price.len(),
+        1,
+        "the project replaces, not appends"
+    );
     let price = &loaded.prices().price[0];
     assert_eq!(price.input_per_million, 0.1);
     assert_eq!(price.output_per_million, 0.2);
@@ -149,7 +153,11 @@ fn a_malformed_file_is_skipped_whole_with_a_warning() {
     let loaded = load(&project, None);
     assert_eq!(loaded.config, ProjectConfig::default());
     assert_eq!(loaded.warnings.len(), 1);
-    assert!(loaded.warnings[0].contains("not valid TOML"), "{:?}", loaded.warnings);
+    assert!(
+        loaded.warnings[0].contains("not valid TOML"),
+        "{:?}",
+        loaded.warnings
+    );
     assert!(loaded.sources.is_empty(), "a skipped file is not a source");
 }
 
@@ -171,7 +179,11 @@ allow = true
     );
     let loaded = load(&project, None);
     assert_eq!(loaded.warnings.len(), 1);
-    assert!(loaded.warnings[0].contains("telepathy"), "{:?}", loaded.warnings);
+    assert!(
+        loaded.warnings[0].contains("telepathy"),
+        "{:?}",
+        loaded.warnings
+    );
     // One bad rule costs one rule, not the file.
     assert_eq!(loaded.config.permission.len(), 1);
     let rules = permission_rules(&loaded.config).unwrap();
@@ -267,7 +279,11 @@ critical_percent = 80
     let loaded = load(&project, None);
     assert_eq!(loaded.config.compaction, None);
     assert_eq!(loaded.warnings.len(), 1);
-    assert!(loaded.warnings[0].contains("critical_percent"), "{:?}", loaded.warnings);
+    assert!(
+        loaded.warnings[0].contains("critical_percent"),
+        "{:?}",
+        loaded.warnings
+    );
 }
 
 #[test]
@@ -293,10 +309,7 @@ fn a_user_agent_is_a_project_setting_and_the_project_wins() {
     // The header a gateway gates on is per endpoint, and the endpoint is picked per
     // project, so the identity has to be settable beside `model` — an environment
     // variable would apply to every provider the user ever runs.
-    let project = write_project(
-        "agent",
-        "user_agent = \"opencode/2.0.0\"\n",
-    );
+    let project = write_project("agent", "user_agent = \"opencode/2.0.0\"\n");
     let global = scratch("agent-home");
     write_global(&global, "user_agent = \"pi/0.1.0\"\n");
     assert_eq!(
@@ -313,10 +326,7 @@ fn a_user_agent_is_a_project_setting_and_the_project_wins() {
 fn an_unknown_key_is_ignored_so_a_newer_file_still_loads() {
     // `deny_unknown_fields` is off on purpose: a setting written for a newer binary
     // must not turn every session in that project into an error.
-    let project = write_project(
-        "forward",
-        "model = \"m\"\nbrand_new_setting = 42\n",
-    );
+    let project = write_project("forward", "model = \"m\"\nbrand_new_setting = 42\n");
     let loaded = load(&project, None);
     assert_eq!(loaded.config.model.as_deref(), Some("m"));
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
@@ -431,7 +441,10 @@ fn a_crossing_threshold_pair_is_repaired_rather_than_used() {
         keep_recent: 0,
     }
     .sanitized();
-    assert!(repaired.warn_percent < repaired.critical_percent, "{repaired:?}");
+    assert!(
+        repaired.warn_percent < repaired.critical_percent,
+        "{repaired:?}"
+    );
     assert_eq!(repaired.warn_percent, 89);
     assert_eq!(repaired.critical_percent, 90);
     // Zero would summarize the very message the model is answering.
@@ -441,11 +454,25 @@ fn a_crossing_threshold_pair_is_repaired_rather_than_used() {
 #[test]
 fn swarm_decision_settings_load_overlay_and_validate_endpoint_pair() {
     let home = scratch("swarm-home");
-    write_global(&home, "[swarm.decision]\nprovider = \"nvidia\"\nmodel = \"nvidia/nemotron-3.5-decision-8b\"\nmax_rounds = 12\n");
-    let project = write_project("swarm-project", "[swarm.decision]\neffort = \"high\"\nmax_replans = 1\n");
-    let decision = load(&project, Some(&home)).config.swarm.unwrap().decision.unwrap();
+    write_global(
+        &home,
+        "[swarm.decision]\nprovider = \"nvidia\"\nmodel = \"nvidia/nemotron-3.5-decision-8b\"\nmax_rounds = 12\n",
+    );
+    let project = write_project(
+        "swarm-project",
+        "[swarm.decision]\neffort = \"high\"\nmax_replans = 1\n",
+    );
+    let decision = load(&project, Some(&home))
+        .config
+        .swarm
+        .unwrap()
+        .decision
+        .unwrap();
     assert_eq!(decision.provider.as_deref(), Some("nvidia"));
-    assert_eq!(decision.model.as_deref(), Some("nvidia/nemotron-3.5-decision-8b"));
+    assert_eq!(
+        decision.model.as_deref(),
+        Some("nvidia/nemotron-3.5-decision-8b")
+    );
     assert_eq!(decision.max_rounds, Some(12));
     assert_eq!(decision.max_replans, Some(1));
     assert_eq!(decision.effort, Some(chat_protocol::ThinkingEffort::High));

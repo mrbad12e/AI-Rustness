@@ -3,7 +3,18 @@ use super::*;
 impl App {
     pub(super) fn handle_picker_key(&mut self, key: KeyEvent) -> Option<Action> {
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.close_picker(),
+            KeyCode::Esc | KeyCode::Char('q') => {
+                let cancel_provider = self.picker.as_ref().is_some_and(|picker| {
+                    matches!(
+                        picker.kind,
+                        PickerKind::Providers | PickerKind::ProviderModels
+                    )
+                });
+                self.close_picker();
+                if cancel_provider {
+                    return Some(Action::CancelProvider);
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 if let Some(picker) = self.picker.as_mut() {
                     picker.move_by(-1);
@@ -45,6 +56,11 @@ impl App {
                         }
                     }
                     PickerKind::Models => return Some(Action::PickModel(choice.id.clone())),
+                    PickerKind::ProviderModels => {
+                        return Some(Action::PickProviderModel(choice.id.clone()));
+                    }
+                    PickerKind::Providers => return Some(Action::PickProvider(choice.id.clone())),
+                    PickerKind::Effort => return Some(Action::PickEffort(choice.id.clone())),
                 }
             }
             _ => {}
@@ -52,15 +68,25 @@ impl App {
         None
     }
 
-    /// Whether `event` can change what is on screen. Pointer motion and key
-    /// releases produce events the UI ignores, and repainting for them costs a
-    /// full transcript relayout.
+    /// Whether an event can change what is on screen. Pointer motion normally
+    /// changes nothing, but while a transcript drag is active it moves the
+    /// selection endpoint and needs a repaint. Key releases never change it.
     pub fn event_changes_screen(&self, event: &Event) -> bool {
         match event {
-            Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::Moved => false,
-                _ => self.mouse_capture,
-            },
+            Event::Mouse(mouse) => {
+                if self.transcript_drag.is_some()
+                    && matches!(
+                        mouse.kind,
+                        MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Left)
+                    )
+                {
+                    return true;
+                }
+                match mouse.kind {
+                    MouseEventKind::Moved => false,
+                    _ => self.mouse_capture,
+                }
+            }
             Event::Key(key) => key.kind != KeyEventKind::Release,
             _ => true,
         }
@@ -81,6 +107,17 @@ impl App {
 
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<Action> {
         if !self.mouse_capture {
+            return None;
+        }
+        // Shift-drag stays native in the terminal: the terminal emulator keeps
+        // the gesture, so the TUI must not start its own selection on it. The
+        // native selection is already copied by the terminal's own gesture.
+        if mouse.modifiers.contains(KeyModifiers::SHIFT)
+            && !matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            )
+        {
             return None;
         }
         let row = mouse.row as usize;
@@ -104,7 +141,44 @@ impl App {
                 }
                 return None;
             }
-            MouseEventKind::Down(MouseButton::Left) => {}
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.has_overlay()
+                    || self.command_menu().is_some()
+                    || self.mention_menu().is_some()
+                {
+                    return None;
+                }
+                if panel_section.is_none() {
+                    // A press on a collapsible row keeps the click-to-toggle
+                    // behavior the mouse already had. Dragging a reply starts on
+                    // ordinary assistant text, which is the common copy path.
+                    if let Some(entry_index) = self.transcript_toggle_at(row) {
+                        return Some(Action::ToggleCollapse(entry_index));
+                    }
+                    if self.begin_transcript_drag(row, column) {
+                        return None;
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Moved => {
+                if self.transcript_drag.is_some() {
+                    self.update_transcript_drag(row, column);
+                }
+                return None;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.transcript_drag.is_none() {
+                    return None;
+                }
+                if let selection::SelectionResult::Copy(text) =
+                    self.finish_transcript_drag(row, column)
+                {
+                    return Some(Action::Copy(text));
+                }
+                // A plain click resolves below, exactly as it did before drags:
+                // a press plus release on one cell is a click, while a drag is a
+                // copy and never reaches the collapse/focus click paths.
+            }
             _ => return None,
         }
 
@@ -125,16 +199,20 @@ impl App {
         }
 
         // Row 0 is the title; transcript rows start at 1.
-        if row > 0 && row - 1 < self.row_to_entry.len() {
-            let entry_index = self.row_to_entry[row - 1];
-            if self
-                .transcript_entry(entry_index)
-                .is_some_and(|entry| entry.collapse_toggleable())
-            {
-                return Some(Action::ToggleCollapse(entry_index));
-            }
+        if let Some(entry_index) = self.transcript_toggle_at(row) {
+            return Some(Action::ToggleCollapse(entry_index));
         }
         None
+    }
+
+    fn transcript_toggle_at(&self, row: usize) -> Option<usize> {
+        if row == 0 || row - 1 >= self.row_to_entry.len() {
+            return None;
+        }
+        let entry_index = self.row_to_entry[row - 1];
+        self.transcript_entry(entry_index)
+            .is_some_and(|entry| entry.collapse_toggleable())
+            .then_some(entry_index)
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
@@ -143,19 +221,25 @@ impl App {
         }
 
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        if (key.code == KeyCode::Char('c') && control) || key.code == KeyCode::Char('\u{3}') {
+        if key.code == KeyCode::Char('c') && control {
+            if key
+                .modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+            {
+                // Terminal emulators using Ctrl+Shift+C can also report the
+                // Shift bit here. Never turn an attempted copy into a quit.
+                return None;
+            }
             return Some(Action::Quit);
-        }
-        if key.code == KeyCode::Char('g') && control {
-            self.mouse_capture = !self.mouse_capture;
-            return Some(Action::ToggleMouseCapture);
         }
         if self.decision_prompt.is_some() {
             // The prompt owns the keyboard until the model gets an answer, so Esc
             // is ignored: dismissing it strands the tool until its timeout. Only
             // Up/Down move the selection — `j`/`k` used to, which made a free
             // answer containing those letters impossible to type.
-            let Some(prompt) = self.decision_prompt.as_ref() else { unreachable!() };
+            let Some(prompt) = self.decision_prompt.as_ref() else {
+                unreachable!()
+            };
             let multiple = prompt.multiple;
             let last = if multiple {
                 prompt.options.len().saturating_sub(1)
@@ -331,8 +415,12 @@ impl App {
 
         // Handle the exact command even with the palette dismissed: it must
         // never become a steering message for the old conversation.
-        if self.busy && key.code == KeyCode::Enter && self.input.trim() == "/new"
-            && !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+        if self.busy
+            && key.code == KeyCode::Enter
+            && self.input.trim() == "/new"
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
         {
             self.clear_input();
             self.pending_new = true;
@@ -380,9 +468,8 @@ impl App {
                     if let Some((name, arguments)) = chosen {
                         if let Some(index) = subcommand {
                             let typed = self.input.trim().to_string();
-                            let completed = self
-                                .subcommand_completion(index, &name)
-                                .unwrap_or_default();
+                            let completed =
+                                self.subcommand_completion(index, &name).unwrap_or_default();
                             if !requires_argument(&arguments) && completed == typed {
                                 if self.busy {
                                     return None;
@@ -426,13 +513,12 @@ impl App {
             // not something typed on the input line — which a busy input line
             // cannot send anyway. So the same key means the same thing in both
             // modes: escape a long command without killing it.
-            KeyCode::Char('b')
-                if control && self.busy && self.input.trim().is_empty() =>
-            {
-                return Some(Action::Background)
+            KeyCode::Char('b') if control && self.busy && self.input.trim().is_empty() => {
+                return Some(Action::Background);
             }
             KeyCode::Char('b') if control => self.background(),
             KeyCode::Char('o') if control => self.toggle_tool_output(),
+            KeyCode::Char(']') if control => self.toggle_last_collapse(),
             KeyCode::Char('a') if control => self.move_home(),
             KeyCode::Char('e') if control => self.move_end(),
             KeyCode::Char('u') if control => self.clear_input(),

@@ -251,28 +251,21 @@ operational advice: `cd` does not persist between calls, redirect both streams
 for a backgrounded child, use the file tools for files.
 
 A command killed by its own timeout reports the last 2 000 chars of **stdout and
-stderr** and names the recovery (a resumable tool, a larger `timeout_secs`, or
-`background_exec`). It used to report stderr only, so a model that logged
-progress to stdout got a bare "timed out" and nothing to diagnose.
+stderr** and names recovery. Background jobs run in the same sandbox; their
+complete output is captured in a managed log.
 
 ### Background jobs
 
-| Tool | Arguments | Notes |
-| --- | --- | --- |
-| `background_exec` | `command`, `log` | starts a job that outlives the call; same sandbox as `bash` |
-| `background_poll` | `id` (optional) | state, elapsed, log path, output since the last poll; no id lists the session's jobs |
-| `background_kill` | `id` | `SIGKILL` to the process group, plus the output so far |
+`bash` accepts `background: true` and returns a job ID immediately. The optional
+`log` argument overrides its managed `.log` path. For long commands that can overlap
+other work, `workdir` selects another existing directory; it must be inside the launch
+directory, `/tmp`, or a writable directory grant. Background jobs send a one-time
+completion notification to the TUI and retain full output in the managed log. Use
+`background_poll` (omit `id` to list jobs) or `background_kill` as needed.
 
-`bash` is bounded at 300 s (3600 s at most), which leaves a command whose
-duration cannot be estimated — a huge `rsync`, a `pg_dump`, a full test sweep —
-with nowhere to go. These three tools add that, and change as little as
-possible:
-
-- **the child is spawned by `SandboxedCommand`**, so `background_exec` cannot
-  drift from `bash`: same bwrap argv, same `SANDBOX_ENV` allowlist, same home
-  mask, same `--unshare-net`. "Unbounded" buys time, not visibility. This is the
-  one property to preserve in any future edit; the check is that `spawn_output`
-  is the *only* spawn path;
+- **the child is spawned by `SandboxedCommand`**, so background execution cannot
+  drift from foreground `bash`: same sandbox argv, environment allowlist, home
+  mask, and network decision;
 - **`--die-with-parent` now names the harness.** The registry owns the child, so
   the tool call can return while the command keeps running, and nothing a job
   starts can outlive the harness. (A model cannot detach on its own: `nohup … &`
@@ -299,10 +292,10 @@ possible:
 - **four concurrent** per session (`MAX_BACKGROUND_JOBS`); bwrap sets no memory
   or CPU ceiling of its own, so a model that could start sixteen builds (as the
   TUI's `crates/shells` allows a human to) would be a way to exhaust the machine;
-- **the log is required and must end in `.log`/`.txt`.** A poll reports only the
-  last 2 000 chars per stream, so the full output has to be somewhere durable
-  that `read_file` can reach. The tool description says so, and the refusal for a
-  bad path repeats the `>> path 2>&1` form;
+- **full output is managed.** `bash` accepts `background: true` and starts a job
+  immediately. It creates a managed `.log` under the temp directory; `log` may
+  optionally override that path. The job still has a bounded output tail for polls;
+  the log holds the complete stdout/stderr stream;
 - **leader-only.** The family is in `SUBAGENT_EXCLUDED_TOOLS`: a child runs
   inside the leader's turn and reports back when it returns, so a job it left
   would have nobody to poll it and would still be holding the parent's grants.

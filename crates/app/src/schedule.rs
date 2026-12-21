@@ -255,7 +255,11 @@ fn header_lines(schedule: &Schedule) -> Vec<String> {
         schedule.mode.as_str(),
         schedule.every_minutes,
         schedule.next_run_at,
-        if schedule.enabled { "enabled" } else { "disabled" }
+        if schedule.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
     )];
     if !schedule.is_safe_unattended() {
         lines.push(

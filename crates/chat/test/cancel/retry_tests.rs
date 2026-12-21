@@ -171,7 +171,6 @@ async fn a_wait_longer_than_the_budget_stops_instead_of_hammering() {
     );
 }
 
-
 /// A non-retryable status is reported at once instead of being retried.
 ///
 /// Retrying a bad key or an unknown model would only delay the message the user
@@ -180,8 +179,8 @@ async fn a_wait_longer_than_the_budget_stops_instead_of_hammering() {
 async fn a_client_error_is_not_retried() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -262,14 +261,12 @@ async fn a_client_error_is_not_retried() {
     .expect("a failed request is not a turn-level error");
 
     let failure = report.failure.as_deref().expect("the reason must survive");
-    assert!(failure.contains("401"), "status must be reported: {failure:?}");
-    assert_eq!(
-        hits.load(Ordering::SeqCst),
-        1,
-        "a 401 must not be retried"
+    assert!(
+        failure.contains("401"),
+        "status must be reported: {failure:?}"
     );
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "a 401 must not be retried");
 }
-
 
 /// Serves a `200` whose body is reset before a single delta is written to the
 /// first `fails` connections, then one good reply.
@@ -290,8 +287,8 @@ fn serve_reset_before_any_delta(
 ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

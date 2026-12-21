@@ -128,21 +128,25 @@ parent's row value rather than re-resolving.
 
 `crates/chat/src/dialect/openai/reasoning.rs` translates the current session's
 thinking switch and optional effort on every request, including child sessions.
-Off overrides any saved effort. The adapter is selected automatically; it does
-not change the Responses API or the other dialects.
+Thinking is off, but the TUI displays the saved effort beside the switch and marks provider mapping as `requested→effective`; when thinking is off, the level is explicitly labelled saved rather than active. OpenAI
+`reasoning_effort` levels and other vendor vocabularies are model-dependent. The
+harness's canonical names are accepted only when the provider/model pair is listed
+in the effort metadata; otherwise no named effort is offered and the provider's
+own default is used.
 
 | Model | Request controls |
 | --- | --- |
-| `nvidia/nemotron-3.5-super-vl-120b-a12b` and listed local variants | `chat_template_kwargs.enable_thinking`; low and medium set `medium_effort: true`, high sets it to false, default and off omit it |
+| `nvidia/nemotron-3.5-super-vl-120b-a12b` and listed local variants | `chat_template_kwargs.enable_thinking`; low and medium set `medium_effort: true`, high and above set it to false, default omits it; off disables thinking |
 | Original hybrid `Qwen/Qwen3-*` IDs listed in the adapter | `chat_template_kwargs.enable_thinking` only |
-| `deepseek-ai/DeepSeek-V3.1` | `chat_template_kwargs.thinking` only |
-| `gpt-5.1`, `gpt-5.2`, `gpt-5.4` at `https://api.openai.com/v1` | `reasoning_effort` only; off sends `none`, default omits the field |
-| `gpt-4.1`, `gpt-4.1-mini`, `gpt-4.1-nano`, `gpt-4o`, `gpt-4o-mini` at that same URL | No reasoning fields |
-| Other combinations | Legacy `chat_template_kwargs.thinking` plus `reasoning_effort` only for an explicit enabled level |
+| `deepseek-ai/DeepSeek-V3.1` (or any `deepseek` host) | `chat_template_kwargs.thinking` plus the metadata-resolved `reasoning_effort` |
+| Native OpenAI `gpt-*` models at `https://api.openai.com/v1` | `reasoning_effort` for a metadata-resolved level; off sends `none`, default omits the field |
+| Other combinations | Legacy `chat_template_kwargs.thinking`; a metadata-resolved level is also sent as `reasoning_effort` |
+
+The adapter selects the wire shape and translates the resolved level (for example, a token budget versus a provider field); it does not decide which levels a model supports. Missing entries use the provider's own default when thinking is enabled.
 
 The [Nemotron template](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16/blob/main/chat_template.jinja)
-and [vLLM reasoning guide](https://docs.vllm.ai/en/latest/features/reasoning_outputs/)
 describe template controls, not guarantees that a gateway forwards them.
+OpenAI Responses uses the metadata-resolved effort under `reasoning.effort`.
 Both streamed deltas and full messages accept `reasoning_content` and `reasoning`;
 nonempty `reasoning_content` takes precedence so duplicated text appears once.
 
@@ -245,6 +249,12 @@ Traps, all found by driving a real request through a loopback server:
   reports a second, unrelated failure.
 
 #### Retired chat endpoints
+
+The refusal is not always spelled `chat_completions_disabled`: some gateways return a
+generic `404 unsupported_endpoint` and put the reason only in prose ("This service only
+supports the Responses API", "does not support Chat Completions"). The detector accepts
+that when the body names chat completions or the Responses API and says the endpoint is
+unsupported/disabled; an unrelated 404 still stays an ordinary 404.
 
 When a session on `openai` gets that refusal, `run_turn` changes the session's stored
 `dialect` to `responses` (`store.update_provider`, so a resume keeps it) and retries
@@ -430,15 +440,14 @@ request the provider would reject.
 
 ## Adding a provider
 
-Interactive: `/provider` → `N`. The prompt asks for a name, a base URL and a key, and
-writes `"type"` from the URL's guess (`save_provider_config`): `api.anthropic.com` is
-answer enough to know which protocol to speak. A gateway that only serves
-`/responses` will still be guessed as `openai` (its URL says nothing), but the first
-turn's `400 chat_completions_disabled` switches the session automatically and
-persists `"responses"`, so a manual edit is only needed to skip one round trip.
-If the provider's `/models` request fails or lists nothing (some gateways refuse
-`/models` while serving chat completions), `/provider` asks for a model ID directly
-instead of ending the switch.
+Interactive: `/provider` → `N`. The prompt asks for a name, a base URL, an adapter
+(OpenAI-compatible, OpenAI Responses API, Anthropic Messages, or Gemini) and a key.
+The selected adapter is saved as the provider's explicit `"type"`; it is not inferred
+from the URL. This matters for custom domains and gateways, where a base URL cannot
+reliably identify the wire protocol. Choose the adapter the endpoint speaks, not the
+vendor whose model it hosts. If the provider's `/models` request fails or lists
+nothing (some gateways refuse `/models` while serving chat), `/provider` asks for a
+model ID directly instead of ending the switch.
 
 By hand, in `~/.agents/credential/config.json`:
 
@@ -472,6 +481,44 @@ out because an explicit `openai` is how a proxy in front of a vendor-hosted mode
 keeps its own protocol. `"type": "responses"` is the spelling for a gateway whose
 `/chat/completions` is gone or unhelpful; it cannot be inferred from a URL, so it has
 to be explicit or discovered by the automatic switch.
+
+## Per-model thinking levels
+
+Optional capability metadata can be kept in `~/.agents/api.json` or `~/.agents/efforts.json`,
+`<project>/.agents/efforts.json`, or a project-root `api.json`. The provider key is the
+provider name in `~/.agents/credential/config.json`, and model keys must exactly match
+the IDs returned by that provider's `/models` endpoint (or entered manually). This is a
+lookup map: selecting `/provider`, then a model, then `/effort` uses the selected
+provider/model pair to find its configured levels.
+
+The compact direct-map format is recommended for `api.json`:
+
+```json
+{
+  "localhost": {
+    "models": {
+      "my-model": { "efforts": ["low", "high"] }
+    }
+  },
+  "localhost-2": {
+    "models": {
+      "another-model": { "efforts": ["minimal", "xhigh"] }
+    }
+  }
+}
+```
+
+The older wrapped format (`{"providers": { ... }}`) remains accepted. Optional `docs`
+URLs may be added to a model entry. Project entries override matching user entries.
+
+Valid levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. The
+registry controls TUI picker choices and status descriptions, and is authoritative for
+named effort levels. Wire translation remains adapter-specific. Missing entries offer no
+named levels: thinking can still be enabled, but the provider's own default is used.
+Public catalogs such as
+[models.dev](https://models.dev/api.json) and [OpenRouter's model catalog](https://openrouter.ai/api/v1/models)
+expose reasoning metadata, but their IDs and vocabularies may not match a configured
+endpoint. Check the linked provider/model documentation before adding entries.
 
 `/doctor` reports the sandbox, the provider config, the database, MCP manifests and
 model reachability; a provider whose base URL is not `http(s)` is a failed check, and

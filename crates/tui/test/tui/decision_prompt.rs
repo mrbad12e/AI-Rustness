@@ -1,6 +1,5 @@
 use super::*;
 
-
 #[test]
 fn decisions_from_json_parses_the_snapshot() {
     let raw = r#"{"items":[
@@ -13,16 +12,17 @@ fn decisions_from_json_parses_the_snapshot() {
     assert_eq!(parsed.main_owner.as_deref(), Some("s1"));
 }
 
-
 #[test]
 fn decisions_from_json_reads_answer_text() {
     let raw = r#"{"items":[
         {"id":"aaaa1111","question":"color?","options":["red","blue"],"context":"","answer":null,"answer_text":"actually green","owner":"","owner_label":""}
     ],"pending":1,"answered":0}"#;
     let parsed = Decisions::from_json(raw).expect("snapshot parses");
-    assert_eq!(parsed.items[0].answer_text.as_deref(), Some("actually green"));
+    assert_eq!(
+        parsed.items[0].answer_text.as_deref(),
+        Some("actually green")
+    );
 }
-
 
 #[test]
 fn decisions_from_json_rejects_malformed_input() {
@@ -35,7 +35,6 @@ fn decisions_from_json_rejects_malformed_input() {
     )
     .is_none());
 }
-
 
 #[test]
 fn decision_prompt_opens_and_closes() {
@@ -56,7 +55,6 @@ fn decision_prompt_opens_and_closes() {
     assert!(app.decision_prompt().is_none());
     assert_eq!(app.decision_cursor(), 0);
 }
-
 
 #[test]
 fn decision_cursor_moves_and_clamps() {
@@ -91,7 +89,6 @@ fn decision_cursor_moves_and_clamps() {
     assert_eq!(app.decision_cursor(), 0);
 }
 
-
 #[test]
 fn enter_on_an_option_emits_decide() {
     let mut app = App::new("t");
@@ -104,14 +101,10 @@ fn enter_on_an_option_emits_decide() {
     });
 
     app.handle_key(key(KeyCode::Down));
-    assert_eq!(
-        app.handle_key(key(KeyCode::Enter)),
-        Some(Action::Decide(1))
-    );
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), Some(Action::Decide(1)));
     assert_eq!(app.decision_cursor(), 1);
     assert_eq!(app.input(), "");
 }
-
 
 #[test]
 fn enter_on_the_extra_row_emits_decide_free() {
@@ -136,7 +129,6 @@ fn enter_on_the_extra_row_emits_decide_free() {
     );
     assert_eq!(app.input(), "");
 }
-
 
 #[test]
 fn enter_on_the_extra_row_with_empty_input_submits_nothing() {
@@ -172,7 +164,6 @@ fn enter_on_the_extra_row_with_empty_input_submits_nothing() {
     assert!(app.decision_prompt().is_some());
 }
 
-
 #[test]
 fn enter_on_an_option_row_with_no_typing_still_picks_that_row() {
     // The common case is unchanged: nothing typed, Enter takes the cursor.
@@ -184,12 +175,8 @@ fn enter_on_an_option_row_with_no_typing_still_picks_that_row() {
         context: "".to_string(),
         multiple: false,
     });
-    assert_eq!(
-        app.handle_key(key(KeyCode::Enter)),
-        Some(Action::Decide(0))
-    );
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), Some(Action::Decide(0)));
 }
-
 
 #[test]
 fn typed_j_and_k_reach_the_input_instead_of_moving_the_cursor() {
@@ -211,7 +198,6 @@ fn typed_j_and_k_reach_the_input_instead_of_moving_the_cursor() {
     assert_eq!(app.input(), "keyword");
     assert_eq!(app.decision_cursor(), 0);
 }
-
 
 #[test]
 fn typed_j_and_k_stay_text_in_a_multiple_prompt_and_do_not_move_the_cursor() {
@@ -236,7 +222,10 @@ fn typed_j_and_k_stay_text_in_a_multiple_prompt_and_do_not_move_the_cursor() {
     }
     assert_eq!(app.input(), "jk");
     assert_eq!(app.decision_cursor(), 0, "j/k must not move the selection");
-    assert!(app.decision_ticks().is_empty(), "typing must discard the ticks");
+    assert!(
+        app.decision_ticks().is_empty(),
+        "typing must discard the ticks"
+    );
 
     // Up/Down are still the only way to move, and a multiple prompt has no
     // extra "type my own answer" row: the last row is the final option.
@@ -250,7 +239,6 @@ fn typed_j_and_k_stay_text_in_a_multiple_prompt_and_do_not_move_the_cursor() {
         Some(Action::DecideFree("jk".to_string()))
     );
 }
-
 
 #[test]
 fn multiple_prompt_lets_a_typed_answer_contain_spaces() {
@@ -276,7 +264,11 @@ fn multiple_prompt_lets_a_typed_answer_contain_spaces() {
         app.handle_key(key(KeyCode::Char(ch)));
     }
     assert_eq!(app.input(), "no solution", "spaces must reach the input");
-    assert_eq!(app.decision_cursor(), 0, "spaces must not move the selection");
+    assert_eq!(
+        app.decision_cursor(),
+        0,
+        "spaces must not move the selection"
+    );
     assert!(
         app.decision_ticks().is_empty(),
         "the first character must discard the ticks"
@@ -289,7 +281,6 @@ fn multiple_prompt_lets_a_typed_answer_contain_spaces() {
     );
     assert_eq!(app.input(), "");
 }
-
 
 #[test]
 fn clearing_the_input_brings_the_tick_key_back() {
@@ -325,7 +316,6 @@ fn clearing_the_input_brings_the_tick_key_back() {
         Some(Action::DecideMulti(vec![0]))
     );
 }
-
 
 #[test]
 fn multiple_prompt_ticks_with_space_and_submits_with_enter() {
@@ -374,7 +364,6 @@ fn multiple_prompt_ticks_with_space_and_submits_with_enter() {
     );
 }
 
-
 #[test]
 fn typing_a_free_answer_clears_the_ticks_in_a_multiple_prompt() {
     // The exclusive rule: Enter submits either the ticks or the text, never
@@ -394,7 +383,10 @@ fn typing_a_free_answer_clears_the_ticks_in_a_multiple_prompt() {
     app.handle_key(key(KeyCode::Char('n')));
     app.handle_key(key(KeyCode::Char('o')));
     assert_eq!(app.input(), "no");
-    assert!(app.decision_ticks().is_empty(), "typing must discard the ticks");
+    assert!(
+        app.decision_ticks().is_empty(),
+        "typing must discard the ticks"
+    );
 
     // With nothing ticked, Enter submits the typed text instead.
     assert_eq!(
@@ -402,7 +394,6 @@ fn typing_a_free_answer_clears_the_ticks_in_a_multiple_prompt() {
         Some(Action::DecideFree("no".to_string()))
     );
 }
-
 
 #[test]
 fn multiple_prompt_with_nothing_ticked_or_typed_does_not_submit() {
@@ -418,7 +409,6 @@ fn multiple_prompt_with_nothing_ticked_or_typed_does_not_submit() {
     assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
     assert!(app.decision_prompt().is_some());
 }
-
 
 #[test]
 fn space_is_not_a_toggle_on_a_single_select_prompt() {
@@ -437,7 +427,6 @@ fn space_is_not_a_toggle_on_a_single_select_prompt() {
     assert_eq!(app.input(), " ");
     assert!(app.decision_ticks().is_empty());
 }
-
 
 #[test]
 fn decision_modal_wins_over_permission_panel() {
@@ -459,7 +448,6 @@ fn decision_modal_wins_over_permission_panel() {
     assert!(app.has_overlay());
 }
 
-
 #[test]
 fn esc_is_ignored_while_decision_modal_is_open() {
     let mut app = App::new("t");
@@ -475,4 +463,3 @@ fn esc_is_ignored_while_decision_modal_is_open() {
     assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
     assert!(app.decision_prompt().is_some());
 }
-

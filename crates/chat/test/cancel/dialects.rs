@@ -147,7 +147,11 @@ fn parse_request(raw: &[u8]) -> Captured {
 async fn init_runs_read_only_explorer_before_prompting_the_writer() {
     struct ExplorerHost;
     impl SubagentHost for ExplorerHost {
-        fn resolve(&self, request: &SubagentRequest, parent: &store::Session) -> anyhow::Result<SubagentTarget> {
+        fn resolve(
+            &self,
+            request: &SubagentRequest,
+            parent: &store::Session,
+        ) -> anyhow::Result<SubagentTarget> {
             assert_eq!(&request.agent, "explorer");
             assert_eq!(request.scope, SubagentScope::Repo);
             Ok(SubagentTarget {
@@ -165,44 +169,81 @@ async fn init_runs_read_only_explorer_before_prompting_the_writer() {
             })
         }
     }
-    let tool = |id, name, args: serde_json::Value| {
-        serde_json::json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}})
-    };
+    let tool = |id, name, args: serde_json::Value| serde_json::json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}});
     let reply = |message| serde_json::json!({"choices":[{"message":message}]}).to_string();
-    let (base_url, captured) = serve(vec![
-        reply(serde_json::json!({"role":"assistant","content":null,"tool_calls":[
-            tool("inspect", "list_dir", serde_json::json!({"path":"/tmp", "max_results":1})),
-        ]})),
-        reply(serde_json::json!({"role":"assistant","content":"Verified test command: cargo test."})),
-        reply(serde_json::json!({"role":"assistant","content":null,"tool_calls":[
-            tool("wrong-target", "write_file", serde_json::json!({"path":"not-AGENTS.md","content":"must not write"})),
-        ]})),
-        reply(serde_json::json!({"role":"assistant","content":"Stopping without writing."})),
-    ], "application/json");
+    let (base_url, captured) = serve(
+        vec![
+            reply(
+                serde_json::json!({"role":"assistant","content":null,"tool_calls":[
+                    tool("inspect", "list_dir", serde_json::json!({"path":"/tmp", "max_results":1})),
+                ]}),
+            ),
+            reply(
+                serde_json::json!({"role":"assistant","content":"Verified test command: cargo test."}),
+            ),
+            reply(
+                serde_json::json!({"role":"assistant","content":null,"tool_calls":[
+                    tool("wrong-target", "write_file", serde_json::json!({"path":"not-AGENTS.md","content":"must not write"})),
+                ]}),
+            ),
+            reply(serde_json::json!({"role":"assistant","content":"Stopping without writing."})),
+        ],
+        "application/json",
+    );
     let (mut store, mut session, _scratch) = denial_fixture(&base_url, &[], "init-explorer");
     let options = SessionOptions::from_json(r#"{"stream":false}"#);
     let mut history = vec![ChatMessage::new(Role::USER, "Create AGENTS.md")];
-    let report = crate::subagent::TEST_HOST.scope(&ExplorerHost, async {
-        run_init_turn(
-            &reqwest::Client::new(), &mut session, "", &options, &mut history, &mut 1,
-            &mut store, &mut PrintObserver::default(), &mut permissions::DenyApprover,
-            &CancelToken::default(),
-        ).await.unwrap()
-    }).await;
-    assert_eq!(report.failure.as_deref(), Some("/init finished without creating AGENTS.md"));
+    let report = crate::subagent::TEST_HOST
+        .scope(&ExplorerHost, async {
+            run_init_turn(
+                &reqwest::Client::new(),
+                &mut session,
+                "",
+                &options,
+                &mut history,
+                &mut 1,
+                &mut store,
+                &mut PrintObserver::default(),
+                &mut permissions::DenyApprover,
+                &CancelToken::default(),
+            )
+            .await
+            .unwrap()
+        })
+        .await;
+    assert_eq!(
+        report.failure.as_deref(),
+        Some("/init finished without creating AGENTS.md")
+    );
 
     let captured = captured.lock().unwrap();
     assert_eq!(captured.len(), 4);
     assert_eq!(captured[0].body["model"], "explorer-model");
     let child_tools = captured[0].body["tools"].as_array().unwrap();
-    assert!(child_tools.iter().any(|tool| tool["function"]["name"] == "list_dir"));
-    assert!(child_tools.iter().all(|tool| tool["function"]["name"] != "write_file"));
+    assert!(
+        child_tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == "list_dir")
+    );
+    assert!(
+        child_tools
+            .iter()
+            .all(|tool| tool["function"]["name"] != "write_file")
+    );
     assert_eq!(captured[2].body["model"], "test-model");
-    assert!(captured[2].body["messages"].to_string().contains("Verified test command: cargo test."));
+    assert!(
+        captured[2].body["messages"]
+            .to_string()
+            .contains("Verified test command: cargo test.")
+    );
     let writer_tools = captured[2].body["tools"].as_array().unwrap();
     assert_eq!(writer_tools.len(), 1);
     assert_eq!(writer_tools[0]["function"]["name"], "write_file");
-    assert!(captured[3].body["messages"].to_string().contains("/init only permits creating AGENTS.md"));
+    assert!(
+        captured[3].body["messages"]
+            .to_string()
+            .contains("/init only permits creating AGENTS.md")
+    );
 }
 
 /// A scratch store with one session on `dialect`, plus its cleanup guard.
@@ -279,24 +320,35 @@ async fn turn(
 async fn repeated_miss_hint_reaches_the_next_request_and_transcript_once() {
     use serde_json::json;
     let args = json!({"pattern":"absent_identifier_39802", "path":"Cargo.toml"});
-    let calls: Vec<_> = (0..4).map(|id| json!({
-        "id":format!("c{id}"), "type":"function",
-        "function":{"name":"grep","arguments":args.to_string()}
-    })).collect();
+    let calls: Vec<_> = (0..4)
+        .map(|id| {
+            json!({
+                "id":format!("c{id}"), "type":"function",
+                "function":{"name":"grep","arguments":args.to_string()}
+            })
+        })
+        .collect();
     let reply = |message| json!({"choices":[{"message":message}]}).to_string();
-    let (url, captured) = serve(vec![
-        reply(json!({"role":"assistant","tool_calls":calls})),
-        reply(json!({"role":"assistant","content":"done"})),
-    ], "application/json");
+    let (url, captured) = serve(
+        vec![
+            reply(json!({"role":"assistant","tool_calls":calls})),
+            reply(json!({"role":"assistant","content":"done"})),
+        ],
+        "application/json",
+    );
     let options = SessionOptions::from_json(r#"{"stream":false}"#);
-    let (mut store, mut session, _guard) = session_on(chat_protocol::Dialect::OpenAi, &url, &options);
+    let (mut store, mut session, _guard) =
+        session_on(chat_protocol::Dialect::OpenAi, &url, &options);
     let (_, messages) = turn(&mut session, &options, &mut store, &url).await;
     let requests = captured.lock().unwrap();
     assert_eq!(requests.len(), 2);
     let marker = "Three identical misses";
     assert_eq!(requests[1].body.to_string().matches(marker).count(), 1);
-    let hinted: Vec<_> = messages.iter().filter(|m| m.content.as_deref().is_some_and(|s| s.contains(marker)))
-        .map(|m| m.tool_call_id.as_deref()).collect();
+    let hinted: Vec<_> = messages
+        .iter()
+        .filter(|m| m.content.as_deref().is_some_and(|s| s.contains(marker)))
+        .map(|m| m.tool_call_id.as_deref())
+        .collect();
     assert_eq!(hinted, [Some("c2")]);
 }
 
@@ -305,17 +357,23 @@ async fn batched_reads_keep_order_and_check_each_target() {
     use serde_json::json;
     let allowed = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
     let denied = concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs");
-    let calls = [("allow", allowed), ("deny", denied)].map(|(id, path)| json!({
-        "id":id, "type":"function",
-        "function":{"name":"read_file","arguments":json!({"path":path}).to_string()}
-    }));
+    let calls = [("allow", allowed), ("deny", denied)].map(|(id, path)| {
+        json!({
+            "id":id, "type":"function",
+            "function":{"name":"read_file","arguments":json!({"path":path}).to_string()}
+        })
+    });
     let reply = |message| json!({"choices":[{"message":message}]}).to_string();
-    let (url, captured) = serve(vec![
-        reply(json!({"role":"assistant","tool_calls":calls})),
-        reply(json!({"role":"assistant","content":"done"})),
-    ], "application/json");
+    let (url, captured) = serve(
+        vec![
+            reply(json!({"role":"assistant","tool_calls":calls})),
+            reply(json!({"role":"assistant","content":"done"})),
+        ],
+        "application/json",
+    );
     let options = SessionOptions::from_json(r#"{"stream":false}"#);
-    let (mut store, mut session, _guard) = session_on(chat_protocol::Dialect::OpenAi, &url, &options);
+    let (mut store, mut session, _guard) =
+        session_on(chat_protocol::Dialect::OpenAi, &url, &options);
     session.cwd = crate::launch_dir();
     session.permissions = vec![
         permissions::Rule::deny_read("**/src/lib.rs"),
@@ -324,16 +382,32 @@ async fn batched_reads_keep_order_and_check_each_target() {
     ];
     let mut history = vec![ChatMessage::new(Role::SYSTEM, "test instructions")];
     let report = crate::turn::run_turn_with(
-        &reqwest::Client::new(), &mut session, "", &options, &mut history,
-        &mut 1, &mut store, &mut RecordingObserver::default(),
-        &mut permissions::DenyApprover, &["read_file".into()], &CancelToken::default(),
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &options,
+        &mut history,
+        &mut 1,
+        &mut store,
+        &mut RecordingObserver::default(),
+        &mut permissions::DenyApprover,
+        &["read_file".into()],
+        &CancelToken::default(),
         Some(crate::subagent::StepCounter::default()),
-    ).await.unwrap();
+    )
+    .await
+    .unwrap();
     assert!(report.failure.is_none(), "{:?}", report.failure);
     assert_eq!(report.steps, 1, "only the allowed read is executed");
-    let summary = report.metrics.unwrap().summary(&options, std::time::Duration::ZERO);
+    let summary = report
+        .metrics
+        .unwrap()
+        .summary(&options, std::time::Duration::ZERO);
     assert!(summary.contains("completed requests: 2"), "{summary}");
-    assert!(summary.contains("tool calls per reply: [2, 0]"), "{summary}");
+    assert!(
+        summary.contains("tool calls per reply: [2, 0]"),
+        "{summary}"
+    );
     assert!(summary.contains("notes 0; tool schemas "), "{summary}");
     assert!(summary.contains("(first 0 → last "), "{summary}");
     assert!(!summary.contains("test instructions"));
@@ -344,11 +418,25 @@ async fn batched_reads_keep_order_and_check_each_target() {
     let results: Vec<_> = follow_up.iter().filter(|m| m["role"] == "tool").collect();
     assert_eq!(results.len(), 2);
     assert_eq!(results[0]["tool_call_id"], "allow");
-    assert!(results[0]["content"].as_str().unwrap().starts_with("[tool result: read_file]"), "{results:?}");
+    assert!(
+        results[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("[tool result: read_file]"),
+        "{results:?}"
+    );
     assert_eq!(results[1]["tool_call_id"], "deny");
-    assert!(results[1]["content"].as_str().unwrap().contains("permission denied"));
+    assert!(
+        results[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("permission denied")
+    );
     let loaded = store.load_session(&session.id).unwrap();
-    assert_eq!(loaded.messages.iter().filter(|m| m.role == "tool").count(), 2);
+    assert_eq!(
+        loaded.messages.iter().filter(|m| m.role == "tool").count(),
+        2
+    );
 }
 
 // ---------------------------------------------------------------- Anthropic
@@ -468,7 +556,9 @@ async fn an_anthropic_turn_asks_for_thinking_as_a_budget() {
     let requests = captured.lock().unwrap();
     let body = &requests[0].body;
     assert_eq!(body["thinking"]["type"], serde_json::json!("enabled"));
-    let budget = body["thinking"]["budget_tokens"].as_u64().expect("a budget");
+    let budget = body["thinking"]["budget_tokens"]
+        .as_u64()
+        .expect("a budget");
     let max = body["max_tokens"].as_u64().expect("max_tokens");
     assert!(
         budget < max,
@@ -532,10 +622,8 @@ async fn a_streamed_anthropic_turn_reassembles_a_tool_call() {
 
     // The streamed text was persisted too, not just the tool call.
     assert!(
-        messages
-            .iter()
-            .any(|message| message.role == "assistant"
-                && message.content.as_deref() == Some("one moment")),
+        messages.iter().any(|message| message.role == "assistant"
+            && message.content.as_deref() == Some("one moment")),
         "the streamed text must be kept: {messages:?}"
     );
     // Both halves of the usage pair were reported and recorded: the prompt count
@@ -546,7 +634,10 @@ async fn a_streamed_anthropic_turn_reassembles_a_tool_call() {
         usage.input > 0,
         "the prompt count must be recorded: {usage:?}"
     );
-    assert!(usage.output > 0, "the output count must be recorded: {usage:?}");
+    assert!(
+        usage.output > 0,
+        "the output count must be recorded: {usage:?}"
+    );
     let _ = captured;
 }
 
@@ -585,8 +676,7 @@ async fn a_gemini_turn_speaks_the_generate_content_protocol() {
     for request in requests.iter() {
         // The model is in the path, and the verb is on the model.
         assert_eq!(
-            request.path,
-            "/models/test-model:generateContent",
+            request.path, "/models/test-model:generateContent",
             "{}",
             request.path
         );
@@ -595,7 +685,9 @@ async fn a_gemini_turn_speaks_the_generate_content_protocol() {
             "this API takes x-goog-api-key"
         );
         // `systemInstruction`, not a system role.
-        let system = request.body["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+        let system = request.body["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap();
         assert!(system.starts_with("sys\n\nTool selection"));
         assert_eq!(system.matches("Tool selection").count(), 1);
         assert!(
@@ -638,7 +730,10 @@ async fn a_gemini_turn_speaks_the_generate_content_protocol() {
 async fn a_gemini_call_without_an_id_keeps_its_positional_id_across_rounds() {
     let calls = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"list_dir","args":{"path":"/tmp"}}},{"functionCall":{"name":"list_dir","args":{"path":"/"}}}]}}]}"#;
     let done = r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#;
-    let (base_url, captured) = serve(vec![calls.to_string(), done.to_string()], "application/json");
+    let (base_url, captured) = serve(
+        vec![calls.to_string(), done.to_string()],
+        "application/json",
+    );
 
     let options = SessionOptions::from_json(r#"{"stream":false}"#);
     let (mut store, mut session, _cleanup) =
@@ -654,7 +749,11 @@ async fn a_gemini_call_without_an_id_keeps_its_positional_id_across_rounds() {
         .flat_map(|content| content["parts"].as_array().cloned().unwrap_or_default())
         .filter_map(|part| part.get("functionResponse").cloned())
         .collect();
-    assert_eq!(responses.len(), 2, "both calls must be answered: {responses:?}");
+    assert_eq!(
+        responses.len(),
+        2,
+        "both calls must be answered: {responses:?}"
+    );
 }
 
 /// Streaming here is whole chunks with `alt=sse`, so the query string is part of the
@@ -703,10 +802,8 @@ async fn a_streamed_gemini_turn_asks_for_alt_sse_and_assembles_parts() {
         .expect("the streamed call must have run");
     assert_eq!(tool_row.tool_call_id.as_deref(), Some("fc_7"));
     assert!(
-        messages
-            .iter()
-            .any(|message| message.role == "assistant"
-                && message.content.as_deref() == Some("one moment")),
+        messages.iter().any(|message| message.role == "assistant"
+            && message.content.as_deref() == Some("one moment")),
         "the streamed text must be kept: {messages:?}"
     );
 }
@@ -861,10 +958,8 @@ async fn a_streamed_responses_turn_reassembles_text_and_a_tool_call() {
         .expect("the streamed call must have run");
     assert_eq!(tool_row.tool_call_id.as_deref(), Some("call_1"));
     assert!(
-        messages
-            .iter()
-            .any(|message| message.role == "assistant"
-                && message.content.as_deref() == Some("one moment")),
+        messages.iter().any(|message| message.role == "assistant"
+            && message.content.as_deref() == Some("one moment")),
         "the streamed text must be kept: {messages:?}"
     );
 }
@@ -890,6 +985,25 @@ fn a_disabled_chat_endpoint_is_recognised_and_nothing_else_is() {
         None,
     );
     assert!(crate::dialect::chat_completions_disabled(&not_found));
+
+    // jarvis.ai: `404 unsupported_endpoint`, with the reason only in the prose.
+    let unsupported_endpoint = Failure::from_status(
+        reqwest::StatusCode::NOT_FOUND,
+        r#"{"error":{"message":"本站只支持 Responses 接口（Codex CLI / Codex Desktop），不支持 Chat Completions。请在 ~/.codex/config.toml 的 provider 里设置 base_url = \"https://jarvisai.to/v1\"、wire_api = \"responses\"。This service only supports the Responses API (wire_api = \"responses\").","type":"invalid_request_error","code":"unsupported_endpoint"}}"#
+            .to_string(),
+        None,
+    );
+    assert!(crate::dialect::chat_completions_disabled(
+        &unsupported_endpoint
+    ));
+
+    // An unrelated 404 that happens to say "unsupported" is not a retired route.
+    let unrelated_404 = Failure::from_status(
+        reqwest::StatusCode::NOT_FOUND,
+        r#"{"error":{"code":"unsupported_endpoint","message":"model not found"}}"#.to_string(),
+        None,
+    );
+    assert!(!crate::dialect::chat_completions_disabled(&unrelated_404));
 
     // A plain bad request stays a bad request.
     let other = Failure::from_status(
@@ -937,6 +1051,35 @@ async fn a_retired_chat_endpoint_switches_the_turn_to_responses() {
     assert_eq!(requests[1].path, "/responses");
 }
 
+/// A `404 unsupported_endpoint` refusal whose prose names the Responses API also
+/// switches the session to `/responses` and persists it, like the `400` spelling.
+#[tokio::test]
+async fn an_unsupported_endpoint_404_switches_the_turn_to_responses() {
+    let refusal = r#"{"error":{"message":"This service only supports the Responses API (wire_api = \"responses\").","type":"invalid_request_error","code":"unsupported_endpoint"}}"#;
+    let ok = r#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"switched"}]}]}"#;
+    let (base_url, captured) = serve_statuses(
+        vec![
+            ("404 Not Found", refusal.to_string()),
+            ("200 OK", ok.to_string()),
+        ],
+        "application/json",
+    );
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let (mut store, mut session, _cleanup) =
+        session_on(chat_protocol::Dialect::OpenAi, &base_url, &options);
+    let (report, _messages) = turn(&mut session, &options, &mut store, &base_url).await;
+
+    assert!(report.failure.is_none(), "{:?}", report.failure);
+    let reloaded = store.load_session(&session.id).unwrap();
+    assert_eq!(reloaded.session.dialect, "responses");
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, "/chat/completions");
+    assert_eq!(requests[1].path, "/responses");
+}
+
 // -------------------------------------------------------------- dispatch
 
 /// The dialect is a stored value, not a guess: a session created as OpenAI must keep
@@ -945,7 +1088,8 @@ async fn a_retired_chat_endpoint_switches_the_turn_to_responses() {
 /// protocol of a conversation that was working.
 #[tokio::test]
 async fn the_stored_dialect_decides_the_endpoint_not_the_url() {
-    let done = r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+    let done =
+        r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
     let (base_url, captured) = serve(vec![done.to_string()], "application/json");
 
     // The URL is a loopback address and says nothing; only the row does.
@@ -1154,9 +1298,14 @@ async fn a_gemini_one_shot_declares_the_response_schema() {
     let config = &requests[0].body["generationConfig"];
     assert_eq!(config["responseMimeType"], "application/json");
     assert_eq!(config["responseSchema"]["type"], "OBJECT");
-    assert_eq!(config["responseSchema"]["properties"]["verdicts"]["type"], "ARRAY");
+    assert_eq!(
+        config["responseSchema"]["properties"]["verdicts"]["type"],
+        "ARRAY"
+    );
     assert!(
-        config["responseSchema"].get("additionalProperties").is_none(),
+        config["responseSchema"]
+            .get("additionalProperties")
+            .is_none(),
         "this vocabulary has no such field: {config}"
     );
 }
@@ -1209,7 +1358,11 @@ async fn a_rejected_schema_is_retried_once_without_it() {
     // Two requests: the schema was sent, refused, and then dropped.
     assert_eq!(requests[0].path, "/responses");
     assert_eq!(requests[0].body["stream"], true, "{}", requests[0].body);
-    assert!(requests[0].body.get("text").is_some(), "{}", requests[0].body);
+    assert!(
+        requests[0].body.get("text").is_some(),
+        "{}",
+        requests[0].body
+    );
     assert_eq!(requests[1].path, "/responses");
     assert!(
         requests[1].body.get("text").is_none(),

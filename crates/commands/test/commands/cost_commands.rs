@@ -4,7 +4,10 @@ use super::*;
 fn cost_verbs_are_named_and_an_unknown_one_is_a_usage_message() {
     // Bare `/cost` is the session, because that is the number wanted while
     // working; `total` is the database, which is what a quota makes urgent.
-    assert_eq!(Command::parse("/cost"), Some(Command::Cost(CostAction::Session)));
+    assert_eq!(
+        Command::parse("/cost"),
+        Some(Command::Cost(CostAction::Session))
+    );
     for verb in ["session", "here"] {
         assert_eq!(
             Command::parse(&format!("/cost {verb}")),

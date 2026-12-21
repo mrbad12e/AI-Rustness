@@ -3,21 +3,27 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Polled {
     pub(super) submit: Option<String>,
+    /// Transcript text selected on the last mouse release.
+    pub(super) copy: Option<String>,
     /// Text the user submitted while a turn was running; it has already been
     /// cleared from the input. Delivered to the turn that is running.
     pub(super) steer: Option<String>,
     /// Text this call removed from the shared steering queue (the turn ended
     /// before reading it), so the caller owns it again.
     pub(super) steer_drained: Vec<String>,
-    pub(super) toggle_mouse_capture: bool,
     pub(super) pick_session: Option<String>,
+    pub(super) pick_provider: Option<String>,
+    pub(super) pick_provider_model: Option<String>,
+    pub(super) cancel_provider: bool,
     pub(super) pick_model: Option<String>,
+    pub(super) pick_effort: Option<String>,
     pub(super) rewind: Option<i64>,
     pub(super) interrupt: bool,
     /// `Ctrl-B` asked for the running `bash` call to move to the background.
     pub(super) background: bool,
     pub(super) toggle_collapse: Option<usize>,
     pub(super) agent_form_done: bool,
+    pub(super) kill_managed_job: Option<String>,
     pub(super) quit: bool,
     /// Any key event or chat update changed what should be on screen.
     pub(super) changed: bool,
@@ -55,14 +61,14 @@ pub(super) fn poll_ui(
                 // transcript for nothing.
                 polled.changed |= app.event_changes_screen(&event);
                 match app.handle_event(event) {
+                    Some(Action::Copy(text)) => {
+                        polled.copy = Some(text);
+                        break;
+                    }
                     Some(Action::Submit(text)) => polled.submit = Some(text),
                     Some(Action::Steer(text)) => polled.steer = Some(text),
                     Some(Action::Quit) => {
                         polled.quit = true;
-                        break;
-                    }
-                    Some(Action::ToggleMouseCapture) => {
-                        polled.toggle_mouse_capture = true;
                         break;
                     }
                     Some(Action::Interrupt) => {
@@ -81,8 +87,24 @@ pub(super) fn poll_ui(
                         polled.pick_session = Some(id);
                         break;
                     }
+                    Some(Action::PickProvider(provider)) => {
+                        polled.pick_provider = Some(provider);
+                        break;
+                    }
+                    Some(Action::PickProviderModel(model)) => {
+                        polled.pick_provider_model = Some(model);
+                        break;
+                    }
+                    Some(Action::CancelProvider) => {
+                        polled.cancel_provider = true;
+                        break;
+                    }
                     Some(Action::PickModel(model)) => {
                         polled.pick_model = Some(model);
+                        break;
+                    }
+                    Some(Action::PickEffort(effort)) => {
+                        polled.pick_effort = Some(effort);
                         break;
                     }
                     Some(Action::PickRewind(seq)) => {
@@ -93,11 +115,16 @@ pub(super) fn poll_ui(
                         polled.agent_form_done = true;
                         break;
                     }
-                    // No turn is running here, so there is nothing to answer.
+                    Some(Action::KillManagedJob(id)) => {
+                        polled.kill_managed_job = Some(id);
+                        break;
+                    }
                     Some(Action::Permission(_)) | Some(Action::Admin(_)) => {}
                     // A decision modal only exists while a turn is running; if it
                     // is somehow open now, ignore it until a turn picks it up.
-                    Some(Action::Decide(_)) | Some(Action::DecideFree(_)) | Some(Action::DecideMulti(_)) => {}
+                    Some(Action::Decide(_))
+                    | Some(Action::DecideFree(_))
+                    | Some(Action::DecideMulti(_)) => {}
                     None => {}
                 }
             }
@@ -261,49 +288,56 @@ pub(super) async fn run_ui_turn(
     let decision_responder = TuiDecisionResponder::new(updates_tx.clone());
     let decision_tx = decision_responder.1.clone();
     decision::decision_api().set_responder(Some(decision_responder.0.clone()));
+    let owner_id = session.id.clone();
     let turn = async {
         match submission {
             Submission::Init => repl::init_project(
-                client, session, api_key, options, history, next_seq, store,
-                &mut observer, &mut approver, cancel,
-            ).await.map(Some),
-            Submission::Typed { text, .. } => {
-                run_once_report(
-                    client,
-                    session,
-                    api_key,
-                    options,
-                    history,
-                    next_seq,
-                    store,
-                    text,
-                    &mut observer,
-                    &mut approver,
-                    steering,
-                    cancel,
-                )
-                .await.map(Some)
-            }
-            Submission::Composed {
-                prompt, images, ..
-            } => {
-                repl::submit_turn_with_images(
-                    client,
-                    session,
-                    api_key,
-                    options,
-                    history,
-                    next_seq,
-                    store,
-                    prompt,
-                    images,
-                    &mut observer,
-                    &mut approver,
-                    steering,
-                    cancel,
-                )
-                .await.map(Some)
-            }
+                client,
+                session,
+                api_key,
+                options,
+                history,
+                next_seq,
+                store,
+                &mut observer,
+                &mut approver,
+                cancel,
+            )
+            .await
+            .map(Some),
+            Submission::Typed { text, .. } => run_once_report(
+                client,
+                session,
+                api_key,
+                options,
+                history,
+                next_seq,
+                store,
+                text,
+                &mut observer,
+                &mut approver,
+                steering,
+                cancel,
+            )
+            .await
+            .map(Some),
+            Submission::Composed { prompt, images, .. } => repl::submit_turn_with_images(
+                client,
+                session,
+                api_key,
+                options,
+                history,
+                next_seq,
+                store,
+                prompt,
+                images,
+                &mut observer,
+                &mut approver,
+                steering,
+                cancel,
+            )
+            .await
+            .map(Some),
         }
     };
     tokio::pin!(turn);
@@ -326,6 +360,14 @@ pub(super) async fn run_ui_turn(
                             // but not for one that provably cannot.
                             dirty |= app.event_changes_screen(&event);
                             match app.handle_event(event) {
+                                Some(Action::Copy(text)) => {
+                                    if let Err(error) = terminal.copy_text(&text) {
+                                        app.apply(Update::Warning(format!(
+                                            "Could not copy selection: {error}"
+                                        )));
+                                    }
+                                    dirty = true;
+                                }
                                 Some(Action::Quit) => {
                                     app.apply(Update::Busy(false));
                                     return Ok(TurnOutcome::Quit);
@@ -384,6 +426,17 @@ pub(super) async fn run_ui_turn(
                                 }
                                 Some(Action::ToggleCollapse(index)) => {
                                     app.toggle_collapse(index);
+                                    dirty = true;
+                                }
+                                Some(Action::KillManagedJob(id)) => {
+                                    let owner = owner_id.clone();
+                                    let result = tools::with_background_owner(Some(&owner), || {
+                                        tools::kill_background_job(&id)
+                                    });
+                                    match result {
+                                        Ok(report) => app.apply(Update::Info(report)),
+                                        Err(error) => app.apply(Update::Warning(error)),
+                                    }
                                     dirty = true;
                                 }
                                 Some(Action::Permission(answer)) => {
@@ -526,21 +579,8 @@ pub(super) async fn run_ui_loop(
         cancel.reset();
         let tools_before = repl::Transcript(history).tool_result_count();
         let outcome = run_ui_turn(
-            client,
-            session,
-            api_key,
-            options,
-            history,
-            next_seq,
-            store,
-            submission,
-            steering,
-            cancel,
-            updates_tx,
-            events,
-            updates,
-            app,
-            terminal,
+            client, session, api_key, options, history, next_seq, store, submission, steering,
+            cancel, updates_tx, events, updates, app, terminal,
         )
         .await?;
         let report = match outcome {
@@ -566,7 +606,9 @@ pub(super) async fn run_ui_loop(
             return Ok(TurnOutcome::Ended(last_report));
         }
 
-        let answer = repl::Transcript(history).last_assistant_answer().unwrap_or_default();
+        let answer = repl::Transcript(history)
+            .last_assistant_answer()
+            .unwrap_or_default();
         if commands::loop_is_done(&answer) {
             app.apply(Update::Info(format!(
                 "Loop complete after {} iteration(s).",
@@ -653,6 +695,14 @@ pub(super) async fn run_ui_compact(
                         Ok(event) => {
                             dirty |= app.event_changes_screen(&event);
                             match app.handle_event(event) {
+                                Some(Action::Copy(text)) => {
+                                    if let Err(error) = terminal.copy_text(&text) {
+                                        app.apply(Update::Warning(format!(
+                                            "Could not copy selection: {error}"
+                                        )));
+                                    }
+                                    dirty = true;
+                                }
                                 Some(Action::Quit) => {
                                     quit = true;
                                     break;
@@ -712,8 +762,13 @@ pub(super) async fn run_ui_review(
         .map(|d| d.to_string_lossy().to_string())
         .unwrap_or_else(|_| ".".to_string());
 
-    let expanded = crate::mentions::expand_with_installed_agents(target, std::path::Path::new(&cwd));
-    if expanded.warnings.iter().any(|w| w.contains("could not read")) {
+    let expanded =
+        crate::mentions::expand_with_installed_agents(target, std::path::Path::new(&cwd));
+    if expanded
+        .warnings
+        .iter()
+        .any(|w| w.contains("could not read"))
+    {
         for warning in &expanded.warnings {
             app.apply(Update::Warning(warning.clone()));
         }
@@ -791,6 +846,14 @@ pub(super) async fn run_ui_review(
                         Ok(event) => {
                             dirty |= app.event_changes_screen(&event);
                             match app.handle_event(event) {
+                                Some(Action::Copy(text)) => {
+                                    if let Err(error) = terminal.copy_text(&text) {
+                                        app.apply(Update::Warning(format!(
+                                            "Could not copy selection: {error}"
+                                        )));
+                                    }
+                                    dirty = true;
+                                }
                                 Some(Action::Quit) => {
                                     quit = true;
                                     break;
@@ -850,4 +913,3 @@ pub(super) async fn run_ui_review(
     terminal.draw(app)?;
     Ok(quit)
 }
-

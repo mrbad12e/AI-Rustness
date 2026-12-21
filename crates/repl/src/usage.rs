@@ -29,7 +29,8 @@ pub fn record_usage(
     let Some(usage) = usage.filter(|usage| usage.is_reported()) else {
         return;
     };
-    if let Err(error) = store.record_usage(&session.id, kind, &session.model, usage.input, usage.output)
+    if let Err(error) =
+        store.record_usage(&session.id, kind, &session.model, usage.input, usage.output)
     {
         observer.warning(&format!("could not record token usage: {error:#}"));
     }

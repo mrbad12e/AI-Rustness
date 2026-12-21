@@ -28,8 +28,7 @@ use store::Session;
 
 pub use mentions::{
     AgentInfo, Expanded, ImageRef, MAX_IMAGE_BYTES, McpInfo, MentionEntry, SkillInfo, ToolInfo,
-    WorkflowInfo, collect_entries, expand_mentions_all, expand_mentions_full,
-    expand_mentions_with,
+    WorkflowInfo, collect_entries, expand_mentions_all, expand_mentions_full, expand_mentions_with,
 };
 
 /// Expands mentions relative to `base`, resolving `@<name>` against the
@@ -135,9 +134,7 @@ pub fn configured_servers() -> Vec<MentionEntry> {
             .map(|name| {
                 let detail = hub
                     .server_config(&name)
-                    .map(|config| {
-                        format!("{} · {}", config.origin.label(), config.command_line())
-                    })
+                    .map(|config| format!("{} · {}", config.origin.label(), config.command_line()))
                     .unwrap_or_default();
                 MentionEntry::mcp(name, detail)
             })
@@ -234,18 +231,12 @@ pub async fn expand_and_activate(
                 session
                     .permissions
                     .splice(0..0, activation.rules.iter().cloned());
-                if let Err(error) =
-                    store.update_permissions(&session.id, &session.permissions)
-                {
+                if let Err(error) = store.update_permissions(&session.id, &session.permissions) {
                     messages.push(format!(
                         "mcp: could not save the '{name}' activation: {error:#}"
                     ));
                 }
-                messages.push(mcp::activation_summary(
-                    name,
-                    &activation,
-                    origin.label(),
-                ));
+                messages.push(mcp::activation_summary(name, &activation, origin.label()));
                 servers.push(info);
             }
             Err(error) => messages.push(error),

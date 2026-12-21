@@ -17,7 +17,6 @@ fn decision_pane_draws_pending_items_beside_transcript() {
     assert!(rendered.contains("red or blue?"), "{rendered}");
 }
 
-
 #[test]
 fn decision_modal_draws_question_and_numbered_options() {
     let mut app = App::new("t");
@@ -41,7 +40,6 @@ fn decision_modal_draws_question_and_numbered_options() {
     assert!(!rendered.contains("[1-9]"), "{rendered}");
     assert!(rendered.contains("[↑/↓] move"), "{rendered}");
 }
-
 
 #[test]
 fn decision_prompt_hides_the_right_column() {
@@ -81,7 +79,6 @@ fn decision_prompt_hides_the_right_column() {
     assert!(rendered.contains("3. type my own answer"), "{rendered}");
 }
 
-
 #[test]
 fn right_column_draws_when_no_prompt_is_open() {
     // The ambient decisions pane still draws its job when no turn is blocked.
@@ -102,7 +99,6 @@ fn right_column_draws_when_no_prompt_is_open() {
     assert!(rendered.contains("Decisions 1/2"), "{rendered}");
     assert!(rendered.contains("aaaa1111"), "{rendered}");
 }
-
 
 #[test]
 fn decision_pane_draws_a_row_handle_once() {
@@ -125,7 +121,6 @@ fn decision_pane_draws_a_row_handle_once() {
         "the short handle must appear once per row: {rendered}"
     );
 }
-
 
 #[test]
 fn decision_modal_highlights_only_a_real_option() {
@@ -152,7 +147,6 @@ fn decision_modal_highlights_only_a_real_option() {
     assert!(rendered.contains("1. keep 2023"), "{rendered}");
 }
 
-
 #[test]
 fn pickers_still_highlight_their_selection() {
     // The no-selection sentinel must not leak into the interactive pickers.
@@ -175,5 +169,3 @@ fn pickers_still_highlight_their_selection() {
     let rendered = String::from_utf8_lossy(&buffer);
     assert!(rendered.contains("▸"), "{rendered}");
 }
-
-

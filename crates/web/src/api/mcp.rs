@@ -30,7 +30,11 @@ fn masked_env(env: &BTreeMap<String, String>) -> Value {
             .any(|needle| upper.contains(needle));
         map.insert(
             key.clone(),
-            Value::String(if secret { "***".to_string() } else { value.clone() }),
+            Value::String(if secret {
+                "***".to_string()
+            } else {
+                value.clone()
+            }),
         );
     }
     Value::Object(map)
@@ -52,7 +56,9 @@ fn scope_dir(scope: &str, project: &Path, home: Option<&Path>) -> Result<PathBuf
         "project" => Ok(project.join(".agents").join("mcp")),
         "global" => home
             .map(|home| home.join(".agents").join("mcp"))
-            .ok_or_else(|| ApiError::bad_request("a global manifest needs $HOME, which is not set")),
+            .ok_or_else(|| {
+                ApiError::bad_request("a global manifest needs $HOME, which is not set")
+            }),
         other => Err(ApiError::bad_request(format!(
             "scope must be 'project' or 'global', got '{other}'"
         ))),
@@ -82,9 +88,7 @@ pub(crate) async fn get_one(
     check_name(&name)?;
     let loaded = mcp::load(&state.config.project_dir, state.config.home.as_deref());
     let Some(server) = loaded.servers.get(&name) else {
-        return Err(ApiError::not_found(format!(
-            "no MCP server named '{name}'"
-        )));
+        return Err(ApiError::not_found(format!("no MCP server named '{name}'")));
     };
     Ok(Json(manifest_json(server)))
 }
@@ -124,10 +128,16 @@ pub(crate) async fn put_one(
     }
     let loaded = mcp::load(&state.config.project_dir, state.config.home.as_deref());
     let existing = loaded.servers.get(&name);
-    let scope = input
-        .scope
-        .unwrap_or_else(|| existing.map_or("project", |server| server.origin.label()).to_string());
-    let dir = scope_dir(&scope, &state.config.project_dir, state.config.home.as_deref())?;
+    let scope = input.scope.unwrap_or_else(|| {
+        existing
+            .map_or("project", |server| server.origin.label())
+            .to_string()
+    });
+    let dir = scope_dir(
+        &scope,
+        &state.config.project_dir,
+        state.config.home.as_deref(),
+    )?;
 
     let mut env = BTreeMap::new();
     for (key, value) in input.env {
@@ -136,9 +146,7 @@ pub(crate) async fn put_one(
                 .and_then(|server| server.env.get(&key))
                 .cloned()
                 .ok_or_else(|| {
-                    ApiError::bad_request(format!(
-                        "env '{key}' is masked but has no stored value"
-                    ))
+                    ApiError::bad_request(format!("env '{key}' is masked but has no stored value"))
                 })?;
             env.insert(key, saved);
         } else {
@@ -171,9 +179,7 @@ pub(crate) async fn delete_one(
     check_name(&name)?;
     let loaded = mcp::load(&state.config.project_dir, state.config.home.as_deref());
     let Some(server) = loaded.servers.get(&name) else {
-        return Err(ApiError::not_found(format!(
-            "no MCP server named '{name}'"
-        )));
+        return Err(ApiError::not_found(format!("no MCP server named '{name}'")));
     };
     let dir = scope_dir(
         server.origin.label(),

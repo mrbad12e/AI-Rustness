@@ -3,9 +3,9 @@ use crossterm::style::Color;
 use crate::app::{Entry, HardLines, Role};
 use crate::markdown::{Block, Span, Style};
 
+use super::RenderedLine;
 use super::table::Table;
 use super::wrap::{clip_to_width, spans_width, wrap_spans};
-use super::RenderedLine;
 
 /// Wraps transcript entries to `width` display cells.
 ///
@@ -153,17 +153,15 @@ impl Frame {
             return;
         }
         let header = format!("\u{2506} {owner}");
-        self.push_line(
-            RenderedLine {
-                spans: vec![Span::new(
-                    clip_to_width(&header, self.width),
-                    Style::fg(Color::DarkGrey).merge(Style {
-                        italic: true,
-                        ..Style::default()
-                    }),
-                )],
-            },
-        );
+        self.push_line(RenderedLine {
+            spans: vec![Span::new(
+                clip_to_width(&header, self.width),
+                Style::fg(Color::DarkGrey).merge(Style {
+                    italic: true,
+                    ..Style::default()
+                }),
+            )],
+        });
         self.previous_owner = Some(owner.to_string());
     }
 
@@ -351,4 +349,3 @@ fn role_style(role: Role) -> Style {
         Role::Info => Style::fg(Color::DarkCyan),
     }
 }
-

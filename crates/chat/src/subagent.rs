@@ -109,7 +109,7 @@ pub struct SubagentTarget {
     pub thinking: Option<bool>,
     /// Effort override from the installed agent; a per-call `effort` argument
     /// wins over this.
-    pub effort: Option<String>,
+    pub effort: Option<chat_protocol::ThinkingEffort>,
 }
 
 /// What the binary answers when a model delegates.
@@ -172,16 +172,21 @@ pub struct SubagentRequest {
     pub scope: tools::SubagentScope,
     pub model: Option<String>,
     pub provider: Option<String>,
+    /// A per-call override; `default` and `off` explicitly clear the inherited
+    /// level, so keep the parsed spelling rather than collapsing it to an enum.
     pub effort: Option<String>,
 }
 
 impl SubagentRequest {
+    /// The child's options: the parent's whole set, overridden only where the
+    /// request names something.
+    ///
+    /// Cloned rather than rebuilt from `thinking` and `effort`: a child on the
+    /// same provider inherits everything the parent's row carries (the reasoning
+    /// adapter, the output cap, the retry budget), and a field added to
+    /// [`SessionOptions`] later must not silently stop at the delegation.
     pub(crate) fn child_options(&self, parent: &SessionOptions) -> Result<SessionOptions> {
-        let mut options = SessionOptions {
-            thinking: parent.thinking,
-            effort: parent.effort,
-            ..Default::default()
-        };
+        let mut options = parent.clone();
         if let Some(level) = &self.effort {
             options.set_effort(level).map_err(anyhow::Error::msg)?;
         }
@@ -208,9 +213,7 @@ impl SubagentRequest {
         })?;
         let scope = match args.get("scope").and_then(Value::as_str) {
             Some(raw) => tools::SubagentScope::parse(raw).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "subagent: 'scope' must be one of all, repo, web (got '{raw}')"
-                )
+                anyhow::anyhow!("subagent: 'scope' must be one of all, repo, web (got '{raw}')")
             })?,
             None => tools::SubagentScope::All,
         };
@@ -220,11 +223,18 @@ impl SubagentRequest {
             scope,
             model: field("model"),
             provider: field("provider"),
-            effort: args.get("effort").map(|value| {
-                let level = value.as_str().ok_or_else(|| anyhow::anyhow!("subagent: effort must be a string"))?;
-                SessionOptions::default().set_effort(level).map_err(anyhow::Error::msg)?;
-                Ok::<_, anyhow::Error>(level.to_owned())
-            }).transpose()?,
+            effort: args
+                .get("effort")
+                .map(|value| {
+                    let level = value
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("subagent: effort must be a string"))?;
+                    SessionOptions::default()
+                        .set_effort(level)
+                        .map_err(anyhow::Error::msg)?;
+                    Ok::<_, anyhow::Error>(level.to_owned())
+                })
+                .transpose()?,
         })
     }
 }
@@ -301,7 +311,11 @@ impl RequestMetrics {
         self.calls_per_reply.push(calls);
         let dialect = crate::Dialect::parse(&session.dialect);
         let adapter = if dialect == crate::Dialect::OpenAi {
-            crate::dialect::openai::adapter_name(&session.base_url, &session.model)
+            crate::dialect::openai::adapter_name(
+                &session.base_url,
+                &session.model,
+                SessionOptions::from_json(&session.options_json).reasoning_adapter,
+            )
         } else {
             dialect.as_str().to_owned()
         };
@@ -332,7 +346,11 @@ impl RequestMetrics {
             n if n == self.requests => value,
             n => format!("{value} ({n}/{} replies)", self.requests),
         };
-        let adapter = if self.adapters.is_empty() { "N/A".to_owned() } else { self.adapters.join(",") };
+        let adapter = if self.adapters.is_empty() {
+            "N/A".to_owned()
+        } else {
+            self.adapters.join(",")
+        };
         let detail = if self.requests == 0 {
             "prompt token estimates: N/A; tool calls per reply: N/A".to_owned()
         } else {
@@ -340,15 +358,25 @@ impl RequestMetrics {
             format!(
                 "prompt token estimates (sum): instructions {}; notes {}; tool schemas {}; \
                  history {} (first {} → last {}); tool calls per reply: {:?}",
-                prompt.system, prompt.notes, prompt.schemas, prompt.history,
-                self.history_first, self.history_last, self.calls_per_reply,
+                prompt.system,
+                prompt.notes,
+                prompt.schemas,
+                prompt.history,
+                self.history_first,
+                self.history_last,
+                self.calls_per_reply,
             )
         };
         format!(
             "adapter: {adapter}; effort: {effort}; duration: {:.2}s; completed requests: {}; \
              reasoning chars: {}; tokens in/out: {}; reasoning tokens: {}\n{detail}",
-            elapsed.as_secs_f64(), self.requests, self.chars,
-            covered(self.totals.requests, format!("{}/{}", self.totals.input, self.totals.output)),
+            elapsed.as_secs_f64(),
+            self.requests,
+            self.chars,
+            covered(
+                self.totals.requests,
+                format!("{}/{}", self.totals.input, self.totals.output)
+            ),
             covered(self.reasoning_reports, self.reasoning_tokens.to_string()),
         )
     }
@@ -530,9 +558,10 @@ pub async fn run_subagent(
         options.thinking = thinking;
     }
     if request.effort.is_none()
-        && let Some(level) = &target.effort
+        && let Some(level) = target.effort
     {
-        options.set_effort(level).map_err(anyhow::Error::msg)?;
+        options.effort = Some(level);
+        options.thinking = true;
     }
     let cwd = if parent.cwd.trim().is_empty() {
         crate::launch_dir()
@@ -609,7 +638,11 @@ pub async fn run_subagent(
     let parent_grants = tools::sandbox::access_grants();
     let mut deny = permissions::DenyApprover;
     let counter = StepCounter {
-        note_chars: if note_block.is_empty() { 0 } else { 2 + note_block.chars().count() },
+        note_chars: if note_block.is_empty() {
+            0
+        } else {
+            2 + note_block.chars().count()
+        },
         ..StepCounter::default()
     };
     let child_names: Vec<String> = tool_names.iter().map(|s| s.to_string()).collect();
@@ -644,7 +677,11 @@ pub async fn run_subagent(
     .await;
     tools::sandbox::set_access_grants(parent_grants);
     let elapsed = started.elapsed();
-    let diagnostics = match outcome.as_ref().ok().and_then(|report| report.metrics.as_ref()) {
+    let diagnostics = match outcome
+        .as_ref()
+        .ok()
+        .and_then(|report| report.metrics.as_ref())
+    {
         Some(metrics) => {
             let mut summary = metrics.summary(&options, elapsed);
             if metrics.unexpected_reasoning(&options) {
@@ -654,7 +691,10 @@ pub async fn run_subagent(
             }
             summary
         }
-        None => format!("duration: {:.2}s; request metrics unavailable", elapsed.as_secs_f64()),
+        None => format!(
+            "duration: {:.2}s; request metrics unavailable",
+            elapsed.as_secs_f64()
+        ),
     };
 
     // `run_turn_with` returns `Ok` for a failed model request — the reason is in
@@ -915,14 +955,18 @@ pub(crate) fn compose_subagent_prompt(
         "\n\nYour lane: {}. {}",
         request.scope.description(),
         match request.scope {
-            tools::SubagentScope::Web => "Use the web tools; local files and the shell are unavailable.",
-            tools::SubagentScope::Repo => "Use the local file and shell tools; the web is unavailable.",
+            tools::SubagentScope::Web =>
+                "Use the web tools; local files and the shell are unavailable.",
+            tools::SubagentScope::Repo =>
+                "Use the local file and shell tools; the web is unavailable.",
             tools::SubagentScope::All => "Both local and web tools are available.",
         }
     ));
     // Per-tool triggers are added at request time from the filtered list.
-    prompt.push_str("\n\nKnowledge handoff: notes are shared with the leader and siblings. \
-        Your TODO list belongs to this sub-session. Leave memory promotion to the leader.\n");
+    prompt.push_str(
+        "\n\nKnowledge handoff: notes are shared with the leader and siblings. \
+        Your TODO list belongs to this sub-session. Leave memory promotion to the leader.\n",
+    );
     // A skill lives at an absolute path outside the launch directory, so a child
     // told to follow one by name cannot find it by guessing. The permission rule
     // that lets it read the file is only half the feature; the host supplies this
@@ -1116,7 +1160,10 @@ fn tool_call_detail(name: &str, arguments: &str) -> String {
             .to_string(),
         _ => arguments.to_string(),
     };
-    let collapsed: String = detail.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+    let collapsed: String = detail
+        .chars()
+        .filter(|c| *c != '\n' && *c != '\r')
+        .collect();
     let mut out: String = collapsed.chars().take(120).collect();
     if out.len() < collapsed.len() {
         out.push_str("…");

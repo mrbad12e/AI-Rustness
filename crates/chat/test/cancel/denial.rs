@@ -10,7 +10,10 @@ fn a_denial_says_it_cannot_be_retried() {
         "permission denied: read /etc/shadow",
         crate::turn::DenialCause::Target,
     );
-    assert!(text.starts_with("[tool error: read_file] permission denied"), "{text}");
+    assert!(
+        text.starts_with("[tool error: read_file] permission denied"),
+        "{text}"
+    );
     assert!(
         text.contains("not a transient failure"),
         "must not look transient: {text}"
@@ -20,7 +23,6 @@ fn a_denial_says_it_cannot_be_retried() {
     // refused.
     assert!(text.contains("/etc/shadow"), "{text}");
 }
-
 
 #[test]
 fn a_denied_bash_call_names_the_file_tools_instead() {
@@ -45,7 +47,6 @@ fn a_denied_bash_call_names_the_file_tools_instead() {
     assert!(!other.contains("Shell commands"), "{other}");
 }
 
-
 #[test]
 fn a_denied_program_does_not_claim_the_whole_shell_is_gone() {
     // Regression: `bash ls` was answered with "Shell commands are denied in this
@@ -69,7 +70,6 @@ fn a_denied_program_does_not_claim_the_whole_shell_is_gone() {
     assert!(text.contains("read_file"), "{text}");
 }
 
-
 #[test]
 fn a_repeated_denial_is_worded_differently_from_the_first() {
     // The first refusal explains the policy; a repeat only needs to say "I
@@ -87,4 +87,21 @@ fn a_repeated_denial_is_worded_differently_from_the_first() {
     assert_ne!(first, repeat);
 }
 
-
+#[test]
+fn a_denied_path_points_at_request_access_without_offering_it_for_credentials() {
+    let text = crate::turn::denied_result(
+        "list_dir",
+        "permission denied: read /mnt/my_drive/nghia/myenv/bin",
+        crate::turn::DenialCause::Path,
+    );
+    assert!(text.contains("request_access"), "{text}");
+    assert!(text.contains("/mnt/my_drive/nghia/myenv/bin"), "{text}");
+    // The vault stays denied even with a grant, so suggesting request_access for
+    // it would spend a prompt that cannot succeed.
+    let vault = crate::turn::denied_result(
+        "read_file",
+        "permission denied: read /home/user/.agents/credential/config.json",
+        crate::turn::DenialCause::Path,
+    );
+    assert!(!vault.contains("request_access"), "{vault}");
+}

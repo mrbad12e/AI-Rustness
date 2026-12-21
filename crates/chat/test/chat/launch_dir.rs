@@ -12,7 +12,6 @@ fn launch_dir_note_is_appended_and_idempotent() {
     assert_eq!(twice.matches("harness:launch-dir").count(), 1, "{}", twice);
 }
 
-
 #[test]
 fn launch_dir_note_rewrites_a_stale_directory() {
     // `--resume` from another directory: the note must describe where the tools
@@ -23,21 +22,25 @@ fn launch_dir_note_rewrites_a_stale_directory() {
     assert!(!fresh.contains("/old/place"), "{}", fresh);
 }
 
-
 #[test]
 fn launch_dir_note_is_omitted_without_a_directory() {
     assert_eq!(with_launch_dir("You are a test.", ""), "You are a test.");
 }
 
-
 #[test]
 fn initial_history_carries_the_launch_dir_note() {
     let session = session_at("/work/project", "You are a test.");
-    let history = initial_history(&session, &PromptParts { launch_dir: "/work/project", memory: "", handoff: "" });
+    let history = initial_history(
+        &session,
+        &PromptParts {
+            launch_dir: "/work/project",
+            memory: "",
+            handoff: "",
+        },
+    );
     let system = history[0].content.as_deref().unwrap();
     assert!(system.contains("/work/project"), "{}", system);
 }
-
 
 #[test]
 fn resumed_history_replaces_a_disagreeing_stored_note() {
@@ -58,7 +61,10 @@ fn resumed_history_replaces_a_disagreeing_stored_note() {
     .unwrap();
     let system = history[0].content.as_deref().unwrap();
     assert!(!system.contains("/old/place"), "{}", system);
-    assert_eq!(system.matches("harness:launch-dir").count(), 1, "{}", system);
+    assert_eq!(
+        system.matches("harness:launch-dir").count(),
+        1,
+        "{}",
+        system
+    );
 }
-
-

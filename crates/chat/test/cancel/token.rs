@@ -6,7 +6,6 @@ fn default_token_is_not_cancelled() {
     assert!(!token.is_cancelled());
 }
 
-
 #[test]
 fn cancel_is_visible_to_a_clone() {
     let token = CancelToken::default();
@@ -16,7 +15,6 @@ fn cancel_is_visible_to_a_clone() {
     assert!(token.is_cancelled());
 }
 
-
 #[test]
 fn reset_clears_cancellation() {
     let token = CancelToken::default();
@@ -25,7 +23,6 @@ fn reset_clears_cancellation() {
     token.reset();
     assert!(!token.is_cancelled());
 }
-
 
 #[test]
 fn a_cancelled_tool_call_has_one_fixed_shape() {
@@ -37,5 +34,3 @@ fn a_cancelled_tool_call_has_one_fixed_shape() {
         "[tool error: read_file] cancelled before this tool ran"
     );
 }
-
-

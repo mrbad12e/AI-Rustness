@@ -36,7 +36,10 @@ fn parses_use_cases_providers_and_models() {
 fn an_empty_provider_or_model_name_is_refused() {
     assert!(parse(r#"{"text": {"": ["gpt-4o"]}}"#).is_err());
     assert!(parse(r#"{"text": {"openai": [""]}}"#).is_err());
-    assert!(parse(r#"{"text": {"openai": []}}"#).is_ok(), "no models is a legal empty list");
+    assert!(
+        parse(r#"{"text": {"openai": []}}"#).is_ok(),
+        "no models is a legal empty list"
+    );
 }
 
 #[test]
@@ -82,7 +85,10 @@ fn the_project_roster_overlays_the_users_per_provider() {
     }
 
     let text = loaded.get("text").expect("text use case");
-    assert_eq!(text.get("nvidia").unwrap(), &vec!["nemotron-3.5".to_string()]);
+    assert_eq!(
+        text.get("nvidia").unwrap(),
+        &vec!["nemotron-3.5".to_string()]
+    );
     assert_eq!(text.get("openai").unwrap(), &vec!["gpt-4o".to_string()]);
     assert_eq!(text.get("local").unwrap(), &vec!["qwen".to_string()]);
     let _ = fs::remove_dir_all(&dir);
@@ -102,5 +108,8 @@ fn text_models_only_names_providers_this_machine_has_saved() {
     assert_eq!(models.len(), 1);
     assert_eq!(models.get("nvidia").unwrap(), &vec!["nemotron".to_string()]);
     assert!(!models.contains_key("stale"), "no credential, no candidate");
-    assert!(!models.contains_key("image"), "only the text use case is offered");
+    assert!(
+        !models.contains_key("image"),
+        "only the text use case is offered"
+    );
 }

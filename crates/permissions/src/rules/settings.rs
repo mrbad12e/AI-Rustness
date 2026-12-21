@@ -140,10 +140,7 @@ impl ProjectSettings {
     /// The path is already canonical when this is called — it came from
     /// `sandbox::grant_directory`, which validates that it is an existing
     /// directory.
-    pub fn record_access_grant(
-        &self,
-        grant: &AccessGrant,
-    ) -> Result<std::path::PathBuf, String> {
+    pub fn record_access_grant(&self, grant: &AccessGrant) -> Result<std::path::PathBuf, String> {
         let mut document = self.read_for_write(&self.user)?;
         document.merge_access(grant);
         document.write(&self.user)

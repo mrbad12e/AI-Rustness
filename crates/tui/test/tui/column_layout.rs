@@ -1,6 +1,5 @@
 use super::*;
 
-
 #[test]
 fn todos_and_subagents_share_the_column_without_overlap() {
     let mut app = App::new("t");
@@ -42,7 +41,6 @@ fn todos_and_subagents_share_the_column_without_overlap() {
     );
 }
 
-
 #[test]
 fn every_subagent_is_drawn_when_the_column_has_room() {
     // With plenty of rows the sub-agent section gets its natural height
@@ -79,7 +77,10 @@ fn every_subagent_is_drawn_when_the_column_has_room() {
     let screen = draw_screen(&mut app, 120, 40);
 
     assert!(screen.contains("first task"), "TODO must appear: {screen}");
-    assert!(screen.contains("second task"), "second TODO must appear: {screen}");
+    assert!(
+        screen.contains("second task"),
+        "second TODO must appear: {screen}"
+    );
     assert!(
         screen.contains("● explorer 1"),
         "agent-1 header must appear: {screen}"
@@ -98,13 +99,15 @@ fn every_subagent_is_drawn_when_the_column_has_room() {
     );
 }
 
-
 #[test]
 fn subagent_section_collapses_to_more_when_column_is_too_short() {
     // When the column is genuinely too short for every sub-agent, the pane
     // still falls back to "… N more" for the rows that do not fit.
     let mut app = App::new("t");
-    for (i, agent) in ["explorer", "scout", "navigator", "riveter"].iter().enumerate() {
+    for (i, agent) in ["explorer", "scout", "navigator", "riveter"]
+        .iter()
+        .enumerate()
+    {
         app.apply(Update::SubagentStarted(subagent_row(
             &format!("child-{}", i + 1),
             agent,
@@ -123,7 +126,6 @@ fn subagent_section_collapses_to_more_when_column_is_too_short() {
         "sub-agent section must fall back to … N more when too short: {screen}"
     );
 }
-
 
 #[test]
 fn a_grouped_todo_list_is_not_clipped_while_the_column_has_rows_to_spare() {
@@ -153,7 +155,6 @@ fn a_grouped_todo_list_is_not_clipped_while_the_column_has_rows_to_spare() {
     assert!(screen.contains("leader step"), "{screen}");
     assert!(screen.contains("explorer step"), "{screen}");
 }
-
 
 #[test]
 fn narrow_terminal_hides_column_but_shows_gauge() {
@@ -187,9 +188,6 @@ fn narrow_terminal_hides_column_but_shows_gauge() {
     );
 }
 
-
-
-
 #[test]
 fn esc_interrupts_while_subagent_pane_is_visible_and_busy() {
     let mut app = App::new("t");
@@ -209,7 +207,6 @@ fn esc_interrupts_while_subagent_pane_is_visible_and_busy() {
         "Esc must reach the turn even with the pane visible"
     );
 }
-
 
 #[test]
 fn pane_draws_nothing_when_no_subagents_and_no_todos() {
@@ -236,7 +233,6 @@ fn pane_draws_nothing_when_no_subagents_and_no_todos() {
         "no sub-agent gauge when empty: {screen_before}"
     );
 }
-
 
 #[test]
 fn subagent_section_wins_when_column_is_too_short_for_both() {
@@ -268,7 +264,6 @@ fn subagent_section_wins_when_column_is_too_short_for_both() {
     );
 }
 
-
 #[test]
 fn subagents_and_todos_split_the_column_and_the_divider_sits_between() {
     // A grouped TODO list (two owners → an owner header each) plus three
@@ -296,7 +291,10 @@ fn subagents_and_todos_split_the_column_and_the_divider_sits_between() {
 
     let screen = draw_screen(&mut app, 120, 40);
 
-    assert!(screen.contains("▾ TODOs"), "TODO section title must appear: {screen}");
+    assert!(
+        screen.contains("▾ TODOs"),
+        "TODO section title must appear: {screen}"
+    );
     assert!(
         screen.contains("▾ Sub-agents"),
         "sub-agent section title must appear: {screen}"
@@ -324,15 +322,12 @@ fn subagents_and_todos_split_the_column_and_the_divider_sits_between() {
         status_y != usize::MAX,
         "status line must be present: {screen}"
     );
-    let pane_end = screen[..status_y]
-        .rfind("├──────────")
-        .unwrap_or(0);
+    let pane_end = screen[..status_y].rfind("├──────────").unwrap_or(0);
     assert!(
         pane_end < status_y,
         "the pane must end above the status line: {screen}"
     );
 }
-
 
 #[test]
 fn every_subagent_row_of_a_full_pane_is_clickable() {
@@ -398,4 +393,3 @@ fn every_subagent_row_of_a_full_pane_is_clickable() {
         assert_eq!(app.focused_child(), None, "Esc from row {row}");
     }
 }
-

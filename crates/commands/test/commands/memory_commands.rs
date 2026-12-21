@@ -22,7 +22,6 @@ fn memory_command_parses_list_and_remove() {
     );
 }
 
-
 #[test]
 fn memory_command_parses_edit_and_path() {
     // An edited body contains spaces, so everything after the id is the new text.
@@ -37,7 +36,9 @@ fn memory_command_parses_edit_and_path() {
     // of blanking a fact the user cannot see from the prompt.
     assert_eq!(
         Command::parse("/memory edit abc123"),
-        Some(Command::Memory(MemoryAction::EditFile("abc123".to_string())))
+        Some(Command::Memory(MemoryAction::EditFile(
+            "abc123".to_string()
+        )))
     );
     assert_eq!(
         Command::parse("/memory path"),
@@ -50,10 +51,7 @@ fn memory_command_parses_edit_and_path() {
     );
 }
 
-
 #[test]
 fn dream_command_parses() {
     assert_eq!(Command::parse("/dream"), Some(Command::Dream));
 }
-
-

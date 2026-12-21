@@ -38,12 +38,18 @@ impl MemoryFile {
             );
         }
         if !memory.created_at.is_empty() {
-            header.insert("created_at".to_string(), Value::from(memory.created_at.clone()));
+            header.insert(
+                "created_at".to_string(),
+                Value::from(memory.created_at.clone()),
+            );
         }
         // `updated_at` deliberately stays equal to `created_at` until the entry is
         // actually corrected, so a `git log`/`git diff` reader can tell them apart.
         if !memory.updated_at.is_empty() && memory.updated_at != memory.created_at {
-            header.insert("updated_at".to_string(), Value::from(memory.updated_at.clone()));
+            header.insert(
+                "updated_at".to_string(),
+                Value::from(memory.updated_at.clone()),
+            );
         }
         if let Some(note) = &memory.source_note {
             header.insert("source_note".to_string(), Value::from(note.clone()));
@@ -87,7 +93,11 @@ impl MemoryFile {
                 id => id,
             },
             scope: scope.to_string(),
-            project: if scope == "project" { project.to_string() } else { String::new() },
+            project: if scope == "project" {
+                project.to_string()
+            } else {
+                String::new()
+            },
             kind: match self.string("kind") {
                 kind if kind.is_empty() => "fact".to_string(),
                 kind => kind,
@@ -155,8 +165,8 @@ impl MemoryFile {
         // scanning for the first `}` would break on a JSON string containing one.
         let close = header_end(trimmed)
             .ok_or_else(|| anyhow::anyhow!("no closing '}}' for the JSON header"))?;
-        let header: Map<String, Value> = serde_json::from_str(&trimmed[..=close])
-            .context("parsing the JSON header")?;
+        let header: Map<String, Value> =
+            serde_json::from_str(&trimmed[..=close]).context("parsing the JSON header")?;
         Ok(Self::new(header, trimmed[close + 1..].to_string()))
     }
 }
@@ -259,15 +269,22 @@ pub(super) fn front_matter_scalar(raw: &str) -> Value {
     if raw.is_empty() {
         return Value::String(String::new());
     }
-    if let Some(inner) = raw.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')) {
+    if let Some(inner) = raw
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+    {
         return Value::String(inner.replace("''", "'"));
     }
-    if let Some(inner) = raw.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+    if let Some(inner) = raw
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
         return Value::String(inner.replace("\\\"", "\""));
     }
     // A bare `[...]`/`{...}` is what `front_matter_value` emits for the shapes it
     // does not model natively.
-    if (raw.starts_with('[') && raw.ends_with(']')) || (raw.starts_with('{') && raw.ends_with('}')) {
+    if (raw.starts_with('[') && raw.ends_with(']')) || (raw.starts_with('{') && raw.ends_with('}'))
+    {
         if let Ok(value) = serde_json::from_str::<Value>(raw) {
             return value;
         }
@@ -315,4 +332,3 @@ pub(super) fn header_end(text: &str) -> Option<usize> {
     }
     None
 }
-

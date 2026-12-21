@@ -53,7 +53,10 @@ impl Decisions {
                 ..Style::default()
             }
         };
-        Some((format!("decisions {}/{}", self.pending().len(), total), style))
+        Some((
+            format!("decisions {}/{}", self.pending().len(), total),
+            style,
+        ))
     }
 }
 
@@ -114,14 +117,7 @@ pub(super) fn draw_decisions_pane(
     };
     let mut budget = item_rows;
     if start > 0 {
-        draw_text_at(
-            out,
-            x,
-            row,
-            width,
-            hint_style,
-            &format!("↑ {start} more"),
-        )?;
+        draw_text_at(out, x, row, width, hint_style, &format!("↑ {start} more"))?;
         row += 1;
         budget = budget.saturating_sub(1);
     }
@@ -175,7 +171,11 @@ impl DecisionPrompt {
             // A checkbox instead of a bare number on a `multiple_ask`: the tick
             // state is what Enter submits, so it has to be visible at a glance.
             let prefix = if self.multiple {
-                if ticks.contains(&index) { "[x] " } else { "[ ] " }
+                if ticks.contains(&index) {
+                    "[x] "
+                } else {
+                    "[ ] "
+                }
             } else {
                 ""
             };
@@ -183,7 +183,10 @@ impl DecisionPrompt {
         }
         if !self.multiple {
             let extra = self.options.len();
-            body.push((cursor == extra, format!("{}. type my own answer", extra + 1)));
+            body.push((
+                cursor == extra,
+                format!("{}. type my own answer", extra + 1),
+            ));
         }
         body
     }
@@ -234,7 +237,13 @@ pub(super) fn draw_decision_prompt(
             Style::default()
         };
         let content = clip_to_width(&format!("{marker}{text}"), width);
-        draw_spans_at(out, 0, menu_start_y + drawn, width, &[Span::new(content, style)])?;
+        draw_spans_at(
+            out,
+            0,
+            menu_start_y + drawn,
+            width,
+            &[Span::new(content, style)],
+        )?;
     }
 
     let hint_row = menu_start_y + body_budget;
@@ -244,7 +253,10 @@ pub(super) fn draw_decision_prompt(
             0,
             hint_row,
             width,
-            &[Span::new(clip_to_width(prompt.hint(), width), Style::fg(Color::DarkGrey))],
+            &[Span::new(
+                clip_to_width(prompt.hint(), width),
+                Style::fg(Color::DarkGrey),
+            )],
         )?;
     }
     Ok(())

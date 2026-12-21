@@ -59,5 +59,3 @@ fn resumed_history_replays_the_compaction_summary() {
     );
     assert_eq!(history[2].content.as_deref(), Some("new question"));
 }
-
-

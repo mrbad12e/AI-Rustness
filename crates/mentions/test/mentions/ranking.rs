@@ -22,7 +22,6 @@ fn suggest_ranks_prefixes_and_lists_agents_first() {
     assert!(!ranked.iter().any(|entry| entry.target == "docs/notes.md"));
 }
 
-
 #[test]
 fn an_empty_query_offers_everything() {
     let entries = vec![
@@ -38,7 +37,6 @@ fn an_empty_query_offers_everything() {
     assert_eq!(suggest(&query, &entries).len(), 2);
 }
 
-
 #[test]
 fn kind_labels_are_short() {
     assert_eq!(MentionKind::Agent.label(), "agent");
@@ -46,5 +44,3 @@ fn kind_labels_are_short() {
     assert_eq!(MentionKind::Directory.label(), "dir");
 }
 // ------------------------------------------------------------------ walking
-
-

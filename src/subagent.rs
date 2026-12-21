@@ -142,7 +142,7 @@ impl SubagentHost for HarnessSubagentHost {
                 .unwrap_or_default(),
             permissions,
             thinking: agent.thinking,
-            effort: agent.effort.clone(),
+            effort: agent.effort,
         })
     }
 }

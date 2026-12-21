@@ -41,9 +41,7 @@ impl ReplContext<'_> {
                     println!("  - {command} ({reason})");
                 }
             }
-            println!(
-                "Run the commands you want to keep, then /workflow add {name} again."
-            );
+            println!("Run the commands you want to keep, then /workflow add {name} again.");
             return Ok(());
         }
         let path = self.workflows.workflow_path(name)?;
@@ -71,10 +69,7 @@ impl ReplContext<'_> {
 
     /// `/workflow edit`: open the saved TOML in `$EDITOR`, then re-read and
     /// re-validate it in place.
-    pub(super) fn workflow_edit(
-        &mut self,
-        workflow: &commands::Workflow,
-    ) -> Result<()> {
+    pub(super) fn workflow_edit(&mut self, workflow: &commands::Workflow) -> Result<()> {
         let path = self.workflows.workflow_path(&workflow.name)?;
         println!("Editing {} at {}.", workflow.name, path.display());
         let editor = commands::editor_command();
@@ -96,7 +91,9 @@ impl ReplContext<'_> {
                 let message = error.to_string();
                 if message.contains("does not match its filename") {
                     println!("{message}");
-                    println!("Hint: the workflow name inside the file no longer matches the filename. The file was not moved or deleted — edit the name back, or rename the file to match, then try again.");
+                    println!(
+                        "Hint: the workflow name inside the file no longer matches the filename. The file was not moved or deleted — edit the name back, or rename the file to match, then try again."
+                    );
                 } else {
                     println!("{message}");
                 }
@@ -108,7 +105,10 @@ impl ReplContext<'_> {
     /// `/workflow remove`: confirm, then delete the file.
     pub(super) fn workflow_remove(&mut self, name: &str) -> Result<()> {
         let path = self.workflows.workflow_path(name)?;
-        if !confirm(&format!("Remove workflow '{name}' ({})? [y/N]: ", path.display()))? {
+        if !confirm(&format!(
+            "Remove workflow '{name}' ({})? [y/N]: ",
+            path.display()
+        ))? {
             println!("not removed");
             return Ok(());
         }
@@ -121,7 +121,10 @@ impl ReplContext<'_> {
 
     /// `/workflow invoke`: attach the recipe as reviewed context and run one
     /// ordinary turn. The task is `@`-expanded; the recipe steps are not.
-    pub(super) async fn workflow_invoke(&mut self, invocation: commands::WorkflowInvocation) -> Result<()> {
+    pub(super) async fn workflow_invoke(
+        &mut self,
+        invocation: commands::WorkflowInvocation,
+    ) -> Result<()> {
         decision::decision_api().set_responder(Some(Arc::new(StdinDecisionResponder)));
         let mut observer = self.observer();
         let mut approver = StdinApprover;

@@ -4,16 +4,13 @@ use super::*;
 fn orient_reports_the_budget_it_is_measuring_against() {
     let dir = project();
     let memory = memory_for(&dir);
-    memory
-        .add("project", "fact", "a fact", "", None)
-        .unwrap();
+    memory.add("project", "fact", "a fact", "", None).unwrap();
     let orientation = memorize::orient(&memory);
     assert_eq!(orientation.entries.len(), 1);
     assert_eq!(orientation.budget, store::MEMORY_INJECT_MAX_CHARS);
     assert!(orientation.within_budget());
     assert!(orientation.block_chars > 0);
 }
-
 
 #[test]
 fn orient_over_budget_says_so() {
@@ -36,12 +33,6 @@ fn orient_over_budget_says_so() {
     }
     let orientation = memorize::orient(&memory);
     assert!(!orientation.within_budget(), "{orientation:?}");
-    let prompt = memorize::build_prompt(
-        "tidy up",
-        &orientation,
-        &memorize::Signal::default(),
-    );
+    let prompt = memorize::build_prompt("tidy up", &orientation, &memorize::Signal::default());
     assert!(prompt.contains("OVER BUDGET"), "{prompt}");
 }
-
-

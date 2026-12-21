@@ -6,13 +6,15 @@ fn prepare_seeds_the_template_only_once() {
     let launch = dir_of(&dir);
     let (first, seeded) = crate::handoff::clear_prepare(&launch).unwrap();
     assert!(seeded, "a project with no handoff gets the template");
-    assert!(first.contains("## Goal"), "{first}");
+    assert!(first.contains("## Objective"), "{first}");
 
     let (second, seeded_again) = crate::handoff::clear_prepare(&launch).unwrap();
-    assert!(!seeded_again, "a second run must not overwrite real content");
+    assert!(
+        !seeded_again,
+        "a second run must not overwrite real content"
+    );
     assert_eq!(first, second);
 }
-
 
 #[test]
 fn finish_refuses_an_unwritten_handoff_and_keeps_the_session() {
@@ -28,7 +30,6 @@ fn finish_refuses_an_unwritten_handoff_and_keeps_the_session() {
     assert!(error.contains("(fill in)"), "{error}");
 }
 
-
 #[test]
 fn finish_appends_the_facts_and_reports_the_size() {
     let dir = project();
@@ -36,7 +37,14 @@ fn finish_appends_the_facts_and_reports_the_size() {
     crate::handoff::clear_prepare(&launch).unwrap();
     let mut text = String::from("# HANDOFF\n\n");
     for section in handoff::SECTIONS {
-        text.push_str(&format!("## {section}\n- real content\n\n"));
+        text.push_str(&format!("## {section}\n"));
+        if *section == "Work State" {
+            for nested in handoff::WORK_STATE_SECTIONS {
+                text.push_str(&format!("### {nested}\n- real content\n\n"));
+            }
+        } else {
+            text.push_str(&format!("- real content\n\n"));
+        }
     }
     handoff::write(&handoff::path_for(&launch), &text).unwrap();
 
@@ -52,13 +60,13 @@ fn finish_appends_the_facts_and_reports_the_size() {
             r#"{"command":"cargo build -p store"}"#,
         )],
     )];
-    let outcome = crate::handoff::clear_finish(&launch, &crate::handoff::fact_sections(&history)).unwrap();
+    let outcome =
+        crate::handoff::clear_finish(&launch, &crate::handoff::fact_sections(&history)).unwrap();
     assert!(outcome.facts_appended);
     assert!(outcome.chars > 0);
     let on_disk = handoff::read(&launch);
     assert!(on_disk.contains("cargo build -p store"), "{on_disk}");
 }
-
 
 #[test]
 fn an_unwritten_handoff_is_not_read_back_as_a_handoff() {
@@ -74,7 +82,6 @@ fn an_unwritten_handoff_is_not_read_back_as_a_handoff() {
     );
 }
 
-
 #[test]
 fn discarding_an_unwritten_handoff_leaves_nothing_to_inject() {
     let dir = project();
@@ -86,7 +93,6 @@ fn discarding_an_unwritten_handoff_leaves_nothing_to_inject() {
     assert!(!handoff::discard_unwritten(&launch).unwrap());
 }
 
-
 #[test]
 fn discarding_never_removes_a_handoff_that_was_written() {
     // The dangerous half: a `/clear` that fails the *checker* after a real file was
@@ -95,13 +101,19 @@ fn discarding_never_removes_a_handoff_that_was_written() {
     let launch = dir_of(&dir);
     let mut text = String::from("# HANDOFF\n\n");
     for section in handoff::SECTIONS {
-        text.push_str(&format!("## {section}\n- real content\n\n"));
+        text.push_str(&format!("## {section}\n"));
+        if *section == "Work State" {
+            for nested in handoff::WORK_STATE_SECTIONS {
+                text.push_str(&format!("### {nested}\n- real content\n\n"));
+            }
+        } else {
+            text.push_str(&format!("- real content\n\n"));
+        }
     }
     handoff::write(&handoff::path_for(&launch), &text).unwrap();
     assert!(!handoff::discard_unwritten(&launch).unwrap());
     assert!(handoff::read(&launch).contains("real content"));
 }
-
 
 #[test]
 fn a_leftover_template_is_still_a_file_to_edit_rather_than_reseeded() {
@@ -112,26 +124,28 @@ fn a_leftover_template_is_still_a_file_to_edit_rather_than_reseeded() {
     handoff::clear_prepare(&launch).unwrap();
     let (existing, seeded) = handoff::clear_prepare(&launch).unwrap();
     assert!(!seeded);
-    assert!(existing.contains("## Goal"), "{existing}");
+    assert!(existing.contains("## Objective"), "{existing}");
     // It is served as `read` sees it — empty — so the prompt does not claim content
     // the next session would never receive.
     assert!(handoff::read(&launch).is_empty());
 }
 
-
 #[test]
 fn only_an_unwritten_body_is_called_unwritten() {
-    let dir = project();
-    let launch = dir_of(&dir);
     assert!(handoff::is_unwritten(""));
     assert!(handoff::is_unwritten(&handoff::template()));
     let mut filled = String::from("# HANDOFF\n\n");
     for section in handoff::SECTIONS {
-        filled.push_str(&format!("## {section}\n- something real\n\n"));
+        filled.push_str(&format!("## {section}\n"));
+        if *section == "Work State" {
+            for nested in handoff::WORK_STATE_SECTIONS {
+                filled.push_str(&format!("### {nested}\n- something real\n\n"));
+            }
+        } else {
+            filled.push_str("- something real\n\n");
+        }
     }
     assert!(!handoff::is_unwritten(&filled));
 }
 
 // ----------------------------------------------------------------- the memory
-
-

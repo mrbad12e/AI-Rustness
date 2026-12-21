@@ -236,7 +236,10 @@ pub fn decide(store: &mut Store, run_id: &str, limits: &Limits) -> Result<Decisi
             ));
             continue;
         }
-        let worker = match workers.iter().find(|worker| worker.role == role && !worker.status.is_terminal()) {
+        let worker = match workers
+            .iter()
+            .find(|worker| worker.role == role && !worker.status.is_terminal())
+        {
             Some(worker) => worker.clone(),
             None => {
                 let created = store
@@ -399,13 +402,9 @@ pub fn decide(store: &mut Store, run_id: &str, limits: &Limits) -> Result<Decisi
         for condition in &attempt.wake_on {
             if condition == "mailbox" {
                 let role = role_of(&task);
-                if let Ok(messages) = store.list_messages(
-                    run_id,
-                    "worker",
-                    &role,
-                    worker.last_cursor,
-                    1,
-                ) {
+                if let Ok(messages) =
+                    store.list_messages(run_id, "worker", &role, worker.last_cursor, 1)
+                {
                     if let Some(message) = messages.first() {
                         reason = Some(format!(
                             "the mailbox has a message for worker:{role} (seq {}): {}",
@@ -472,7 +471,13 @@ pub fn decide(store: &mut Store, run_id: &str, limits: &Limits) -> Result<Decisi
             .set_worker_status(&worker.id, WorkerStatus::Running, "")
             .context("resuming a woken worker")?;
         let attempt = store
-            .finish_attempt(&attempt.id, AttemptStatus::Running, "", attempt.output_chars, &[])
+            .finish_attempt(
+                &attempt.id,
+                AttemptStatus::Running,
+                "",
+                attempt.output_chars,
+                &[],
+            )
             .context("resuming a sleeping attempt")?;
         event(
             store,
@@ -505,18 +510,15 @@ pub fn decide(store: &mut Store, run_id: &str, limits: &Limits) -> Result<Decisi
         .iter()
         .any(|attempt| attempt.status == AttemptStatus::Sleeping);
     let startable = !decision.starts.is_empty() || !decision.wakes.is_empty();
-    let unfinished = tasks
-        .iter()
-        .any(|task| !task.status.is_terminal());
+    let unfinished = tasks.iter().any(|task| !task.status.is_terminal());
     if !running && !sleeping && !startable && !unfinished {
-        decision.finished = Some(if tasks
-            .iter()
-            .any(|task| task.status == TaskStatus::Failed)
-        {
-            RunOutcome::Failed
-        } else {
-            RunOutcome::Completed
-        });
+        decision.finished = Some(
+            if tasks.iter().any(|task| task.status == TaskStatus::Failed) {
+                RunOutcome::Failed
+            } else {
+                RunOutcome::Completed
+            },
+        );
     }
 
     Ok(decision)
@@ -589,7 +591,9 @@ fn event(
     payload: serde_json::Value,
 ) -> Result<()> {
     store
-        .append_event(run_id, task_id, worker_id, "", actor_kind, actor_id, event_type, &payload)
+        .append_event(
+            run_id, task_id, worker_id, "", actor_kind, actor_id, event_type, &payload,
+        )
         .with_context(|| format!("recording {event_type} for run {run_id}"))?;
     Ok(())
 }

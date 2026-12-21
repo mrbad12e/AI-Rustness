@@ -137,9 +137,7 @@ pub trait DecisionResponder: Send + Sync {
 }
 
 pub use api::DecisionApi;
-pub use decisions::{
-    Decision, DecisionId, DecisionStore, NewDecision, DecisionStats,
-};
+pub use decisions::{Decision, DecisionId, DecisionStats, DecisionStore, NewDecision};
 pub use memory::MemoryDecisionStore;
 
 /// Process-wide decision list shared by the model's `decision_ask`/`decision_list`

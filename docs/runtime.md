@@ -25,7 +25,10 @@
 5. **Persist and compact.** The store appends messages immediately. Usage is recorded
    per request in `usage_events`, not per turn. Compaction retains raw rows and records
    a summary and cutoff. Use `context::thresholds()` for both the UI gauge and the
-   compaction decision. `/export` renders live history; `/import` creates a new session.
+   compaction decision. The TUI's expanded compacted-context block shows only the
+   saved summary, not raw message previews, both after compaction and on resume
+   (`-c` / `--resume`). Original messages remain stored.
+   `/export` renders live history; `/import` creates a new session.
 
 ## Add a slash command
 
@@ -64,8 +67,18 @@ commands and mentions. Parse tool arguments once per update, not per frame.
 
 `Entry::layout` caches wrapped text by width and output visibility. Changes to content
 or collapse state must call `invalidate_layout()`; compare cached and uncached rendering
-in tests. Avoid enabling any-motion mouse tracking. Ctrl-G toggles mouse capture for
-native selection, Esc requests cancellation and Ctrl-B manages user background shells.
+in tests. A thinking-section collapse/expand choice is carried forward to later reasoning
+blocks in the same conversation, including blocks created after steering. Avoid enabling
+any-motion mouse tracking. Ctrl-] toggles the most recent collapsible transcript entry;
+Ctrl-O shows or hides tool output. Esc requests cancellation and Ctrl-B manages user background shells.
+A plain drag over the main transcript selects and copies on release through OSC 52
+(`app::selection`, `terminal::write_clipboard`); the TUI snapshots the drawn rows while
+the drag is active so streaming does not move the selection. Shift-drag stays the
+terminal's native selection path, and Ctrl+Shift+C is never treated as Ctrl-C quit.
+
+Esc cancellation is cooperative while a model request or tool is running: the UI gives the
+turn a bounded grace period to finish at a safe boundary before dropping it. It is not a
+hard abort of an in-flight provider request or tool.
 
 `Terminal` buffers each repaint and brackets it with synchronized-update commands so
 supporting terminals present the finished frame, not the intermediate screen clear.

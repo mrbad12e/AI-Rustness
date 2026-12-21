@@ -3,7 +3,13 @@ use serde_json::json;
 
 fn example() -> Guidance<'static> {
     Guidance {
-        names: HashSet::from(["note_search", "note_add", "todo_add", "recall", "semantic_search"]),
+        names: HashSet::from([
+            "note_search",
+            "note_add",
+            "todo_add",
+            "recall",
+            "semantic_search",
+        ]),
         ready: vec!["note"],
         suggested: HashSet::new(),
         repeats: Repeats::default(),
@@ -14,7 +20,13 @@ fn example() -> Guidance<'static> {
 fn guidance_follows_offers_and_does_not_accumulate_on_a_persona() {
     let mut g = example();
     let prompt = g.prompt(true);
-    for word in ["scope:\"run\"", "note_search", "note_add", "todo_add", "semantic_search"] {
+    for word in [
+        "scope:\"run\"",
+        "note_search",
+        "note_add",
+        "todo_add",
+        "semantic_search",
+    ] {
         assert!(prompt.contains(word));
     }
     assert!(!prompt.contains("read_file") && !prompt.contains("background_exec"));
@@ -34,9 +46,19 @@ fn guidance_follows_offers_and_does_not_accumulate_on_a_persona() {
 fn hints_are_scoped_to_corpus_and_turn() {
     let miss = Ok("No note matches 'q'");
     let mut g = example();
-    assert!(g.hint("note_search", &json!({"scope":"run"}), miss).is_none());
-    assert!(g.hint("recall", &Value::Null, Ok("No stored message matches 'q'")).is_none());
-    assert!(g.hint("note_search", &Value::Null, miss).unwrap().contains("kind:\"note\""));
+    assert!(
+        g.hint("note_search", &json!({"scope":"run"}), miss)
+            .is_none()
+    );
+    assert!(
+        g.hint("recall", &Value::Null, Ok("No stored message matches 'q'"))
+            .is_none()
+    );
+    assert!(
+        g.hint("note_search", &Value::Null, miss)
+            .unwrap()
+            .contains("kind:\"note\"")
+    );
     assert!(g.hint("note_search", &Value::Null, miss).is_none());
     let mut other = example();
     assert!(other.hint("note_search", &Value::Null, miss).is_some());
@@ -58,7 +80,11 @@ fn repeated_misses_require_a_streak_and_stay_in_scope() {
         assert!(parent.hint("note_search", &args, interrupt).is_none());
     }
     assert!(search(&mut parent).is_none());
-    assert!(parent.hint("note_search", &json!({"scope":"run","query":"other"}), miss).is_none());
+    assert!(
+        parent
+            .hint("note_search", &json!({"scope":"run","query":"other"}), miss)
+            .is_none()
+    );
     assert!(search(&mut parent).is_none());
     assert!(search(&mut parent).is_none());
     assert!(search(&mut child).is_none());
@@ -75,18 +101,34 @@ fn large_reads_require_identical_pages_and_an_available_range_tool() {
     g.names.insert("read_file");
     let page = "x".repeat(16384);
     let path = json!({"path":"a"});
-    for _ in 0..2 { assert!(g.hint("read_file", &path, Ok(&page)).is_none()); }
-    g.names.insert("read_lines");
-    for _ in 0..2 { assert!(g.hint("read_file", &path, Ok("small")).is_none()); }
-    for start in [1, 101, 201] {
-        assert!(g.hint("read_lines", &json!({"path":"a","start":start}), Ok(&page)).is_none());
+    for _ in 0..2 {
+        assert!(g.hint("read_file", &path, Ok(&page)).is_none());
     }
-    assert!(g.hint("read_file", &json!({"path":"b"}), Ok(&page)).is_none());
+    g.names.insert("read_lines");
+    for _ in 0..2 {
+        assert!(g.hint("read_file", &path, Ok("small")).is_none());
+    }
+    for start in [1, 101, 201] {
+        assert!(
+            g.hint("read_lines", &json!({"path":"a","start":start}), Ok(&page))
+                .is_none()
+        );
+    }
+    assert!(
+        g.hint("read_file", &json!({"path":"b"}), Ok(&page))
+            .is_none()
+    );
     assert!(g.hint("read_file", &path, Ok(&page)).is_none());
     assert!(g.hint("read_file", &path, Err(&page)).is_none());
     assert!(g.hint("read_file", &path, Ok(&page)).is_none());
     let changed = format!("{page}!");
     assert!(g.hint("read_file", &path, Ok(&changed)).is_none());
-    assert!(g.hint("read_file", &path, Ok(&changed)).unwrap().contains("read_lines"));
-    for _ in 0..2 { assert!(g.hint("read_lines", &path, Ok(&page)).is_none()); }
+    assert!(
+        g.hint("read_file", &path, Ok(&changed))
+            .unwrap()
+            .contains("read_lines")
+    );
+    for _ in 0..2 {
+        assert!(g.hint("read_lines", &path, Ok(&page)).is_none());
+    }
 }

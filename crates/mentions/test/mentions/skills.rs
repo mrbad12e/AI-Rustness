@@ -13,7 +13,14 @@ fn a_skill_mention_is_reported_and_its_token_removed() {
         "/skills/swarm/SKILL.md",
     )];
 
-    let expanded = expand_mentions_all("@skill:swarm fix the flaky test", &dir, &[], &[], &skills, &[]);
+    let expanded = expand_mentions_all(
+        "@skill:swarm fix the flaky test",
+        &dir,
+        &[],
+        &[],
+        &skills,
+        &[],
+    );
 
     assert_eq!(expanded.skills.len(), 1);
     assert_eq!(expanded.skills[0].name, "swarm");
@@ -25,14 +32,18 @@ fn a_skill_mention_is_reported_and_its_token_removed() {
     cleanup(&dir);
 }
 
-
 #[test]
 fn a_skill_mention_is_expanded_once() {
     // The prompt wraps the already-expanded task, so a `@file` in the task still
     // expands while the skill's own text is never re-read as a mention.
     let dir = scratch_dir("skill-once");
     fs::write(dir.join("main.rs"), "fn main() {}").unwrap();
-    let skills = [SkillInfo::new("swarm", "", "# Swarm", "/skills/swarm/SKILL.md")];
+    let skills = [SkillInfo::new(
+        "swarm",
+        "",
+        "# Swarm",
+        "/skills/swarm/SKILL.md",
+    )];
 
     let expanded = expand_mentions_all("@skill:swarm @main.rs", &dir, &[], &[], &skills, &[]);
 
@@ -42,7 +53,6 @@ fn a_skill_mention_is_expanded_once() {
     assert!(!expanded.text.contains("# Swarm"));
     cleanup(&dir);
 }
-
 
 #[test]
 fn an_unknown_skill_warns_and_leaves_the_token() {
@@ -56,7 +66,6 @@ fn an_unknown_skill_warns_and_leaves_the_token() {
     assert!(expanded.text.contains("@skill:nope"));
     cleanup(&dir);
 }
-
 
 #[test]
 fn a_skill_mention_does_not_shadow_a_file_named_skill_colon_x() {
@@ -72,7 +81,6 @@ fn a_skill_mention_does_not_shadow_a_file_named_skill_colon_x() {
     assert_eq!(expanded.skills[0].name, "x");
     cleanup(&dir);
 }
-
 
 #[test]
 fn a_skill_block_defuses_its_own_closing_tag() {
@@ -92,4 +100,3 @@ fn a_skill_block_defuses_its_own_closing_tag() {
     // The wrapper's own close is still the last thing that closes the block.
     assert!(prompt.matches("</skill>").count() == 1);
 }
-

@@ -29,7 +29,11 @@ pub struct TokenUsage {
 
 impl TokenUsage {
     pub fn new(input: u64, output: u64) -> Self {
-        Self { input, output, reasoning: None }
+        Self {
+            input,
+            output,
+            reasoning: None,
+        }
     }
 
     pub fn total(&self) -> u64 {

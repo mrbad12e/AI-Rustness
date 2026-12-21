@@ -1,10 +1,9 @@
 use super::*;
 
-
 mod admin;
-mod skills_grant;
 mod defaults;
-mod shell;
+mod grants;
 mod interpreter;
 mod rule_matching;
-mod grants;
+mod shell;
+mod skills_grant;

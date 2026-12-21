@@ -126,22 +126,22 @@ pub struct Run {
 /// Also refuses an empty set and a rule set with no `allow` rule: a set of only
 /// denials would silently behave like the policy default for everything else.
 pub fn validate_rules(rules_json: &str) -> Result<Vec<permissions::Rule>> {
-	let rules: Vec<permissions::Rule> = serde_json::from_str(rules_json)
+    let rules: Vec<permissions::Rule> = serde_json::from_str(rules_json)
 		.context("rules must be a JSON array of {\"kind\", \"pattern\", \"allow\"} objects, where allow is true, false, or \"ask\"")?;
-	if rules.is_empty() {
-		anyhow::bail!("a rule set must not be empty: an empty set means unrestricted access");
-	}
-	if !rules.iter().any(|rule| rule.is_allow()) {
-		anyhow::bail!(
-			"a rule set with no allow rule grants nothing; add at least one rule to permit"
-		);
-	}
-	for rule in &rules {
-		if rule.pattern.trim().is_empty() {
-			anyhow::bail!("a permission rule needs a non-empty pattern");
-		}
-	}
-	Ok(rules)
+    if rules.is_empty() {
+        anyhow::bail!("a rule set must not be empty: an empty set means unrestricted access");
+    }
+    if !rules.iter().any(|rule| rule.is_allow()) {
+        anyhow::bail!(
+            "a rule set with no allow rule grants nothing; add at least one rule to permit"
+        );
+    }
+    for rule in &rules {
+        if rule.pattern.trim().is_empty() {
+            anyhow::bail!("a permission rule needs a non-empty pattern");
+        }
+    }
+    Ok(rules)
 }
 
 /// New job definition, before it is stored.
@@ -193,10 +193,7 @@ impl Store {
             // A propose job cannot touch anything, so its rules are not consulted.
             Err(_) => {}
         }
-        if self
-            .find_schedule_by_name(new.name.trim())?
-            .is_some()
-        {
+        if self.find_schedule_by_name(new.name.trim())?.is_some() {
             anyhow::bail!("a schedule named '{}' already exists", new.name.trim());
         }
 
@@ -410,11 +407,11 @@ impl Store {
     }
 
     pub fn now_iso(&self) -> Result<String> {
-        let now: Option<String> = self.conn.query_row(
-            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
-            [],
-            |row| row.get(0),
-        )?;
+        let now: Option<String> =
+            self.conn
+                .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
+                    row.get(0)
+                })?;
         now.ok_or_else(|| anyhow::anyhow!("SQLite could not report the current time"))
     }
 }

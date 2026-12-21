@@ -30,6 +30,7 @@ pub mod cache;
 mod cancel;
 mod complete;
 mod dialect;
+mod effort_registry;
 mod history;
 pub mod http;
 mod observer;
@@ -37,14 +38,14 @@ mod responses;
 pub mod retry;
 mod stream;
 pub mod subagent;
-mod turn;
 mod tool_guidance;
+mod turn;
 
+pub use cancel::CancelToken;
 pub use chat_protocol::{
     ChatMessage, ChatObserver, Dialect, FunctionCall, ResponseFormat, Role, SessionOptions,
     SubagentEvent, SubagentInfo, ThinkingKwargs, TokenUsage, ToolCall, UsageTotals,
 };
-pub use cancel::CancelToken;
 pub use complete::complete;
 pub use history::{
     PromptParts, compose_system_prompt, history_from_session, history_from_stored, initial_history,
@@ -53,15 +54,46 @@ pub use history::{
 pub use observer::PrintObserver;
 pub use responses::{complete_responses, complete_responses_as};
 pub use subagent::{
-    MAX_SUBAGENT_DEPTH, NoSubagentHost, StepCounter, SubagentHost,
-    SubagentReport, SubagentRequest, SubagentTarget, TurnReport, current_depth, run_subagent,
-    set_subagent_host,
+    MAX_SUBAGENT_DEPTH, NoSubagentHost, StepCounter, SubagentHost, SubagentReport, SubagentRequest,
+    SubagentTarget, TurnReport, current_depth, run_subagent, set_subagent_host,
 };
 pub use tools::SubagentScope;
-pub use turn::{ApprovalFlow, FallbackTarget, Steering, fallbacks, run_init_turn, run_turn, run_turn_with, set_fallbacks};
+pub use turn::{
+    ApprovalFlow, FallbackTarget, Steering, fallbacks, run_init_turn, run_turn, run_turn_with,
+    set_fallbacks,
+};
 
 #[cfg(test)]
 pub(crate) use stream::Assembled;
+/// Explain how a selected effort resolves through provider/model metadata.
+/// No metadata means provider default, not a hardcoded capability guess.
+/// `None` when no level was chosen, thinking is disabled, or the level is exact.
+pub fn effective_effort_note(
+    _dialect: Dialect,
+    provider: &str,
+    _base_url: &str,
+    model: &str,
+    _reasoning_adapter: Option<chat_protocol::ReasoningAdapter>,
+    options: &SessionOptions,
+) -> Option<String> {
+    let level = options.effective_effort()?;
+    effort_registry::effort_note(provider, model, level)
+}
+
+/// Only metadata declares supported named levels. Missing entries offer none.
+pub fn supported_efforts(
+    _dialect: Dialect,
+    provider: &str,
+    _base_url: &str,
+    model: &str,
+    _reasoning_adapter: Option<chat_protocol::ReasoningAdapter>,
+) -> Vec<chat_protocol::ThinkingEffort> {
+    effort_registry::supported_efforts(provider, model)
+}
+
+pub fn effort_docs(provider: &str, model: &str) -> Option<String> {
+    effort_registry::model_efforts(provider, model).and_then(|entry| entry.docs)
+}
 
 pub fn system_prompt() -> String {
     String::from(
@@ -125,10 +157,6 @@ pub fn system_prompt() -> String {
         is network-isolated, so `curl` in `bash` will not work.",
     )
 }
-
-#[cfg(test)]
-#[path = "../test/subagent/mod.rs"]
-mod subagent_tests;
 
 #[cfg(test)]
 #[path = "../test/cancel/mod.rs"]

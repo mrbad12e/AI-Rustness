@@ -37,14 +37,8 @@ fn a_workflow_mention_reports_the_name_and_removes_the_token() {
     let dir = scratch("workflow-invoke");
     let workflows = [WorkflowInfo::new("smoke", "run the smoke checks")];
 
-    let expanded = expand_mentions_all(
-        "@workflow:smoke do it now",
-        &dir,
-        &[],
-        &[],
-        &[],
-        &workflows,
-    );
+    let expanded =
+        expand_mentions_all("@workflow:smoke do it now", &dir, &[], &[], &[], &workflows);
 
     assert_eq!(expanded.workflows, vec!["smoke"]);
     assert!(expanded.warnings.is_empty(), "{:?}", expanded.warnings);

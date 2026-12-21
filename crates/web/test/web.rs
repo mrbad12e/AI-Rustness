@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::{Config, DEFAULT_PORT};
 use agents::{Agent, AgentStore};
 use commands::WorkflowStore;
 use serde_json::json;
-use crate::{Config, DEFAULT_PORT};
 
 /// Temporary directory removed on drop. Cleanup errors are ignored.
 struct Scratch {
@@ -262,10 +262,7 @@ async fn token_is_required_when_configured() {
 async fn workflow_and_mcp_read_endpoints() {
     let scratch = Scratch::new("reads");
     let config = test_config(&scratch, None);
-    let workflow_path = config
-        .workflows
-        .dir()
-        .join("smoke.toml");
+    let workflow_path = config.workflows.dir().join("smoke.toml");
     std::fs::create_dir_all(config.workflows.dir()).expect("workflow dir");
     std::fs::write(
         &workflow_path,
@@ -274,7 +271,12 @@ async fn workflow_and_mcp_read_endpoints() {
     .expect("write workflow");
 
     // Global MCP manifest with a secret-looking env value.
-    let mcp_dir = config.home.as_ref().expect("home").join(".agents").join("mcp");
+    let mcp_dir = config
+        .home
+        .as_ref()
+        .expect("home")
+        .join(".agents")
+        .join("mcp");
     std::fs::create_dir_all(&mcp_dir).expect("mcp dir");
     std::fs::write(
         mcp_dir.join("demo.json"),
@@ -371,6 +373,61 @@ async fn workflow_and_mcp_read_endpoints() {
         .await
         .expect("GET bad mcp");
     assert_eq!(bad.status(), 400);
+}
+
+#[tokio::test]
+async fn api_metadata_editor_reads_and_writes_home_file_without_accepting_invalid_json() {
+    let scratch = Scratch::new("api-metadata");
+    let config = test_config(&scratch, None);
+    let metadata_path = config.home.as_ref().unwrap().join(".agents/api.json");
+    std::fs::create_dir_all(metadata_path.parent().unwrap()).expect("create .agents");
+    std::fs::write(&metadata_path, r#"{"provider":{"models":{}}}"#).expect("write metadata");
+    let server = start(config).await;
+
+    let read = server
+        .client
+        .get(format!("{}/api/metadata", server.base))
+        .send()
+        .await
+        .expect("GET metadata");
+    assert_eq!(read.status(), 200);
+    let read: serde_json::Value = read.json().await.expect("metadata json");
+    assert!(
+        read["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/.agents/api.json")
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(read["contents"].as_str().unwrap()).unwrap()["provider"]
+            ["models"],
+        json!({})
+    );
+
+    let saved = server
+        .client
+        .put(format!("{}/api/metadata", server.base))
+        .json(&json!({"contents": r#"{"provider":{"models":{"model-a":{"efforts":["high"]}}}}"#}))
+        .send()
+        .await
+        .expect("PUT metadata");
+    assert_eq!(saved.status(), 200);
+    let raw = std::fs::read_to_string(&metadata_path).expect("read saved metadata");
+    assert!(raw.ends_with('\n'));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&raw).unwrap()["provider"]["models"]["model-a"]["efforts"],
+        json!(["high"])
+    );
+
+    let invalid = server
+        .client
+        .put(format!("{}/api/metadata", server.base))
+        .json(&json!({"contents": "[]"}))
+        .send()
+        .await
+        .expect("PUT invalid metadata");
+    assert_eq!(invalid.status(), 400);
+    assert_eq!(std::fs::read_to_string(&metadata_path).unwrap(), raw);
 }
 
 #[test]
@@ -578,3 +635,126 @@ async fn agents_saved_outside_requests_are_visible() {
         .expect("GET existing");
     assert_eq!(response.status(), 200);
 }
+
+#[tokio::test]
+async fn static_assets_are_served_with_expected_content_types() {
+    let scratch = Scratch::new("assets");
+    let server = start(test_config(&scratch, Some("secret-token"))).await;
+
+    let index = server
+        .client
+        .get(format!("{}/", server.base))
+        .send()
+        .await
+        .expect("GET index");
+    assert_eq!(index.status(), 200);
+    let content_type = index
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    assert!(content_type.contains("text/html"), "{content_type}");
+    let html = index.text().await.expect("index html");
+    assert!(html.contains("Configuration sections"));
+    assert!(html.contains("agent-form"));
+    assert!(html.contains("confirm-dialog"));
+    assert!(html.contains("token-dialog"));
+    assert!(html.contains("convert-dialog"));
+
+    for asset in [
+        "/app.js",
+        "/api.js",
+        "/agents.js",
+        "/workflows.js",
+        "/mcp.js",
+        "/permissions.js",
+        "/metadata.js",
+        "/metadata_format.js",
+    ] {
+        let response = server
+            .client
+            .get(format!("{}{asset}", server.base))
+            .send()
+            .await
+            .expect("GET js asset");
+        assert_eq!(response.status(), 200, "{asset}");
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            content_type.contains("application/javascript"),
+            "{asset}: {content_type}"
+        );
+    }
+
+    for asset in [
+        "/style.css",
+        "/styles/base.css",
+        "/styles/layout.css",
+        "/styles/forms.css",
+        "/styles/metadata.css",
+        "/styles/responsive.css",
+    ] {
+        let response = server
+            .client
+            .get(format!("{}{asset}", server.base))
+            .send()
+            .await
+            .expect("GET css asset");
+        assert_eq!(response.status(), 200, "{asset}");
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(content_type.contains("text/css"), "{asset}: {content_type}");
+    }
+}
+
+#[tokio::test]
+async fn workflow_step_whitespace_is_preserved() {
+    let scratch = Scratch::new("workflow-space");
+    let server = start(test_config(&scratch, None)).await;
+    let steps = ["  cargo test  ", "echo a=b"];
+    let saved = server
+        .client
+        .put(format!("{}/api/workflows/spacing", server.base))
+        .json(&json!({"description": "spaces", "steps": steps}))
+        .send()
+        .await
+        .expect("PUT workflow");
+    assert_eq!(saved.status(), 200);
+    let saved: serde_json::Value = saved.json().await.expect("json");
+    assert_eq!(saved["steps"][0]["command"], "  cargo test  ");
+    assert_eq!(saved["steps"][1]["command"], "echo a=b");
+}
+
+#[tokio::test]
+async fn mcp_masked_value_without_stored_secret_is_rejected() {
+    let scratch = Scratch::new("mcp-mask");
+    let config = test_config(&scratch, None);
+    let project_mcp = config.project_dir.join(".agents").join("mcp");
+    let server = start(config).await;
+    let rejected = server
+        .client
+        .put(format!("{}/api/mcp/fresh", server.base))
+        .json(&json!({
+            "command": "fresh-server",
+            "env": {"DEMO_API_KEY": "***"},
+            "permissions": [],
+            "scope": "project"
+        }))
+        .send()
+        .await
+        .expect("PUT masked new mcp");
+    assert_eq!(rejected.status(), 400);
+    let body: serde_json::Value = rejected.json().await.expect("json");
+    assert!(body.get("error").is_some());
+    assert!(body.get("detail").is_some());
+    assert!(!project_mcp.join("fresh.json").exists());
+}
+

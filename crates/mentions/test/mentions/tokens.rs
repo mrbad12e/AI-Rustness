@@ -14,7 +14,6 @@ fn mention_at_finds_the_token_under_the_cursor() {
     assert!(query.quoted);
 }
 
-
 #[test]
 fn mention_at_ignores_prose_and_emails() {
     assert!(mention_at("no mention here", 15).is_none());
@@ -26,7 +25,6 @@ fn mention_at_ignores_prose_and_emails() {
     assert_eq!(query.target, "");
 }
 
-
 #[test]
 fn is_mention_start_matches_the_tokenizer() {
     assert!(is_mention_start("@a", 0));
@@ -35,5 +33,3 @@ fn is_mention_start_matches_the_tokenizer() {
 }
 
 // --------------------------------------------------------------- suggestion
-
-

@@ -28,12 +28,15 @@ pub fn decision_format() -> ResponseFormat {
             {"type":"object","properties":{"type":{"const":"finish"},"answer":text,"evidence_ids":{"type":"array","items":id,"maxItems":64},"limitations":{"type":"array","items":text,"maxItems":64}},"required":["type","answer","evidence_ids","limitations"],"additionalProperties":false}
         ]
     });
-    ResponseFormat::lenient(FORMAT_NAME, json!({
-        "type":"object",
-        "properties":{"version":{"type":"integer","const":1},"snapshot_id":{"type":"string","minLength":1,"maxLength":128},"reason":{"type":"string","minLength":1,"maxLength":1000},"action":action},
-        "required":["version","snapshot_id","reason","action"],
-        "additionalProperties":false
-    }))
+    ResponseFormat::lenient(
+        FORMAT_NAME,
+        json!({
+            "type":"object",
+            "properties":{"version":{"type":"integer","const":1},"snapshot_id":{"type":"string","minLength":1,"maxLength":128},"reason":{"type":"string","minLength":1,"maxLength":1000},"action":action},
+            "required":["version","snapshot_id","reason","action"],
+            "additionalProperties":false
+        }),
+    )
 }
 
 /// One provider response: the parsed reply or its parse error, plus usage. A
@@ -68,15 +71,32 @@ pub async fn propose(
     wire: DecisionWire,
     cancel: &chat::CancelToken,
 ) -> Result<DecisionResponse> {
-    ensure!(snapshot_json.chars().count() <= MAX_INPUT_CHARS, "decision snapshot exceeds input bound");
-    ensure!(!snapshot_id.is_empty() && snapshot_id.len() <= 128, "invalid decision snapshot id");
+    ensure!(
+        snapshot_json.chars().count() <= MAX_INPUT_CHARS,
+        "decision snapshot exceeds input bound"
+    );
+    ensure!(
+        !snapshot_id.is_empty() && snapshot_id.len() <= 128,
+        "invalid decision snapshot id"
+    );
     if cancel.is_cancelled() {
         anyhow::bail!("decision request cancelled before provider I/O");
     }
-    let endpoint = resolver.resolve(selection).context("resolving decision endpoint")?;
-    ensure!(endpoint.session.provider == selection.provider, "resolver changed the configured provider");
-    ensure!(endpoint.session.model == selection.model, "resolver changed the configured model");
-    ensure!(!endpoint.api_key.is_empty(), "decision endpoint has no credential");
+    let endpoint = resolver
+        .resolve(selection)
+        .context("resolving decision endpoint")?;
+    ensure!(
+        endpoint.session.provider == selection.provider,
+        "resolver changed the configured provider"
+    );
+    ensure!(
+        endpoint.session.model == selection.model,
+        "resolver changed the configured model"
+    );
+    ensure!(
+        !endpoint.api_key.is_empty(),
+        "decision endpoint has no credential"
+    );
     let api_key = endpoint.api_key;
     let mut session = endpoint.session;
 
@@ -91,7 +111,10 @@ pub async fn propose(
 
             let mut messages = vec![
                 ChatMessage::new(Role::SYSTEM, PROMPT),
-                ChatMessage::new(Role::USER, format!("Snapshot {snapshot_id}:\n{snapshot_json}")),
+                ChatMessage::new(
+                    Role::USER,
+                    format!("Snapshot {snapshot_id}:\n{snapshot_json}"),
+                ),
             ];
             if let Some(feedback) = feedback {
                 messages.push(ChatMessage::new(
@@ -100,9 +123,17 @@ pub async fn propose(
                 ));
             }
             let mut usage = None;
-            let raw = chat::complete(client, &session, &api_key, &messages, Some(&decision_format()), cancel, &mut usage)
-                .await
-                .context("requesting swarm decision")?;
+            let raw = chat::complete(
+                client,
+                &session,
+                &api_key,
+                &messages,
+                Some(&decision_format()),
+                cancel,
+                &mut usage,
+            )
+            .await
+            .context("requesting swarm decision")?;
             if cancel.is_cancelled() {
                 anyhow::bail!("decision request cancelled before applying response");
             }
@@ -131,7 +162,11 @@ pub async fn propose(
             (reply, usage)
         }
     };
-    Ok(DecisionResponse { reply, usage, session })
+    Ok(DecisionResponse {
+        reply,
+        usage,
+        session,
+    })
 }
 
 /// Build the legal candidate actions from the snapshot and ask `/v1/decisions`
@@ -146,7 +181,10 @@ async fn propose_decisions(
     snapshot_id: &str,
     snapshot_json: &str,
     feedback: Option<&str>,
-) -> Result<(std::result::Result<DecisionReply, String>, Option<TokenUsage>)> {
+) -> Result<(
+    std::result::Result<DecisionReply, String>,
+    Option<TokenUsage>,
+)> {
     let candidates = build_candidates(snapshot_json)?;
     let mut instructions = String::from(
         "Choose exactly one action from the choices. The snapshot facts are in input.",
@@ -185,7 +223,10 @@ async fn propose_decisions(
         .await
         .context("sending /v1/decisions request")?;
     let status = response.status();
-    let text = response.text().await.context("reading /v1/decisions response")?;
+    let text = response
+        .text()
+        .await
+        .context("reading /v1/decisions response")?;
     if !status.is_success() {
         anyhow::bail!(
             "decisions endpoint returned HTTP {status}: {}",
@@ -195,7 +236,10 @@ async fn propose_decisions(
     let value: Value = match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(error) => {
-            return Ok((Err(format!("decisions response was not JSON: {error}")), None));
+            return Ok((
+                Err(format!("decisions response was not JSON: {error}")),
+                None,
+            ));
         }
     };
     let usage = decisions_usage(&value);
@@ -249,8 +293,7 @@ pub fn build_candidates(snapshot_json: &str) -> Result<Vec<DecisionCandidate>> {
                         .filter(|id| {
                             evidence.iter().any(|entry| {
                                 entry.get("id").and_then(Value::as_str) == Some(*id)
-                                    && entry.get("task_id").and_then(Value::as_str)
-                                        == Some(task_id)
+                                    && entry.get("task_id").and_then(Value::as_str) == Some(task_id)
                                     && entry.get("attempt_id").and_then(Value::as_str)
                                         == Some(attempt_id)
                                     && entry.get("status").and_then(Value::as_str)
@@ -365,7 +408,10 @@ fn unresolved_items(tasks: &[Value]) -> Vec<String> {
         .map(|task| {
             let id = task.get("id").and_then(Value::as_str).unwrap_or("?");
             let title = task.get("title").and_then(Value::as_str).unwrap_or(id);
-            let status = task.get("status").and_then(Value::as_str).unwrap_or("unknown");
+            let status = task
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
             format!("task {id} ({title}) is {status}")
         })
         .collect();
@@ -435,9 +481,10 @@ fn synthesize_answer(tasks: &[Value], accepted: &[&Value]) -> (String, Vec<Strin
         let task_id = task.get("id").and_then(Value::as_str).unwrap_or("");
         let title = task.get("title").and_then(Value::as_str).unwrap_or(task_id);
         let mut wrote = false;
-        for entry in accepted.iter().filter(|entry| {
-            entry.get("task_id").and_then(Value::as_str) == Some(task_id)
-        }) {
+        for entry in accepted
+            .iter()
+            .filter(|entry| entry.get("task_id").and_then(Value::as_str) == Some(task_id))
+        {
             let evidence_id = entry.get("id").and_then(Value::as_str).unwrap_or("");
             let excerpt = entry
                 .get("excerpt")
@@ -457,11 +504,7 @@ fn synthesize_answer(tasks: &[Value], accepted: &[&Value]) -> (String, Vec<Strin
             }
             answer.push_str(&line);
             wrote = true;
-            if !entry
-                .get("truncation")
-                .map(Value::is_null)
-                .unwrap_or(true)
-            {
+            if !entry.get("truncation").map(Value::is_null).unwrap_or(true) {
                 limitations.push(format!(
                     "evidence {evidence_id} was truncated in the snapshot"
                 ));
@@ -474,7 +517,10 @@ fn synthesize_answer(tasks: &[Value], accepted: &[&Value]) -> (String, Vec<Strin
         }
     }
     limitations.truncate(64);
-    (clip_chars(answer.trim(), MAX_INSTRUCTIONS_CHARS), limitations)
+    (
+        clip_chars(answer.trim(), MAX_INSTRUCTIONS_CHARS),
+        limitations,
+    )
 }
 
 /// Map one `/v1/decisions` response back to a coordinator reply. Only a choice
@@ -606,7 +652,13 @@ mod tests {
         let schema = schema_value();
         assert_eq!(schema["properties"]["version"]["const"], 1);
         assert_eq!(schema["additionalProperties"], false);
-        assert_eq!(schema["properties"]["action"]["oneOf"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            schema["properties"]["action"]["oneOf"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
         for action in schema["properties"]["action"]["oneOf"].as_array().unwrap() {
             assert_eq!(action["additionalProperties"], false);
         }
@@ -621,19 +673,40 @@ mod tests {
 
     #[test]
     fn candidates_are_legal_bounded_and_focus_scoped() {
-        let review = build_candidates(&sample_snapshot("result_review", Some("t1"), false).to_string()).unwrap();
-        let values: Vec<&str> = review.iter().map(|candidate| candidate.value.as_str()).collect();
+        let review =
+            build_candidates(&sample_snapshot("result_review", Some("t1"), false).to_string())
+                .unwrap();
+        let values: Vec<&str> = review
+            .iter()
+            .map(|candidate| candidate.value.as_str())
+            .collect();
         assert!(values.contains(&"accept_result|t1|a1|e-t1-a1"));
         assert!(values.contains(&"request_revision|t1|a1"));
         assert!(values.contains(&"fail"));
-        assert!(!values.iter().any(|value| value.starts_with("request_revision|t2")));
-        assert!(!values.contains(&"finish"), "finish is illegal before all tasks are accepted");
+        assert!(
+            !values
+                .iter()
+                .any(|value| value.starts_with("request_revision|t2"))
+        );
+        assert!(
+            !values.contains(&"finish"),
+            "finish is illegal before all tasks are accepted"
+        );
 
         // Failed task outside the focus is not offered; failed focus gets revision.
-        let failed = build_candidates(&sample_snapshot("failure_review", Some("t2"), false).to_string()).unwrap();
-        let values: Vec<&str> = failed.iter().map(|candidate| candidate.value.as_str()).collect();
+        let failed =
+            build_candidates(&sample_snapshot("failure_review", Some("t2"), false).to_string())
+                .unwrap();
+        let values: Vec<&str> = failed
+            .iter()
+            .map(|candidate| candidate.value.as_str())
+            .collect();
         assert!(values.contains(&"request_revision|t2|a2"));
-        assert!(!values.iter().any(|value| value.starts_with("accept_result")));
+        assert!(
+            !values
+                .iter()
+                .any(|value| value.starts_with("accept_result"))
+        );
         assert!(failed.iter().all(|candidate| candidate.value.len() <= 256));
 
         // Retry budget zero removes the revision choice.
@@ -644,7 +717,11 @@ mod tests {
             .into_iter()
             .map(|candidate| candidate.value)
             .collect();
-        assert!(!values.iter().any(|value| value.starts_with("request_revision")));
+        assert!(
+            !values
+                .iter()
+                .any(|value| value.starts_with("request_revision"))
+        );
     }
 
     #[test]
@@ -662,8 +739,15 @@ mod tests {
             .find(|candidate| candidate.value == "finish")
             .expect("finish candidate");
         match &finish.action {
-            DecisionAction::Finish { answer, evidence_ids, .. } => {
-                assert_eq!(evidence_ids, &vec!["e-t1-a1".to_string(), "e-t2-a2".to_string()]);
+            DecisionAction::Finish {
+                answer,
+                evidence_ids,
+                ..
+            } => {
+                assert_eq!(
+                    evidence_ids,
+                    &vec!["e-t1-a1".to_string(), "e-t2-a2".to_string()]
+                );
                 assert!(answer.contains("Inspect"));
                 assert!(answer.contains("parser findings"));
                 assert!(answer.contains("verify confirms findings"));
@@ -674,18 +758,22 @@ mod tests {
         // Incomplete task removes finish.
         let mut incomplete = snapshot.clone();
         incomplete["tasks"][1]["status"] = json!("failed");
-        assert!(!build_candidates(&incomplete.to_string())
-            .unwrap()
-            .iter()
-            .any(|candidate| candidate.value == "finish"));
+        assert!(
+            !build_candidates(&incomplete.to_string())
+                .unwrap()
+                .iter()
+                .any(|candidate| candidate.value == "finish")
+        );
 
         // Missing accepted evidence removes finish.
         let mut unaccepted = snapshot;
         unaccepted["evidence"][1]["accepted"] = json!(false);
-        assert!(!build_candidates(&unaccepted.to_string())
-            .unwrap()
-            .iter()
-            .any(|candidate| candidate.value == "finish"));
+        assert!(
+            !build_candidates(&unaccepted.to_string())
+                .unwrap()
+                .iter()
+                .any(|candidate| candidate.value == "finish")
+        );
     }
 
     #[test]
@@ -715,7 +803,8 @@ mod tests {
         let usage = decisions_usage(&body).unwrap();
         assert_eq!((usage.input, usage.output), (135, 1));
 
-        let predicate = json!({"answers": [{"type": "predicate", "name": "action", "probability": 0.8}]});
+        let predicate =
+            json!({"answers": [{"type": "predicate", "name": "action", "probability": 0.8}]});
         assert!(map_decisions_response("r1-d1", &candidates, &predicate).is_err());
         let score = json!({"answers": [{"type": "score", "name": "action", "value": "high"}]});
         assert!(map_decisions_response("r1-d1", &candidates, &score).is_err());

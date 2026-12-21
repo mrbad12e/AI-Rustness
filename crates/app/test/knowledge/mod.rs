@@ -54,12 +54,11 @@ fn memory_for(dir: &Path) -> store::MemoryStore {
 
 // ---------------------------------------------------------------- the handoff
 
-
-mod handoff_checks;
-mod facts;
 mod clear;
-mod injection;
 mod curation;
+mod facts;
+mod handoff_checks;
+mod injection;
 mod orient;
 mod plan;
 mod report;

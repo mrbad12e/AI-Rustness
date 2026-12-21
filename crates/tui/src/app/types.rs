@@ -1,6 +1,8 @@
 use super::*;
 use crate::markdown::{Span, Style};
-use crate::render::wrap::{clip_to_width, expand_tabs, push_span_merged, spans_width, split_str_at_width};
+use crate::render::wrap::{
+    clip_to_width, expand_tabs, push_span_merged, spans_width, split_str_at_width,
+};
 use crossterm::style::Color;
 
 /// How a transcript entry is styled and prefixed.
@@ -87,12 +89,10 @@ pub(crate) enum TypedView {
     },
     Bash {
         command: Command,
+        status: BashStatus,
     },
     /// A delegation: which agent, and the start of the task it was given.
-    Subagent {
-        agent: String,
-        task: Command,
-    },
+    Subagent { agent: String, task: Command },
 }
 
 /// A shell command shaped for display: the first line plus size counts, with
@@ -123,6 +123,58 @@ pub(crate) const TOOL_PREVIEW_LINES: usize = 4;
 /// remainder instead of pinning an unbounded script in memory.
 pub(crate) const TOOL_EXPAND_LINES: usize = 200;
 
+/// Background used for file-edit tool sections.
+const EDIT_BACKGROUND: Color = Color::Rgb {
+    r: 249,
+    g: 226,
+    b: 175,
+};
+
+/// Backgrounds used to show a bash command's lifecycle. The request starts
+/// yellow and changes to the result colour once its tool result arrives.
+const BASH_RUNNING_BACKGROUND: Color = Color::Rgb {
+    r: 249,
+    g: 226,
+    b: 175,
+};
+const BASH_SUCCESS_BACKGROUND: Color = Color::Rgb {
+    r: 166,
+    g: 227,
+    b: 161,
+};
+const BASH_FAILED_BACKGROUND: Color = Color::Rgb {
+    r: 243,
+    g: 139,
+    b: 168,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BashStatus {
+    Running,
+    Success,
+    Failed,
+}
+
+fn bash_style(status: BashStatus) -> Style {
+    Style {
+        fg: Some(Color::DarkGrey),
+        bg: Some(match status {
+            BashStatus::Running => BASH_RUNNING_BACKGROUND,
+            BashStatus::Success => BASH_SUCCESS_BACKGROUND,
+            BashStatus::Failed => BASH_FAILED_BACKGROUND,
+        }),
+        ..Style::default()
+    }
+}
+
+fn edit_style(foreground: Color) -> Style {
+    Style {
+        fg: Some(foreground),
+        bg: Some(EDIT_BACKGROUND),
+        ..Style::default()
+    }
+}
+
 /// Character budget for the retained command body. A command can be one huge
 /// line, so the line cap alone does not bound it.
 const TOOL_BODY_MAX_CHARS: usize = 16 * 1024;
@@ -135,13 +187,13 @@ pub(super) const PREVIEW_MAX_BYTES: usize = 64 * 1024;
 /// per frame.
 pub(super) fn tool_view(name: &str, arguments: &str) -> ToolView {
     let typed = match name {
-        "str_replace" => parse_str_replace(arguments).map(|(path, removed, added)| {
-            TypedView::StrReplace {
+        "str_replace" => {
+            parse_str_replace(arguments).map(|(path, removed, added)| TypedView::StrReplace {
                 path,
                 removed,
                 added,
-            }
-        }),
+            })
+        }
         "write_file" => parse_write_file(arguments).map(|(path, content)| {
             let lines = content.lines().count();
             let bytes = content.len();
@@ -155,6 +207,7 @@ pub(super) fn tool_view(name: &str, arguments: &str) -> ToolView {
         }),
         "bash" => parse_string_field(arguments, "command").map(|command| TypedView::Bash {
             command: Command::new(command),
+            status: BashStatus::Running,
         }),
         "subagent" => parse_string_field(arguments, "task").map(|task| TypedView::Subagent {
             agent: parse_string_field(arguments, "agent")
@@ -187,7 +240,10 @@ impl Command {
             body.push(line.to_string());
         }
         Self {
-            first: lines.first().map(|line| line.to_string()).unwrap_or_default(),
+            first: lines
+                .first()
+                .map(|line| line.to_string())
+                .unwrap_or_default(),
             line_count,
             total_chars,
             body,
@@ -242,7 +298,7 @@ impl Entry {
         let text = text.into();
         let blocks = match role {
             Role::Assistant => markdown::parse(&text),
-            Role::Tool => markdown::preformatted(&text),
+            Role::Thinking | Role::Tool => markdown::preformatted(&text),
             _ => markdown::plain(&text),
         };
         Self {
@@ -265,13 +321,25 @@ impl Entry {
         self
     }
 
+    /// Updates the lifecycle colour for a bash request once its result arrives.
+    pub(super) fn set_bash_status(&mut self, status: BashStatus) {
+        if let Some(tool) = &mut self.tool
+            && let ToolView::Typed(TypedView::Bash {
+                status: current, ..
+            }) = &mut tool.view
+        {
+            *current = status;
+            self.invalidate_layout();
+        }
+    }
+
     /// Appends streamed text and reparses the Markdown.
     pub(crate) fn append(&mut self, text: &str) {
         self.text.push_str(text);
         if self.role == Role::Assistant {
             self.blocks = markdown::parse(&self.text);
-        } else if self.role == Role::Thinking {
-            self.blocks = markdown::plain(&self.text);
+        } else if matches!(self.role, Role::Thinking | Role::Tool) {
+            self.blocks = markdown::preformatted(&self.text);
         }
     }
 
@@ -308,10 +376,9 @@ impl Entry {
     pub(crate) fn tool_preview_name(&self) -> Option<&str> {
         let tool = self.tool.as_ref()?;
         match (&tool.view, self.role) {
-            (ToolView::Typed(TypedView::Bash { .. }), Role::ToolCall) => {
-                Some(tool.name.as_str())
-            }
+            (ToolView::Typed(TypedView::Bash { .. }), Role::ToolCall) => Some(tool.name.as_str()),
             (ToolView::Result { name }, Role::Tool) if name == "bash" => Some(name.as_str()),
+            (ToolView::Result { name }, Role::Error) if name == "bash" => Some(name.as_str()),
             _ => None,
         }
     }
@@ -328,7 +395,7 @@ impl Entry {
         if self.role == Role::Thinking && self.collapsed {
             return Some(RenderedLine {
                 spans: vec![Span::new(
-                    "\u{2502} (thinking collapsed \u{2014} click to expand)".to_string(),
+                    "\u{2502} (thinking collapsed \u{2014} Ctrl-] expand)".to_string(),
                     Style::fg(Color::DarkGrey).merge(Style {
                         italic: true,
                         ..Style::default()
@@ -340,7 +407,7 @@ impl Entry {
             let rows = self.compacted.as_ref().map_or(0, |span| span.rows);
             return Some(RenderedLine {
                 spans: vec![Span::new(
-                    format!("\u{2502} ({rows} messages compacted \u{2014} click to expand)"),
+                    format!("\u{2502} ({rows} messages compacted \u{2014} Ctrl-] expand)"),
                     Style::fg(Color::DarkCyan),
                 )],
             });
@@ -350,30 +417,62 @@ impl Entry {
 
     /// Draws this entry's rows at `width`, or `None` when the caller should
     /// fall back to its blocks.
-    ///
-    /// The tool view was prepared when the update arrived, so nothing here parses
-    /// JSON: re-parsing a `write_file` body or a `bash` script on every frame was
-    /// the most expensive part of a repaint.
     pub(crate) fn draw_rows(
         &self,
         width: usize,
         show_tool_output: bool,
         out: &mut Vec<RenderedLine>,
     ) -> Option<()> {
-        match self.role {
+        let frame_style = self.tool_frame_style();
+        let content_width = if frame_style.is_some() && width >= 3 {
+            width - 2
+        } else {
+            width
+        };
+        let start = out.len();
+        let result = match self.role {
             Role::ToolCall => self.tool.as_ref()?.view.draw_request(
-                width,
+                content_width,
                 show_tool_output,
                 self.expanded,
                 out,
             ),
-            Role::Tool => self.tool.as_ref()?.view.draw_result(
-                width,
-                show_tool_output,
-                self.expanded,
-                &self.text,
-                out,
-            ),
+            Role::Tool | Role::Error if self.tool_preview_name().is_some() => {
+                self.tool.as_ref()?.view.draw_result(
+                    content_width,
+                    show_tool_output,
+                    self.expanded,
+                    &self.text,
+                    self.role == Role::Error,
+                    out,
+                )
+            }
+            _ => None,
+        };
+        if result.is_some()
+            && let Some(style) = frame_style
+        {
+            frame_tool_rows(out, start, width, style);
+        }
+        result
+    }
+
+    fn tool_frame_style(&self) -> Option<Style> {
+        let tool = self.tool.as_ref()?;
+        match (&tool.view, self.role) {
+            (ToolView::Typed(TypedView::Bash { status, .. }), Role::ToolCall) => {
+                Some(bash_style(*status))
+            }
+            (ToolView::Typed(TypedView::StrReplace { .. }), Role::ToolCall)
+            | (ToolView::Typed(TypedView::WriteFile { .. }), Role::ToolCall) => {
+                Some(edit_style(Color::DarkGrey))
+            }
+            (ToolView::Result { name }, Role::Tool) if name == "bash" => {
+                Some(bash_style(BashStatus::Success))
+            }
+            (ToolView::Result { name }, Role::Error) if name == "bash" => {
+                Some(bash_style(BashStatus::Failed))
+            }
             _ => None,
         }
     }
@@ -390,12 +489,20 @@ impl ToolView {
         out: &mut Vec<RenderedLine>,
     ) -> Option<()> {
         match self {
-            ToolView::Typed(TypedView::StrReplace { path, removed, added }) => {
-                ToolHeader::new(&format!("→ str_replace {path}")).push(width, out);
+            ToolView::Typed(TypedView::StrReplace {
+                path,
+                removed,
+                added,
+            }) => {
+                ToolHeader::new(&format!("→ str_replace {path}")).push_with_style(
+                    width,
+                    out,
+                    edit_header_style(),
+                );
                 // The model sends one old/new pair rather than a contextual diff,
                 // so the removed block comes first and the added block after it.
-                DiffSide::new("- ", Color::Red, removed).draw(width, out);
-                DiffSide::new("+ ", Color::Green, added).draw(width, out);
+                DiffSide::with_style("- ", edit_style(Color::Red), removed).draw(width, out);
+                DiffSide::with_style("+ ", edit_style(Color::Green), added).draw(width, out);
             }
             ToolView::Typed(TypedView::WriteFile {
                 path,
@@ -405,21 +512,36 @@ impl ToolView {
             }) => {
                 // The arguments contain the whole file, so show the path and size
                 // instead: a 4 KiB source file would otherwise fill the transcript.
-                ToolHeader::new(&format!("→ write_file {path}")).push(width, out);
+                ToolHeader::new(&format!("→ write_file {path}")).push_with_style(
+                    width,
+                    out,
+                    edit_header_style(),
+                );
                 ToolNote::new(&format!(
                     "  +{lines} {}, {} bytes",
                     if *lines == 1 { "line" } else { "lines" },
                     format_count(*bytes)
                 ))
-                .push(width, out);
+                .push_with_style(width, out, edit_style(Color::DarkGrey));
                 if show_tool_output {
-                    if let Some(preview) = preview.as_deref().filter(|preview| !preview.is_empty()) {
-                        DiffSide::new("+ ", Color::Green, preview).draw(width, out);
+                    if let Some(preview) = preview.as_deref().filter(|preview| !preview.is_empty())
+                    {
+                        HardLines::with_style(preview, "+ ", edit_style(Color::Green))
+                            .draw(width, out);
                     }
                 }
             }
-            ToolView::Typed(TypedView::Bash { command }) => command.draw("bash", width, show_tool_output, expanded, out),
-            ToolView::Typed(TypedView::Subagent { agent, task }) => task.draw_subagent(agent, width, show_tool_output, out),
+            ToolView::Typed(TypedView::Bash { command, status }) => command.draw(
+                "bash",
+                width,
+                show_tool_output,
+                expanded,
+                bash_style(*status),
+                out,
+            ),
+            ToolView::Typed(TypedView::Subagent { agent, task }) => {
+                task.draw_subagent(agent, width, show_tool_output, out)
+            }
             _ => return None,
         }
         Some(())
@@ -432,6 +554,7 @@ impl ToolView {
         show_tool_output: bool,
         expanded: bool,
         text: &str,
+        is_error: bool,
         out: &mut Vec<RenderedLine>,
     ) -> Option<()> {
         let name = match self {
@@ -455,18 +578,45 @@ impl ToolView {
             lines.len().min(TOOL_PREVIEW_LINES)
         };
         if shown == 0 {
-            ToolNote::new("  │ (no output)").push(width, out);
+            ToolNote::new("  │ (no output)").push_with_style(
+                width,
+                out,
+                bash_style(if is_error {
+                    BashStatus::Failed
+                } else {
+                    BashStatus::Success
+                }),
+            );
         } else {
-            let body: Vec<String> = lines[..shown].iter().map(|line| (*line).to_string()).collect();
-            HardLines::new(&body, "│ ", Color::DarkGrey).draw(width, out);
+            let body: Vec<String> = lines[..shown]
+                .iter()
+                .map(|line| (*line).to_string())
+                .collect();
+            HardLines::with_style(
+                &body,
+                "│ ",
+                bash_style(if is_error {
+                    BashStatus::Failed
+                } else {
+                    BashStatus::Success
+                }),
+            )
+            .draw(width, out);
         }
 
         let hidden = lines.len().saturating_sub(shown);
         if hidden > 0 {
-            ToolNote::new(&format!("  ▸ {hidden} more lines · click to expand"))
-                .push(width, out);
+            ToolNote::new(&format!(
+                "  {} {hidden} more lines · Ctrl-] expand",
+                if is_error { "!" } else { "▸" }
+            ))
+            .push(width, out);
         } else if expanded && lines.len() > TOOL_PREVIEW_LINES {
-            ToolNote::new("  ▾ click to collapse").push(width, out);
+            ToolNote::new(&format!(
+                "  {} Ctrl-] collapse",
+                if is_error { "!" } else { "▾" }
+            ))
+            .push(width, out);
         }
         Some(())
     }
@@ -480,6 +630,7 @@ impl Command {
         width: usize,
         show_tool_output: bool,
         expanded: bool,
+        style: Style,
         out: &mut Vec<RenderedLine>,
     ) {
         let header = if self.first.is_empty() {
@@ -488,17 +639,17 @@ impl Command {
             format!("→ {name} {}", self.first)
         };
         let clipped = clip_to_width(&header, width) != header;
-        ToolHeader::new(&header).push(width, out);
+        ToolHeader::new(&header).push_with_style(width, out, style);
         let expanded = expanded || show_tool_output;
 
         if self.line_count == 1 {
             if clipped {
                 if expanded {
-                    HardLines::new(&[self.first.clone()], "│ ", Color::DarkGrey).draw(width, out);
-                    ToolNote::new("  ▾ click to collapse").push(width, out);
+                    HardLines::with_style(&[self.first.clone()], "│ ", style).draw(width, out);
+                    ToolNote::new("  Ctrl-] collapse").push(width, out);
                 } else {
                     ToolNote::new(&format!(
-                        "  ▸ {} chars · click to expand",
+                        "  ▸ {} chars · Ctrl-] expand",
                         format_count(self.total_chars)
                     ))
                     .push(width, out);
@@ -516,19 +667,17 @@ impl Command {
         } else {
             body.len().min(TOOL_PREVIEW_LINES.saturating_sub(1))
         };
-        HardLines::new(&body[..shown], "│ ", Color::DarkGrey).draw(width, out);
+        HardLines::with_style(&body[..shown], "│ ", style).draw(width, out);
 
         let undrawn = self.line_count.saturating_sub(1 + shown);
         if expanded {
             if undrawn > 0 {
-                ToolNote::new(&format!("  ▾ click to collapse · {undrawn} lines not stored"))
-                    .push(width, out);
+                ToolNote::new(&format!("  {undrawn} more lines · Ctrl-] expand")).push(width, out);
             } else {
-                ToolNote::new("  ▾ click to collapse").push(width, out);
+                ToolNote::new("  Ctrl-] collapse").push(width, out);
             }
         } else if undrawn > 0 {
-            ToolNote::new(&format!("  ▸ {undrawn} more lines · click to expand"))
-                .push(width, out);
+            ToolNote::new(&format!("  ▸ {undrawn} more lines · Ctrl-] expand")).push(width, out);
         }
     }
 
@@ -574,15 +723,34 @@ impl<'a> ToolHeader<'a> {
     }
 
     fn push(&self, width: usize, out: &mut Vec<RenderedLine>) {
+        self.push_with_style(
+            width,
+            out,
+            Style::fg(Color::Cyan).merge(Style {
+                bold: true,
+                ..Style::default()
+            }),
+        );
+    }
+
+    fn push_with_style(&self, width: usize, out: &mut Vec<RenderedLine>, style: Style) {
         ToolRow::new(
             self.text,
-            Style::fg(Color::Cyan).merge(Style {
+            style.merge(Style {
                 bold: true,
                 ..Style::default()
             }),
         )
         .push(width, out);
     }
+}
+
+fn edit_header_style() -> Style {
+    Style::fg(Color::Cyan).merge(Style {
+        bg: Some(EDIT_BACKGROUND),
+        bold: true,
+        ..Style::default()
+    })
 }
 
 /// A dim note under a tool row: a preview, a count, or an expansion marker.
@@ -596,7 +764,11 @@ impl<'a> ToolNote<'a> {
     }
 
     fn push(&self, width: usize, out: &mut Vec<RenderedLine>) {
-        ToolRow::new(self.text, Style::fg(Color::DarkGrey)).push(width, out);
+        self.push_with_style(width, out, Style::fg(Color::DarkGrey));
+    }
+
+    fn push_with_style(&self, width: usize, out: &mut Vec<RenderedLine>, style: Style) {
+        ToolRow::new(self.text, style).push(width, out);
     }
 }
 
@@ -611,30 +783,42 @@ impl<'a> ToolRow<'a> {
     }
 
     fn push(&self, width: usize, out: &mut Vec<RenderedLine>) {
+        self.push_with_style(width, out, self.style);
+    }
+
+    fn push_with_style(&self, width: usize, out: &mut Vec<RenderedLine>, style: Style) {
         out.push(RenderedLine {
-            spans: vec![Span::new(clip_with_ellipsis(self.text, width), self.style)],
+            spans: vec![Span::new(clip_with_ellipsis(self.text, width), style)],
         });
+        if style.bg.is_some() {
+            let line = out.last_mut().expect("just pushed tool row");
+            fill_background(&mut line.spans, width, style);
+        }
     }
 }
 
 /// One side of a `str_replace` diff, capped to [`DIFF_LINES`] rows.
 pub(crate) struct DiffSide<'a> {
     marker: &'a str,
-    color: Color,
+    style: Style,
     lines: &'a [String],
 }
 
 impl<'a> DiffSide<'a> {
-    fn new(marker: &'a str, color: Color, lines: &'a [String]) -> Self {
-        Self { marker, color, lines }
+    fn with_style(marker: &'a str, style: Style, lines: &'a [String]) -> Self {
+        Self {
+            marker,
+            style,
+            lines,
+        }
     }
 
     fn draw(&self, width: usize, out: &mut Vec<RenderedLine>) {
         let shown = self.lines.len().min(DIFF_LINES);
-        HardLines::new(&self.lines[..shown], self.marker, self.color).draw(width, out);
+        HardLines::with_style(&self.lines[..shown], self.marker, self.style).draw(width, out);
         if shown < self.lines.len() {
             ToolNote::new(&format!("  … {} more lines", self.lines.len() - shown))
-                .push(width, out);
+                .push_with_style(width, out, self.style);
         }
     }
 }
@@ -643,24 +827,36 @@ impl<'a> DiffSide<'a> {
 pub(crate) struct HardLines<'a> {
     lines: &'a [String],
     marker: &'a str,
-    color: Color,
+    style: Style,
 }
 
 impl<'a> HardLines<'a> {
     pub(crate) fn new(lines: &'a [String], marker: &'a str, color: Color) -> Self {
-        Self { lines, marker, color }
+        Self::with_style(lines, marker, Style::fg(color))
+    }
+
+    pub(crate) fn with_style(lines: &'a [String], marker: &'a str, style: Style) -> Self {
+        Self {
+            lines,
+            marker,
+            style,
+        }
     }
 
     pub(crate) fn draw(&self, width: usize, out: &mut Vec<RenderedLine>) {
-        let style = Style::fg(self.color);
-        let prefix = vec![Span::new(clip_to_width(self.marker, width.saturating_sub(1).max(1)), style)];
+        let prefix = vec![Span::new(
+            clip_to_width(self.marker, width.saturating_sub(1).max(1)),
+            self.style,
+        )];
         let prefix_width = spans_width(&prefix);
         let available = width.saturating_sub(prefix_width).max(1);
 
         for line in self.lines {
             let expanded = expand_tabs(line);
             if expanded.is_empty() {
-                out.push(RenderedLine { spans: prefix.clone() });
+                let mut spans = prefix.clone();
+                fill_background(&mut spans, width, self.style);
+                out.push(RenderedLine { spans });
                 continue;
             }
             let mut rest = expanded;
@@ -668,14 +864,60 @@ impl<'a> HardLines<'a> {
                 let (head, tail) = split_str_at_width(&rest, available);
                 let mut spans = prefix.clone();
                 if !head.is_empty() {
-                    push_span_merged(&mut spans, Span::new(head, style));
+                    push_span_merged(&mut spans, Span::new(head, self.style));
                 }
+                fill_background(&mut spans, width, self.style);
                 out.push(RenderedLine { spans });
                 if tail.is_empty() {
                     break;
                 }
                 rest = tail;
             }
+        }
+    }
+}
+
+fn frame_tool_rows(out: &mut Vec<RenderedLine>, start: usize, width: usize, style: Style) {
+    let inner_width = width.saturating_sub(2);
+    for line in &mut out[start..] {
+        let used = spans_width(&line.spans);
+        if used < inner_width {
+            push_span_merged(
+                &mut line.spans,
+                Span::new(" ".repeat(inner_width - used), style),
+            );
+        }
+        let mut spans = Vec::with_capacity(line.spans.len() + 2);
+        spans.push(Span::new("│", style));
+        spans.extend(std::mem::take(&mut line.spans));
+        spans.push(Span::new("│", style));
+        line.spans = spans;
+    }
+    let horizontal = "─".repeat(inner_width);
+    out.insert(
+        start,
+        RenderedLine {
+            spans: vec![
+                Span::new("┌", style),
+                Span::new(horizontal.clone(), style),
+                Span::new("┐", style),
+            ],
+        },
+    );
+    out.push(RenderedLine {
+        spans: vec![
+            Span::new("└", style),
+            Span::new(horizontal, style),
+            Span::new("┘", style),
+        ],
+    });
+}
+
+fn fill_background(spans: &mut Vec<Span>, width: usize, style: Style) {
+    if style.bg.is_some() {
+        let used = spans_width(spans);
+        if used < width {
+            push_span_merged(spans, Span::new(" ".repeat(width - used), style));
         }
     }
 }
@@ -764,6 +1006,11 @@ pub enum PickerKind {
     Sessions,
     Rewind,
     Models,
+    /// Saved providers offered by `/provider`.
+    Providers,
+    /// Models fetched as the next step of `/provider`.
+    ProviderModels,
+    Effort,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -771,6 +1018,15 @@ pub struct Picker {
     pub kind: PickerKind,
     pub items: Vec<SessionChoice>,
     pub selected: usize,
+}
+
+/// A model-managed background process shown in the same panel as user shells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedJobRow {
+    pub id: String,
+    pub command: String,
+    pub status: String,
+    pub log: String,
 }
 
 /// Selection state for the background shells panel.
@@ -962,14 +1218,29 @@ pub enum Update {
     Rewind(Vec<SessionChoice>),
     /// Replaces the model picker contents (`id` is the model name).
     Models(Vec<SessionChoice>),
+    /// Replaces the effort picker contents (`id` is the canonical effort level).
+    Effort {
+        items: Vec<SessionChoice>,
+        selected: usize,
+    },
     CloseSessions,
     Busy(bool),
+    BackgroundJobs(Vec<ManagedJobRow>),
     Todos(Todos),
     /// A steering message reached the model; rendered where it landed.
-    Steered { text: String },
+    Steered {
+        text: String,
+    },
     SubagentStarted(SubagentRow),
-    SubagentEvent { id: String, event: SubagentEventView },
-    SubagentFinished { id: String, steps: usize, stopped: Option<String> },
+    SubagentEvent {
+        id: String,
+        event: SubagentEventView,
+    },
+    SubagentFinished {
+        id: String,
+        steps: usize,
+        stopped: Option<String>,
+    },
     /// A tool call is waiting for permission; answered with [`Action::Permission`].
     Permission {
         tool: String,
@@ -1240,7 +1511,11 @@ impl Todos {
         let Some(main) = &self.main_owner else {
             return self.done_of();
         };
-        let items: Vec<&TodoRow> = self.items.iter().filter(|item| &item.owner == main).collect();
+        let items: Vec<&TodoRow> = self
+            .items
+            .iter()
+            .filter(|item| &item.owner == main)
+            .collect();
         if items.is_empty() {
             None
         } else {
@@ -1260,6 +1535,8 @@ pub enum Action {
     /// The user pressed Enter while a turn was running. The input has been
     /// cleared and the text should be handed to the running turn.
     Steer(String),
+    /// Copy a completed transcript selection to the terminal clipboard.
+    Copy(String),
     Quit,
     /// Interrupt an in-progress model turn (ESC while busy).
     Interrupt,
@@ -1270,20 +1547,27 @@ pub enum Action {
     /// a stop — the work keeps running and the turn carries on, so the caller must
     /// not touch the cancel token.
     Background,
+    /// Stop the selected managed background job.
+    KillManagedJob(String),
     /// Toggle collapse of a thinking entry at the given index.
     ToggleCollapse(usize),
     /// The user chose a session in the picker.
     PickSession(String),
     /// The user chose a message to rewind to, identified by its `seq`.
     PickRewind(i64),
+    /// The user chose a provider in the `/provider` picker.
+    PickProvider(String),
+    /// The user chose a model in the `/provider` model picker.
+    PickProviderModel(String),
+    /// The user dismissed a provider selection popup with Escape.
+    CancelProvider,
     /// The user chose a model in the `/models` picker (`id` is the model name).
     PickModel(String),
+    /// The user chose a level in the `/effort` picker.
+    PickEffort(String),
     /// The agent creation form reached Done and the user pressed a key to
     /// confirm saving. The caller saves the agent and clears the form.
     AgentFormDone,
-    /// Release (or re-acquire) mouse capture so the terminal's own drag-select
-    /// and copy shortcuts work instead of being consumed by the TUI.
-    ToggleMouseCapture,
     /// Answer an open permission prompt.
     Permission(Approval),
     /// Answer an open administrative request with the key the user pressed.
@@ -1384,4 +1668,3 @@ pub struct SubagentRow {
     pub steps: usize,
     pub last: String,
 }
-

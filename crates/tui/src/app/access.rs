@@ -56,6 +56,10 @@ impl App {
         self.thinking
     }
 
+    pub fn effort_status(&self) -> Option<&str> {
+        self.effort_status.as_deref()
+    }
+
     pub fn stream(&self) -> bool {
         self.stream
     }
@@ -70,6 +74,12 @@ impl App {
         self.mouse_capture = enabled;
     }
 
+    /// Text selected by the most recent completed drag, if any.
+    #[cfg(test)]
+    pub(crate) fn selection(&self) -> Option<&str> {
+        self.transcript_snapshot.selection.as_deref()
+    }
+
     pub fn context_usage(&self) -> Option<&ContextUsage> {
         self.context_usage.as_ref()
     }
@@ -79,13 +89,34 @@ impl App {
         self.show_tool_output
     }
 
+    /// Synchronized model-job view; local user shells remain owned by `Shells`.
+    pub fn set_managed_jobs(&mut self, jobs: Vec<ManagedJobRow>) {
+        self.managed_jobs = jobs;
+        let total = self.shells.shells().len() + self.managed_jobs.len();
+        if let Some(panel) = self.shells_panel.as_mut() {
+            panel.selected = panel.selected.min(total.saturating_sub(1));
+        }
+    }
+
+    pub fn total_background_jobs(&self) -> usize {
+        self.shells.shells().len() + self.managed_jobs.len()
+    }
+
+    pub fn managed_jobs(&self) -> &[ManagedJobRow] {
+        &self.managed_jobs
+    }
+
     pub fn shells(&self) -> &Shells {
         &self.shells
     }
 
-    /// How many background shells are still running.
     pub fn running_shells(&self) -> usize {
         self.shells.running()
+            + self
+                .managed_jobs
+                .iter()
+                .filter(|job| job.status == "running")
+                .count()
     }
 
     /// The model's TODO list as last pushed by the binary.
@@ -305,7 +336,7 @@ impl App {
     /// Scrolls one docked section by `delta` rows, clamped to its content.
     pub(crate) fn scroll_panel_section(&mut self, section: PanelSection, delta: isize) {
         let max = match section {
-                    PanelSection::Todos => self.todos_section.max_scroll,
+            PanelSection::Todos => self.todos_section.max_scroll,
             PanelSection::Subagents => self.subagents.len().saturating_mul(2),
             PanelSection::Decisions => {
                 let count = self
@@ -403,7 +434,8 @@ impl App {
         if form.step != AgentFormStep::Done {
             return None;
         }
-        let mut agent = match agents::Agent::new(&form.name, &form.system_prompt, &form.description) {
+        let mut agent = match agents::Agent::new(&form.name, &form.system_prompt, &form.description)
+        {
             Ok(agent) => agent,
             Err(_) => {
                 // Unreachable: the name is validated before the form advances.
@@ -604,7 +636,11 @@ impl App {
     /// installed skill names so the user can pick instead of typing them; after
     /// `/mcp ` it switches to that command's verbs for the same reason.
     pub fn command_menu(&self) -> Option<CommandMenu<'_>> {
-        if self.command_dismissed || self.picker.is_some() || self.shells_panel.is_some() || self.agent_form.is_some() {
+        if self.command_dismissed
+            || self.picker.is_some()
+            || self.shells_panel.is_some()
+            || self.agent_form.is_some()
+        {
             return None;
         }
         if let Some(query) = self.skill_query() {
@@ -624,10 +660,7 @@ impl App {
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let items: Vec<&CommandEntry> = scored
-            .into_iter()
-            .map(|(_, _, entry)| entry)
-            .collect();
+        let items: Vec<&CommandEntry> = scored.into_iter().map(|(_, _, entry)| entry).collect();
         if items.is_empty() {
             return None;
         }
@@ -647,10 +680,7 @@ impl App {
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let items: Vec<&CommandEntry> = scored
-            .into_iter()
-            .map(|(_, _, entry)| entry)
-            .collect();
+        let items: Vec<&CommandEntry> = scored.into_iter().map(|(_, _, entry)| entry).collect();
         if items.is_empty() {
             return None;
         }
@@ -670,10 +700,7 @@ impl App {
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let items: Vec<&CommandEntry> = scored
-            .into_iter()
-            .map(|(_, _, entry)| entry)
-            .collect();
+        let items: Vec<&CommandEntry> = scored.into_iter().map(|(_, _, entry)| entry).collect();
         if items.is_empty() {
             return None;
         }
@@ -790,5 +817,4 @@ impl App {
         self.mention_selected = 0;
         self.mention_dismissed = false;
     }
-
 }

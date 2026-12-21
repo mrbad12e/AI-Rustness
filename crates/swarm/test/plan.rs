@@ -50,7 +50,9 @@ fn plan(tasks: Vec<ProposedTask>) -> ProposedPlan {
 fn refuse(plan: Submitted, context: &Context) -> Refused {
     match plan {
         Submitted::Json(json) => match parse_plan(&json) {
-            Ok(plan) => validate_plan(&plan, context).expect_err("the plan should have been refused"),
+            Ok(plan) => {
+                validate_plan(&plan, context).expect_err("the plan should have been refused")
+            }
             Err(refused) => refused,
         },
         Submitted::Plan(plan) => {
@@ -87,7 +89,10 @@ fn a_minimal_task_is_accepted_with_its_defaults_filled_in() {
     assert_eq!(only.workspace_mode, WorkspaceMode::SharedReadonly);
     assert!(only.agent.is_none() && only.provider.is_none() && only.model.is_none());
     assert_eq!(only.budget, Budget::default());
-    assert_eq!(accepted.total_requests(), u64::from(Budget::default().requests));
+    assert_eq!(
+        accepted.total_requests(),
+        u64::from(Budget::default().requests)
+    );
 }
 
 #[test]
@@ -149,7 +154,11 @@ fn dependencies_decide_execution_order_without_renaming_the_tasks() {
     // coordinator reorders; the ids stay the proposal's.
     let accepted = validate_plan(&plan(vec![second, task("Read the code")]), &context()).unwrap();
     let ids: Vec<&str> = accepted.tasks.iter().map(|task| task.id.as_str()).collect();
-    assert_eq!(ids, vec!["t2", "t1"], "t1 must run before t2 even though it was proposed second");
+    assert_eq!(
+        ids,
+        vec!["t2", "t1"],
+        "t1 must run before t2 even though it was proposed second"
+    );
     assert_eq!(accepted.tasks[0].index, 1);
     assert_eq!(accepted.tasks[1].depends_on, vec!["t2".to_string()]);
 }
@@ -158,11 +167,8 @@ fn dependencies_decide_execution_order_without_renaming_the_tasks() {
 fn a_repeated_dependency_is_a_set_not_a_multiplicity() {
     let mut dependent = task("Summarise");
     dependent.depends_on = vec![0, 0];
-    let accepted = validate_plan(
-        &plan(vec![task("Read the code"), dependent]),
-        &context(),
-    )
-    .unwrap();
+    let accepted =
+        validate_plan(&plan(vec![task("Read the code"), dependent]), &context()).unwrap();
     assert_eq!(accepted.tasks[1].depends_on, vec!["t1".to_string()]);
 }
 
@@ -172,7 +178,11 @@ fn a_repeated_dependency_is_a_set_not_a_multiplicity() {
 fn a_payload_that_is_not_a_plan_is_refused_before_validation() {
     let refused = refuse(Submitted::Json("{not json".to_string()), &context());
     assert_eq!(refused.codes(), vec!["malformed-plan"]);
-    assert!(refused.audit().contains("could not be read"), "{}", refused.audit());
+    assert!(
+        refused.audit().contains("could not be read"),
+        "{}",
+        refused.audit()
+    );
 }
 
 #[test]
@@ -199,7 +209,11 @@ fn a_title_must_be_present_bounded_and_unique() {
     too_long.title = "x".repeat(121);
     let refused = refuse(plan(vec![too_long]).into(), &context());
     assert_eq!(refused.codes(), vec!["bad-title"]);
-    assert!(refused.audit().contains("121-character title"), "{}", refused.audit());
+    assert!(
+        refused.audit().contains("121-character title"),
+        "{}",
+        refused.audit()
+    );
 
     let mut empty = task("x");
     empty.title = "   ".to_string();
@@ -207,9 +221,16 @@ fn a_title_must_be_present_bounded_and_unique() {
     assert!(refused.has("bad-title"));
 
     // Two tasks reading `Fix the parser` are unaddressable in a digest.
-    let refused = refuse(plan(vec![task("Fix the parser"), task("fix the PARSER")]).into(), &context());
+    let refused = refuse(
+        plan(vec![task("Fix the parser"), task("fix the PARSER")]).into(),
+        &context(),
+    );
     assert_eq!(refused.codes(), vec!["duplicate-title"]);
-    assert!(refused.audit().contains("t2 repeats the title of t1"), "{}", refused.audit());
+    assert!(
+        refused.audit().contains("t2 repeats the title of t1"),
+        "{}",
+        refused.audit()
+    );
 }
 
 #[test]
@@ -236,7 +257,11 @@ fn an_agent_that_is_not_installed_is_refused_with_the_list_of_ones_that_are() {
     proposed.agent = Some("nonexistent".to_string());
     let refused = refuse(plan(vec![proposed]).into(), &context());
     assert_eq!(refused.codes(), vec!["unknown-agent"]);
-    assert!(refused.audit().contains("explorer"), "the known agents: {}", refused.audit());
+    assert!(
+        refused.audit().contains("explorer"),
+        "the known agents: {}",
+        refused.audit()
+    );
 }
 
 #[test]
@@ -317,7 +342,10 @@ fn a_write_capability_needs_a_scope_and_a_run_that_allows_writing() {
     let mut scoped = proposed;
     scoped.write_scopes = vec!["src/components/**".to_string()];
     let accepted = validate_plan(&plan(vec![scoped]), &enabled).unwrap();
-    assert_eq!(accepted.tasks[0].write_scopes, vec!["src/components/**".to_string()]);
+    assert_eq!(
+        accepted.tasks[0].write_scopes,
+        vec!["src/components/**".to_string()]
+    );
     assert!(!accepted.tasks[0].exclusive);
 
     // A worktree is still refused: Slice F has not built creation or cleanup yet.
@@ -395,7 +423,11 @@ fn a_workspace_cannot_leave_the_project_root() {
         proposed.workspace_mode = WorkspaceMode::IsolatedWorktree;
         proposed.workspace = Some(path.to_string());
         let refused = refuse(plan(vec![proposed]).into(), &enabled);
-        assert!(refused.has(code), "{path:?} should be {code}: {}", refused.audit());
+        assert!(
+            refused.has(code),
+            "{path:?} should be {code}: {}",
+            refused.audit()
+        );
     }
 }
 
@@ -441,7 +473,11 @@ fn a_plan_is_measured_against_the_run_budget_not_only_against_each_task() {
         .collect();
     let refused = refuse(plan(greedy).into(), &context());
     assert!(refused.has("run-over-budget"), "{}", refused.audit());
-    assert!(refused.audit().contains("192 model request(s)"), "{}", refused.audit());
+    assert!(
+        refused.audit().contains("192 model request(s)"),
+        "{}",
+        refused.audit()
+    );
     // Requests and wall seconds are separate totals, so both report; collapsing them
     // into one line would hide one. Tool calls are exactly *at* the 320 cap here, so
     // they are not over it — the boundary is inclusive, as a cap should be.
@@ -493,7 +529,11 @@ fn a_cycle_is_refused_and_named_rather_than_silently_dropped() {
     let refused = refuse(plan(vec![a, b, c]).into(), &context());
     assert_eq!(refused.codes(), vec!["cyclic-plan"]);
     // The path, not just "there is a cycle": a model can fix a named loop.
-    assert!(refused.audit().contains("t1 -> t3 -> t2 -> t1"), "{}", refused.audit());
+    assert!(
+        refused.audit().contains("t1 -> t3 -> t2 -> t1"),
+        "{}",
+        refused.audit()
+    );
 }
 
 // --- the audit ------------------------------------------------------------
@@ -548,7 +588,10 @@ fn every_fault_is_reported_in_one_pass_and_the_audit_names_each_one() {
         refused.audit()
     );
     let audit = refused.audit();
-    assert!(audit.starts_with("refused plan: unknown-agent (t1 "), "{audit}");
+    assert!(
+        audit.starts_with("refused plan: unknown-agent (t1 "),
+        "{audit}"
+    );
     assert!(audit.contains("; zero-budget (t2 "), "{audit}");
 }
 

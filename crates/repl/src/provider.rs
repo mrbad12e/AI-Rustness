@@ -14,9 +14,23 @@ pub(super) fn prompt_new_provider(
     if base_url.is_empty() {
         return Ok(None);
     }
+    let adapter = prompt(
+        "Choose adapter (0 OpenAI-compatible, 1 OpenAI Responses, 2 Anthropic, 3 Gemini): ",
+    )?;
+    let dialect = match adapter.trim() {
+        "0" => chat::Dialect::OpenAi,
+        "1" => chat::Dialect::Responses,
+        "2" => chat::Dialect::Anthropic,
+        "3" => chat::Dialect::Gemini,
+        _ => {
+            observer.error("Invalid adapter choice.");
+            return Ok(None);
+        }
+    };
     let api_key = prompt("Input api key (blank for none): ")?;
-    let saved_path = save_provider_config(&name, &base_url, &api_key)
-        .map_err(|error| anyhow::anyhow!("{}", error))?;
+    let saved_path =
+        crate::config::save_provider_config_as(&name, &base_url, &api_key, Some(dialect))
+            .map_err(|error| anyhow::anyhow!("{}", error))?;
     observer.info(&format!(
         "Saved provider '{}' to {}.",
         name,
@@ -138,16 +152,7 @@ pub(super) async fn handle_provider_command(
             return Ok(());
         }
         return switch_to_model(
-            session,
-            api_key,
-            store,
-            &provider,
-            &base_url,
-            dialect,
-            model,
-            None,
-            new_key,
-            observer,
+            session, api_key, store, &provider, &base_url, dialect, model, None, new_key, observer,
         );
     };
 

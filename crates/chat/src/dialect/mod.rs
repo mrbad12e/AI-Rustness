@@ -55,6 +55,7 @@ pub(crate) struct Request<'a> {
     pub stream: bool,
     pub thinking: bool,
     pub effort: Option<chat_protocol::ThinkingEffort>,
+    pub reasoning_adapter: Option<chat_protocol::ReasoningAdapter>,
     /// The tool specs, already filtered to the ones this turn may use.
     pub tools: &'a [ToolSpec],
     /// `auto` or `required` — the harness's own vocabulary, translated per dialect.
@@ -236,8 +237,24 @@ pub(crate) fn chat_completions_disabled(failure: &Failure) -> bool {
     {
         return true;
     }
+    let mentions_chat = body.contains("chat/completions") || body.contains("chat completions");
+    // Some gateways refuse with a generic `404 unsupported_endpoint` and spell
+    // the reason only in prose ("This service only supports the Responses API",
+    // "does not support Chat Completions"). Match that together with the chat
+    // endpoint or its Responses replacement so an unrelated 404 is still not
+    // mistaken for a retired route.
+    let mentions_replacement = mentions_chat || body.contains("responses");
+    let unsupported = body.contains("unsupported_endpoint")
+        || body.contains("unsupported")
+        || body.contains("does not support")
+        || body.contains("not supported")
+        || body.contains("only supports")
+        || body.contains("不支持");
+    if mentions_replacement && unsupported {
+        return true;
+    }
     status == 404
-        && (body.contains("chat/completions") || body.contains("chat completions"))
+        && mentions_chat
         && (body.contains("not found") || body.contains("no such") || body.contains("disabled"))
 }
 
@@ -263,7 +280,9 @@ pub(crate) fn dialect_plan(
     format: Option<&ResponseFormat>,
     api_key: &str,
 ) -> Result<Box<dyn Plan>, Failure> {
-    dialect_plan_with_cap(wire, model, base_url, history, options, tools, format, api_key, None)
+    dialect_plan_with_cap(
+        wire, model, base_url, history, options, tools, format, api_key, None,
+    )
 }
 
 /// [`dialect_plan`] with an explicit output ceiling, for the caller that needs one.
@@ -286,6 +305,7 @@ pub(crate) fn dialect_plan_with_cap(
         stream: options.stream,
         thinking: options.thinking,
         effort: options.effort.filter(|_| options.thinking),
+        reasoning_adapter: options.reasoning_adapter,
         tools,
         tool_choice: &options.tool_choice,
         format,

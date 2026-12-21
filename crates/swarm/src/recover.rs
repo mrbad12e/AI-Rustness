@@ -102,7 +102,16 @@ pub fn recover(store: &mut Store, run_id: &str) -> Result<Recovery> {
             "reason": "the process that owned these attempts is gone",
         });
         store
-            .append_event(run_id, "", "", "", "coordinator", "recover", "run_recovered", &payload)
+            .append_event(
+                run_id,
+                "",
+                "",
+                "",
+                "coordinator",
+                "recover",
+                "run_recovered",
+                &payload,
+            )
             .context("recording the recovery")?;
     }
     Ok(recovery)

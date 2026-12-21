@@ -13,12 +13,15 @@ fn mcp_mentions_attach_the_server_and_report_it() {
     assert_eq!(expanded.mcp_servers, vec!["fs"]);
     assert!(expanded.text.contains("<mcp name=\"fs\">"));
     assert!(expanded.text.contains("mcp__fs__read_file — Read a file."));
-    assert!(expanded.text.contains("mcp__fs__list_dir — List a directory."));
+    assert!(
+        expanded
+            .text
+            .contains("mcp__fs__list_dir — List a directory.")
+    );
     // The prompt itself is left intact.
     assert!(expanded.text.starts_with("use @mcp:fs to look"));
     cleanup(&dir);
 }
-
 
 /// An unknown server warns and attaches nothing: a mention cannot invent a
 /// capability, and silently attaching an empty block would tell the model it has
@@ -36,7 +39,6 @@ fn an_unknown_mcp_server_warns() {
     cleanup(&dir);
 }
 
-
 /// `mcp:` is a namespace, never a path, so a file literally named `mcp:fs` must
 /// not be mistaken for a server.
 #[test]
@@ -52,7 +54,6 @@ fn mcp_targets_never_resolve_as_paths() {
     assert!(expanded.warnings[0].contains("no MCP server"));
     cleanup(&dir);
 }
-
 
 /// A server description is untrusted text from a third party; it must not be able
 /// to close the block and continue as harness prose.
@@ -76,7 +77,6 @@ fn an_mcp_description_cannot_close_the_block() {
     cleanup(&dir);
 }
 
-
 /// A server mentioned twice attaches once but is still reported once.
 #[test]
 fn a_repeated_mcp_mention_attaches_once() {
@@ -89,7 +89,6 @@ fn a_repeated_mcp_mention_attaches_once() {
     assert_eq!(expanded.mcp_servers, vec!["fs"]);
     cleanup(&dir);
 }
-
 
 /// `mcpfs` (no colon) and `mcp:fs/../x` are ordinary path-looking targets, not
 /// server references.
@@ -107,5 +106,3 @@ fn only_the_colon_form_names_a_server() {
 }
 
 // ------------------------------------------------------------------ queries
-
-

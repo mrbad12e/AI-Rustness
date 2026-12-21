@@ -30,6 +30,28 @@ fn effort_inherits_unless_overridden() {
     }
 }
 
+/// The child inherits the parent's whole option set, not just its level: a
+/// field added to `SessionOptions` must not silently stop at the delegation.
+#[test]
+fn the_child_inherits_every_parent_option() {
+    let mut parent = chat_protocol::SessionOptions::default();
+    parent.set_effort("medium").unwrap();
+    parent.reasoning_adapter = Some(chat_protocol::ReasoningAdapter::Nemotron);
+    parent.stream = false;
+    parent.tool_choice = "required".into();
+    parent.max_output_tokens = Some(4096);
+    let child = SubagentRequest::parse(&json!({"agent":"explorer","task":"t"}))
+        .unwrap()
+        .child_options(&parent)
+        .unwrap();
+    assert_eq!(child.effort, parent.effort);
+    assert_eq!(child.reasoning_adapter, parent.reasoning_adapter);
+    assert_eq!(child.stream, parent.stream);
+    assert_eq!(child.tool_choice, parent.tool_choice);
+    assert_eq!(child.max_output_tokens, parent.max_output_tokens);
+    assert_eq!(child.retry_attempts, parent.retry_attempts);
+}
+
 #[test]
 fn task_and_agent_are_required() {
     let error = SubagentRequest::parse(&json!({"agent": "explorer"})).unwrap_err();

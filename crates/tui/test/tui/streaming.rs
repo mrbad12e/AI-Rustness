@@ -14,7 +14,6 @@ fn streamed_deltas_extend_one_entry_and_end_closes_it() {
     assert_eq!(app.entries()[1].text, "!");
 }
 
-
 #[test]
 fn streamed_thinking_is_separate_from_assistant_text() {
     let mut app = App::new("t");
@@ -28,6 +27,32 @@ fn streamed_thinking_is_separate_from_assistant_text() {
     assert_eq!(app.entries()[1].text, "answer");
 }
 
+#[test]
+fn collapsed_thinking_stays_collapsed_for_later_streamed_blocks() {
+    let mut app = App::new("t");
+    app.apply(Update::ThinkingDelta("first reasoning".to_string()));
+    app.apply(Update::ThinkingEnd);
+    app.toggle_collapse(0);
+    assert!(app.entries()[0].collapsed);
+
+    // A steer starts a new provider response and therefore a new reasoning
+    // entry. It should inherit the user's explicit collapse preference.
+    app.apply(Update::ThinkingDelta("follow-up reasoning".to_string()));
+    assert_eq!(app.entries().len(), 2);
+    assert!(app.entries()[1].collapsed);
+}
+
+#[test]
+fn expanding_thinking_makes_following_blocks_expanded() {
+    let mut app = App::new("t");
+    app.apply(Update::ThinkingDelta("first reasoning".to_string()));
+    app.apply(Update::ThinkingEnd);
+    app.toggle_collapse(0);
+    app.toggle_collapse(0);
+
+    app.apply(Update::ThinkingDelta("follow-up reasoning".to_string()));
+    assert!(!app.entries()[1].collapsed);
+}
 
 #[test]
 fn tool_calls_are_visible_before_results() {
@@ -46,7 +71,6 @@ fn tool_calls_are_visible_before_results() {
     assert_eq!(app.entries()[0].text, r#"read_file({"path":"x"})"#);
     assert_eq!(app.entries()[1].role, Role::Tool);
 }
-
 
 #[test]
 fn tool_output_is_hidden_until_ctrl_o_and_errors_always_show() {
@@ -82,5 +106,3 @@ fn tool_output_is_hidden_until_ctrl_o_and_errors_always_show() {
     });
     assert!(rendered(&app).contains("missing"));
 }
-
-

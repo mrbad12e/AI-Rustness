@@ -158,10 +158,7 @@ command = ""
 #[test]
 fn parse_bare_workflow_is_list() {
     assert_eq!(WorkflowCommand::parse(""), WorkflowCommand::List);
-    assert_eq!(
-        WorkflowCommand::parse("   "),
-        WorkflowCommand::List
-    );
+    assert_eq!(WorkflowCommand::parse("   "), WorkflowCommand::List);
 }
 
 #[test]
@@ -296,10 +293,7 @@ fn draft_from_history_excludes_failed_and_ephemeral_and_includes_plain() {
         .iter()
         .map(|(c, r)| (c.as_str(), r.as_str()))
         .collect();
-    assert!(excluded.contains(&(
-        "cd /tmp && ls",
-        "depends on shell-local or temporary state"
-    )));
+    assert!(excluded.contains(&("cd /tmp && ls", "depends on shell-local or temporary state")));
     assert!(excluded.contains(&("grep -r secret .", "command failed")));
     assert!(excluded.contains(&(
         "export PASSWORD=hunter2",

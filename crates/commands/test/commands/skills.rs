@@ -9,12 +9,30 @@ fn skill_names_must_not_escape_the_skills_directory() {
             "skill_path accepted unsafe name {bad:?}"
         );
     }
-    assert!(store
-        .skill_path("find-skills")
-        .unwrap()
-        .ends_with("find-skills/SKILL.md"));
+    assert!(
+        store
+            .skill_path("find-skills")
+            .unwrap()
+            .ends_with("find-skills/SKILL.md")
+    );
 }
 
+#[test]
+fn skill_store_resolves_project_copy_before_global_copy() -> anyhow::Result<()> {
+    let scratch = std::env::temp_dir().join(format!("project-skills-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    let project = SkillStore::for_project(&scratch);
+    let global = SkillStore::at(scratch.join("global-skills"));
+    fs::create_dir_all(project.dir().join("review"))?;
+    fs::write(project.skill_path("review")?, "project skill")?;
+    fs::create_dir_all(global.dir().join("review"))?;
+    fs::write(global.skill_path("review")?, "global skill")?;
+    let (resolved, scope) = SkillStore::resolve_store(&project, &global, "review")?.unwrap();
+    assert_eq!(scope, SkillScope::Project);
+    assert_eq!(resolved.read("review")?, "project skill");
+    fs::remove_dir_all(scratch)?;
+    Ok(())
+}
 
 #[test]
 fn skill_description_reads_front_matter() {
@@ -27,7 +45,6 @@ fn skill_description_reads_front_matter() {
     assert_eq!(SkillStore::skill_description("# no front matter\n"), "");
     assert_eq!(SkillStore::skill_description("---\nname: demo\n---\n"), "");
 }
-
 
 #[test]
 fn an_invocation_prompt_carries_the_skill_instructions_and_the_task() {
@@ -49,14 +66,10 @@ fn an_invocation_prompt_carries_the_skill_instructions_and_the_task() {
     assert!(prompt.contains("check the diff"), "{prompt}");
     assert!(task_at > prompt.find("Read the diff.").unwrap(), "{prompt}");
     // The directory is named so the model can read files the skill ships with.
-    assert!(
-        prompt.contains("/home/x/.agents/skills/review"),
-        "{prompt}"
-    );
+    assert!(prompt.contains("/home/x/.agents/skills/review"), "{prompt}");
     // And the scope is explicit: a skill is a procedure, not a permission.
     assert!(prompt.contains("do not grant"), "{prompt}");
 }
-
 
 #[test]
 fn skill_text_cannot_close_its_own_block() {
@@ -73,7 +86,6 @@ fn skill_text_cannot_close_its_own_block() {
     // Exactly one real closer: the wrapper's own.
     assert_eq!(prompt.matches("</skill>").count(), 1, "{prompt}");
 }
-
 
 #[test]
 fn the_transcript_line_names_the_skill_and_shortens_a_long_task() {
@@ -96,7 +108,6 @@ fn the_transcript_line_names_the_skill_and_shortens_a_long_task() {
     assert!(line.chars().count() < 110, "{line}");
 }
 
-
 #[test]
 fn a_missing_skill_is_an_error_before_any_turn_could_run() {
     // The resolution happens in `commands`, so a typo costs no model request and
@@ -108,7 +119,6 @@ fn a_missing_skill_is_an_error_before_any_turn_could_run() {
     assert!(error.contains("No skill named"), "{error}");
     assert!(error.contains("/skill list"), "{error}");
 }
-
 
 #[test]
 fn skills_text_handles_an_empty_list() {
@@ -122,5 +132,3 @@ fn skills_text_handles_an_empty_list() {
     assert!(text.contains("find-skills"));
     assert!(text.contains("Discovers skills"));
 }
-
-

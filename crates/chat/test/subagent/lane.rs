@@ -4,7 +4,10 @@ use super::*;
 fn a_lane_narrows_a_child_without_losing_the_notes_bus() {
     // A web researcher should not be handed the repository, but it must still be
     // able to read and write the notes that make a delegation a shared effort.
-    let available: Vec<String> = tools::tools().iter().map(|spec| spec.name.to_string()).collect();
+    let available: Vec<String> = tools::tools()
+        .iter()
+        .map(|spec| spec.name.to_string())
+        .collect();
     let refs: Vec<&str> = available.iter().map(String::as_str).collect();
     let web = tools::subagent_tools_scoped(&refs, SubagentScope::Web);
     assert!(web.contains(&"web_fetch"));
@@ -20,5 +23,3 @@ fn a_lane_narrows_a_child_without_losing_the_notes_bus() {
 }
 
 // --------------------------------------------------------------- the reports
-
-

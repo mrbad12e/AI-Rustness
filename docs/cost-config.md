@@ -107,16 +107,13 @@ safe to share.
 
 ### Thinking effort
 
-Use `cargo run -- --effort low` for faster replies, or set `effort = "low"`
-in `.agents/config.toml` for new sessions. Levels are `low`, `medium` and
-`high`. `thinking = false` disables the configured level. An explicit CLI level
-enables thinking and overrides config or saved session settings, including on
-`--resume`. `--effort default` restores the original thinking-on request;
-`--effort off` clears the level and disables extended thinking. Settings persist.
+Levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`; provider/model support comes from `$HOME/.agents/api.json` (or the other documented metadata files). If no matching entry exists, the picker offers no named levels and thinking uses the provider's default. `thinking = false`
+If a saved or CLI effort is not present in the metadata, it is ignored for the request and the provider default is used. An explicit CLI level enables thinking and overrides config or saved session settings, including on `--resume`.
+`--effort default` restores the original thinking-on request; `--effort off`
+disables thinking while retaining the selected level for `/thinking on`.
+Settings persist.
 
-In the REPL or TUI use `/thinking low`, `/thinking medium`, `/thinking high`
-or `/thinking default`. `/thinking off` pauses thinking; `/thinking on` restores
-the selected level.
+`/effort` reports the requested selection and the endpoint's effective capability when known. A switch-only adapter (including the currently supported Qwen3 templates) reports that effort control is unavailable and thinking is only on/off; mapped levels report what the adapter actually sends. This describes the request shape, not whether a provider or gateway honors it. Thinking is off, so no active effort mapping is shown. `none` asks for no reasoning where supported; `/thinking off` is the independent kill switch.
 
 Sub-agents inherit the current thinking switch and level, even when changing
 models. The `subagent` tool can override both for one delegation, for example
@@ -124,10 +121,10 @@ models. The `subagent` tool can override both for one delegation, for example
 
 OpenAI-compatible chat requests use [model-specific reasoning adapters](providers.md#chat-completions-reasoning-adapters).
 Some templates support only an on/off switch. Unknown models keep the legacy
-request format. Anthropic and Gemini use thinking budgets of 1,024, 8,192 and 16,384
-tokens respectively for low, medium and high. These are not time limits.
-Models may ignore or reject a level or require reasoning even when off. Use
-`default` if the endpoint does not accept the extra setting.
+request format. Anthropic and Gemini 2.5 use provider-specific thinking budgets;
+Gemini 3+ uses discrete thinking levels. These are not time limits. Models may
+ignore, clamp, or reject a level or require reasoning even when off. Use `default`
+if the endpoint does not accept the extra setting.
 
 ### Everything is optional, and absence means "no opinion"
 

@@ -54,7 +54,10 @@ fn a_report_is_one_entry_whose_first_line_is_the_title() {
         text.contains("\n2026-12-08T06:00:00Z ok"),
         "every run row is kept: {text}"
     );
-    assert!(!text.contains("\n    "), "the formatter's indent is trimmed: {text}");
+    assert!(
+        !text.contains("\n    "),
+        "the formatter's indent is trimmed: {text}"
+    );
 }
 
 #[test]
@@ -64,7 +67,11 @@ fn a_second_report_replaces_the_first_instead_of_stacking() {
     push_schedule_report(&mut app, &["first report".to_string()]);
     push_schedule_report(&mut app, &["second report".to_string()]);
     let entries = transcript(&app);
-    assert_eq!(entries.len(), 1, "the old report must not survive: {entries:?}");
+    assert_eq!(
+        entries.len(),
+        1,
+        "the old report must not survive: {entries:?}"
+    );
     assert_eq!(entries[0].1, "second report");
 }
 
@@ -74,12 +81,19 @@ fn a_confirmation_before_a_report_is_not_erased() {
     // *first* report after a plain `Info` row would still be a second entry — so
     // what matters is that the confirmation is still there afterwards.
     let mut app = App::new("test");
-    app.apply(Update::Info("Added schedule 'nightly' (mode propose).".to_string()));
-    push_schedule_report(&mut app, &["nightly  task  every 1440m  enabled".to_string()]);
+    app.apply(Update::Info(
+        "Added schedule 'nightly' (mode propose).".to_string(),
+    ));
+    push_schedule_report(
+        &mut app,
+        &["nightly  task  every 1440m  enabled".to_string()],
+    );
     let entries = transcript(&app);
     let texts: Vec<&str> = entries.iter().map(|(_, text)| text.as_str()).collect();
     assert!(
-        texts.iter().any(|text| text.contains("Added schedule 'nightly'")),
+        texts
+            .iter()
+            .any(|text| text.contains("Added schedule 'nightly'")),
         "the confirmation was erased: {texts:?}"
     );
     assert!(

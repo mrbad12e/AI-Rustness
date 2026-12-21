@@ -45,13 +45,12 @@ fn filesystem_server() -> McpInfo {
     )
 }
 
-
-mod paths;
 mod agent_mentions;
 mod images;
 mod mcp_mentions;
-mod tokens;
+mod paths;
 mod ranking;
-mod walking;
 mod skills;
+mod tokens;
+mod walking;
 mod workflows;

@@ -23,7 +23,6 @@ fn an_entry_with_a_summary_injects_only_the_summary() {
     assert!(block.contains("crates/tools/src/sandbox.rs"), "{block}");
 }
 
-
 #[test]
 fn an_entry_without_a_summary_falls_back_to_its_first_sentence() {
     // Every file written before `summary:` existed has to keep working.
@@ -39,8 +38,9 @@ fn an_entry_without_a_summary_falls_back_to_its_first_sentence() {
         )
         .unwrap();
     let block = store::render_memory_block(&memory.all());
-    assert!(block.contains("The store crate needs no network."), "{block}");
+    assert!(
+        block.contains("The store crate needs no network."),
+        "{block}"
+    );
     assert!(!block.contains("90s"), "{block}");
 }
-
-

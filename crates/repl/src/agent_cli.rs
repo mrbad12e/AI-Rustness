@@ -37,10 +37,7 @@ fn workspace_readable(rules: &[permissions::Rule], cwd: &str) -> bool {
         return true;
     }
     let policy = permissions::Policy::new().with_rules(rules.to_vec());
-    let probe = permissions::Action::read_file(format!(
-        "{}/probe",
-        cwd.trim_end_matches('/')
-    ));
+    let probe = permissions::Action::read_file(format!("{}/probe", cwd.trim_end_matches('/')));
     policy
         .allows(&probe)
         .map(|verdict| verdict == permissions::Verdict::Allowed)
@@ -66,9 +63,10 @@ pub fn activate_agent(
     store: &mut Store,
     observer: &mut dyn ChatObserver,
 ) -> Result<bool> {
-    let agent_store = AgentStore::open()?;
-    let agent = match agent_store.get(agent_name)? {
-        Some(agent) => agent,
+    let project_root = std::path::Path::new(&current_session.cwd);
+    let global_store = AgentStore::open()?;
+    let agent = match AgentStore::resolve(project_root, &global_store, agent_name)? {
+        Some((agent, _scope)) => agent,
         None => {
             observer.warning(&format!("Agent '{}' not found.", agent_name));
             return Ok(false);
@@ -288,4 +286,3 @@ pub fn window_suffix(window: Option<usize>) -> String {
         None => String::new(),
     }
 }
-

@@ -11,12 +11,12 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 use agents::AgentStore;
+use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header::AUTHORIZATION};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
 use commands::WorkflowStore;
 
 #[cfg(test)]
@@ -29,7 +29,19 @@ mod integration_tests;
 
 const INDEX_HTML: &str = include_str!("static/index.html");
 const APP_JS: &str = include_str!("static/app.js");
+const API_JS: &str = include_str!("static/api.js");
+const AGENTS_JS: &str = include_str!("static/agents.js");
+const WORKFLOWS_JS: &str = include_str!("static/workflows.js");
+const MCP_JS: &str = include_str!("static/mcp.js");
+const PERMISSIONS_JS: &str = include_str!("static/permissions.js");
+const METADATA_JS: &str = include_str!("static/metadata.js");
+const METADATA_FORMAT_JS: &str = include_str!("static/metadata_format.js");
 const STYLE_CSS: &str = include_str!("static/style.css");
+const BASE_CSS: &str = include_str!("static/styles/base.css");
+const LAYOUT_CSS: &str = include_str!("static/styles/layout.css");
+const FORMS_CSS: &str = include_str!("static/styles/forms.css");
+const METADATA_CSS: &str = include_str!("static/styles/metadata.css");
+const RESPONSIVE_CSS: &str = include_str!("static/styles/responsive.css");
 
 pub const DEFAULT_PORT: u16 = 8787;
 
@@ -70,12 +82,23 @@ pub fn router(config: Config) -> Router {
     let state = AppState {
         config: config.clone(),
     };
-    let api = api::router()
-        .layer(middleware::from_fn_with_state(state.clone(), require_token));
+    let api = api::router().layer(middleware::from_fn_with_state(state.clone(), require_token));
     Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
+        .route("/api.js", get(api_js))
+        .route("/agents.js", get(agents_js))
+        .route("/workflows.js", get(workflows_js))
+        .route("/mcp.js", get(mcp_js))
+        .route("/permissions.js", get(permissions_js))
+        .route("/metadata.js", get(metadata_js))
+        .route("/metadata_format.js", get(metadata_format_js))
         .route("/style.css", get(style_css))
+        .route("/styles/base.css", get(base_css))
+        .route("/styles/layout.css", get(layout_css))
+        .route("/styles/forms.css", get(forms_css))
+        .route("/styles/metadata.css", get(metadata_css))
+        .route("/styles/responsive.css", get(responsive_css))
         .nest("/api", api)
         .with_state(state)
 }
@@ -85,17 +108,70 @@ async fn index() -> impl IntoResponse {
 }
 
 async fn app_js() -> impl IntoResponse {
+    javascript(APP_JS)
+}
+
+async fn api_js() -> impl IntoResponse {
+    javascript(API_JS)
+}
+
+async fn agents_js() -> impl IntoResponse {
+    javascript(AGENTS_JS)
+}
+
+async fn workflows_js() -> impl IntoResponse {
+    javascript(WORKFLOWS_JS)
+}
+
+async fn mcp_js() -> impl IntoResponse {
+    javascript(MCP_JS)
+}
+
+async fn permissions_js() -> impl IntoResponse {
+    javascript(PERMISSIONS_JS)
+}
+
+async fn metadata_js() -> impl IntoResponse {
+    javascript(METADATA_JS)
+}
+
+async fn metadata_format_js() -> impl IntoResponse {
+    javascript(METADATA_FORMAT_JS)
+}
+
+fn javascript(contents: &'static str) -> impl IntoResponse {
     (
         [(axum::http::header::CONTENT_TYPE, "application/javascript")],
-        APP_JS,
+        contents,
     )
 }
 
 async fn style_css() -> impl IntoResponse {
-    (
-        [(axum::http::header::CONTENT_TYPE, "text/css")],
-        STYLE_CSS,
-    )
+    css(STYLE_CSS)
+}
+
+async fn base_css() -> impl IntoResponse {
+    css(BASE_CSS)
+}
+
+async fn layout_css() -> impl IntoResponse {
+    css(LAYOUT_CSS)
+}
+
+async fn forms_css() -> impl IntoResponse {
+    css(FORMS_CSS)
+}
+
+async fn metadata_css() -> impl IntoResponse {
+    css(METADATA_CSS)
+}
+
+async fn responsive_css() -> impl IntoResponse {
+    css(RESPONSIVE_CSS)
+}
+
+fn css(contents: &'static str) -> impl IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE, "text/css")], contents)
 }
 
 /// Checks `HARNESS_WEB_TOKEN` on every `/api` request. Both the bare token and
@@ -109,7 +185,10 @@ async fn require_token(State(state): State<AppState>, request: Request, next: Ne
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
     let allowed = supplied.is_some_and(|value| {
-        value == token || value.strip_prefix("Bearer ").is_some_and(|rest| rest == token)
+        value == token
+            || value
+                .strip_prefix("Bearer ")
+                .is_some_and(|rest| rest == token)
     });
     if allowed {
         next.run(request).await

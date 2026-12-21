@@ -21,7 +21,6 @@ fn the_plan_parser_reads_every_verb_and_ignores_malformed_lines() {
     assert!(matches!(&plan.verdicts[1], Verdict::Retire { id, .. } if id == &second.id));
 }
 
-
 #[test]
 fn a_reply_with_no_decisions_is_an_error_not_a_quiet_no_op() {
     // A garbled reply that looked like "nothing to do" would be indistinguishable
@@ -36,20 +35,33 @@ fn a_reply_with_no_decisions_is_an_error_not_a_quiet_no_op() {
     assert!(plan.is_empty(), "{:?}", plan.verdicts);
 }
 
-
 #[test]
 fn applying_a_plan_rewrites_merges_and_retires() {
     // End to end through the real files, because that is where the invariants live.
     let dir = project();
     let memory = memory_for(&dir);
-    let keep = memory.add("project", "fact", "kept body", "", None).unwrap();
+    let keep = memory
+        .add("project", "fact", "kept body", "", None)
+        .unwrap();
     // Distinct lengths matter: `MemoryFile::parse` derives an id from the body for a
     // file with no header, so two equal-length bodies would collide on the path.
     let absorbed = memory
-        .add("project", "fact", "an absorbed body that is longer", "", None)
+        .add(
+            "project",
+            "fact",
+            "an absorbed body that is longer",
+            "",
+            None,
+        )
         .unwrap();
     let stale = memory
-        .add("project", "fact", "a stale body that is longest of all", "", None)
+        .add(
+            "project",
+            "fact",
+            "a stale body that is longest of all",
+            "",
+            None,
+        )
         .unwrap();
     let orientation = memorize::orient(&memory);
     // No `KEEP` for `keep`: a `MERGE` that starts from an entry already decided
@@ -77,5 +89,3 @@ fn applying_a_plan_rewrites_merges_and_retires() {
     assert_eq!(live[0].merged_from, vec![absorbed.id.clone()]);
     assert_eq!(live[0].summary, "merged summary");
 }
-
-

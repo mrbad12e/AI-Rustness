@@ -1,8 +1,6 @@
 use super::*;
 
-use commands::{
-    LOOP_DONE, LoopRequest, loop_continuation, loop_is_done, loop_is_stuck,
-};
+use commands::{LOOP_DONE, LoopRequest, loop_continuation, loop_is_done, loop_is_stuck};
 
 /// Two readings of one transcript, kept together because the loop needs both.
 ///

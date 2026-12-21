@@ -138,5 +138,3 @@ fn a_turn_holding_only_a_nameless_call_keeps_its_text_and_no_call_list() {
     assert!(history[2].tool_calls.is_none());
     assert_eq!(history[2].content.as_deref(), Some("I will look into it."));
 }
-
-

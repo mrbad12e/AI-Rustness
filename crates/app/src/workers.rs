@@ -71,8 +71,8 @@ pub fn read(path: &std::path::Path) -> Result<Roster, String> {
     if !path.is_file() {
         return Ok(Roster::new());
     }
-    let text = fs::read_to_string(path)
-        .map_err(|error| format!("reading {}: {error}", path.display()))?;
+    let text =
+        fs::read_to_string(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
     parse(&text).map_err(|error| format!("{}: {error}", path.display()))
 }
 
