@@ -31,14 +31,14 @@ impl AgentStore {
         Ok(Self { dir })
     }
 
-    /// Opens a store in the project's `.agents/agents` directory.
-    /// The path is explicit so storage does not infer context from process cwd.
+    /// Opens a store in the project's `.agents/agents` directory. The path is
+    /// explicit so storage never infers context from the process cwd.
     pub fn for_project(project_root: &Path) -> Self {
         Self::at(project_root.join(".agents").join("agents"))
     }
 
-    /// Resolves project-first for activation while preserving explicit stores for
-    /// all writes. Project definitions shadow global definitions of the same name.
+    /// Project-first, so a project definition shadows a global one of the same
+    /// name. Writes always go through an explicit store.
     pub fn resolve(
         project_root: &Path,
         global: &AgentStore,
@@ -57,7 +57,6 @@ impl AgentStore {
         Self { dir }
     }
 
-    /// Returns the directory this store reads from and writes to.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -102,8 +101,8 @@ impl AgentStore {
         read_agent_file(&path).map(Some)
     }
 
-    /// Persists an agent, creating or overwriting its definition file. The
-    /// stored `updated_at` is refreshed; the caller's copy is left untouched.
+    /// Persists an agent, overwriting its file. The stored `updated_at` is
+    /// refreshed; the caller's copy is left untouched.
     pub fn save(&self, agent: &Agent) -> Result<()> {
         validate_name(&agent.name)?;
         fs::create_dir_all(&self.dir)
@@ -114,7 +113,7 @@ impl AgentStore {
         let mut json = serde_json::to_string_pretty(&agent)?;
         json.push('\n');
 
-        // Write to a temporary file and rename so an interrupted save cannot
+        // Written to a temporary file and renamed, so an interrupted save cannot
         // leave a half-written definition behind.
         let path = agent.path(&self.dir);
         let temporary = self

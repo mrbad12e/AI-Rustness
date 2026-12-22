@@ -8,10 +8,9 @@ use std::time::{Duration, Instant};
 /// The `[administration]` settings, installed once at startup from the **user's**
 /// `~/.agents/config.toml`.
 ///
-/// A process-wide handle for the same reason `disabled_tools` is one: the turn
-/// loop, the tool catalog and `/admin` must agree, and `execute_tool`'s
-/// signature stays stable. Never set from the project file — that file may
-/// narrow access, not grant it.
+/// A process-wide handle for the same reason `disabled_tools` is one: the turn loop, the
+/// tool catalog and `/admin` must agree, and `execute_tool`'s signature stays stable.
+/// Never set from the project file — that file may narrow access, not grant it.
 static ADMIN: OnceLock<AdminSettings> = OnceLock::new();
 
 /// Installs the settings. The first call wins; a second is a no-op.
@@ -26,9 +25,8 @@ pub fn admin_settings() -> &'static AdminSettings {
 
 /// Renders the result of one request as a `key=value` line the model can parse.
 ///
-/// A target with whitespace in it (a `privileged` command line) is quoted: the
-/// line's whole point is that the model can split it without guessing, and
-/// `target=sudo -n apt-get install jq status=...` cannot be split.
+/// A target with whitespace in it (a `privileged` command line) is quoted, because the
+/// line's whole point is that the model can split it without guessing.
 fn quoted_target(target: &str) -> String {
     if target.chars().any(char::is_whitespace) {
         format!("{target:?}")
@@ -44,9 +42,8 @@ pub fn admin_enabled() -> bool {
 
 /// Renders one administrative request for the transcript and the audit log.
 ///
-/// A fixed key=value line rather than prose, because the model reads it back and
-/// must be able to tell "the user did it" from "the user refused" without
-/// interpreting a sentence.
+/// A fixed key=value line rather than prose, because the model reads it back and must
+/// tell "the user did it" from "the user refused" without interpreting a sentence.
 pub fn admin_result(
     operation: AdminOperation,
     target: &str,
@@ -64,10 +61,9 @@ pub fn admin_result(
 
 /// A package manager this build knows how to drive in `os-managed` mode.
 ///
-/// The set is closed on purpose. Each variant is one program with one fixed
-/// argument list per operation, so "which package manager" can never become
-/// "which command line": the model chooses an operation and a target, and this
-/// type chooses the rest.
+/// The set is closed on purpose. Each variant is one program with one fixed argument
+/// list per operation, so "which package manager" can never become "which command
+/// line": the model chooses an operation and a target, and this type chooses the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageManager {
     AptGet,
@@ -77,8 +73,8 @@ pub enum PackageManager {
 }
 
 impl PackageManager {
-    /// Every manager [`PackageManager::parse`] accepts, in the order `/admin`
-    /// and an error message list them.
+    /// Every manager [`PackageManager::parse`] accepts, in the order `/admin` and an
+    /// error message list them.
     pub const ALL: [PackageManager; 4] = [Self::AptGet, Self::Dnf, Self::Pacman, Self::Zypper];
 
     /// The config/`sudoers` spelling, which is also the program name.
@@ -91,9 +87,9 @@ impl PackageManager {
         }
     }
 
-    /// Parses a config value, tolerating the common short spellings (`apt`,
-    /// `yum`). Anything else is `None`, so a typo is a warning rather than a
-    /// silent fallback to a manager this host does not have.
+    /// Parses a config value, tolerating the common short spellings (`apt`, `yum`).
+    /// Anything else is `None`, so a typo is a warning rather than a silent fallback to
+    /// a manager this host does not have.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "apt" | "apt-get" | "aptget" => Some(Self::AptGet),
@@ -106,9 +102,9 @@ impl PackageManager {
 
     /// Picks a manager from the text of `/etc/os-release`.
     ///
-    /// `ID` is tried before `ID_LIKE`, because a derivative (`linuxmint`) names
-    /// its own family in `ID_LIKE` and a distribution that lists several parents
-    /// should be read in the order it wrote them.
+    /// `ID` is tried before `ID_LIKE`, because a derivative (`linuxmint`) names its own
+    /// family in `ID_LIKE` and a distribution that lists several parents should be read
+    /// in the order it wrote them.
     pub fn detect(os_release: &str) -> Option<Self> {
         let field = |key: &str| {
             os_release
@@ -149,25 +145,24 @@ impl PackageManager {
 
     /// The program `operation` runs, before the privilege wrapper.
     ///
-    /// A service is restarted by `systemctl` on every distribution this build
-    /// knows a package manager for, so that one is not the manager at all — a
-    /// restart command sent to `apt-get` would be a bug with a root prompt.
+    /// A service is restarted by `systemctl` on every distribution this build knows a
+    /// package manager for, so that one is not the manager at all — a restart command
+    /// sent to `apt-get` would be a bug with a root prompt.
     fn operation_program(self, operation: AdminOperation) -> &'static str {
         match operation {
             AdminOperation::InstallPackage => self.as_str(),
             AdminOperation::RestartService => "systemctl",
-            // `os_plan` refuses this kind before it gets here: the argv of a
-            // `privileged` request is the model's, not this table's.
+            // `os_plan` refuses this kind before it gets here: the argv of a `privileged`
+            // request is the model's, not this table's.
             AdminOperation::RunCommand => unreachable!("os_plan refuses run_command"),
         }
     }
 
     /// The arguments after the program, ending with the target.
     ///
-    /// Fixed per operation, and `target` always occupies one argument, never a
-    /// shell word: [`permissions::admin::AdminRequest::validate_target`] has
-    /// already refused whitespace, separators, control characters and a leading
-    /// `-`, so a target here cannot become an option or a second command.
+    /// Fixed per operation, and `target` always occupies one argument, never a shell
+    /// word: [`permissions::admin::AdminRequest::validate_target`] has already refused
+    /// whitespace, separators, control characters and a leading `-`.
     fn operation_args(self, operation: AdminOperation, target: &str) -> Vec<String> {
         let parts: &[&str] = match (self, operation) {
             (Self::AptGet, AdminOperation::InstallPackage) => {
@@ -187,18 +182,16 @@ impl PackageManager {
 
 /// The exact command an `os-managed` request becomes.
 ///
-/// It is built entirely by this module — the model supplies an operation and a
-/// target, never any of these fields — and it is executed directly, not through
-/// a shell.
+/// Built entirely by this module — the model supplies an operation and a target, never
+/// any of these fields — and executed directly, not through a shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OsPlan {
     /// The privilege wrapper, `sudo` in production.
     pub program: String,
     /// Its arguments: `-n`, then the operation's program and its fixed argv.
     pub args: Vec<String>,
-    /// The package manager `os-managed` mode used, for the failure advice. `None`
-    /// for a `privileged` plan, which has no manager: its argv came from the model
-    /// and was approved by a person.
+    /// The package manager `os-managed` mode used, for the failure advice. `None` for a
+    /// `privileged` plan, whose argv came from the model and was approved by a person.
     pub manager: Option<PackageManager>,
     /// One line for the transcript: what is about to run, for a human to read.
     pub summary: String,
@@ -206,9 +199,9 @@ pub struct OsPlan {
 
 /// `auto` (or an empty value) means "detect it"; anything else must parse.
 ///
-/// A configured value that does not parse is an error the model can relay to the
-/// user, not a quiet fallback: running `apt-get` on a host whose config asked for
-/// something else would be the harness deciding to use a manager nobody chose.
+/// A configured value that does not parse is an error the model can relay to the user,
+/// not a quiet fallback: running `apt-get` on a host whose config asked for something
+/// else would be the harness choosing a manager nobody chose.
 pub fn resolve_package_manager(settings: &AdminSettings) -> Result<PackageManager, String> {
     let configured = settings.package_manager.trim();
     if configured.is_empty() || configured.eq_ignore_ascii_case("auto") {
@@ -234,18 +227,17 @@ pub fn resolve_package_manager(settings: &AdminSettings) -> Result<PackageManage
 
 /// Builds the plan for one `privileged` request: a program and its argv words.
 ///
-/// This is the only function that turns model-supplied words into a privileged
-/// argv, so every check lives here as well as at the tool boundary:
+/// The only function that turns model-supplied words into a privileged argv, so every
+/// check lives here as well as at the tool boundary:
 ///
 /// - the program must be a bare name the user listed in `privileged_programs`;
 /// - every argument is one word, re-validated ([`AdminCommand::validated`]);
-/// - the wrapper is `sudo -n` and the environment is cleared by the runner, so
-///   the harness never reads a password and the authentication boundary stays
-///   between the user and the operating system.
+/// - the wrapper is `sudo -n` and the runner clears the environment, so the harness never
+///   reads a password and the authentication boundary stays between the user and the
+///   operating system.
 ///
-/// Refusing an unlisted program is what makes the config a narrowing control: a
-/// model that can name any program has as much authority as the `sudoers` file
-/// grants, and the user's list is the set they have already thought about.
+/// Refusing an unlisted program is what makes the config a narrowing control: a model
+/// that can name any program has as much authority as the `sudoers` file grants.
 pub fn privileged_plan(command: &AdminCommand, settings: &AdminSettings) -> Result<OsPlan, String> {
     AdminCommand::validated(&command.program, &command.args)?;
     if !settings.allows_program(&command.program) {
@@ -273,8 +265,8 @@ pub fn privileged_plan(command: &AdminCommand, settings: &AdminSettings) -> Resu
 
 /// The manager this host declares in `/etc/os-release`.
 ///
-/// A missing or unreadable file is `None` rather than an error: the caller turns
-/// that into one sentence telling the user to set `package_manager`.
+/// A missing or unreadable file is `None` rather than an error: the caller turns that
+/// into one sentence telling the user to set `package_manager`.
 pub fn detected_package_manager() -> Option<PackageManager> {
     let text = std::fs::read_to_string("/etc/os-release").ok()?;
     PackageManager::detect(&text)
@@ -291,8 +283,8 @@ pub fn os_plan_for(
 
 /// Builds the plan for an operation against an explicit manager.
 ///
-/// Separate from [`os_plan_for`] so a test can prove the argv without a
-/// `/etc/os-release` or a `OnceLock`.
+/// Separate from [`os_plan_for`] so a test can prove the argv without a `/etc/os-release`
+/// or a `OnceLock`.
 pub fn os_plan(
     operation: AdminOperation,
     target: &str,
@@ -305,9 +297,8 @@ pub fn os_plan(
             "run_command is built by `privileged_plan`, not by an os-managed plan".to_string(),
         );
     }
-    // Re-validated here, not only at the tool boundary: this is the function that
-    // turns a string into an argument of a privileged command, so it must not
-    // rely on a caller that forgot.
+    // Re-validated here, not only at the tool boundary: this function turns a string into
+    // an argument of a privileged command, so it must not rely on a caller that forgot.
     permissions::admin::AdminRequest::validate_target(target)?;
     let mut args = vec![
         "-n".to_string(),
@@ -340,16 +331,16 @@ const OS_OUTPUT_MAX_CHARS: usize = 4_000;
 
 /// How much of the run's log file is read back, from the end.
 ///
-/// The tail is the part a failed package install explains itself in, so the
-/// head is what is dropped when the log is long.
+/// The tail is the part a failed package install explains itself in, so the head is what
+/// is dropped when the log is long.
 const OS_LOG_MAX_BYTES: u64 = 64 * 1024;
 
 /// The file a run's output goes to.
 ///
-/// A file rather than a pipe: `sudo` starts the command as its own child, so a
-/// killed run can leave a grandchild holding a pipe open and the reader waits
-/// for output that will never come. A file has no such end-of-stream, and it
-/// also means a chatty command cannot block on a full pipe buffer.
+/// A file rather than a pipe: `sudo` starts the command as its own child, so a killed run
+/// can leave a grandchild holding a pipe open and the reader waits for output that will
+/// never come. A file has no such end-of-stream, and a chatty command cannot block on a
+/// full pipe buffer.
 struct Log {
     path: std::path::PathBuf,
     file: std::fs::File,
@@ -377,8 +368,8 @@ impl Log {
         Ok(Self { path, file })
     }
 
-    /// A second handle the child inherits; the original stays open so the file is
-    /// never unlinked while the command is still writing to it.
+    /// A second handle the child inherits; the original stays open so the file is never
+    /// unlinked while the command is still writing to it.
     fn handle(&self) -> std::io::Result<std::fs::File> {
         self.file.try_clone()
     }
@@ -400,9 +391,8 @@ impl Log {
 
 impl Drop for Log {
     fn drop(&mut self) {
-        // The child may still hold a handle, but the entry is ours and the bytes
-        // are unlinked; a leftover file after a test is the one thing this must
-        // not leave behind.
+        // The child may still hold a handle, but the entry is ours: a leftover file after
+        // a test is the one thing this must not leave behind.
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -411,16 +401,14 @@ impl Drop for Log {
 ///
 /// Every property here matters to the security argument:
 ///
-/// - `program` and `args` come from [`os_plan`], so nothing the model wrote can
-///   become a word of the command.
-/// - The environment is cleared (only `PATH`, `LANG` and `LC_ALL` survive), so a
-///   provider key in the harness's environment cannot leak into a root program's
-///   output.
-/// - stdin is closed, so `sudo` can never read a password from the harness's
-///   terminal: `-n` makes it fail instead, which is the whole point. The
+/// - `program` and `args` come from [`os_plan`], so nothing the model wrote can become a
+///   word of the command.
+/// - The environment is cleared (only `PATH`, `LANG` and `LC_ALL` survive), so a provider
+///   key in the harness's environment cannot leak into a root program's output.
+/// - stdin is closed and `-n` makes `sudo` fail instead of reading a password: the
 ///   authentication boundary stays between the user and the operating system.
-/// - The run is bounded by `timeout_secs`, and the child is in its own process
-///   group so a timeout can end the tree `sudo` started.
+/// - The run is bounded by `timeout_secs`, and the child is in its own process group so a
+///   timeout can end the tree `sudo` started.
 pub fn run_os_plan(plan: &OsPlan, timeout_secs: u64) -> Result<OsRun, String> {
     let log = Log::create()?;
     let stdout = log
@@ -493,11 +481,10 @@ pub fn run_os_plan(plan: &OsPlan, timeout_secs: u64) -> Result<OsRun, String> {
 
 /// Ends the child and everything it started.
 ///
-/// `Child::kill` alone is not enough: `sudo` starts the command as its own
-/// child, so the command itself would outlive a timeout. The run is spawned in
-/// its own process group (above), so a negative pid reaches all of it. `libc` is
-/// a Linux-only dependency of this crate, so other Unix targets fall back to
-/// killing the direct child.
+/// `Child::kill` alone is not enough: `sudo` starts the command as its own child, so the
+/// command itself would outlive a timeout. The run is spawned in its own process group, so
+/// a negative pid reaches all of it. `libc` is a Linux-only dependency of this crate, so
+/// other Unix targets fall back to killing the direct child.
 fn kill_tree(child: &mut std::process::Child) {
     #[cfg(target_os = "linux")]
     {

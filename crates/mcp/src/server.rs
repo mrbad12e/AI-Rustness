@@ -1,6 +1,6 @@
 //! The MCP stdio transport: newline-delimited JSON-RPC over a child process's
-//! stdin/stdout, abstracted over `AsyncRead + AsyncWrite` so tests can drive it
-//! with `tokio::io::duplex` and a scripted fake server — no `npx`, no network.
+//! stdin/stdout, abstracted over `AsyncRead + AsyncWrite` so tests can drive it with
+//! `tokio::io::duplex` and a scripted fake server — no `npx`, no network.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,16 +14,16 @@ use tokio::time;
 
 use super::{MCP_CALL_TIMEOUT, MCP_CONNECT_TIMEOUT};
 
-/// Hard cap on `tools/list` pages, so a server that always returns a fresh
-/// cursor cannot spin the client forever.
+/// Hard cap on `tools/list` pages, so a server that always returns a fresh cursor cannot
+/// spin the client forever.
 const MAX_TOOL_LIST_PAGES: usize = 50;
 
 /// The only variables a spawned server inherits.
 ///
-/// Enough to run a normal interpreter (a `PATH` that finds it, a `HOME` that is
-/// *masked by the caller's sandbox if any*, locale, and terminal type), and
-/// nothing that carries a credential: no `KAGGLE_API_TOKEN`, no `SSH_AUTH_SOCK`,
-/// no `DISPLAY`. A server needing a variable declares it in its manifest's `env`.
+/// Enough to run a normal interpreter (a `PATH` that finds it, a `HOME` that is *masked
+/// by the caller's sandbox if any*, locale, and terminal type), and nothing that carries
+/// a credential: no `KAGGLE_API_TOKEN`, no `SSH_AUTH_SOCK`, no `DISPLAY`. A server needing
+/// a variable declares it in its manifest's `env`.
 const SERVER_ENV: &[&str] = &[
     "PATH",
     "HOME",
@@ -40,24 +40,24 @@ const SERVER_ENV: &[&str] = &[
     "PATHEXT",
 ];
 
-/// Shared mutable state between the request path (writes + register pending ids)
-/// and the read loop (parse lines, deliver responses by id).
+/// Shared mutable state between the request path (writes + register pending ids) and the
+/// read loop (parse lines, deliver responses by id).
 #[doc(hidden)]
 pub struct PeerState {
     next_id: Mutex<u64>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
 }
 
-/// One JSON-RPC message per line: sends requests, matches responses by id, and
-/// ignores notifications.
+/// One JSON-RPC message per line: sends requests, matches responses by id, and ignores
+/// notifications.
 pub struct JsonRpcPeer {
     state: Arc<PeerState>,
     writer: Mutex<Box<dyn AsyncWrite + Unpin + Send>>,
 }
 
 impl JsonRpcPeer {
-    /// Wrap a reader/writer pair as a JSON-RPC peer and start the read loop.
-    /// Returns the peer and the read-loop task so the caller can keep both alive.
+    /// Wrap a reader/writer pair as a JSON-RPC peer and start the read loop. Returns the
+    /// peer and the read-loop task so the caller can keep both alive.
     pub fn new(
         reader: impl AsyncRead + Unpin + Send + 'static,
         writer: impl AsyncWrite + Unpin + Send + 'static,
@@ -74,8 +74,8 @@ impl JsonRpcPeer {
         (peer, read_task)
     }
 
-    /// Wrap one duplex stream as both halves: what a test uses to talk to a
-    /// scripted server over a single in-memory pipe.
+    /// Wrap one duplex stream as both halves: what a test uses to talk to a scripted
+    /// server over a single in-memory pipe.
     pub fn split(
         stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     ) -> (Self, tokio::task::JoinHandle<()>) {
@@ -85,9 +85,9 @@ impl JsonRpcPeer {
 
     /// List every tool, following `nextCursor` until it is absent.
     ///
-    /// Pagination is mandatory: a server may return a single page and expect the
-    /// client to ask for the rest. The page count is capped so a server that
-    /// always returns a fresh cursor cannot spin forever.
+    /// Pagination is mandatory: a server may return a single page and expect the client to
+    /// ask for the rest. The page count is capped so a server that always returns a fresh
+    /// cursor cannot spin forever.
     pub async fn tools_list(
         &self,
         timeout: time::Duration,
@@ -146,9 +146,9 @@ impl JsonRpcPeer {
 
         match time::timeout(timeout, rx).await {
             Ok(Ok(value)) => {
-                // A JSON-RPC `error` is a protocol error, distinct from a tool
-                // execution error (`result.isError`). Carry its code and message
-                // so the turn can show `mcp <server>: <code> <message>`.
+                // A JSON-RPC `error` is a protocol error, distinct from a tool execution
+                // error (`result.isError`). Carry its code and message so the turn can
+                // show `mcp <server>: <code> <message>`.
                 if let Some(error) = value.get("error") {
                     if !error.is_null() {
                         let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
@@ -167,9 +167,8 @@ impl JsonRpcPeer {
                 timeout.as_secs()
             )),
             Err(_) => {
-                // The response never arrived. Drop the pending slot; otherwise a
-                // hung server leaks one entry per timed-out call for the life of
-                // the process.
+                // The response never arrived. Drop the pending slot; otherwise a hung
+                // server leaks one entry per timed-out call for the life of the process.
                 self.state.pending.lock().await.remove(&id);
                 Err(format!(
                     "mcp: did not answer {method} within {}s",
@@ -198,8 +197,8 @@ impl JsonRpcPeer {
     }
 }
 
-/// Drive the read loop over `reader`: one JSON object per line, matched to a
-/// pending request by `id`; notifications and unmatched ids are dropped.
+/// Drive the read loop over `reader`: one JSON object per line, matched to a pending
+/// request by `id`; notifications and unmatched ids are dropped.
 pub async fn run_read_loop(reader: impl AsyncRead + Unpin + Send + 'static, state: Arc<PeerState>) {
     let mut reader = BufReader::new(Box::pin(reader));
     let mut line = String::new();
@@ -233,21 +232,19 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    /// Spawn `config.command`, run the initialize handshake, and return the
-    /// server. Fails fast (connect timeout) on a bad command.
+    /// Spawn `config.command`, run the initialize handshake, and return the server. Fails
+    /// fast (connect timeout) on a bad command.
     pub async fn connect(config: &super::config::McpServerConfig) -> Result<Self, String> {
         let mut cmd = Command::new(&config.command);
         cmd.args(&config.args);
         // The environment is an **allowlist**, not an inherited copy.
         //
-        // The harness process carries provider API keys and session sockets, and a
-        // server is arbitrary third-party code that runs with our privileges: it is
-        // spawned without `bwrap`, so `env_clear` is the only thing between a
-        // malicious (or merely curious) server and `config.json`'s keys. This
-        // mirrors `tools::sandbox::apply_sandbox_env`, which clears the environment
-        // for the same reason. A manifest that genuinely needs more says so in its
-        // own `env` map, which is applied after the clear — so a server can be given
-        // what it needs and nothing else.
+        // The harness carries provider API keys and session sockets, and a server is
+        // arbitrary third-party code running with our privileges: it is spawned without
+        // `bwrap`, so `env_clear` is the only thing between a curious or malicious server
+        // and `config.json`'s keys. This mirrors `tools::sandbox::apply_sandbox_env`. A
+        // manifest that genuinely needs more says so in its own `env` map, applied after
+        // the clear.
         cmd.env_clear();
         for name in SERVER_ENV {
             if let Ok(value) = std::env::var(name) {
@@ -258,10 +255,9 @@ impl McpServer {
             cmd.env(k, v);
         }
         let mut child = cmd
-            // A server that is dropped — a failed handshake, a health check, a hub
-            // entry going away — must not linger: the child is arbitrary
-            // third-party code holding our privileges, and its read loop parks a
-            // task for as long as the pipe stays open.
+            // A dropped server — a failed handshake, a health check, a hub entry going
+            // away — must not linger: the child is arbitrary third-party code holding our
+            // privileges, and its read loop parks a task while the pipe stays open.
             .kill_on_drop(true)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -316,8 +312,8 @@ impl McpServer {
         })
     }
 
-    /// List all tools, paginating with `params.cursor` until `nextCursor` is
-    /// absent (pagination is mandatory; cap at 50 pages).
+    /// List all tools, paginating with `params.cursor` until `nextCursor` is absent
+    /// (pagination is mandatory; cap at 50 pages).
     pub async fn tools_list(&mut self) -> Result<Vec<super::convert::McpTool>, String> {
         let mut tools = Vec::new();
         let mut cursor: Option<String> = None;
@@ -359,8 +355,8 @@ impl Drop for McpServer {
     fn drop(&mut self) {
         self._read_task.abort();
         if let Some(mut child) = self._child.take() {
-            // kill_on_drop semantics: kill synchronously so no orphaned server
-            // remains when the harness exits.
+            // kill_on_drop semantics: kill synchronously so no orphaned server remains
+            // when the harness exits.
             let _ = child.start_kill();
         }
     }

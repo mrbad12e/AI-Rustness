@@ -14,17 +14,16 @@ pub(super) const READ_MAX_CHARS: usize = 39_000;
 pub(super) const GREP_LINE_MAX_CHARS: usize = 400;
 
 /// Refusing an oversized file up front matters because the whole file is loaded
-/// before the output is clipped: a 500 MB log or a multi-GB dump spikes RSS and
-/// can trigger the OOM killer (often on the user's editor). Slice such a file
-/// with `bash` (`head`/`tail`) or search it with `grep`.
+/// before the output is clipped: a 500 MB log spikes RSS and can trigger the OOM
+/// killer. Slice such a file with `bash` (`head`/`tail`) or search it with `grep`.
 pub(super) const MAX_READ_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// A tool the dispatcher can run: name, description and JSON Schema.
 ///
-/// `name`/`description` are `Cow` so MCP specs carry runtime-built `mcp__`
-/// aliases while the built-ins borrow static strings. `Serialize` only — the
-/// wire body embeds `ToolSpec` directly, and `Cow<'static, str>` cannot
-/// deserialize without `'de: 'static`.
+/// `name`/`description` are `Cow` so MCP specs carry runtime-built `mcp__` aliases
+/// while the built-ins borrow static strings. Only `Serialize`: the wire body embeds
+/// `ToolSpec` directly, and `Cow<'static, str>` cannot deserialize without
+/// `'de: 'static`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolSpec {
     pub name: Cow<'static, str>,
@@ -60,8 +59,8 @@ impl ToolSpec {
     }
 }
 
-/// Tool definitions for reading, writing, searching, and executing commands.
-/// Implementations enforce the sandbox restrictions configured in `sandbox`.
+/// Tool definitions for reading, writing, searching, and executing commands. The
+/// implementations enforce the sandbox restrictions configured in `sandbox`.
 pub fn tools() -> &'static [ToolSpec] {
     static TOOLS: OnceLock<Vec<ToolSpec>> = OnceLock::new();
     TOOLS.get_or_init(|| {
@@ -247,13 +246,12 @@ pub fn tools() -> &'static [ToolSpec] {
 
 /// The tools a sub-agent run never gets, and why each is gone.
 ///
-/// `subagent` so delegation cannot recurse (`chat::MAX_SUBAGENT_DEPTH == 1` is
-/// the second lock); `decision_ask` and `multiple_ask`
-/// because nobody is watching this run to answer them; `request_admin` because a
-/// delegated child must not be able to ask a human for root operations — a
-/// capability the turn loop also refuses structurally; `list_subagents` because
-/// a child runs a fixed persona; the `background_*` family because a job the
-/// child left running would outlive its turn and hold the leader's grants.
+/// `subagent` so delegation cannot recurse (`chat::MAX_SUBAGENT_DEPTH == 1` is the
+/// second lock); `decision_ask` and `multiple_ask` because nobody is watching this
+/// run to answer them; `request_admin` because a delegated child must not be able to
+/// ask a human for root operations; `list_subagents` because a child runs a fixed
+/// persona; the `background_*` family because a job the child left running would
+/// outlive its turn and hold the leader's grants.
 pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
     "subagent",
     "request_admin",
@@ -267,16 +265,15 @@ pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
 
 /// Tools a **swarm worker** never gets, laid over [`subagent_tools`].
 ///
-/// A worker is one attempt of one task: it is handed its task as the prompt, it runs,
-/// it returns. So it keeps `mailbox_send` and loses `mailbox_recv` (a worker that could
+/// A worker is one attempt of one task: handed its task as the prompt, it runs and
+/// returns. It keeps `mailbox_send` and loses `mailbox_recv` (a worker that could
 /// read would read its peers' mail), `spawn` (a run has one orchestrator), and the
-/// sub-agent family that [`SUBAGENT_EXCLUDED_TOOLS`] already removes.
+/// family [`SUBAGENT_EXCLUDED_TOOLS`] already removes.
 pub const WORKER_EXCLUDED_TOOLS: &[&str] = &["mailbox_recv", "spawn", "swarm_propose_plan"];
 
-/// The tool set a worker attempt may use.
-///
-/// Derived from the same spec list as `subagent_tools`, so a new tool is inherited
-/// (and a project's `disabled_tools` still applies) without a second registration.
+/// The tool set a worker attempt may use: the same spec list as `subagent_tools`, so
+/// a new tool is inherited (and `disabled_tools` still applies) without a second
+/// registration.
 pub fn worker_tools(available: &[&str]) -> Vec<&'static str> {
     subagent_tools(available)
         .into_iter()
@@ -285,23 +282,21 @@ pub fn worker_tools(available: &[&str]) -> Vec<&'static str> {
 }
 
 /// The tool set a sub-agent run may use: the built-in list minus
-/// [`SUBAGENT_EXCLUDED_TOOLS`], the project's disabled tools, and anything the
-/// parent did not have. Derived from the spec list, so a new tool is inherited
-/// without a second registration.
+/// [`SUBAGENT_EXCLUDED_TOOLS`], the project's disabled tools, and anything the parent
+/// did not have.
 pub fn subagent_tools(available: &[&str]) -> Vec<&'static str> {
     subagent_tools_with(available, disabled_tools())
 }
 
-/// [`subagent_tools`] against an explicit disable list, so the filter is
-/// testable without mutating the process-wide set (a test that installed `bash`
-/// as disabled would break every unrelated `execute_tool("bash", …)` call).
+/// [`subagent_tools`] against an explicit disable list, so the filter is testable
+/// without mutating the process-wide set (a test that disabled `bash` would break
+/// every unrelated `execute_tool("bash", …)` call).
 pub fn subagent_tools_with(available: &[&str], disabled: &[String]) -> Vec<&'static str> {
     tools()
         .iter()
         .map(ToolSpec::builtin_name)
-        // A project's `disabled_tools` bounds a child as well as the leader: a
-        // child's list comes from the static spec list, not from the parent's, so
-        // filtering only in `run_turn` would hand it the switched-off tool.
+        // A child's list comes from the static spec list, not the parent's, so
+        // filtering only in `run_turn` would hand it a switched-off tool.
         .filter(|name| !SUBAGENT_EXCLUDED_TOOLS.contains(name))
         .filter(|name| !disabled.iter().any(|off| off == name))
         .filter(|name| available.contains(name))
@@ -310,9 +305,9 @@ pub fn subagent_tools_with(available: &[&str], disabled: &[String]) -> Vec<&'sta
 
 /// Which lane a sub-agent may work in.
 ///
-/// The *tool-list* half of a lane; the agent's permission rules still bound what
-/// a kept tool may touch. It exists so a leader can ask for a web researcher
-/// without also handing it the repository.
+/// The *tool-list* half of a lane; the agent's permission rules still bound what a
+/// kept tool may touch. It exists so a leader can ask for a web researcher without
+/// also handing it the repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubagentScope {
     #[default]
@@ -325,10 +320,9 @@ impl SubagentScope {
     /// Tools that reach the network.
     const WEB: &'static [&'static str] = &["web_fetch", "web_search", "generate_image"];
 
-    /// Tools that read, edit or run against the repository. `background_*`
-    /// belongs here rather than in [`Self::WEB`]: a model that could poll a job
-    /// *and* fetch a URL could move its output off the machine, and keeping the
-    /// lanes apart makes that pairing unreachable by construction.
+    /// Tools that read, edit or run against the repository. `background_*` belongs
+    /// here rather than in [`Self::WEB`]: a model that could poll a job *and* fetch
+    /// a URL could move its output off the machine.
     const LOCAL: &'static [&'static str] = &[
         "read_file",
         "read_lines",

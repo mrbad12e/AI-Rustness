@@ -1,11 +1,10 @@
 //! Wire-level chat types shared by the chat client, commands, and UI layers.
 //!
-//! No HTTP, async runtime, storage, or tool dependencies, so a consumer that only
+//! No HTTP, async runtime, storage, or tool dependencies: a consumer that only
 //! formats history or persists options never compiles the chat client.
 //!
-//! [`Dialect`] lives here rather than in `chat` for the same reason: the session
-//! row stores it, `store` is not allowed to depend on the chat client, and every
-//! layer above the wire has to be able to name it.
+//! [`Dialect`] lives here rather than in `chat` because the session row stores it
+//! and `store` cannot depend on the chat client.
 
 mod dialect;
 mod format;
@@ -36,11 +35,8 @@ pub use options::{
 };
 pub use usage::{TokenUsage, UsageTotals};
 
-/// A positive integer from the environment, or `None`.
-///
-/// A blank, non-numeric, or zero value is ignored rather than obeyed: `0`
-/// attempts would mean "never send the request", which no operator means by
-/// setting it.
+/// A positive integer from the environment, or `None`: a blank, non-numeric or
+/// zero value is ignored, since `0` attempts would mean "never send the request".
 pub(crate) fn parse_positive<T: std::str::FromStr + PartialEq + Default>(value: &str) -> Option<T> {
     let parsed: T = value.trim().parse().ok()?;
     (parsed != T::default()).then_some(parsed)

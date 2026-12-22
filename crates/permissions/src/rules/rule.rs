@@ -21,8 +21,8 @@ impl Decision {
 
 /// A single permission rule: an action kind, a glob pattern, and a decision.
 ///
-/// Stored JSON keeps the historical `{"kind", "pattern", "allow": true|false}`
-/// shape; `"allow": "ask"` adds the third decision.
+/// Stored JSON keeps the historical `{"kind", "pattern", "allow": true|false}` shape;
+/// `"allow": "ask"` adds the third decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
     pub kind: ActionKind,
@@ -120,8 +120,8 @@ impl Rule {
         Self::new(ActionKind::Tool, pattern, Decision::Ask)
     }
 
-    /// Build an allow rule that repeats the exact action, used for an
-    /// "allow in this session" grant.
+    /// Build an allow rule that repeats the exact action, used for an "allow in this
+    /// session" grant.
     pub fn allow_action(action: &Action) -> Self {
         Self::new(action.kind.clone(), action.target.clone(), Decision::Allow)
     }

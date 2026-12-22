@@ -1,43 +1,39 @@
 //! "Dreaming": an offline pass that curates notes into memory.
 //!
-//! This is deliberately *not* compaction. Compaction reads one live context
-//! window and produces a lossy summary that replaces history; its job is to fit a
-//! budget, and forgetting is acceptable. Dreaming reads the whole corpus of notes
-//! and produces a small set of durable facts; its job is to be correct, and
-//! corrupting knowledge is not acceptable. They share only the one-shot request
-//! path (`chat::complete_responses`), and the binary runs both.
+//! Deliberately *not* compaction. Compaction reads one live context window and produces a
+//! lossy summary that replaces history; its job is to fit a budget, and forgetting is
+//! acceptable. Dreaming reads the whole corpus of notes and produces a small set of durable
+//! facts; its job is to be correct. They share only the one-shot request path.
 //!
 //! The pass is split so it can be tested without a network:
 //!
-//! 1. [`select_candidates`] picks notes that are old enough and not already
-//!    covered by memory.
+//! 1. [`select_candidates`] picks notes that are old enough and not already covered by memory.
 //! 2. [`build_prompt`] renders the curation request.
 //! 3. [`parse_verdicts`] reads the model's answer into [`Verdict`]s.
 //! 4. [`apply`] writes them: promote, merge into an existing memory, or discard.
 //!
-//! Every verdict is applied as a *supersede*, never a delete, so a bad night of
-//! dreaming can be undone by reading the note it replaced.
+//! Every verdict is applied as a *supersede*, never a delete, so a bad night of dreaming can
+//! be undone by reading the note it replaced.
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
 
 use crate::{Memory, MemoryStore, Note, Store};
 
-/// How many notes one pass will consider. Curation quality drops as the list
-/// grows, and an unbounded pass can silently rewrite a large amount of memory.
+/// How many notes one pass will consider. Curation quality drops as the list grows, and an
+/// unbounded pass can silently rewrite a large amount of memory.
 pub const MAX_CANDIDATES: usize = 24;
 
-/// Notes younger than this are left alone: a note is evidence, and evidence from
-/// the session that is still running has not settled yet.
+/// Notes younger than this are left alone: a note is evidence, and evidence from the session
+/// that is still running has not settled yet.
 pub const SETTLE_HOURS: i64 = 12;
 
-/// One note considered by the pass, paired with the memories that might already
-/// cover it.
+/// One note considered by the pass, paired with the memories that might already cover it.
 #[derive(Debug, Clone)]
 pub struct Candidate {
     pub note: Note,
-    /// Memories whose text overlaps the note, so the model can merge instead of
-    /// adding a near-duplicate.
+    /// Memories whose text overlaps the note, so the model can merge instead of adding a
+    /// near-duplicate.
     pub related: Vec<Memory>,
 }
 
@@ -66,10 +62,10 @@ impl Verdict {
 
 /// Pick the notes this pass should look at.
 ///
-/// `cutoff_iso` is passed in rather than read from a clock so the selection is
-/// deterministic under test. Notes already superseded or already represented in
-/// memory are skipped. `memory` is the entry set that can be merged into, read from
-/// the files in `project` (the pass must see hand-edited entries too).
+/// `cutoff_iso` is passed in rather than read from a clock so the selection is deterministic
+/// under test. Notes already superseded or already represented in memory are skipped.
+/// `memory` is the entry set that can be merged into, read from the files in `project` (the
+/// pass must see hand-edited entries too).
 pub fn select_candidates(
     store: &Store,
     memory: &MemoryStore,
@@ -80,10 +76,9 @@ pub fn select_candidates(
     let notes = store.list_promotable_notes(cutoff_iso, limit)?;
     let mut candidates = Vec::with_capacity(notes.len());
     for note in notes {
-        // Cluster on the *subject* (a path or symbol) when there is one: it is a
-        // stable identifier, so two notes about the same file reliably find each
-        // other. Falling back to the whole body would AND every word of a sentence
-        // and match nothing.
+        // Cluster on the *subject* (a path or symbol) when there is one: it is a stable
+        // identifier, so two notes about the same file reliably find each other. Falling back
+        // to the whole body would AND every word of a sentence and match nothing.
         let query = if note.subject.trim().is_empty() {
             longest_words(&note.body, 3)
         } else {
@@ -103,8 +98,8 @@ pub fn select_candidates(
     Ok(candidates)
 }
 
-/// The longest whitespace-separated words, used as a cluster key when a note has
-/// no subject. Longer words are the more distinctive ones.
+/// The longest whitespace-separated words, used as a cluster key when a note has no subject.
+/// Longer words are the more distinctive ones.
 fn longest_words(text: &str, count: usize) -> String {
     let mut words: Vec<&str> = text
         .split_whitespace()
@@ -114,14 +109,13 @@ fn longest_words(text: &str, count: usize) -> String {
     words.into_iter().take(count).collect::<Vec<_>>().join(" ")
 }
 
-/// The curation instructions. Kept explicit about what is *not* durable: the
-/// common failure is promoting a task-local detail ("the test I am running")
-/// into permanent context.
+/// The curation instructions. Kept explicit about what is *not* durable: the common failure is
+/// promoting a task-local detail ("the test I am running") into permanent context.
 ///
 /// The JSON shape is the one `/dream` declares as a response schema (see
-/// `app::dream::verdict_format`): naming it here too means a provider that refused
-/// the schema still answers in the shape [`parse_json_verdicts`] reads. The line
-/// form stays documented and parsed for the same reason.
+/// [`verdict_format`]): naming it here too means a provider that refused the schema still
+/// answers in the shape [`parse_json_verdicts`] reads. The line form stays documented and
+/// parsed for the same reason.
 pub const DREAM_SYSTEM_PROMPT: &str = "\
 You curate long-term memory for a coding assistant. You are given numbered notes \
 recorded during past working sessions, each with related memories that already exist.
@@ -158,21 +152,15 @@ DISCARD <n> | <short reason>
 
 /// The schema [`DREAM_SYSTEM_PROMPT`] asks for, as a structured-output format.
 ///
-/// It lives here, beside the parser, because the two have to agree: a schema that
-/// renamed `body` would produce a reply [`parse_json_verdicts`] silently skips, and
-/// the pass would report "no usable verdicts" against a model that complied
-/// perfectly. `crates/app/test/knowledge/schema.rs` pins that agreement.
+/// It lives here, beside the parser, because the two have to agree: a schema that renamed
+/// `body` would produce a reply [`parse_json_verdicts`] silently skips, and the pass would
+/// report "no usable verdicts" against a model that complied perfectly.
+/// `crates/app/test/knowledge/schema.rs` pins that agreement.
 ///
-/// **Lenient, not strict.** `strict` on OpenAI requires every property to be listed
-/// in `required`, which would force the model to invent a `reason` for a promotion
-/// and a `merge_into` for a discard. Only `note` and `action` are required here, so
-/// this is a [`chat_protocol::ResponseFormat::lenient`] format: the reply is guided
-/// rather than guaranteed, and the parser stays conservative precisely because of
-/// that.
-///
-/// The field names are the ones [`parse_json_verdicts`] already accepts (`note`,
-/// `action`, `kind`, `body`, `merge_into`, `reason`), so declaring a schema
-/// introduced no second vocabulary.
+/// **Lenient, not strict.** `strict` on OpenAI requires every property to be listed in
+/// `required`, which would force the model to invent a `reason` for a promotion and a
+/// `merge_into` for a discard. Only `note` and `action` are required here, so this is a
+/// [`chat_protocol::ResponseFormat::lenient`] format.
 pub fn verdict_format() -> chat_protocol::ResponseFormat {
     chat_protocol::ResponseFormat::lenient(
         "dream-verdicts",
@@ -260,21 +248,17 @@ pub fn build_prompt(candidates: &[Candidate]) -> String {
 
 /// Parse the model's reply into verdicts.
 ///
-/// Unknown or malformed lines are skipped rather than inferred: a pass that
-/// guessed would turn a garbled reply into permanent memory. A note with no
-/// verdict is simply not promoted this time, which is the safe default.
+/// Unknown or malformed lines are skipped rather than inferred: a pass that guessed would
+/// turn a garbled reply into permanent memory. A note with no verdict is simply not promoted
+/// this time, which is the safe default.
 ///
-/// The line format is what [`DREAM_SYSTEM_PROMPT`] asks for, but a model that
-/// answers in JSON is a normal failure and not a reason to lose an entire pass, so
-/// when no line parses the reply is retried as JSON (see [`parse_json_verdicts`]).
-/// Line parsing wins when both could work, because it is the instructed format.
+/// The line format is what [`DREAM_SYSTEM_PROMPT`] asks for, but a model that answers in JSON
+/// is a normal failure and not a reason to lose an entire pass, so when no line parses the
+/// reply is retried as JSON (see [`parse_json_verdicts`]). Line parsing wins when both could
+/// work, because it is the instructed format.
 ///
-/// Candidates are positional, so both forms refer to a note by its **1-based index**
-/// in the prompt as well as by its id.
-///
-/// Returns an empty list when neither form applies; the caller reports that rather
-/// than treating it as "nothing to curate". While both parses fail, the reply is
-/// left intact because a guess here is written to permanent memory.
+/// Candidates are positional, so both forms refer to a note by its **1-based index** in the
+/// prompt as well as by its id.
 pub fn parse_verdicts(reply: &str, candidates: &[Candidate]) -> Vec<Verdict> {
     let mut verdicts = Vec::new();
     for line in reply.lines() {
@@ -283,8 +267,8 @@ pub fn parse_verdicts(reply: &str, candidates: &[Candidate]) -> Vec<Verdict> {
             continue;
         }
         if let Some(verdict) = parse_line(line, candidates) {
-            // One verdict per note, first wins: a model that answers twice must not
-            // produce conflicting writes.
+            // One verdict per note, first wins: a model that answers twice must not produce
+            // conflicting writes.
             if !verdicts
                 .iter()
                 .any(|seen: &Verdict| seen.note_id() == verdict.note_id())
@@ -309,11 +293,11 @@ pub fn parse_verdicts(reply: &str, candidates: &[Candidate]) -> Vec<Verdict> {
 /// {"1": "promote", "2": "discard"}      // compact maps, keyed by note index or id
 /// ```
 ///
-/// `note` (aka `id`, `note_id`, `index`) selects the candidate: an index or a
-/// candidate id, so either handle the model can see in the prompt works. `action`
-/// (aka `verdict`, `decision`, `type`) is case-insensitive. A `merge`/`update`
-/// with a known target updates it; a merge with no target, or an unknown one, adds
-/// the fact instead of silently doing nothing — the body was still judged durable.
+/// `note` (aka `id`, `note_id`, `index`) selects the candidate: an index or a candidate id,
+/// so either handle the model can see in the prompt works. `action` (aka `verdict`,
+/// `decision`, `type`) is case-insensitive. A `merge`/`update` with a known target updates it;
+/// a merge with no target, or an unknown one, adds the fact instead of silently doing nothing
+/// — the body was still judged durable.
 pub fn parse_json_verdicts(reply: &str, candidates: &[Candidate]) -> Vec<Verdict> {
     let Some(value) = json_value_in(reply) else {
         return Vec::new();
@@ -332,8 +316,8 @@ pub fn parse_json_verdicts(reply: &str, candidates: &[Candidate]) -> Vec<Verdict
 
 /// The JSON value embedded in `text`, if there is one.
 ///
-/// A reply often wraps its JSON in a fenced block or a sentence, so the whole text
-/// is tried first and then each fenced block in turn.
+/// A reply often wraps its JSON in a fenced block or a sentence, so the whole text is tried
+/// first and then each fenced block in turn.
 fn json_value_in(text: &str) -> Option<Value> {
     if let Ok(value) = serde_json::from_str::<Value>(text.trim()) {
         return Some(value);
@@ -363,8 +347,8 @@ fn collect_json_verdicts(value: &Value, candidates: &[Candidate], out: &mut Vec<
             }
         }
         Value::Object(map) => {
-            // A wrapper object holds the list under one of these keys; anything
-            // else is either one verdict itself or a map of note -> decision.
+            // A wrapper object holds the list under one of these keys; anything else is either
+            // one verdict itself or a map of note -> decision.
             for key in ["verdicts", "results", "notes", "memory", "memory_notes"] {
                 if let Some(inner) = map.get(key) {
                     collect_json_verdicts(inner, candidates, out);
@@ -409,8 +393,8 @@ fn collect_json_verdicts(value: &Value, candidates: &[Candidate], out: &mut Vec<
     }
 }
 
-/// One verdict object, if it names a note this pass knows and an action it can act
-/// on. Anything else is skipped, matching the line parser's conservatism.
+/// One verdict object, if it names a note this pass knows and an action it can act on.
+/// Anything else is skipped, matching the line parser's conservatism.
 fn json_verdict(fields: &Map<String, Value>, candidates: &[Candidate]) -> Option<Verdict> {
     let note = ["note", "note_id", "id", "index"]
         .iter()
@@ -446,8 +430,8 @@ fn json_verdict(fields: &Map<String, Value>, candidates: &[Candidate]) -> Option
             merge_into: None,
         }),
         "merge" | "update" | "correct" | "amend" => {
-            // Without a usable target there is nothing to rewrite, so the fact is
-            // added rather than dropped: the model did judge it durable.
+            // Without a usable target there is nothing to rewrite, so the fact is added rather
+            // than dropped: the model did judge it durable.
             let target = ["merge_into", "merge", "into", "target", "memory_id"]
                 .iter()
                 .find_map(|key| fields.get(*key))
@@ -487,8 +471,8 @@ fn json_scalar(value: &Value) -> Option<String> {
     }
 }
 
-/// Resolve a note reference: a 1-based index into the prompt, or a candidate id
-/// (whole or as a prefix, since a model may echo the short handle it was shown).
+/// Resolve a note reference: a 1-based index into the prompt, or a candidate id (whole or as
+/// a prefix, since a model may echo the short handle it was shown).
 fn find_candidate<'a>(reference: &str, candidates: &'a [Candidate]) -> Option<&'a Candidate> {
     let reference = reference.trim();
     if reference.is_empty() {
@@ -546,8 +530,8 @@ fn parse_line(line: &str, candidates: &[Candidate]) -> Option<Verdict> {
     None
 }
 
-/// Split `"<number> ..."` into the number and the remainder, keeping the original
-/// casing from `original` (the uppercase copy is only for prefix matching).
+/// Split `"<number> ..."` into the number and the remainder, keeping the original casing from
+/// `original` (the uppercase copy is only for prefix matching).
 fn number_after<'a>(upper: &str, original: &'a str, prefix: &str) -> Option<(usize, &'a str)> {
     let rest = original.get(prefix.len()..)?.trim_start();
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
@@ -578,17 +562,16 @@ pub struct Applied {
     pub promoted: usize,
     pub merged: usize,
     pub discarded: usize,
-    /// Verdicts that could not be applied, with the reason. Reported rather than
-    /// swallowed: a silent failure here looks exactly like "nothing to promote".
+    /// Verdicts that could not be applied, with the reason. Reported rather than swallowed: a
+    /// silent failure here looks exactly like "nothing to promote".
     pub failed: Vec<String>,
 }
 
 /// Write the verdicts to the memory files.
 ///
-/// Promotions create a file from the note; merges rewrite the target file and keep
-/// the old body reachable through the note it replaced. Either way the note is
-/// superseded rather than deleted. Discards leave the note alone: it stays
-/// available to `note_search` and to a later pass.
+/// Promotions create a file from the note; merges rewrite the target file and keep the old
+/// body reachable through the note it replaced. Either way the note is superseded rather than
+/// deleted. Discards leave the note alone: it stays available to `note_search`.
 pub fn apply(
     store: &Store,
     memory: &MemoryStore,
@@ -613,8 +596,8 @@ pub fn apply(
                 merge_into,
                 ..
             } => {
-                // Project facts stay project-scoped; the note's subject is not enough
-                // to prove a fact is true everywhere.
+                // Project facts stay project-scoped; the note's subject is not enough to prove
+                // a fact is true everywhere.
                 let scope = if candidate.note.subject.is_empty() {
                     "global"
                 } else {
@@ -647,8 +630,8 @@ pub fn apply(
                     Err(error) => applied.failed.push(format!(
                         "{}: {}",
                         candidate.note.id,
-                        // A write failure names the path, which would be the whole
-                        // project directory on a permissions error; keep it short.
+                        // A write failure names the path, which would be the whole project
+                        // directory on a permissions error; keep it short.
                         format!("{:#}", error).replace('\n', " ")
                     )),
                 }
@@ -658,8 +641,8 @@ pub fn apply(
     Ok(applied)
 }
 
-/// ISO-8601 cutoff for [`select_candidates`], computed by SQLite so it matches
-/// the stored timestamp format exactly.
+/// ISO-8601 cutoff for [`select_candidates`], computed by SQLite so it matches the stored
+/// timestamp format exactly.
 pub fn settle_cutoff(store: &Store, hours: i64) -> Result<String> {
     let cutoff = store
         .settle_cutoff_iso(hours)

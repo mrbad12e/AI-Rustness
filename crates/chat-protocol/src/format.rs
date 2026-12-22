@@ -1,40 +1,14 @@
-//! Structured output: the shape a machine-readable reply must have.
+//! Structured reply format shared across provider dialects.
 //!
-//! One schema, three spellings. That is the whole reason this type exists: the
-//! harness asks for a *schema*, and each dialect says so in its own dialect —
-//! OpenAI's `response_format` (and the Responses API's `text.format`), Anthropic's
-//! `output_config.format`, and Gemini's `generationConfig.responseMimeType` plus
-//! `responseSchema`. A caller that reached for one of those request fields directly
-//! would work on exactly one provider, which is the mistake the dialect seam exists
-//! to prevent.
-//!
-//! ## Why a schema is required
-//!
-//! There is deliberately no "JSON mode without a schema". OpenAI spells it
-//! (`{"type": "json_object"}`) and Gemini spells it (`responseMimeType` alone), but
-//! **Anthropic has no such mode at all**: its structured output is always
-//! `output_config.format` with a `json_schema`, so a schema-less request would have
-//! to be silently dropped for one provider. A feature that quietly does nothing on
-//! one of three endpoints is worse than one that asks for the schema, and the schema
-//! is the stronger guarantee anyway — "valid JSON" is not "the object the parser
-//! wants".
-//!
-//! ## What is *not* here
-//!
-//! The schema is not validated against the provider's supported subset. The three
-//! providers disagree about JSON Schema in ways that fail loudly rather than
-//! quietly (see `crates/chat/src/dialect/{gemini,anthropic}.rs`), so a schema this
-//! harness emits is translated — Gemini's vocabulary gets the capitalised type
-//! names and loses `additionalProperties` — and a provider that rejects a keyword
-//! says so in its 400, which is surfaced rather than swallowed.
+//! The schema is required because Anthropic has no schema-less JSON mode. Dialects
+//! translate the schema and surface provider errors for unsupported keywords.
 
 use serde_json::Value;
 
 /// A JSON Schema a reply must conform to, named the way OpenAI requires.
 ///
-/// `name` matters to one provider only (OpenAI requires a name for a
-/// `json_schema` response format, and a missing one is an error rather than a
-/// default), but it is carried everywhere so a caller writes the format once.
+/// Only OpenAI needs `name` (it errors rather than defaulting), but it is carried
+/// everywhere so a caller writes the format once.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResponseFormat {
     name: String,
@@ -42,20 +16,16 @@ pub struct ResponseFormat {
     strict: bool,
 }
 
-/// The longest name OpenAI accepts for a response format.
-///
-/// Clamped rather than refused: a name is a label, and a caller with a descriptive
-/// one should not get an opaque 400 for it. `[a-zA-Z0-9_-]` is the documented
-/// alphabet, so anything else is folded to `-`.
+/// The longest name OpenAI accepts for a response format. Clamped rather than
+/// refused, so a descriptive name does not earn an opaque 400.
 const MAX_NAME_CHARS: usize = 64;
 
 impl ResponseFormat {
     /// A format the provider is asked to *enforce*.
     ///
-    /// `strict` is OpenAI's guarantee that the reply validates against the schema
-    /// (and its cost: every property must be listed in `required`, with
-    /// `additionalProperties: false`, so a schema with genuinely optional fields
-    /// cannot use it — see [`ResponseFormat::lenient`]).
+    /// OpenAI's `strict` costs the schema every optional field: all properties must
+    /// be `required` with `additionalProperties: false`, so a schema with genuinely
+    /// optional fields needs [`ResponseFormat::lenient`].
     pub fn new(name: impl Into<String>, schema: Value) -> Self {
         Self {
             name: sanitized_name(&name.into()),
@@ -64,14 +34,11 @@ impl ResponseFormat {
         }
     }
 
-    /// A format the provider is asked to *aim* at.
-    ///
-    /// OpenAI's `strict: false`, which accepts a schema with optional properties
-    /// but only guides the model instead of constraining it. It exists because a
-    /// schema whose fields really are optional (a verdict that carries a `reason`
-    /// only when it discards) is otherwise unusable under strict mode, and an
-    /// all-required schema forces a model to invent values for fields that do not
-    /// apply.
+    /// A format the provider is asked to *aim* at: OpenAI's `strict: false`, which
+    /// accepts optional properties but only guides the model. Without it a schema
+    /// whose fields really are optional (a `reason` carried only when a verdict
+    /// discards) is unusable, and an all-required schema makes the model invent
+    /// values for fields that do not apply.
     pub fn lenient(name: impl Into<String>, schema: Value) -> Self {
         Self {
             strict: false,
@@ -84,9 +51,7 @@ impl ResponseFormat {
         &self.name
     }
 
-    /// The JSON Schema, in plain JSON Schema vocabulary.
-    ///
-    /// Dialects translate from here; a caller never sees the provider's spelling.
+    /// The JSON Schema in plain vocabulary; dialects translate from here.
     pub fn schema(&self) -> &Value {
         &self.schema
     }
@@ -96,11 +61,9 @@ impl ResponseFormat {
         self.strict
     }
 
-    /// A stable key for the request cache.
-    ///
-    /// Without it a schema-carrying request and a plain one with the same model and
-    /// messages would share a cache entry, and `complete` would hand back prose
-    /// where JSON was asked for.
+    /// A stable key for the request cache. Without it, a schema-carrying request
+    /// and a plain one would share a cache entry, and `complete` would hand back
+    /// prose where JSON was asked for.
     pub fn cache_key(&self) -> String {
         format!(
             "{}:{}:{}",
@@ -144,8 +107,7 @@ mod tests {
         assert_eq!(ResponseFormat::new("", json!({})).name(), "output");
         let long = ResponseFormat::new("a".repeat(200), json!({}));
         assert_eq!(long.name().len(), MAX_NAME_CHARS);
-        // Nothing that would need escaping survives, so the name cannot make a
-        // provider reject an otherwise valid request.
+        // Sanitized names contain only accepted characters.
         assert!(
             long.name()
                 .chars()
@@ -153,12 +115,9 @@ mod tests {
         );
     }
 
-    /// The cache key covers the schema: a schema-carrying request must never be
-    /// served an entry cached for the plain one, which would hand prose to a parser
-    /// expecting JSON.
+    /// Cache key includes format name, schema, and strictness.
     #[test]
-    fn the_cache_key_covers_the_schema_and_the_strictness() {
-        let schema = json!({"type": "object"});
+    fn the_cache_key_covers_the_schema_and_the_strictness() {        let schema = json!({"type": "object"});
         let other = json!({"type": "array"});
         let strict = ResponseFormat::new("verdicts", schema.clone());
         assert_ne!(

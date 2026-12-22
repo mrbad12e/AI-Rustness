@@ -1,6 +1,6 @@
-//! Manifest management for installed MCP servers: writing, removing, and
-//! validating the per-file JSON under a `.agents/mcp/` directory. Takes the
-//! target directory explicitly (never reads `$HOME`) so tests stay hermetic.
+//! Manifest management for installed MCP servers: writing, removing, and validating the
+//! per-file JSON under a `.agents/mcp/` directory. Takes the target directory explicitly
+//! (never reads `$HOME`) so tests stay hermetic.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,22 +10,20 @@ use permissions::{Decision, Rule};
 
 use crate::config::{McpManifestFile, validate_server_name};
 
-/// Write one manifest file: `<mcp_dir>/<name>.json`. Refuses to overwrite an
-/// existing file unless `force` is set. Returns the path written.
+/// Write one manifest file: `<mcp_dir>/<name>.json`. Refuses to overwrite an existing file
+/// unless `force` is set. Returns the path written.
 ///
 /// Rules:
-/// * `name` must satisfy `validate_server_name` (the same rule `load` applies
-///   to file stems, so a written manifest can always be read back).
+/// * `name` must satisfy `validate_server_name` (the same rule `load` applies to file
+///   stems, so a written manifest can always be read back).
 /// * `command` must be non-blank.
 /// * Creates `mcp_dir` (and parents) if missing.
 /// * Existing file without `force` -> error naming the path.
 /// * Writes `serde_json::to_string_pretty` + a trailing newline.
-/// * **The narrowings of an existing manifest survive a `force` overwrite.** This
-///   function does not know what rules the user meant, so it must not write an
-///   empty list over rules it cannot restore: `permissions` here used to be a
-///   hardcoded `Vec::new()`, which meant every `/mcp add` erased the deny rules a
-///   hand-written manifest had, and the narrowing half of the trust model was
-///   unreachable for anything installed by the tool.
+/// * **The narrowings of an existing manifest survive a `force` overwrite.** This function
+///   does not know what rules the user meant, so it must not write an empty list over
+///   rules it cannot restore: `permissions` used to be a hardcoded `Vec::new()`, which
+///   meant every `/mcp add` erased the deny rules a hand-written manifest had.
 pub fn write_manifest(
     mcp_dir: &Path,
     name: &str,
@@ -49,10 +47,9 @@ pub fn write_manifest(
             path = path.display()
         ));
     }
-    // Read the old narrowings before the overwrite, so a re-install cannot
-    // silently widen a server the user had narrowed. An unreadable old file is
-    // not a reason to fail the write the caller asked for — it simply has no
-    // rules to preserve.
+    // Read the old narrowings before the overwrite, so a re-install cannot silently
+    // widen a server the user had narrowed. An unreadable old file is not a reason to
+    // fail the write the caller asked for — it simply has no rules to preserve.
     let preserved = if path.is_file() {
         preserved_permissions(&path)
     } else {
@@ -73,11 +70,11 @@ pub fn write_manifest(
     Ok(path)
 }
 
-/// The narrowings already declared at `path`, or none when the file cannot be
-/// read or parsed.
+/// The narrowings already declared at `path`, or none when the file cannot be read or
+/// parsed.
 ///
-/// Only `Deny`/`Ask` are kept, matching [`crate::config::load`]: a write must
-/// never be the thing that introduces a grant into a repository-controlled file.
+/// Only `Deny`/`Ask` are kept, matching [`crate::config::load`]: a write must never be the
+/// thing that introduces a grant into a repository-controlled file.
 fn preserved_permissions(path: &Path) -> Vec<Rule> {
     let Ok(data) = fs::read_to_string(path) else {
         return Vec::new();
@@ -91,9 +88,9 @@ fn preserved_permissions(path: &Path) -> Vec<Rule> {
         .collect()
 }
 
-/// Write one manifest file with an explicit narrowing rule set. Only `Deny` and
-/// `Ask` rules are kept; an `Allow` in a manifest is dropped so this writer can
-/// never introduce a grant into a repository-controlled file.
+/// Write one manifest file with an explicit narrowing rule set. Only `Deny` and `Ask`
+/// rules are kept; an `Allow` in a manifest is dropped so this writer can never introduce
+/// a grant into a repository-controlled file.
 pub fn write_manifest_rules(
     mcp_dir: &Path,
     name: &str,
@@ -133,8 +130,7 @@ pub fn write_manifest_rules(
     Ok(path)
 }
 
-/// Remove one manifest file: `<mcp_dir>/<name>.json`. Errors naming the path
-/// when absent.
+/// Remove one manifest file: `<mcp_dir>/<name>.json`. Errors naming the path when absent.
 pub fn remove_manifest(mcp_dir: &Path, name: &str) -> Result<PathBuf, String> {
     let path = mcp_dir.join(format!("{name}.json"));
     if !path.is_file() {
@@ -158,8 +154,7 @@ pub fn remove_manifest(mcp_dir: &Path, name: &str) -> Result<PathBuf, String> {
 /// * `number`: must parse as an `f64`.
 /// * `is_secret` and value starts with `{` or `[`: parse as JSON and report a
 ///   malformed-JSON secret precisely.
-pub fn validate_env_value(name: &str, value: &str, format: &str) -> Result<(), String> {
-    if value.trim().is_empty() {
+pub fn validate_env_value(name: &str, value: &str, format: &str) -> Result<(), String> {    if value.trim().is_empty() {
         return Err(format!(
             "environment variable '{name}' is required and must not be blank"
         ));
@@ -192,8 +187,8 @@ pub fn validate_env_value(name: &str, value: &str, format: &str) -> Result<(), S
         _ => {}
     }
 
-    // A secret offered as a JSON object/array is malformed: the manifest stores
-    // plaintext strings, so report it precisely instead of writing garbage.
+    // A secret offered as a JSON object/array is malformed: the manifest stores plaintext
+    // strings, so report it precisely instead of writing garbage.
     if value.starts_with('{') || value.starts_with('[') {
         serde_json::from_str::<serde_json::Value>(value).map_err(|error| {
             format!(

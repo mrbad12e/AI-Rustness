@@ -15,15 +15,12 @@ pub struct Session {
     pub provider: String,
     pub base_url: String,
     pub model: String,
-    /// Which provider wire format this session speaks, as
-    /// `chat_protocol::Dialect::as_str` spells it (`openai`, `anthropic`,
-    /// `gemini`).
+    /// Which provider wire format this session speaks, as `chat_protocol::Dialect::as_str`
+    /// spells it (`openai`, `anthropic`, `gemini`).
     ///
-    /// A `String` rather than the enum for the reason this crate has no wire
-    /// types at all: `store` must not depend on the chat client, and the value is
-    /// only ever handed back to the code that already knows about dialects. An
-    /// unrecognised value reads as `openai`, so a typo cannot make a session
-    /// unusable.
+    /// A `String` rather than the enum because `store` has no wire types at all: it must not
+    /// depend on the chat client, and the value is only ever handed back to code that already
+    /// knows about dialects. An unrecognised value reads as `openai`.
     pub dialect: String,
     pub cwd: String,
     pub system_prompt: String,
@@ -34,21 +31,21 @@ pub struct Session {
     pub compacted_until: i64,
     /// Provider-reported context window; `0` means unknown.
     pub context_window: i64,
-    /// Permission rules for tools run in this session. Empty means no policy
-    /// is stored, so tool calls stay unrestricted (the historical behavior).
-    /// A non-empty list is evaluated deny-by-default.
+    /// Permission rules for tools run in this session. Empty means no policy is stored, so
+    /// tool calls stay unrestricted (the historical behavior). A non-empty list is evaluated
+    /// deny-by-default.
     pub permissions: Vec<Rule>,
-    /// Directories the user approved for sandboxed commands in this session.
-    /// The sandbox always keeps the launch directory and `/tmp` writable; a
-    /// grant adds another directory, read-only or read-write.
+    /// Directories the user approved for sandboxed commands in this session. The sandbox
+    /// always keeps the launch directory and `/tmp` writable; a grant adds another directory,
+    /// read-only or read-write.
     pub sandbox_grants: Vec<AccessGrant>,
-    /// The session that spawned this one, or empty for a user session. A
-    /// sub-agent run is an ordinary session; this pointer is what lets a human
-    /// find the conversation it was delegated from.
+    /// The session that spawned this one, or empty for a user session. A sub-agent run is an
+    /// ordinary session; this pointer is what lets a human find the conversation it was
+    /// delegated from.
     pub parent_id: String,
-    /// The agent persona a sub-agent ran as, or empty. Display only: the
-    /// persona's instructions are already in `system_prompt`, and its rules are
-    /// already in `permissions`, so nothing re-reads the agent file at run time.
+    /// The agent persona a sub-agent ran as, or empty. Display only: the persona's
+    /// instructions are already in `system_prompt` and its rules in `permissions`, so nothing
+    /// re-reads the agent file at run time.
     pub agent: String,
     pub created_at: String,
     pub updated_at: String,
@@ -69,21 +66,20 @@ pub struct NewSession<'a> {
     pub provider: &'a str,
     pub base_url: &'a str,
     pub model: &'a str,
-    /// Which wire format the provider speaks. Empty means `openai`, which is what
-    /// every caller meant before dialects existed.
+    /// Which wire format the provider speaks. Empty means `openai`, which is what every
+    /// caller meant before dialects existed.
     pub dialect: &'a str,
     pub cwd: &'a str,
     pub system_prompt: &'a str,
     pub options_json: &'a str,
     /// Provider-reported context window; `0` means unknown.
     pub context_window: i64,
-    /// Permission rules for tools run in this session (JSON array). Empty
-    /// leaves tool calls unrestricted; agent activation copies its rules here.
+    /// Permission rules for tools run in this session (JSON array). Empty leaves tool calls
+    /// unrestricted; agent activation copies its rules here.
     pub permissions: &'a [Rule],
-    /// The session that spawned this one, or empty for a user session. Both this
-    /// and `agent` have `Default`s so existing callers keep working, but a
-    /// sub-agent run **must** set them: they are how the delegated work is found
-    /// again afterwards.
+    /// The session that spawned this one, or empty for a user session. Both this and `agent`
+    /// have `Default`s so existing callers keep working, but a sub-agent run **must** set
+    /// them: they are how the delegated work is found again afterwards.
     pub parent_id: &'a str,
     pub agent: &'a str,
 }
@@ -118,9 +114,9 @@ impl Store {
         let id = Uuid::now_v7().to_string();
         let tx = self.conn.transaction()?;
         let permissions_json = serde_json::to_string(new.permissions)?;
-        // An empty spelling means the historical default rather than an empty
-        // column: `Dialect::parse("")` reads as OpenAI, but storing "" would make
-        // the row's own value meaningless to a reader that shows it.
+        // An empty spelling means the historical default rather than an empty column:
+        // `Dialect::parse("")` reads as OpenAI, but storing "" would make the row's own value
+        // meaningless to a reader that shows it.
         let dialect = if new.dialect.trim().is_empty() {
             "openai"
         } else {
@@ -160,8 +156,8 @@ impl Store {
 
     /// Loads a session for replay, repairing a crashed trailing tool round.
     ///
-    /// Not for a metadata read made *inside* a live turn: the repair would answer
-    /// the calls still running. Use [`Store::load_session_row`] there.
+    /// Not for a metadata read made *inside* a live turn: the repair would answer the calls
+    /// still running. Use [`Store::load_session_row`] there.
     pub fn load_session(&mut self, target: &str) -> Result<LoadedSession> {
         let id = self.resolve_session_id(target)?;
         let session = self
@@ -177,15 +173,15 @@ impl Store {
 
     /// Loads one session's row without reading or repairing its transcript.
     ///
-    /// [`Store::load_session`] repairs a *crashed* transcript by inventing an error
-    /// result for the trailing tool calls. That repair must not run while a turn is
-    /// live: the trailing round is unanswered precisely because those tools are still
-    /// executing, so the invented rows take the `seq`s the turn is about to write and
-    /// the real results collide on `UNIQUE (session_id, seq)`, aborting the turn.
+    /// [`Store::load_session`] repairs a *crashed* transcript by inventing an error result
+    /// for the trailing tool calls. That repair must not run while a turn is live: the
+    /// trailing round is unanswered precisely because those tools are still executing, so the
+    /// invented rows take the `seq`s the turn is about to write and the real results collide
+    /// on `UNIQUE (session_id, seq)`, aborting the turn.
     ///
     /// A caller that needs only metadata — a tool defaulting a worker to its own
-    /// orchestrator's provider, the scheduler, an attempt reading its parent's rules —
-    /// uses this method instead.
+    /// orchestrator's provider, the scheduler, an attempt reading its parent's rules — uses
+    /// this method instead.
     pub fn load_session_row(&self, target: &str) -> Result<Session> {
         let id = self.resolve_session_id(target)?;
         self.fetch_session(&id)?
@@ -195,10 +191,10 @@ impl Store {
     /// The newest session a human started in `cwd`, if any.
     ///
     /// Used by `--continue`. The comparison is against the canonical directory
-    /// `create_session` recorded, so a session is only "the one I was working on"
-    /// when the tools would resolve against the same tree. Children are excluded
-    /// (they are evidence, not conversations), and so is a row with no non-system
-    /// message, which is an aborted start or a bare provider switch.
+    /// `create_session` recorded, so a session is only "the one I was working on" when the
+    /// tools would resolve against the same tree. Children are excluded (they are evidence,
+    /// not conversations), and so is a row with no non-system message, which is an aborted
+    /// start or a bare provider switch.
     pub fn latest_root_session_in(&self, cwd: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -223,11 +219,11 @@ impl Store {
 
     /// Sessions a human started, newest first.
     ///
-    /// A sub-agent run is stored as an ordinary session so its evidence can be
-    /// resumed, but it is not something the user chose to open: listing children
-    /// in `/sessions` and `--list` buries real sessions and makes an entry that
-    /// cannot be re-entered from the UI (the picker would switch to a child whose
-    /// parent turn is over). They stay reachable by id through `--resume`.
+    /// A sub-agent run is stored as an ordinary session so its evidence can be resumed, but
+    /// it is not something the user chose to open: listing children in `/sessions` and
+    /// `--list` buries real sessions and makes an entry that cannot be re-entered from the UI
+    /// (the picker would switch to a child whose parent turn is over). They stay reachable by
+    /// id through `--resume`.
     pub fn list_root_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>> {
         self.list_sessions_where(limit, true)
     }
@@ -236,20 +232,16 @@ impl Store {
         let filter = if roots_only { "AND parent_id = ''" } else { "" };
         // Two deliberate choices, both about cost on a large database:
         //
-        // 1. LIMIT applies to sessions *before* any message row is counted. The
-        //    old query joined every message in the database, grouped, then
-        //    sorted and limited, so opening `/sessions` did work proportional to
-        //    the whole transcript history. Counting inside the outer SELECT now
-        //    touches only the sessions actually returned.
-        // 2. A session with no non-system message is not a conversation: it is
-        //    a row created for a provider switch or an aborted start, and it used
-        //    to appear as "0 msgs" at the top of the picker. `EXISTS` stops at the
-        //    first real message, and both it and the count are served by
-        //    `idx_messages_session_role` (migration 010).
+        // 1. LIMIT applies to sessions *before* any message row is counted. The old query
+        //    joined every message in the database, grouped, then sorted and limited, so
+        //    opening `/sessions` did work proportional to the whole transcript history.
+        // 2. A session with no non-system message is not a conversation: it is a row created
+        //    for a provider switch or an aborted start, and it used to appear as "0 msgs" at
+        //    the top of the picker. `EXISTS` stops at the first real message, and both it and
+        //    the count are served by `idx_messages_session_role` (migration 010).
         //
-        // The count includes messages folded into a compaction summary. It is a
-        // size indicator for the picker, not "messages currently in the context
-        // window", and a fully compacted session must not look empty.
+        // The count includes messages folded into a compaction summary: it is a size
+        // indicator for the picker, not "messages currently in the context window".
         let sql = format!(
             "SELECT s.id, s.title, s.updated_at, s.model, s.parent_id,
 			        (SELECT COUNT(*) FROM messages m
@@ -296,9 +288,8 @@ impl Store {
         Ok(())
     }
 
-    /// Updates the session's system prompt and its stored `seq = 0` system
-    /// message, so a resumed session uses the new prompt. Returns an error if
-    /// the session does not exist.
+    /// Updates the session's system prompt and its stored `seq = 0` system message, so a
+    /// resumed session uses the new prompt. Returns an error if the session does not exist.
     pub fn update_system_prompt(&mut self, session_id: &str, system_prompt: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
         let changed = tx.execute(
@@ -320,8 +311,8 @@ impl Store {
         Ok(())
     }
 
-    /// Switch the live session only after the entire selection is persisted.
-    /// History, compaction and the next message sequence belong to the session.
+    /// Switch the live session only after the entire selection is persisted. History,
+    /// compaction and the next message sequence belong to the session.
     pub fn switch_model(
         &mut self,
         session: &mut Session,
@@ -388,9 +379,8 @@ impl Store {
         Ok(())
     }
 
-    /// Replaces the session's permission rules, so agent activation persists the
-    /// policy that `chat::run_turn` enforces. Returns an error if the session
-    /// does not exist.
+    /// Replaces the session's permission rules, so agent activation persists the policy that
+    /// `chat::run_turn` enforces. Returns an error if the session does not exist.
     pub fn update_permissions(&mut self, session_id: &str, permissions: &[Rule]) -> Result<()> {
         let permissions_json = serde_json::to_string(permissions)?;
         let changed = self.conn.execute(
@@ -405,8 +395,8 @@ impl Store {
         Ok(())
     }
 
-    /// Replaces the session's sandbox directory grants, so a `request_access`
-    /// approval survives a resume without becoming a global setting.
+    /// Replaces the session's sandbox directory grants, so a `request_access` approval
+    /// survives a resume without becoming a global setting.
     pub fn update_sandbox_grants(
         &mut self,
         session_id: &str,
@@ -425,8 +415,8 @@ impl Store {
         Ok(())
     }
 
-    /// Records a compaction: `summary` replaces every message at or below
-    /// `compacted_until` for future loads, while the rows themselves stay in the DB.
+    /// Records a compaction: `summary` replaces every message at or below `compacted_until`
+    /// for future loads, while the rows themselves stay in the DB.
     pub fn save_compaction(
         &mut self,
         session_id: &str,
@@ -473,8 +463,8 @@ impl Store {
 				 FROM sessions WHERE id = ?1",
                 params![id],
                 |row| {
-                    // Read strictly: a missing column used to make every
-                    // session silently fall back to "[]" (unrestricted).
+                    // Read strictly: a missing column used to make every session silently
+                    // fall back to "[]" (unrestricted).
                     let permissions_json: String = row.get(13)?;
                     let permissions: Vec<Rule> =
                         serde_json::from_str(&permissions_json).unwrap_or_default();

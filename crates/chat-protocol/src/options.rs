@@ -10,11 +10,10 @@ pub const DEFAULT_TOOL_CHOICE: &str = "auto";
 
 /// How many times one model request is attempted before the turn gives up.
 ///
-/// Five, not three: measured on a free NIM tier, three attempts on a 250 ms base
-/// all landed inside 750 ms, so a per-minute budget — which resets once per 1.5 s
-/// at 40 RPM — billed all three against the same window and every attempt failed.
-/// The backoff in `chat::retry` spreads five attempts over ~15 s, which can cross
-/// a window boundary.
+/// Five, not three: on a free NIM tier three attempts at a 250 ms base all landed
+/// inside one 750 ms window, and at 40 RPM that window resets once per 1.5 s, so
+/// every attempt was billed to the same budget. The backoff in `chat::retry`
+/// spreads five attempts over ~15 s, enough to cross a window boundary.
 pub const DEFAULT_RETRY_ATTEMPTS: usize = 5;
 
 /// More attempts than this is not a retry budget, it is a hung turn.
@@ -22,10 +21,9 @@ pub const MAX_RETRY_ATTEMPTS: usize = 10;
 
 /// The longest single wait a provider's `Retry-After` may impose, in seconds.
 ///
-/// A provider may ask for the rest of the minute, and obeying that is the point
-/// of the header; one that asks for an hour is asking to hang an interactive
-/// turn. The wait is clamped and the next attempt may fail, which beats a frozen
-/// UI and is what `TurnReport::failure` reports.
+/// Obeying the header is the point, but one that asks for an hour is asking to hang
+/// an interactive turn: the wait is clamped and the next attempt may fail, which
+/// beats a frozen UI and is what `TurnReport::failure` reports.
 pub const DEFAULT_RETRY_MAX_WAIT_SECS: u64 = 15;
 
 /// Even a deliberately widened budget cannot ask for a wait past this.
@@ -34,10 +32,8 @@ pub const MAX_RETRY_MAX_WAIT_SECS: u64 = 60;
 /// How long one attempt may go without hearing from the provider, in seconds.
 ///
 /// Ten minutes, because this bounds *silence*, not work: a non-streaming
-/// completion legitimately thinks for minutes before the first byte, while a
-/// streamed reply has shown its first delta within seconds. The same value
-/// bounds the gap between two SSE chunks — a stream this long without a byte is
-/// dead, not thinking.
+/// completion legitimately thinks for minutes before the first byte. The same value
+/// bounds the gap between two SSE chunks, where a stream this quiet is dead.
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 600;
 
 /// A bound of zero is "no silence bound at all"; past this it is not a timeout.
@@ -46,10 +42,9 @@ pub const MAX_REQUEST_TIMEOUT_SECS: u64 = 3_600;
 /// Persisted per-session request options. Old rows default missing fields.
 ///
 /// The retry budget and the timeout are deliberately **not persisted**: they
-/// describe the network the *running binary* sees, not the conversation, so
-/// writing them into `options_json` would freeze a resumed session on the budget
-/// of whichever build last saved it — including the old, too-short one. A resumed
-/// session therefore gets the current default.
+/// describe the network the *running binary* sees, so writing them into
+/// `options_json` would freeze a resumed session on the budget of whichever build
+/// last saved it. A resumed session gets the current default instead.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SessionOptions {
     /// Extended thinking is the default mode; `--no-thinking` turns it off.
@@ -57,14 +52,9 @@ pub struct SessionOptions {
     pub thinking: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<ThinkingEffort>,
-    /// The reasoning adapter selected from the provider's `type` in
-    /// `~/.agents/credential/config.json`. `None` means infer from the
-    /// dialect, base URL and model (the historical behavior).
-    ///
-    /// This lives with the session options because it describes the endpoint
-    /// the conversation was created against, exactly like `thinking` and
-    /// `effort`. A provider type that names an adapter is copied here at
-    /// session creation and survives a resume.
+    /// From the provider's `type` in `~/.agents/credential/config.json`; `None`
+    /// infers it from the dialect, base URL and model. It describes the endpoint
+    /// the conversation was created against, so it survives a resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_adapter: Option<ReasoningAdapter>,
     #[serde(default)]
@@ -72,8 +62,8 @@ pub struct SessionOptions {
     #[serde(default = "default_tool_choice")]
     pub tool_choice: String,
     /// `default = …` is load-bearing *with* `skip`: a skipped field otherwise
-    /// deserializes to `usize::default()`, which is 0 attempts and therefore no
-    /// retry at all — silently reintroducing the bug the budget exists for.
+    /// deserializes to `usize::default()`, which is 0 attempts and no retry at
+    /// all, silently reintroducing the bug the budget exists for.
     #[serde(skip, default = "default_retry_attempts")]
     pub retry_attempts: usize,
     #[serde(skip, default = "default_retry_max_wait_secs")]
@@ -82,10 +72,9 @@ pub struct SessionOptions {
     pub request_timeout_secs: u64,
     /// An output ceiling for this session's requests, when one is needed.
     ///
-    /// Not persisted for the same reason as the retry knobs: it describes one run's
-    /// budget, not the conversation. A swarm attempt sets it so a looping worker
-    /// stops at a number the coordinator can see, instead of a provider's own
-    /// ceiling four minutes later; every ordinary session leaves it `None`.
+    /// Not persisted either: a swarm attempt sets it so a looping worker stops at a
+    /// number the coordinator can see, instead of at the provider's own ceiling
+    /// minutes later.
     #[serde(skip, default)]
     pub max_output_tokens: Option<u32>,
 }
@@ -128,14 +117,11 @@ impl Default for SessionOptions {
 
 /// How hard a reasoning model should think, as one ordered vocabulary.
 ///
-/// The levels are the union of what providers name: OpenAI accepts
-/// `none..max` depending on the model, Anthropic `low..max`, Gemini
-/// `MINIMAL..XHIGH`, DeepSeek `low/high/max`, and local templates usually only
-/// a switch. A level this enum knows may still be unsupported by a given
-/// endpoint; translating it (and clamping) is the dialect's job.
-///
-/// The variants are ordered from least to most reasoning, and that order is
-/// load-bearing: clamping picks a neighbour by position, never by name.
+/// The union of what providers name: OpenAI `none..max` depending on the model,
+/// Anthropic `low..max`, Gemini `MINIMAL..XHIGH`, DeepSeek `low/high/max`. A level
+/// here may still be unsupported by a given endpoint; translating and clamping it
+/// is the dialect's job. The ordering is load-bearing: clamping picks a neighbour
+/// by position, never by name.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum ThinkingEffort {
@@ -153,8 +139,8 @@ pub enum ThinkingEffort {
 }
 
 impl ThinkingEffort {
-    /// Every level, least to most. Front ends format their help and validate
-    /// user input from this list instead of repeating the names.
+    /// Every level, least to most. Front ends build their help and validate input
+    /// from this list instead of repeating the names.
     pub const ALL: [Self; 7] = [
         Self::None,
         Self::Minimal,
@@ -198,16 +184,13 @@ impl std::fmt::Display for ThinkingEffort {
 
 /// Which request shape the reasoning adapter should use.
 ///
-/// A provider entry in `~/.agents/credential/config.json` has a `type` field
-/// that already selects the wire dialect (`openai`, `responses`, `anthropic`
-/// or `gemini`). Some deployments need a *different* reasoning spelling than
-/// their dialect would otherwise imply: an Ollama or LM Studio server takes
-/// `chat_template_kwargs`, an OpenAI-compatible relay takes
-/// `reasoning_effort`, and a provider that exposes a router may advertise
-/// effort values the harness should forward unchanged.
-///
-/// Naming an adapter is explicit and stable. Inferred selection continues to
-/// work for old files that only say `"openai-compatible"`.
+/// A provider's `type` field already selects the wire dialect (`openai`,
+/// `responses`, `anthropic`, `gemini`), but some deployments need a different
+/// reasoning spelling than their dialect implies: an Ollama or LM Studio server
+/// takes `chat_template_kwargs`, an OpenAI-compatible relay takes
+/// `reasoning_effort`, and a router may advertise effort values to forward
+/// unchanged. Naming an adapter is explicit; old files that only say
+/// `"openai-compatible"` still get inferred selection.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReasoningAdapter {
@@ -242,11 +225,10 @@ impl ReasoningAdapter {
 impl SessionOptions {
     /// Applies a level word from the CLI, a slash command or an agent file.
     ///
-    /// Three words are not levels: `default` clears the level (the provider's
-    /// own default applies), `off` clears it *and* turns thinking off, and `on`
-    /// turns thinking back on at the saved level. Every other word is a
-    /// [`ThinkingEffort`] name, and naming one enables thinking: asking for
-    /// `high` while thinking is off would otherwise be silently ignored.
+    /// Three words are not levels: `default` clears the level, `off` turns thinking
+    /// off, and `on` turns it back on at the saved level. Naming any level also
+    /// enables thinking, since asking for `high` while thinking is off would
+    /// otherwise be silently ignored.
     pub fn set_effort(&mut self, value: &str) -> Result<(), String> {
         let value = value.trim().to_ascii_lowercase();
         match value.as_str() {
@@ -300,10 +282,9 @@ impl SessionOptions {
 
     /// The `Retry-After` clamp actually used, in seconds; `None` is "no clamp".
     ///
-    /// The stored `0` is the only way to say "wait as long as the provider
-    /// asks". That is an opt-in rather than a default, because a
-    /// `Retry-After: 3600` obeyed by default is an hour-long frozen turn; a
-    /// caller that sets it has asked for patience and gets it.
+    /// The stored `0` is the only way to say "wait as long as the provider asks",
+    /// which is opt-in because a `Retry-After: 3600` obeyed by default is an
+    /// hour-long frozen turn.
     pub fn effective_retry_max_wait_secs(&self) -> Option<u64> {
         match self.retry_max_wait_secs {
             0 => None,
@@ -321,10 +302,9 @@ impl SessionOptions {
 
     /// Applies the `HARNESS_*` overrides on top of the stored options.
     ///
-    /// Called once where options are loaded for a session, so every path — the
-    /// chat turn, compaction, and an agent's background completion — reads the
-    /// same budget. An ignored value is left as it was, so a typo in an env var
-    /// cannot silently disable retrying.
+    /// Called once where options are loaded, so every path — the chat turn,
+    /// compaction, an agent's background completion — reads the same budget. An
+    /// ignored value is left as it was, so an env var typo cannot disable retrying.
     pub fn with_retry_overrides_from_env(mut self) -> Self {
         for knob in RetryKnob::ALL {
             if let Some(value) = knob.read_from_env() {
@@ -339,7 +319,7 @@ impl SessionOptions {
 ///
 /// A knob rather than a session field because the right budget describes the
 /// network and the account's quota — a free tier that resets per minute needs more
-/// patience than a paid one — and neither is a property of the conversation.
+/// patience than a paid one — and neither belongs to the conversation.
 #[derive(Clone, Copy, Debug)]
 pub enum RetryKnob {
     /// `HARNESS_RETRY_ATTEMPTS=8`.
@@ -363,8 +343,7 @@ impl RetryKnob {
     }
 
     /// The override as the operator wrote it, or `None` when unset, blank,
-    /// non-numeric or zero: `0` attempts would mean "never send the request",
-    /// which no operator means by setting this.
+    /// non-numeric or zero.
     pub fn read_from_env(self) -> Option<u64> {
         std::env::var(self.var())
             .ok()

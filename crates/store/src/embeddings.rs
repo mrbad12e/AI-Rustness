@@ -1,17 +1,16 @@
-//! The optional embedding index: which rows have a vector, which are stale, and how
-//! a query is answered by cosine similarity.
+//! The optional embedding index: which rows have a vector, which are stale, and how a query is
+//! answered by cosine similarity.
 //!
-//! This module stores and compares. It never *asks* a provider for an embedding:
-//! `store` has no HTTP and no `tokio`, and keeping it that way is what lets the
-//! knowledge tools and the whole test suite run offline. The caller with a network
-//! client — `app::semantic` — fetches the vectors and hands them here to be stored.
+//! This module stores and compares. It never *asks* a provider for an embedding: `store` has no
+//! HTTP and no `tokio`, and keeping it that way is what lets the knowledge tools and the test
+//! suite run offline. The caller with a network client — `app::semantic` — fetches the vectors
+//! and hands them here to be stored.
 //!
-//! The three searchable layers are covered because they fail in the same way:
-//! `recall` matches a transcript by BM25, `note_search` a note body, `memory_search`
-//! a substring. All three miss a paraphrase, and none of them can be repaired by
-//! tuning, because the words are simply different. What is deliberately *not* here:
-//! any change to those paths. A session with no `[embedding]` section stores no
-//! vectors and every existing query answers exactly as it did.
+//! The three searchable layers are covered because they fail in the same way: `recall` matches a
+//! transcript by BM25, `note_search` a note body, `memory_search` a substring. All three miss a
+//! paraphrase, and none can be repaired by tuning, because the words are simply different. What
+//! is deliberately *not* here: any change to those paths. A session with no `[embedding]`
+//! section stores no vectors and every existing query answers exactly as it did.
 
 use std::collections::HashMap;
 
@@ -23,8 +22,8 @@ use crate::vector;
 
 /// Which table a vector describes.
 ///
-/// The spelling is the `row_kind` column's CHECK constraint, so it is also what a
-/// hand-run SQL query sees.
+/// The spelling is the `row_kind` column's CHECK constraint, so it is also what a hand-run SQL
+/// query sees.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EmbeddingKind {
     #[default]
@@ -57,17 +56,16 @@ impl EmbeddingKind {
 
 /// The endpoint and model a vector came from, as one comparable value.
 ///
-/// A model name alone is not enough: the same model served by two endpoints is not
-/// guaranteed to be the same weights, and two vectors from different spaces are not
-/// comparable — their dimensions may not even match. Storing the pair is what makes
-/// "this corpus was built by something else" a checkable question instead of a
-/// source of nonsense scores.
+/// A model name alone is not enough: the same model served by two endpoints is not guaranteed
+/// to be the same weights, and two vectors from different spaces are not comparable — their
+/// dimensions may not even match. Storing the pair makes "this corpus was built by something
+/// else" a checkable question instead of a source of nonsense scores.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddingSource(String);
 
 impl EmbeddingSource {
-    /// `base_url` is trimmed of its trailing slash so `…/v1` and `…/v1/` cannot
-    /// split one source into two.
+    /// `base_url` is trimmed of its trailing slash so `…/v1` and `…/v1/` cannot split one
+    /// source into two.
     pub fn new(base_url: &str, model: &str) -> Self {
         Self(format!(
             "{}|{}",
@@ -83,9 +81,9 @@ impl EmbeddingSource {
 
 /// One text waiting to be embedded.
 ///
-/// The id is what a vector is stored against, so the caller must have written the
-/// row (or be about to): a vector for a row that never existed is an orphan the
-/// reader can never join back.
+/// The id is what a vector is stored against, so the caller must have written the row (or be
+/// about to): a vector for a row that never existed is an orphan the reader can never join
+/// back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddingTarget {
     pub kind: EmbeddingKind,
@@ -116,9 +114,9 @@ pub struct VectorHit {
 
 /// The row behind a vector, resolved back to the text a model can act on.
 ///
-/// A vector is a number and a row id is not an answer; whoever reports a hit has to
-/// join back to the row, and doing it here means the three kinds resolve through one
-/// query each rather than through SQL copied into `tools`.
+/// A vector is a number and a row id is not an answer; whoever reports a hit has to join back
+/// to the row, and doing it here means the three kinds resolve through one query each rather
+/// than through SQL copied into `tools`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddingRow {
     /// The text that was embedded, so an excerpt shows what matched.
@@ -147,9 +145,8 @@ pub struct IndexCandidate {
 /// The hash an embedded text is keyed by.
 ///
 /// Reuses the asset store's SHA-256 rather than adding a second hash: it is already
-/// hand-written for exactly this reason (no dependency to discover missing in an
-/// offline registry), and one implementation cannot disagree with itself about a
-/// row being stale.
+/// hand-written for exactly this reason (no dependency to discover missing in an offline
+/// registry), and one implementation cannot disagree with itself about a row being stale.
 pub fn text_sha256(text: &str) -> String {
     crate::assets::content_id(text.as_bytes())
 }
@@ -171,9 +168,9 @@ impl Store {
 
     /// The number of stored vectors, and how many of them are stale.
     ///
-    /// Two numbers, not one: "nothing is indexed" and "everything is stale" have
-    /// different fixes (configure a provider, or run `/embed`), and a single count
-    /// leaves the user guessing which one they have.
+    /// Two numbers, not one: "nothing is indexed" and "everything is stale" have different
+    /// fixes (configure a provider, or run `/embed`), and a single count leaves the user
+    /// guessing which one they have.
     pub fn embedding_stats(&self, kind: EmbeddingKind) -> Result<(i64, i64)> {
         Ok(self.conn.query_row(
             "SELECT count(*), count(*) - count(text_sha256)
@@ -185,9 +182,8 @@ impl Store {
 
     /// Every vector recorded for `kind`, newest first.
     ///
-    /// Exposed for `/doctor` and the index report, which need to say *which* model
-    /// produced the corpus — a vector from a different model is not comparable, and
-    /// answering "no match" to every query because half the corpus is from another
+    /// Exposed for `/doctor` and the index report, which need to say *which* model produced
+    /// the corpus — answering "no match" to every query because half the corpus is from another
     /// space is the failure this reporting exists to prevent.
     pub fn stored_embeddings(&self, kind: EmbeddingKind) -> Result<Vec<StoredEmbedding>> {
         let mut stmt = self.conn.prepare(
@@ -211,8 +207,8 @@ impl Store {
         Ok(out)
     }
 
-    /// Links one vector to its row. Re-embedding the same text is a no-op, so a
-    /// retried pass cannot fail on the primary key.
+    /// Links one vector to its row. Re-embedding the same text is a no-op, so a retried pass
+    /// cannot fail on the primary key.
     pub fn put_embedding(
         &self,
         target: &EmbeddingTarget,
@@ -269,9 +265,9 @@ impl Store {
 
     /// Forgets every vector of one kind, so the corpus can be rebuilt from scratch.
     ///
-    /// Needed because the alternative after a wrong model or a bad index is per-row
-    /// surgery: "rebuild" is the operation a user actually wants, and it has to be
-    /// one statement rather than a scan.
+    /// Needed because the alternative after a wrong model or a bad index is per-row surgery:
+    /// "rebuild" is the operation a user actually wants, and it has to be one statement rather
+    /// than a scan.
     pub fn clear_embeddings(&self, kind: Option<EmbeddingKind>) -> Result<usize> {
         let removed = match kind {
             Some(kind) => self.conn.execute(
@@ -283,11 +279,11 @@ impl Store {
         Ok(removed)
     }
 
-    /// The rows that still need a vector: never indexed, or marked stale by a
-    /// trigger because their text changed.
+    /// The rows that still need a vector: never indexed, or marked stale by a trigger because
+    /// their text changed.
     ///
-    /// `semantic_messages` limits transcript candidates to requests and answers.
-    /// The broader FTS index remains available for raw tool evidence.
+    /// `semantic_messages` limits transcript candidates to requests and answers. The broader
+    /// FTS index remains available for raw tool evidence.
     pub fn embedding_candidates(
         &self,
         kind: EmbeddingKind,
@@ -335,17 +331,16 @@ impl Store {
                 })?;
                 for row in rows {
                     let (row_id, body, subject) = row?;
-                    // The subject is the "what is this about" half of a note, and a
-                    // query naming a path should reach it: `note_search` searches the
-                    // body only, so including the subject here is a deliberate gain
-                    // rather than an accident.
+                    // The subject is the "what is this about" half of a note, and a query
+                    // naming a path should reach it: `note_search` searches the body only, so
+                    // including the subject here is a deliberate gain rather than an accident.
                     out.push(candidate(kind, row_id, embeddable_note(&subject, &body)));
                 }
             }
             EmbeddingKind::Memory => {
-                // Memory is files, so there is nothing to join against: the caller
-                // supplies the entries and this compares them. Kept as an empty list
-                // so the dispatcher has one shape for all three kinds.
+                // Memory is files, so there is nothing to join against: the caller supplies the
+                // entries and this compares them. Kept as an empty list so the dispatcher has
+                // one shape for all three kinds.
             }
         }
         Ok(out)
@@ -353,11 +348,10 @@ impl Store {
 
     /// The memory entries that need a vector, given the entries on disk.
     ///
-    /// Not a database query like the other two: curated memory lives in Markdown
-    /// files under `.agents/memory/`, so the *set* comes from the filesystem and the
-    /// database only answers "does this id already have a current vector". That is
-    /// also why a hand-edited file is picked up: its text no longer hashes to the
-    /// stored one.
+    /// Not a database query like the other two: curated memory lives in Markdown files under
+    /// `.agents/memory/`, so the *set* comes from the filesystem and the database only answers
+    /// "does this id already have a current vector". That is also why a hand-edited file is
+    /// picked up: its text no longer hashes to the stored one.
     pub fn missing_memory_embeddings(
         &self,
         entries: &[crate::Memory],
@@ -394,17 +388,16 @@ impl Store {
 
     /// Ranks stored vectors against a query vector.
     ///
-    /// Two filters are applied before any arithmetic, because both are far cheaper
-    /// than a comparison and produce a wrong answer if skipped:
+    /// Two filters are applied before any arithmetic, because both are far cheaper than a
+    /// comparison and produce a wrong answer if skipped:
     ///
     /// - **the source must match**, since two models' vectors are not comparable;
-    /// - **stale rows are skipped**, since their text is no longer what the vector
-    ///   was computed from. Reporting a stale hit as the best match is worse than
-    ///   reporting nothing: the excerpt shown to the model would contradict the
-    ///   score that found it.
+    /// - **stale rows are skipped**, since their text is no longer what the vector was computed
+    ///   from. Reporting a stale hit as the best match is worse than reporting nothing: the
+    ///   excerpt shown to the model would contradict the score that found it.
     ///
-    /// `limit` is applied after sorting, so the ranking is over the whole corpus
-    /// rather than the first `limit` rows the database happened to return.
+    /// `limit` is applied after sorting, so the ranking is over the whole corpus rather than
+    /// the first `limit` rows the database happened to return.
     pub fn search_embeddings(
         &self,
         kind: EmbeddingKind,
@@ -426,8 +419,8 @@ impl Store {
         let mut hits = Vec::new();
         for row in rows {
             let (row_id, dims, blob) = row?;
-            // A row whose blob and dimension disagree is corrupt; skipping it keeps
-            // one bad write from failing the whole search.
+            // A row whose blob and dimension disagree is corrupt; skipping it keeps one bad
+            // write from failing the whole search.
             let Some(values) = vector::decode(&blob, dims) else {
                 continue;
             };
@@ -440,9 +433,9 @@ impl Store {
                 score,
             });
         }
-        // Descending score, ties broken by row id so a repeated query cannot
-        // reorder itself between calls (`sort_by` is stable, but the database's
-        // row order is not part of its contract).
+        // Descending score, ties broken by row id so a repeated query cannot reorder itself
+        // between calls (`sort_by` is stable, but the database's row order is not part of its
+        // contract).
         hits.sort_by(|left, right| {
             right
                 .score
@@ -456,8 +449,8 @@ impl Store {
 
     /// The stored vectors for `kind`, as `row id -> similarity`, ranked.
     ///
-    /// A convenience for the memory path, where the entries come from the
-    /// filesystem and there is nothing to join against on the way back out.
+    /// A convenience for the memory path, where the entries come from the filesystem and there
+    /// is nothing to join against on the way back out.
     pub fn search_embeddings_scored(
         &self,
         kind: EmbeddingKind,
@@ -538,8 +531,8 @@ fn candidate(kind: EmbeddingKind, row_id: String, text: String) -> IndexCandidat
 /// The text a note is embedded as: its subject, then its body.
 ///
 /// The subject is included because it is the note's "what is this about" field and
-/// `note_search` searches the body only — a query naming a path would otherwise
-/// never reach a note filed under it.
+/// `note_search` searches the body only — a query naming a path would otherwise never reach a
+/// note filed under it.
 pub(crate) fn embeddable_note(subject: &str, body: &str) -> String {
     if subject.trim().is_empty() {
         body.trim().to_string()
@@ -550,8 +543,8 @@ pub(crate) fn embeddable_note(subject: &str, body: &str) -> String {
 
 /// The text a memory entry is embedded as: subject, kind, then body.
 ///
-/// `kind` is included because `gotcha` and `decision` are the words a user searches
-/// by, and neither reliably appears in the body.
+/// `kind` is included because `gotcha` and `decision` are the words a user searches by, and
+/// neither reliably appears in the body.
 pub(crate) fn embeddable_memory(memory: &crate::Memory) -> String {
     let mut text = String::new();
     if !memory.subject.trim().is_empty() {

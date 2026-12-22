@@ -2,10 +2,9 @@
 
 /// Receives human-visible output while a turn runs.
 ///
-/// The REPL uses `PrintObserver` for plain stdout; the TUI forwards these calls
-/// into its transcript instead. Every method is a no-op by default, so a caller
-/// implements only what it cares about and adding one never breaks an
-/// implementor.
+/// The REPL uses `PrintObserver` for plain stdout; the TUI forwards these calls into
+/// its transcript. Every method is a no-op by default, so a caller implements only
+/// what it cares about and adding one never breaks an implementor.
 pub trait ChatObserver: Send {
     /// A complete reasoning block (non-streaming responses).
     fn thinking(&mut self, _text: &str) {}
@@ -27,10 +26,9 @@ pub trait ChatObserver: Send {
     /// A neutral status note (e.g. the result of `/compact`).
     fn info(&mut self, _text: &str) {}
 
-    /// A message the user typed while the model was already working.
-    ///
-    /// It was inserted into the running turn, so the UI can show it where the
-    /// model actually read it instead of at the bottom of the transcript.
+    /// A message the user typed while the model was already working: it was
+    /// inserted into the running turn, so the UI can show it where the model
+    /// actually read it.
     fn steering(&mut self, _text: &str) {}
 
     /// Announces that the streamed output which follows comes from the given
@@ -40,8 +38,7 @@ pub trait ChatObserver: Send {
     /// not mistaken for the parent session's own output.
     fn attribution(&mut self, _who: &str) {}
 
-    /// Ends the attributed block opened by [`ChatObserver::attribution`];
-    /// anything reported after this belongs to the parent session again.
+    /// Ends the attributed block opened by [`ChatObserver::attribution`].
     fn attribution_end(&mut self) {}
 
     /// A sub-agent run has started.
@@ -55,11 +52,9 @@ pub trait ChatObserver: Send {
     /// observer would otherwise only see as labelled text.
     fn subagent_event(&mut self, _event: &SubagentEvent) {}
 
-    /// The child run has ended, exactly once.
-    ///
-    /// This is the only "done" signal: it carries the run's step count and the
-    /// reason it stopped early, so a UI that tracks the child closes the row here
-    /// rather than reconstructing the end from a stream of events.
+    /// The child run has ended, exactly once. It carries the step count and the
+    /// reason it stopped early, so a UI closes the row here rather than
+    /// reconstructing the end from a stream of events.
     fn subagent_finished(&mut self, _child: &SubagentInfo, _steps: usize, _stopped: Option<&str>) {}
 }
 
@@ -68,8 +63,7 @@ pub trait ChatObserver: Send {
 /// An observer owns exactly one per run, so a child-scoped observer never mixes
 /// events from two different delegations.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SubagentInfo {
-    pub id: String,
+pub struct SubagentInfo {    pub id: String,
     pub agent: String,
     pub provider: String,
     pub model: String,

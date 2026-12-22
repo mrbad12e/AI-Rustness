@@ -1,10 +1,9 @@
 use super::*;
 
-/// Refuses to read a file larger than [`MAX_READ_FILE_BYTES`]. The entire file
-/// is loaded into memory before the output is clipped, so a multi-hundred-MB
-/// file would spike RSS and risk an OOM kill — often of the user's editor. The
-/// model is told to use `bash` (`head`/`tail`) or `grep` instead. Do not suggest
-/// `sed`: the default profile denies it precisely because a built-in replaces it.
+/// Refuses to read a file larger than [`MAX_READ_FILE_BYTES`]. The whole file is
+/// loaded before the output is clipped, so a huge file would spike RSS and risk an
+/// OOM kill — often of the user's editor. Do not suggest `sed`: the default profile
+/// denies it precisely because a built-in replaces it.
 fn check_file_size(path: &str, tool: &str) -> Result<(), String> {
     let meta = fs::metadata(path).map_err(|e| format!("{}({}): {}", tool, path, e))?;
     if meta.len() > MAX_READ_FILE_BYTES {
@@ -65,16 +64,15 @@ pub(super) fn read_file_lines(
     Ok(Rendered::numbered(&content, start, end, total).into_string())
 }
 
-/// A read result: the lines that fit the budget, plus the footer that explains
-/// what was left out.
+/// A read result: the lines that fit the budget, plus the footer that explains what
+/// was left out.
 ///
-/// Both forms keep every returned line *complete*, so the model can copy a
-/// snippet into `str_replace` without stripping a partial line first. The whole
-/// file comes back whenever it fits, so a 30 kB file is never paged; only a file
-/// past [`READ_MAX_CHARS`] is, and then the footer names the total and the
-/// `read_lines` start that continues it. A single line larger than the whole
-/// envelope is shown clipped with a note pointing at `grep`, since no `start`
-/// can make it fit a tool result.
+/// Both forms keep every returned line *complete*, so the model can copy a snippet
+/// into `str_replace`. The whole file comes back whenever it fits, so a 30 kB file
+/// is never paged; only a file past [`READ_MAX_CHARS`] is, and then the footer names
+/// the `read_lines` start that continues it. A single line larger than the whole
+/// envelope is shown clipped with a note pointing at `grep`, since no `start` can
+/// make it fit.
 struct Rendered {
     text: String,
     footer: Option<String>,
@@ -99,8 +97,8 @@ impl Rendered {
         let mut last = start - 1;
         let mut clipped = false;
         // `split_inclusive` keeps each line's own terminator, so a CRLF file comes
-        // back with CRLF intact. `lines()` would strip the `\r`, and the model
-        // would then copy an LF snippet that `str_replace` cannot match.
+        // back with CRLF intact. `lines()` would strip the `\r`, and the model would
+        // copy an LF snippet that `str_replace` cannot match.
         for (offset, line) in content
             .split_inclusive('\n')
             .enumerate()
@@ -111,9 +109,8 @@ impl Rendered {
             let line_chars = line.chars().count();
             let room = READ_MAX_CHARS.saturating_sub(chars);
             if line_chars > room {
-                // Only the first line of the range can be too large to render at
-                // all; show the prefix so a minified file still gives the model
-                // something to work with.
+                // Only the first line of the range can be too large to render at all;
+                // show the prefix so a minified file still gives the model something.
                 if last < start && room > 2 {
                     rendered.text.extend(line.chars().take(room - 2));
                     rendered.text.push('…');
@@ -237,9 +234,8 @@ pub(super) fn str_replace(
 
 /// One `str_replace`, planned against the file it came from.
 ///
-/// Planning is where every refusal happens — an ambiguous snippet, a snippet
-/// that would tear a token — so the write only ever sees an edit that was
-/// accepted.
+/// Planning is where every refusal happens — an ambiguous snippet, a snippet that
+/// would tear a token — so the write only ever sees an edit that was accepted.
 struct Edit {
     replaced: String,
     /// Byte offset of the first match in the original text.
@@ -335,8 +331,8 @@ impl Edit {
     }
 }
 
-/// A match that starts or ends inside a word or number would only rewrite part
-/// of it, e.g. `let answer = 4` inside `let answer = 42;`.
+/// A match that starts or ends inside a word or number would only rewrite part of
+/// it, e.g. `let answer = 4` inside `let answer = 42;`.
 struct Tear<'a> {
     side: &'static str,
     line: usize,
@@ -396,8 +392,8 @@ fn occurrence_lines(content: &str, matches: &[usize]) -> Vec<usize> {
 struct Crlf<'a>(&'a str, &'a str);
 
 impl Crlf<'_> {
-    /// `None` unless the file is CRLF, the snippet is LF, and converting it
-    /// produces exactly one match.
+    /// `None` unless the file is CRLF, the snippet is LF, and converting it produces
+    /// exactly one match.
     fn explain(&self) -> Option<String> {
         let (content, old_str) = (self.0, self.1);
         if !content.contains("\r\n") || old_str.contains('\r') {
@@ -411,8 +407,8 @@ impl Crlf<'_> {
     }
 }
 
-/// A snippet whose lines match once surrounding whitespace is ignored — the
-/// usual reason a copied snippet misses.
+/// A snippet whose lines match once surrounding whitespace is ignored — the usual
+/// reason a copied snippet misses.
 struct Whitespace<'a> {
     content: &'a str,
     wanted: Vec<&'a str>,
@@ -447,10 +443,10 @@ impl<'a> Whitespace<'a> {
     }
 }
 
-/// Reports how much of `old_str` matches before it diverges. A model that
-/// accidentally joins two separate parts of a file (a struct and the `impl` that
-/// follows another item) otherwise only learns "not found" and may fall back to
-/// rewriting the file with a shell script.
+/// Reports how much of `old_str` matches before it diverges. A model that accidentally
+/// joins two separate parts of a file (a struct and the `impl` that follows another
+/// item) otherwise only learns "not found" and may fall back to rewriting the file
+/// with a shell script.
 struct NearMiss<'a> {
     content: &'a str,
     wanted: Vec<&'a str>,
@@ -520,8 +516,8 @@ pub(super) fn write_file(path: &str, content: &str, create_new: bool) -> Result<
     Ok(format!("Wrote {} bytes to {}", content.len(), path))
 }
 
-/// Clips one line for a message the model reads, keeping the reason for a miss
-/// readable instead of a wall of generated code.
+/// Clips one line for a message the model reads, so a miss stays readable instead of
+/// becoming a wall of generated code.
 trait ClipLine {
     fn clipped(&self) -> String;
 }

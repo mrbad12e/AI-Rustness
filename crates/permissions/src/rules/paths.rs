@@ -1,29 +1,24 @@
 //! Resolving the path a model asked about into the path the filesystem will use.
 //!
-//! Rules match text, but `std::fs` resolves the path the kernel resolves. Any gap
-//! between the two is a permission bypass, and there were two of them:
+//! Rules match text, but `std::fs` resolves the path the kernel resolves, and any gap
+//! between the two is a permission bypass. There were two:
 //!
 //! - **`~` was not a path at all.** Nothing expanded it, so `read_file("~/.agents/x")`
-//!   failed with ENOENT while the model had no way to learn the real home
-//!   directory, and a model that guessed wrong (`/home/user` on a machine where
-//!   home is `/mnt/drive/user`) burned calls guessing. Worse, the literal string
-//!   `~/.agents/config.json` does not start with `/`, so `deny_read("/**")` never
-//!   matched it and the policy allowed it.
-//! - **Symlinks were invisible to the rules.** `read_file("/tmp/link")` matched
-//!   the `/tmp/**` allow, and then the kernel followed `link` to a file outside
-//!   every root. Only canonicalizing the path first makes what the policy sees
-//!   and what `fs` opens the same thing.
+//!   failed with ENOENT and a model that guessed home wrong burned calls guessing.
+//!   Worse, the literal `~/.agents/config.json` does not start with `/`, so
+//!   `deny_read("/**")` never matched it and the policy allowed it.
+//! - **Symlinks were invisible to the rules.** `read_file("/tmp/link")` matched the
+//!   `/tmp/**` allow, and then the kernel followed `link` to a file outside every root.
 //!
-//! [`resolve_path`] closes both by returning the **canonical absolute** form, and
-//! callers use that one form both for the permission check and for the operation.
+//! [`resolve_path`] closes both by returning the **canonical absolute** form, and callers
+//! use that one form both for the permission check and for the operation.
 
 use std::path::{Component, Path, PathBuf};
 
-/// One path as the model asked for it, and the same path as the filesystem will
-/// use it.
+/// One path as the model asked for it, and the same path as the filesystem will use it.
 ///
-/// Both forms are the point: the policy judges the raw target *and* the resolved
-/// one, so a caller needs both and cannot afford to lose either.
+/// Both forms are the point: the policy judges the raw target *and* the resolved one, so a
+/// caller needs both and cannot afford to lose either.
 #[derive(Debug, Clone)]
 pub struct PathTarget {
     requested: String,
@@ -31,8 +26,8 @@ pub struct PathTarget {
 }
 
 impl PathTarget {
-    /// Expands `~`, folds `.`/`..`, makes the result absolute and canonicalizes
-    /// it. Nothing is created and no rule is consulted.
+    /// Expands `~`, folds `.`/`..`, makes the result absolute and canonicalizes it.
+    /// Nothing is created and no rule is consulted.
     pub fn new(requested: &str) -> Self {
         Self {
             requested: requested.to_string(),
@@ -45,8 +40,7 @@ impl PathTarget {
         &self.requested
     }
 
-    /// The path in the form the filesystem will actually use, for the policy to
-    /// judge.
+    /// The path in the form the filesystem will actually use, for the policy to judge.
     pub fn resolved(&self) -> &str {
         &self.resolved
     }
@@ -60,14 +54,13 @@ impl std::fmt::Display for PathTarget {
 
 /// Expands a leading `~` and folds `.`/`..`, without touching the filesystem.
 ///
-/// Only a leading `~` is special, and only as a whole first component: `~` and
-/// `~/x` expand, while `~bob/x` is left alone because the harness has no business
-/// reading another user's home. A `~` anywhere else is an ordinary filename
-/// character.
+/// Only a leading `~` is special, and only as a whole first component: `~` and `~/x`
+/// expand, while `~bob/x` is left alone because the harness has no business reading
+/// another user's home. A `~` anywhere else is an ordinary filename character.
 ///
-/// An unknown home directory leaves `~` in place rather than guessing, which
-/// keeps the result the honest failure it is today instead of a path that
-/// silently points somewhere wrong.
+/// An unknown home directory leaves `~` in place rather than guessing, which keeps the
+/// result the honest failure it is today instead of a path that silently points somewhere
+/// wrong.
 pub fn expand_tilde(path: &str) -> String {
     let trimmed = path.trim();
     let home = super::defaults::home_dir();
@@ -91,22 +84,18 @@ pub fn expand_tilde(path: &str) -> String {
 
 /// The path in the form the filesystem will actually use, for the policy to judge.
 ///
-/// This is [`expand_tilde`], made absolute and canonicalized, so a symlink or a
-/// bind mount cannot make the rules approve one path while `fs` opens another.
-/// `fs` resolves the *deepest part that exists*, which is why the walk stops
-/// there:
+/// [`expand_tilde`], made absolute and canonicalized, so a symlink or a bind mount cannot
+/// make the rules approve one path while `fs` opens another. `fs` resolves the *deepest
+/// part that exists*, which is why the walk stops there:
 ///
 /// - a path that fully exists canonicalizes in one call, symlinks included;
-/// - a path that does not exist yet (`write_file` to a new file) is still
-///   resolved through its longest existing ancestor, so
-///   `/tmp/link-to-elsewhere/new-file` is judged inside the link's real target
-///   rather than inside `/tmp`. The missing tail is re-appended unchanged, since
-///   a component that does not exist cannot be a symlink.
+/// - a path that does not exist yet (`write_file` to a new file) is still resolved through
+///   its longest existing ancestor, so `/tmp/link-to-elsewhere/new-file` is judged inside
+///   the link's real target rather than inside `/tmp`.
 ///
-/// A path with no existing prefix at all (or one that cannot be read) falls back
-/// to the absolute lexical form: the operation will fail with the same
-/// ENOENT/EACCES the user would see, so there is nothing to approve, and
-/// inventing a target would be worse than the raw string.
+/// A path with no existing prefix at all (or one that cannot be read) falls back to the
+/// absolute lexical form: the operation will fail with the same ENOENT/EACCES the user
+/// would see, so there is nothing to approve.
 pub fn resolve_path(path: &str) -> String {
     resolve(path)
 }
@@ -141,8 +130,8 @@ fn resolve(path: &str) -> String {
     absolute.to_string_lossy().to_string()
 }
 
-/// Joins a relative path onto the process working directory, which is what every
-/// `fs` call in the tools would do with the same string.
+/// Joins a relative path onto the process working directory, which is what every `fs`
+/// call in the tools would do with the same string.
 fn absolutize(path: &str) -> PathBuf {
     let candidate = Path::new(path);
     if candidate.is_absolute() {
@@ -158,9 +147,9 @@ fn absolutize(path: &str) -> PathBuf {
 ///
 /// The `depth` counter is what keeps this honest: `..` only cancels a real name.
 /// Collapsing a relative path without it would turn `a/../../etc/passwd` into
-/// `etc/passwd`, which reads as "inside the project" — the exact bypass this
-/// module exists to prevent. So an escape that climbs past the start is kept
-/// visible, and `..` at the root is dropped because `/..` is `/`.
+/// `etc/passwd`, which reads as "inside the project" — the exact bypass this module exists
+/// to prevent. So an escape that climbs past the start stays visible, and `..` at the root
+/// is dropped because `/..` is `/`.
 fn fold_components(path: &Path) -> PathBuf {
     let mut folded = PathBuf::new();
     let mut depth: usize = 0;

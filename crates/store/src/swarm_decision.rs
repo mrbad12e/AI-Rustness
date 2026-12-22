@@ -1,5 +1,5 @@
-//! Swarm decision-engine persistence: bounded evidence, decision rounds and the
-//! run revision a snapshot is tied to.
+//! Swarm decision-engine persistence: bounded evidence, decision rounds and the run revision a
+//! snapshot is tied to.
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};

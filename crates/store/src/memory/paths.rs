@@ -22,20 +22,18 @@ pub fn memory_dir(scope: &str, project: &str) -> Result<PathBuf> {
 
 /// Where machine-wide knowledge is installed by default.
 ///
-/// `/etc` is the conventional place for configuration an administrator owns,
-/// and the command sandbox already mounts it read-only. The harness only ever
-/// reads this directory; nothing in a session writes to it.
+/// `/etc` is the conventional place for configuration an administrator owns, and the command
+/// sandbox already mounts it read-only. The harness only ever reads this directory.
 pub const SYSTEM_MEMORY_DEFAULT_DIR: &str = "/etc/my-harness/memory";
 
 /// The machine-wide memory directory.
 ///
-/// `HARNESS_SYSTEM_MEMORY_DIR` overrides the default so an installer (or a test)
-/// can stage the files somewhere else without touching `/etc`. Like [`home_dir`],
-/// it is read here rather than passed in, because the tool layer has no `Store`
-/// and no session to carry the setting.
+/// `HARNESS_SYSTEM_MEMORY_DIR` overrides the default so an installer (or a test) can stage
+/// the files somewhere else without touching `/etc`. Like [`home_dir`], it is read here
+/// rather than passed in, because the tool layer has no `Store` and no session to carry it.
 ///
-/// A missing directory is not an error: most machines have no system knowledge,
-/// and [`memory_files`] already treats a missing directory as "no entries".
+/// A missing directory is not an error: most machines have no system knowledge, and
+/// [`memory_files`] already treats a missing directory as "no entries".
 pub fn system_memory_dir() -> PathBuf {
     match std::env::var("HARNESS_SYSTEM_MEMORY_DIR") {
         Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir.trim()),
@@ -43,8 +41,8 @@ pub fn system_memory_dir() -> PathBuf {
     }
 }
 
-/// `$HOME`, used for the global directory. Read here rather than passed in so the
-/// tool layer (which has no `Store` and no session) can call it directly.
+/// `$HOME`, used for the global directory. Read here rather than passed in so the tool layer
+/// (which has no `Store` and no session) can call it directly.
 pub(super) fn home_dir() -> Result<PathBuf> {
     match std::env::var("HOME") {
         Ok(home) if !home.trim().is_empty() => Ok(PathBuf::from(home)),
@@ -54,20 +52,19 @@ pub(super) fn home_dir() -> Result<PathBuf> {
 
 /// Extensions a memory file may use.
 ///
-/// `.json` is what [`MemoryStore::add`] writes. `.md` is here because the whole
-/// point of the format is that the body is plain Markdown and the JSON header is
-/// optional: a user who writes `memory/build-step.md` by hand must get that fact
-/// injected, and a file named `.md` is the name they will reach for. Without this,
-/// the module's promise that such a file works held only for a Markdown file
-/// misleadingly named `.json`, and the real thing was silently ignored.
+/// `.json` is what [`MemoryStore::add`] writes. `.md` is here because the whole point of the
+/// format is that the body is plain Markdown and the JSON header is optional: a user who
+/// writes `memory/build-step.md` by hand must get that fact injected. Without this, the
+/// module's promise that such a file works held only for a Markdown file misleadingly named
+/// `.json`.
 pub(super) const MEMORY_EXTENSIONS: &[&str] = &["json", "md"];
 
 /// Files in a memory directory that this module can read.
 pub(super) fn memory_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        // A missing directory is "no memory", not an error: the common case is a
-        // project that has never recorded one.
+        // A missing directory is "no memory", not an error: the common case is a project that
+        // has never recorded one.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
             return Err(error).with_context(|| format!("reading {}", dir.display()));

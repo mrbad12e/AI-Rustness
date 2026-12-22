@@ -166,9 +166,8 @@ pub(super) fn find_files(pattern: &str, base: &str, max_results: usize) -> Resul
 
 /// One `grep` invocation, `rg` preferred and `grep` as the fallback.
 ///
-/// Both are built from the same request, so the flags cannot drift between the
-/// two programs; `rg` exiting 127 (absent) or failing to spawn both mean the
-/// fallback runs.
+/// Both are built from the same request, so the flags cannot drift between the two
+/// programs; `rg` exiting 127 (absent) or failing to spawn both mean the fallback runs.
 struct Search {
     pattern: String,
     path: String,
@@ -273,8 +272,8 @@ pub(super) fn run_output(program: &str, args: &[String]) -> io::Result<Output> {
 
 /// A search program's output, rendered for the model.
 ///
-/// `grep`'s exit status is the result, not an error: 1 means no matches, which
-/// is an answer.
+/// `grep`'s exit status is the result, not an error: 1 means no matches, which is an
+/// answer.
 struct Matches {
     status_code: Option<i32>,
     stdout: String,
@@ -293,8 +292,8 @@ impl Matches {
     fn render(self, max_results: usize) -> Result<String, String> {
         match self.status_code {
             Some(0) => {
-                // Keep one extra match so truncation is accurate without constructing
-                // a clipped string for every match in a large search result.
+                // Keep one extra match so truncation is accurate without building a
+                // clipped string for every match in a large result.
                 let mut lines: Vec<String> = self.stdout.lines().take(max_results + 1).map(clip_match_line).collect();
                 let truncated = lines.len() > max_results;
                 lines.truncate(max_results);
@@ -318,8 +317,8 @@ impl Matches {
     }
 }
 
-/// Clips one over-long match line. Path prefix and match text share the line,
-/// so this is a flat limit rather than a column-aware one.
+/// Clips one over-long match line. Path prefix and match text share the line, so this
+/// is a flat limit rather than a column-aware one.
 pub(super) fn clip_match_line(line: &str) -> String {
     if line.chars().count() <= GREP_LINE_MAX_CHARS {
         return line.to_string();

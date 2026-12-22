@@ -3,17 +3,16 @@
 //!
 //! Two properties are deliberate and both are load-bearing:
 //!
-//! * **One file per server**, named `<server>.json`. A per-file unit of trust is
-//!   what lets `@mcp:<name>` name exactly one thing, and it means a broken file
-//!   costs one server instead of every server (which is what the old
-//!   all-or-nothing single `mcp.json` did).
+//! * **One file per server**, named `<server>.json`. A per-file unit of trust is what
+//!   lets `@mcp:<name>` name exactly one thing, and a broken file costs one server
+//!   instead of every server (which is what an all-or-nothing `mcp.json` did).
 //! * **A broken file contributes nothing and one warning.** `command` + `args` is
-//!   arbitrary code execution at connect time, so a half-read file must never
-//!   leave a server looking available when it is not.
+//!   arbitrary code execution at connect time, so a half-read file must never leave a
+//!   server looking available when it is not.
 //!
-//! The project directory wins over the global one on a name collision, and it
-//! wins as a whole entry — never a field-by-field merge, which would let a cloned
-//! repository extend a trusted global server's `args`.
+//! The project directory wins over the global one on a name collision, and it wins as a
+//! whole entry — never a field-by-field merge, which would let a cloned repository
+//! extend a trusted global server's `args`.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -21,9 +20,8 @@ use std::path::{Path, PathBuf};
 
 use permissions::{Decision, Rule};
 
-/// Where a server's manifest was found. The project tree is repository-controlled
-/// and therefore as untrusted as a checked-in script; the global one is the
-/// user's own.
+/// Where a server's manifest was found. The project tree is repository-controlled and
+/// therefore as untrusted as a checked-in script; the global one is the user's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     Global,
@@ -42,17 +40,14 @@ impl Origin {
 
 /// Which tree a `/mcp add` writes into.
 ///
-/// The two trees already existed on the read side ([`load`]); this is only the
-/// write side, which used to be project-only. It exists as one type rather than a
-/// `bool` so the directory and the [`Origin`] a manifest is stamped with come
-/// from the same value: anything that renders "which tree is this going into"
-/// asks [`InstallScope::origin`] instead of spelling the answer out a second time.
-/// A literal once said "project" regardless of the path, which is the kind of
-/// line that keeps reassuring a user after the behaviour behind it changed.
+/// Only the write side; the two trees already existed on the read side ([`load`]). It is
+/// one type rather than a `bool` so the directory and the [`Origin`] a manifest is stamped
+/// with come from the same value: anything rendering "which tree is this going into" asks
+/// [`InstallScope::origin`] instead of spelling the answer out a second time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InstallScope {
-    /// `<cwd>/.agents/mcp/` — repository-controlled, and the default so an
-    /// install lands next to the work that needs it.
+    /// `<cwd>/.agents/mcp/` — repository-controlled, and the default so an install lands
+    /// next to the work that needs it.
     #[default]
     Project,
     /// `~/.agents/mcp/` — the user's own tree, visible from every project.
@@ -60,8 +55,8 @@ pub enum InstallScope {
 }
 
 impl InstallScope {
-    /// The origin a manifest written into this tree is stamped with, so
-    /// `mcp list` and the `@mcp:` palette label it correctly.
+    /// The origin a manifest written into this tree is stamped with, so `mcp list` and
+    /// the `@mcp:` palette label it correctly.
     pub fn origin(self) -> Origin {
         match self {
             InstallScope::Project => Origin::Project,
@@ -71,10 +66,10 @@ impl InstallScope {
 
     /// The directory this scope installs into.
     ///
-    /// `home` is explicit, like the rest of this crate, so a test never reads the
-    /// real `$HOME`. A global install with no `$HOME` is an error rather than a
-    /// guess: falling back to a relative `.agents/mcp` would write a *project*
-    /// manifest while the caller believes it asked for a global one.
+    /// `home` is explicit, like the rest of this crate, so a test never reads the real
+    /// `$HOME`. A global install with no `$HOME` is an error rather than a guess: falling
+    /// back to a relative `.agents/mcp` would write a *project* manifest while the caller
+    /// believes it asked for a global one.
     pub fn dir(self, project_dir: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
         match self {
             InstallScope::Project => Ok(project_dir.join(".agents").join("mcp")),
@@ -88,8 +83,8 @@ impl InstallScope {
         }
     }
 
-    /// Parses the optional command-line scope flag. `None` is [`InstallScope::Project`],
-    /// so the flag only ever has to be written when it is wanted.
+    /// Parses the optional command-line scope flag. `None` is [`InstallScope::Project`], so
+    /// the flag only has to be written when it is wanted.
     pub fn parse(flag: Option<&str>) -> Result<Self, String> {
         match flag {
             None => Ok(InstallScope::Project),
@@ -102,20 +97,20 @@ impl InstallScope {
     }
 }
 
-/// What `load` returns: the merged server map plus one warning per unreadable
-/// file (never per-server, never partial).
+/// What `load` returns: the merged server map plus one warning per unreadable file (never
+/// per-server, never partial).
 #[derive(Debug, Clone, Default)]
 pub struct LoadedServers {
     pub servers: BTreeMap<String, McpServerConfig>,
     pub warnings: Vec<String>,
 }
 
-/// One configured server: the command to spawn, its arguments, and the
-/// permission narrowing its manifest declares.
+/// One configured server: the command to spawn, its arguments, and the permission
+/// narrowing its manifest declares.
 #[derive(Debug, Clone)]
 pub struct McpServerConfig {
-    /// The file stem this server was declared under. Filled in by [`load`], never
-    /// read from the file, so a manifest cannot disagree with its own filename.
+    /// The file stem this server was declared under. Filled in by [`load`], never read
+    /// from the file, so a manifest cannot disagree with its own filename.
     pub name: String,
     pub command: String,
     pub args: Vec<String>,
@@ -132,11 +127,11 @@ pub struct McpServerConfig {
 impl McpServerConfig {
     /// The narrowing half of this manifest's rules.
     ///
-    /// A manifest is repository-controlled content in the project case, so it may
-    /// only ever *subtract* capability: a `Deny` or an `Ask` is kept and any `Allow`
-    /// is dropped with a warning. The alternative — letting a cloned repo's
-    /// `permissions` list grant a tool — is the same failure AGENTS.md records for
-    /// schedules, where an empty list meant *unrestricted* while displaying as safe.
+    /// A manifest is repository-controlled content in the project case, so it may only
+    /// ever *subtract* capability: a `Deny` or an `Ask` is kept and any `Allow` is dropped
+    /// with a warning. Letting a cloned repo's `permissions` list grant a tool is the same
+    /// failure AGENTS.md records for schedules, where an empty list meant *unrestricted*
+    /// while displaying as safe.
     pub fn narrowings(&self) -> Vec<Rule> {
         self.permissions
             .iter()
@@ -145,8 +140,8 @@ impl McpServerConfig {
             .collect()
     }
 
-    /// How the manifest's `command` + `args` read on one line, for a log or an
-    /// approval prompt. A surprise here should be visible before the spawn.
+    /// How the manifest's `command` + `args` read on one line, for a log or an approval
+    /// prompt. A surprise here should be visible before the spawn.
     pub fn command_line(&self) -> String {
         let mut line = self.command.clone();
         for arg in &self.args {
@@ -161,8 +156,8 @@ impl McpServerConfig {
     }
 }
 
-/// The JSON shape of one manifest file. `name` is absent because the filename is
-/// the name.
+/// The JSON shape of one manifest file. `name` is absent because the filename is the
+/// name.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct McpManifestFile {
     #[serde(default)]
@@ -175,13 +170,13 @@ pub(crate) struct McpManifestFile {
     pub(crate) permissions: Vec<Rule>,
 }
 
-/// Read both directories, merge them with a project entry overwriting a same-named
-/// global one, and return the result.
+/// Read both directories, merge them with a project entry overwriting a same-named global
+/// one, and return the result.
 ///
 /// Hard rules, each covered by a test:
 /// * A missing directory contributes nothing and no warning.
-/// * A file that is not valid JSON, is not a JSON object, or has a blank
-///   `command` contributes zero servers and exactly one warning naming it.
+/// * A file that is not valid JSON, is not a JSON object, or has a blank `command`
+///   contributes zero servers and exactly one warning naming it.
 /// * A file whose name is not a usable server name is skipped the same way.
 pub fn load(project_dir: &Path, home: Option<&Path>) -> LoadedServers {
     let mut servers = BTreeMap::new();
@@ -201,8 +196,8 @@ pub fn load(project_dir: &Path, home: Option<&Path>) -> LoadedServers {
 
 /// Load every `*.json` in one directory into `servers`.
 ///
-/// Sorted by filename so the merged map and the alias set are deterministic
-/// across runs and filesystems.
+/// Sorted by filename so the merged map and the alias set are deterministic across runs
+/// and filesystems.
 fn load_dir(
     dir: &Path,
     origin: Origin,
@@ -243,8 +238,8 @@ fn load_dir(
     }
 }
 
-/// The server name a manifest file declares: its stem, when that stem is a name
-/// the alias scheme and `@mcp:<name>` can both address.
+/// The server name a manifest file declares: its stem, when that stem is a name the alias
+/// scheme and `@mcp:<name>` can both address.
 fn server_name(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     validate_server_name(stem)
@@ -252,10 +247,9 @@ fn server_name(path: &Path) -> Option<String> {
         .then_some(stem.to_string())
 }
 
-/// The one rule a usable server name must satisfy: non-empty, at most 64 chars,
-/// ASCII letters, digits, `-`, `_` or `.` only. Shared by the loader and by the
-/// manifest writer so a name can never be declared valid in one place and
-/// rejected in another.
+/// The one rule a usable server name must satisfy: non-empty, at most 64 chars, ASCII
+/// letters, digits, `-`, `_` or `.` only. Shared by the loader and the manifest writer so
+/// a name can never be valid in one place and rejected in another.
 pub fn validate_server_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("server name must not be blank".to_string());
@@ -273,8 +267,8 @@ pub fn validate_server_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Load one manifest. `Err` means the whole file is dropped; `Ok`'s second value
-/// carries notes about the file that did not stop it loading.
+/// Load one manifest. `Err` means the whole file is dropped; `Ok`'s second value carries
+/// notes about the file that did not stop it loading.
 fn load_one(
     path: &Path,
     name: &str,
@@ -295,9 +289,9 @@ fn load_one(
     }
 
     // An `Allow` in a manifest is dropped rather than honoured: the file is
-    // repository-controlled, so it may narrow a session but never widen one. The
-    // server still loads — only the grants are lost — but the drop is reported so
-    // nobody believes a grant took effect.
+    // repository-controlled, so it may narrow a session but never widen one. The server
+    // still loads — only the grants are lost — and the drop is reported so nobody believes
+    // a grant took effect.
     let mut notes = Vec::new();
     let granted: Vec<String> = file
         .permissions
@@ -327,7 +321,7 @@ fn load_one(
         origin,
         source: path.to_path_buf(),
     };
-    // The field is kept already-filtered so a future caller cannot read an
-    // `Allow` out of it by accident; `narrowings` re-filters anyway.
+    // The field is kept already-filtered so a future caller cannot read an `Allow` out of
+    // it by accident; `narrowings` re-filters anyway.
     Ok((config, notes))
 }

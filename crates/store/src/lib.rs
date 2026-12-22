@@ -1,10 +1,8 @@
 //! SQLite persistence for chat sessions and their transcripts.
 //!
-//! This crate knows nothing about HTTP or the chat wire format; it only stores
-//! opaque message rows plus the raw `tool_calls` JSON needed for replay.
-//!
-//! The transcript mirrors the chat API wire format: one row per message, with the
-//! assistant's `tool_calls` kept as raw JSON so it can be replayed unchanged.
+//! Knows nothing about HTTP or the chat wire format; it stores opaque message rows plus the
+//! raw `tool_calls` JSON needed for replay, mirroring the wire format: one row per message,
+//! the assistant's `tool_calls` kept as raw JSON.
 //!
 //! Layout:
 //! - `connection`: opens the database, sets pragmas, runs migrations.

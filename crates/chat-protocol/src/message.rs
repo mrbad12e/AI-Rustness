@@ -7,18 +7,14 @@ use serde::{Deserialize, Serialize};
 
 /// Who a message is from.
 ///
-/// The wire spelling is the contract, so it lives here once instead of as a
-/// string literal at every construction site. It serializes as the bare string
-/// the API expects and deserializes from anything — a role this harness does not
-/// know is kept verbatim rather than rejected, because a provider may add one.
+/// The wire spelling is the contract, so it lives here once. It deserializes from
+/// anything: a role this harness does not know is kept verbatim, since a provider
+/// may add one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Role(Cow<'static, str>);
 
 impl Role {
     /// The four roles the API spells for this harness.
-    ///
-    /// Built by a `const fn` so they can be `const` items rather than runtime
-    /// allocations, which is what lets a role name live beside the field it fills.
     pub const SYSTEM: Role = Role::named("system");
     pub const USER: Role = Role::named("user");
     pub const ASSISTANT: Role = Role::named("assistant");
@@ -74,10 +70,10 @@ impl From<Role> for String {
 
 /// One part of a multimodal message.
 ///
-/// Only the two kinds an OpenAI-compatible provider accepts on a *user* message
-/// are modelled. A tool result stays a string: no provider in this harness's
-/// supported set reliably accepts an image inside `role: "tool"`, and the turn
-/// runner appends an image as a user part instead (`docs/images.md`).
+/// Only the two kinds an OpenAI-compatible provider accepts on a *user* message are
+/// modelled. A tool result stays a string: no supported provider reliably accepts an
+/// image inside `role: "tool"`, so the turn runner appends it as a user part instead
+/// (`docs/images.md`).
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentPart {
@@ -90,8 +86,8 @@ impl ContentPart {
         Self::Text { text: text.into() }
     }
 
-    /// A `data:` URL, which is the only form that needs no provider-hosted file
-    /// and survives a resumed session without a second request.
+    /// A `data:` URL, which needs no provider-hosted file and survives a resumed
+    /// session without a second request.
     pub fn image(mime: &str, bytes: &[u8]) -> Self {
         use base64::Engine;
         let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -115,15 +111,14 @@ pub struct ImageUrl {
 
 /// One API-shaped message.
 ///
-/// The optional fields stay separate rather than becoming an enum because the
-/// wire shape is the contract: a `tool` row carries `tool_call_id` and no
-/// `tool_calls`, an assistant row that asked for tools carries `tool_calls` and
-/// no `tool_call_id`, and a provider may send a role this harness does not model.
+/// The optional fields stay separate rather than becoming an enum because the wire
+/// shape is the contract: a `tool` row carries `tool_call_id` and no `tool_calls`,
+/// an assistant row that asked for tools carries `tool_calls` and no `tool_call_id`.
 ///
-/// `content` is the *text* the message says — the caption for an image message —
-/// and `parts` carries the images. Two fields rather than an enum so that every
-/// existing reader (`content.as_deref()`, the transcript, `/rewind` previews) keeps
-/// working unchanged, and so a message with no images is exactly what it was.
+/// `content` is the text the message says — the caption for an image message — and
+/// `parts` carries the images. Two fields rather than an enum so every existing
+/// reader (`content.as_deref()`, the transcript, `/rewind` previews) keeps working,
+/// and a text-only message stays exactly what it was.
 #[derive(Clone, Debug)]
 pub struct ChatMessage {
     pub role: Role,
@@ -136,9 +131,9 @@ pub struct ChatMessage {
 }
 
 /// Serialized by hand for one reason: a text-only message must stay
-/// `"content": "…"` (byte-identical to the old derive, which matters for every
-/// provider and for the request cache), while a message with images must become
-/// the parts array the API expects. `parts` is never a JSON key of its own.
+/// `"content": "…"`, byte-identical to the old derive (which matters for every
+/// provider and for the request cache), while a message with images becomes the
+/// parts array the API expects. `parts` is never a JSON key of its own.
 impl Serialize for ChatMessage {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -184,8 +179,7 @@ impl ChatMessage {
     /// A user message carrying one image, with a caption in `content`.
     ///
     /// The caption is what the transcript shows, what `/rewind` previews and what
-    /// FTS indexes; the bytes travel in `parts` and are never stored in the text
-    /// column.
+    /// FTS indexes; the bytes travel in `parts`.
     pub fn with_image(
         role: impl Into<Role>,
         caption: impl Into<String>,
@@ -223,8 +217,8 @@ impl ChatMessage {
         }
     }
 
-    /// The reply as the model sent it, its tool calls carried only when there are
-    /// any — an empty `tool_calls` array is not the same thing as none.
+    /// The reply as the model sent it, tool calls carried only when there are any:
+    /// an empty `tool_calls` array is not the same thing as none.
     pub fn from_response(role: Role, content: Option<String>, tool_calls: Vec<ToolCall>) -> Self {
         Self {
             role,

@@ -1,8 +1,4 @@
-//! Turning mentions into the attachment blocks the model sees.
-//!
-//! `@file` appends `<file path="…">…</file>`, `@dir` appends a sorted
-//! `<directory path="…">` listing, and `@agent` appends the agent's definition as
-//! `<agent name="…">…</agent>` so the model can adopt that persona for the turn.
+//! Expand mentions into file, directory, agent, skill, and workflow attachments.
 
 use std::collections::HashSet;
 use std::fs;
@@ -15,9 +11,8 @@ const MAX_FILE_BYTES: usize = 256 * 1024;
 /// Total attachment budget per user message.
 const MAX_TOTAL_BYTES: usize = 1024 * 1024;
 
-/// An agent the tokenizer may resolve `@<name>` to. Carries only what an
-/// attachment needs, so this crate stays independent of the agent store's file
-/// layout and of any transport.
+/// An agent `@<name>` may resolve to: only what an attachment needs, so this
+/// crate stays independent of the agent store and of any transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentInfo {
     pub name: String,
@@ -38,7 +33,6 @@ impl AgentInfo {
         }
     }
 
-    /// Copies the fields a mention needs out of an agent definition.
     pub fn from_agent(agent: &agents::Agent) -> Self {
         Self {
             name: agent.name.clone(),
@@ -48,21 +42,16 @@ impl AgentInfo {
     }
 }
 
-/// An installed skill the tokenizer may resolve `@skill:<name>` to.
-///
-/// Like [`McpInfo`], this carries the already-read `SKILL.md` rather than a path:
-/// `mentions` deliberately does not depend on `commands` (where the skills
-/// directory and its name validation live), so the caller loads the skill and
-/// hands it over. Keeping the read out of here is also what lets the block be
-/// tested without touching a home directory.
+/// An installed skill `@skill:<name>` may resolve to. Carries the already-read
+/// `SKILL.md`: this crate cannot depend on `commands`, where the skills directory
+/// and its name validation live.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillInfo {
     pub name: String,
     pub description: String,
-    /// The `SKILL.md` contents, front matter included.
+    /// `SKILL.md` contents, front matter included.
     pub instructions: String,
-    /// The absolute `SKILL.md` path, so the model can read sibling files a skill
-    /// ships with (scripts, references) and the user can see what was loaded.
+    /// Absolute `SKILL.md` path, so the model can read the skill's sibling files.
     pub path: String,
 }
 
@@ -87,14 +76,9 @@ impl SkillInfo {
         self
     }
 
-    /// The user message the model receives when this skill is mentioned.
-    ///
-    /// Kept deliberately close to `commands::SkillInvocation::prompt`, because the
-    /// two surfaces (`@skill:<name>` and `/skill:<name>`) must not teach the model
-    /// two different things about what a skill is. Ordered instructions-then-task
-    /// because the task is the last thing read, and scoped explicitly: a skill is
-    /// a *procedure*, not a permission grant, so it cannot override the session's
-    /// rules or the project's `AGENTS.md`.
+    /// Kept close to `commands::SkillInvocation::prompt`: `@skill:` and `/skill:`
+    /// must not teach the model two different things. Scoped explicitly because a
+    /// skill is a procedure, not a permission grant.
     pub fn prompt(&self, task: &str) -> String {
         let mut out = format!(
             "The user invoked the skill `{}` with the task below. Follow the skill's \
@@ -121,8 +105,7 @@ impl SkillInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolInfo {
     /// The alias the model calls (`mcp__<server>__<tool>`), not the server's own
-    /// name: the alias is what appears in the tool list, so quoting anything else
-    /// would name a tool the model cannot call.
+    /// name, so the quoted name is one the model can actually call.
     pub name: String,
     pub description: String,
     /// The tool's input schema, already rendered as JSON.
@@ -143,12 +126,9 @@ impl ToolInfo {
     }
 }
 
-/// An MCP server the caller has already connected and listed.
-///
-/// The crate deliberately does not read `mcp.json` or spawn anything: connecting
-/// is the caller's job (it owns the async runtime and the config directory), and
-/// keeping it out of here is what lets these blocks be tested without a child
-/// process.
+/// An MCP server the caller has already connected and listed: this crate reads no
+/// `mcp.json` and spawns nothing, which is what lets the block be tested without a
+/// child process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpInfo {
     pub name: String,
@@ -167,14 +147,8 @@ impl McpInfo {
     }
 }
 
-/// An installed workflow recipe the tokenizer may resolve `@workflow:<name>` to.
-///
-/// Like [`McpInfo`]-minus-tools, this carries only the name and description:
-/// `mentions` deliberately does not depend on `commands` (where `WorkflowStore`
-/// and the `~/.agents/workflows` TOML live), so the caller hands the names over
-/// and composes the recipe prompt. `WorkflowInvocation::prompt()` in `commands`
-/// is the single place the wording lives, and the task is context-only, never
-/// interpolated into a command.
+/// An installed workflow `@workflow:<name>` may resolve to. Names only: the caller
+/// owns `WorkflowStore` and composes the prompt with `WorkflowInvocation::prompt`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowInfo {
     pub name: String,
@@ -190,13 +164,8 @@ impl WorkflowInfo {
     }
 }
 
-/// An image a mention pointed at, reported rather than read.
-///
-/// This crate must not carry binary content: the bytes are the caller's to read,
-/// cap and store, exactly as `@skill:` hands over the skill instead of running it.
-/// The placeholder text already says the image was attached, so a caller that
-/// refuses it (too large, provider without vision) has to say so rather than
-/// silently leaving the claim in the transcript.
+/// An image a mention pointed at, reported rather than read. The bytes are the
+/// caller's to read, cap and store, exactly as `@skill:` hands over the skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageRef {
     /// Resolved path, so the caller reads the same file the mention touched.
@@ -209,11 +178,9 @@ pub struct ImageRef {
     pub bytes: u64,
 }
 
-/// The most image bytes one mention may carry.
-///
-/// Chosen so base64 (which inflates by a third) stays under the provider's usual
-/// 20 MB request ceiling with room for the conversation. An image over this is
-/// refused with its size, never truncated: a half PNG is not a smaller picture.
+/// The most image bytes one mention may carry, so base64 (a third larger) stays
+/// under the usual 20 MB request ceiling. Never truncated: a half PNG is not a
+/// smaller picture.
 pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The result of expanding every mention in one user message.
@@ -224,35 +191,22 @@ pub struct Expanded {
     /// Problems worth telling the user about. The raw token is never dropped, so
     /// the model still sees what was typed.
     pub warnings: Vec<String>,
-    /// MCP servers this message named, in the order they were mentioned.
-    ///
-    /// Reported rather than acted on: this crate cannot touch a session, so the
-    /// caller is what turns a name into a permission grant. That keeps the crate
-    /// dependent on `agents` alone and makes the grant happen in one place, next
-    /// to the session row it writes.
+    /// MCP servers this message named, in the order they were mentioned. Reported
+    /// rather than acted on: only the caller can turn a name into a session grant.
     pub mcp_servers: Vec<String>,
-    /// Skills this message invoked, in the order they were mentioned. Empty in the
-    /// common case of a message that names none.
+    /// Skills this message invoked, in the order they were mentioned.
     ///
-    /// A skill mention is an *invocation*, not an attachment: the caller runs the
-    /// turn under the skill (see `SkillInfo::prompt`) instead of sending the text
-    /// as an ordinary prompt. Reported here so the turn path can decide that
-    /// without parsing the message a second time. The token itself is removed from
-    /// `text`, so what remains is the task.
+    /// A skill mention is an invocation, not an attachment: the token is removed
+    /// from `text`, so what remains is the task, and the caller runs the turn under
+    /// `SkillInfo::prompt`.
     pub skills: Vec<SkillInfo>,
-    /// Workflows this message invoked, in the order they were mentioned. Empty in
-    /// the common case of a message that names none. Names only: the caller loads
-    /// the workflow from `commands::WorkflowStore` and composes
-    /// `WorkflowInvocation { workflow, task: expanded.text }.prompt()`, because
-    /// `mentions` cannot depend on `commands` where the store and the TOML live.
-    /// The token is removed from `text` exactly like `@skill:`, so what remains is
-    /// the task context.
+    /// Workflows this message invoked, in the order they were mentioned. Names
+    /// only: the caller loads the recipe from `commands::WorkflowStore`. The token
+    /// is removed from `text` exactly like `@skill:`.
     pub workflows: Vec<String>,
-    /// Images this message attached, in the order they were mentioned.
-    ///
-    /// Empty in the common case. The caller reads the bytes and turns them into
-    /// message parts; the text already carries an `[image attached: …]` line so a
-    /// model that cannot see images at least knows one was offered.
+    /// Images this message attached, in the order they were mentioned. The caller
+    /// reads the bytes; `text` already carries an `[image attached: …]` line so a
+    /// model without vision still knows one was offered.
     pub images: Vec<ImageRef>,
 }
 
@@ -268,28 +222,19 @@ pub fn expand_mentions_in(text: &str, base: &Path) -> Expanded {
     expand_mentions_with(text, base, &[])
 }
 
-/// Expands mentions relative to `base` with an agent list.
-///
-/// An agent is resolved before a path so a bare `@reviewer` reaches the persona;
-/// agent names cannot contain `/` or `.`, so a real path never looks like one.
-/// When both exist the file is still reachable as `@./reviewer`, and a warning
-/// says so.
+/// Expands mentions relative to `base` with an agent list. An agent wins over a
+/// path so a bare `@reviewer` reaches the persona; agent names cannot contain `/`
+/// or `.`, so a real path never looks like one, and the file stays reachable as
+/// `@./reviewer` (with a warning).
 pub fn expand_mentions_with(text: &str, base: &Path, agents: &[AgentInfo]) -> Expanded {
     expand_mentions_full(text, base, agents, &[])
 }
 
 /// Expands mentions with both an agent list and the configured MCP servers.
 ///
-/// `@mcp:<name>` is deliberately **not** connected here: this function can only
-/// attach what it is given, so an unknown server warns and attaches nothing. The
-/// caller connects the server and adds its tools to the session; what the model
-/// reads from this block is the server's identity and the tools the caller just
-/// listed for it.
-///
-/// `@skill:<name>` and `@workflow:<name>` are reported rather than attached, for
-/// the same reason: both are invocations the caller has to run, and `mentions`
-/// carries only their names because it cannot depend on `commands` where the
-/// store and the TOML live.
+/// `@mcp:<name>` is not connected here: this function can only attach what it is
+/// given, so an unknown server warns. The caller connects it and adds its tools to
+/// the session.
 pub fn expand_mentions_full(
     text: &str,
     base: &Path,
@@ -299,15 +244,11 @@ pub fn expand_mentions_full(
     expand_mentions_all(text, base, agents, servers, &[], &[])
 }
 
-/// Expands mentions with agents, MCP servers, installed skills, and installed
-/// workflows.
+/// Expands mentions with agents, MCP servers, installed skills and workflows.
 ///
-/// This is the one place a mention is turned into anything. Order inside the
-/// loop matters: the `mcp:`, `skill:` and `workflow:` namespaces are handled
-/// before anything touches the filesystem, so `@skill:x` and `@workflow:x` can
-/// never be mistaken for a file named `skill:x` or `workflow:x` and cannot depend
-/// on what the cwd happens to contain. "resolve before the filesystem fallback,
-/// never fall through to a path interpretation" is the security requirement.
+/// Order inside the loop matters: the `mcp:`, `skill:` and `workflow:` namespaces
+/// are handled before anything touches the filesystem, so they can never be
+/// mistaken for files and never depend on what the cwd contains.
 pub fn expand_mentions_all(
     text: &str,
     base: &Path,
@@ -326,9 +267,8 @@ pub fn expand_mentions_all(
     let mut images: Vec<ImageRef> = Vec::new();
 
     for mention in parse_mentions(text) {
-        // `mcp:<name>` is a namespace, never a path: handled before anything
-        // touches the filesystem so `@mcp:x` cannot be mistaken for a file named
-        // `mcp:x` and cannot depend on what the cwd happens to contain.
+        // A namespace, never a path: handled before the filesystem so `@mcp:x`
+        // cannot resolve to a file named `mcp:x`.
         if let Some(name) = mcp_target(&mention.target) {
             if seen.insert(format!("mcp:{name}")) {
                 match servers.iter().find(|server| server.name == name) {
@@ -348,10 +288,8 @@ pub fn expand_mentions_all(
             continue;
         }
 
-        // `skill:<name>` is the same shape of namespace. A skill is not attached:
-        // it *is* the instruction set for the turn. Its token is removed from the
-        // message instead, so what remains reads as the task the skill is run
-        // with, and the caller wraps that in the skill's instructions.
+        // A skill is not attached: it is the instruction set for the turn. Its token
+        // is removed so what remains reads as the task.
         if let Some(name) = skill_target(&mention.target) {
             if seen.insert(format!("skill:{name}")) {
                 match skills.iter().find(|skill| skill.name == name) {
@@ -369,10 +307,8 @@ pub fn expand_mentions_all(
             continue;
         }
 
-        // `workflow:<name>` is the same shape of namespace. The recipe block is
-        // composed by the caller (`WorkflowInvocation::prompt`), which already
-        // defuses `</workflow>`; this crate only reports the name and removes the
-        // token so the remaining text is the task context.
+        // The recipe block is composed by the caller, which already defuses
+        // `</workflow>`; here the token goes and the name is reported.
         if let Some(name) = workflow_target(&mention.target) {
             if seen.insert(format!("workflow:{name}")) {
                 match workflows.iter().find(|workflow| workflow.name == name) {
@@ -415,8 +351,7 @@ pub fn expand_mentions_all(
 }
 
 /// The server name in an `mcp:<name>` target, or `None` when the target is
-/// something else. A trailing `/` would make it a path, so it is rejected
-/// explicitly.
+/// something else. A `/` would make it a path, so it is rejected explicitly.
 fn mcp_target(target: &str) -> Option<&str> {
     let name = target.strip_prefix("mcp:")?.trim_end_matches(':');
     if name.is_empty() || name.contains('/') {
@@ -426,7 +361,7 @@ fn mcp_target(target: &str) -> Option<&str> {
 }
 
 /// The skill name in a `skill:<name>` target, under the same rules as
-/// [`mcp_target`]: a namespace, never a path.
+/// [`mcp_target`].
 fn skill_target(target: &str) -> Option<&str> {
     let name = target.strip_prefix("skill:")?.trim_end_matches(':');
     if name.is_empty() || name.contains('/') {
@@ -436,7 +371,7 @@ fn skill_target(target: &str) -> Option<&str> {
 }
 
 /// The workflow name in a `workflow:<name>` target, under the same rules as
-/// [`skill_target`]: a namespace, never a path.
+/// [`skill_target`].
 fn workflow_target(target: &str) -> Option<&str> {
     let name = target.strip_prefix("workflow:")?.trim_end_matches(':');
     if name.is_empty() || name.contains('/') {
@@ -445,26 +380,20 @@ fn workflow_target(target: &str) -> Option<&str> {
     Some(name)
 }
 
-/// Where skills live, for the warning text. This crate cannot know the home
-/// directory (`commands::skill_dir` owns that), so the message names the layout
-/// instead of an absolute path that would be wrong when `HOME` is overridden.
+/// Where skills live, for the warning text. `commands::skill_dir` owns the real
+/// path, so `HOME` overrides do not make this hint wrong.
 fn skill_directory_hint() -> &'static str {
     "~/.agents/skills"
 }
 
-/// Where workflows live, for the warning text. This crate cannot know the home
-/// directory (`commands::WorkflowStore` owns that), so the message names the
-/// layout instead of an absolute path.
+/// Where workflows live, for the warning text; see [`skill_directory_hint`].
 fn workflow_directory_hint() -> &'static str {
     "~/.agents/workflows"
 }
 
-/// Renders `<mcp name="…">` for an activated server: enough for the model to know
-/// which tools it now has, and where they came from.
-///
-/// The tool descriptions are the server's own text and are therefore untrusted —
-/// they are passed through `defuse_block_close` like every other attachment body
-/// so a description cannot end the block and speak as the harness.
+/// Renders `<mcp name="…">` for an activated server: which tools the model now
+/// has, and where they came from. Tool descriptions are the server's own,
+/// untrusted text, so they are defused like every other attachment body.
 fn attach_mcp(
     server: &McpInfo,
     remaining: &mut usize,
@@ -559,9 +488,7 @@ fn resolve_mention(
     }
 
     // An image is the one attachment that is not text: inlining it would attach
-    // mojibake, so it is reported for the caller to turn into a message part. The
-    // extension is a hint only — the magic bytes decide, so a `.png` that is really
-    // a text file still attaches as text.
+    // mojibake, so it is reported for the caller to turn into a message part.
     if let Some(mime) = image_mime(&path) {
         let bytes = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         if bytes > MAX_IMAGE_BYTES {
@@ -585,12 +512,9 @@ fn resolve_mention(
     attach_file(&path, &mention.target, remaining, warnings)
 }
 
-/// The image mime type for a path, judged by its first bytes.
-///
-/// The extension is not trusted: a `.png` that contains prose is a text file, and
-/// a `.txt` that starts with the PNG signature is a picture. Both happen, and the
-/// provider rejects a mislabelled part with an error that names neither the file
-/// nor the reason.
+/// The image mime type for a path, judged by its first bytes, not its extension: a
+/// `.png` holding prose is a text file, and a mislabelled part is rejected by the
+/// provider with an error that names neither the file nor the reason.
 fn image_mime(path: &Path) -> Option<&'static str> {
     use std::io::Read;
     let mut prefix = [0u8; 12];
@@ -670,11 +594,9 @@ fn attach_agent(
         agent.name,
         escape_attribute(&agent.description)
     );
-    // The persona is included, but as the *sub-agent's* instructions: the point of
-    // naming an agent in a prompt is to delegate the turn to it, not to have the
-    // current model pretend to be it. Doing the work in the mentioned persona was
-    // the earlier behaviour and it made `@explorer` a no-op label on the same
-    // model and the same context window.
+    // The persona is the *sub-agent's* instructions: naming an agent in a prompt
+    // delegates the turn to it. Having the current model play the persona made
+    // `@explorer` a no-op label on the same model and context window.
     block.push_str(&format!(
         "Delegate this request to a sub-agent instead of doing it yourself: call the \
          subagent tool with agent=\"{name}\" and a self-contained task written for it. The \
@@ -685,8 +607,7 @@ fn attach_agent(
          <instructions>\n",
         name = agent.name
     ));
-    // The persona's copy is neutralised before the wrapper is closed around it, so
-    // the wrapper's own tags stay live and a `</agent>` in the prompt cannot end the
+    // The wrapper's own tags stay live: a `</agent>` in the prompt cannot end the
     // block early.
     block.push_str(&defuse_block_close(
         &prompt[..prompt.len().min(limit)],
@@ -782,14 +703,9 @@ fn escape_attribute(value: &str) -> String {
     value.replace('&', "&amp;").replace('"', "&quot;")
 }
 
-/// Keeps attached content from closing the block that carries it.
-///
-/// The blocks are text a model reads, not XML it parses, but a closing tag *inside*
-/// the body defeats the only structure the block has: an agent prompt containing
-/// `</agent>` would end the delegation wrapper early, and everything after it would
-/// read as a fresh instruction from the harness instead of as that agent's own
-/// text. Escaping the `<` keeps the body visible while leaving the wrapper the last
-/// thing that closes the block.
+/// Keeps attached content from closing the block that carries it: an agent prompt
+/// containing `</agent>` would otherwise end the delegation wrapper early, and the
+/// rest would read as a fresh instruction from the harness.
 fn defuse_block_close(text: &str, closing_tags: &[&str]) -> String {
     let mut out = text.to_string();
     for tag in closing_tags {
@@ -798,12 +714,12 @@ fn defuse_block_close(text: &str, closing_tags: &[&str]) -> String {
     out
 }
 
-/// Every `</…>` that could end a block early, closed in one place so a new block
-/// kind cannot forget one.
+/// Every `</…>` that could end a block early, in one place so a new block kind
+/// cannot forget one.
 const BLOCK_CLOSERS: &[&str] = &["agent", "instructions", "file", "directory", "mcp", "skill"];
 
-/// Whether `text` may start a mention at `index`. Exposed so callers highlight
-/// exactly what the tokenizer would expand.
+/// Whether `text` may start a mention at `index`, so callers highlight exactly what
+/// the tokenizer would expand.
 pub fn is_mention_start(text: &str, index: usize) -> bool {
     can_start_mention(text[..index].chars().next_back())
 }

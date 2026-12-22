@@ -2,17 +2,17 @@ use super::*;
 
 /// A partial rewrite of one entry, for [`MemoryStore::update_full`].
 ///
-/// Every field is optional so the caller can change exactly what it means to
-/// change: `None` leaves the file's value alone, and `Some("")` clears a header.
-/// That distinction matters for `/memorize`, whose retag step must be able to
-/// remove a stale subject without guessing an empty string means "unchanged".
+/// Every field is optional so the caller can change exactly what it means to change: `None`
+/// leaves the file's value alone, and `Some("")` clears a header. That distinction matters
+/// for `/memorize`, whose retag step must remove a stale subject without guessing that an
+/// empty string means "unchanged".
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EntryEdit {
     /// The new body. Required: an entry with no body has nothing to say.
     pub body: String,
     pub kind: Option<String>,
-    /// The prompt-visible one-liner. `Some("")` removes it, falling back to the
-    /// first sentence of the body.
+    /// The prompt-visible one-liner. `Some("")` removes it, falling back to the first
+    /// sentence of the body.
     pub summary: Option<String>,
     /// `Some("")` removes the subject.
     pub subject: Option<String>,
@@ -32,15 +32,14 @@ impl EntryEdit {
 
 /// Every memory that applies in one directory, plus the writes that operate on it.
 ///
-/// Unlike [`Store`], this is plain files: it holds no connection, so it can be
-/// opened anywhere (a tool call inside `spawn_blocking`, a test with a temp dir)
-/// and two processes can use it at once. Writes are whole-file, which is what
-/// makes hand-editing safe: there is no index to fall out of sync.
+/// Unlike [`Store`], this is plain files: it holds no connection, so it can be opened
+/// anywhere (a tool call inside `spawn_blocking`, a test with a temp dir) and two processes
+/// can use it at once. Writes are whole-file, which is what makes hand-editing safe: there
+/// is no index to fall out of sync.
 ///
-/// `home` is explicit rather than read from `$HOME` at call time so a test can
-/// point the global scope at a temp directory. Reading `$HOME` implicitly once made
-/// the test suite write real global entries into the developer's `~/.agents/`, where
-/// they then collided with the next run.
+/// `home` is explicit rather than read from `$HOME` at call time so a test can point the
+/// global scope at a temp directory. Reading `$HOME` implicitly once made the test suite
+/// write real global entries into the developer's `~/.agents/`.
 #[derive(Debug, Clone)]
 pub struct MemoryStore {
     /// The project directory whose `.agents/memory/` is read, empty for globals only.
@@ -49,15 +48,15 @@ pub struct MemoryStore {
     home: Option<PathBuf>,
     /// The machine-wide directory, when system knowledge should be included.
     ///
-    /// `None` is what [`MemoryStore::with_home`] leaves, so a test that points
-    /// `home` at a temp directory cannot accidentally read the host's `/etc`.
-    /// Production paths use [`MemoryStore::new`], which fills the default in.
+    /// `None` is what [`MemoryStore::with_home`] leaves, so a test that points `home` at a
+    /// temp directory cannot accidentally read the host's `/etc`. Production paths use
+    /// [`MemoryStore::new`], which fills the default in.
     system: Option<PathBuf>,
 }
 
 impl MemoryStore {
-    /// Memory for `project`: machine-wide entries, its own entries, and every
-    /// global one from `$HOME`.
+    /// Memory for `project`: machine-wide entries, its own entries, and every global one from
+    /// `$HOME`.
     pub fn new(project: impl Into<String>) -> Self {
         Self {
             project: project.into(),
@@ -68,8 +67,8 @@ impl MemoryStore {
 
     /// The same, with the global scope read from `home` instead of `$HOME`.
     ///
-    /// System knowledge is left out unless [`MemoryStore::with_system_root`] adds
-    /// it, so the temp `home` a test passes is the whole input.
+    /// System knowledge is left out unless [`MemoryStore::with_system_root`] adds it, so the
+    /// temp `home` a test passes is the whole input.
     pub fn with_home(project: impl Into<String>, home: impl Into<PathBuf>) -> Self {
         Self {
             project: project.into(),
@@ -105,12 +104,12 @@ impl MemoryStore {
         }
     }
 
-    /// Write an entry, choosing the directory from the scope: `project` goes under
-    /// the project, `global` under `home`.
+    /// Write an entry, choosing the directory from the scope: `project` goes under the
+    /// project, `global` under `home`.
     ///
-    /// `system` has no writable directory on purpose: machine-wide knowledge is
-    /// installed by an administrator, not by a model turn. The message says how to
-    /// provision it instead of merely refusing, so an error is actionable.
+    /// `system` has no writable directory on purpose: machine-wide knowledge is installed by
+    /// an administrator, not by a model turn. The message says how to provision it instead of
+    /// merely refusing, so an error is actionable.
     fn dir_for(&self, scope: &str) -> Result<PathBuf> {
         match scope {
             "global" => self.global_dir(),
@@ -132,17 +131,17 @@ impl MemoryStore {
         self.system.clone()
     }
 
-    /// Every applicable entry: machine-wide first (they apply to every session),
-    /// then project-scoped, then globals, each in file order. A file that cannot be
-    /// parsed is skipped rather than failing the whole set: one malformed entry must
-    /// not cost the user their other memories. Use [`MemoryStore::all_reported`]
-    /// when the user should see the breakage.
+    /// Every applicable entry: machine-wide first (they apply to every session), then
+    /// project-scoped, then globals, each in file order. A file that cannot be parsed is
+    /// skipped rather than failing the whole set: one malformed entry must not cost the user
+    /// their other memories. Use [`MemoryStore::all_reported`] when the user should see the
+    /// breakage.
     pub fn all(&self) -> Vec<Memory> {
         self.all_reported().0
     }
 
-    /// The same list, but reporting files that could not be read. `/memory` uses
-    /// this so a broken file is visible instead of silently missing.
+    /// The same list, but reporting files that could not be read. `/memory` uses this so a
+    /// broken file is visible instead of silently missing.
     pub fn all_reported(&self) -> (Vec<Memory>, Vec<String>) {
         let mut memories = Vec::new();
         let mut unreadable = Vec::new();
@@ -166,8 +165,8 @@ impl MemoryStore {
         (memories, unreadable)
     }
 
-    /// Add an entry. Rejects a body that duplicates a live entry in the same scope,
-    /// which keeps the injection from repeating itself.
+    /// Add an entry. Rejects a body that duplicates a live entry in the same scope, which
+    /// keeps the injection from repeating itself.
     pub fn add(
         &self,
         scope: &str,
@@ -181,9 +180,9 @@ impl MemoryStore {
 
     /// [`MemoryStore::add`] with an explicit prompt-visible summary.
     ///
-    /// `summary` is the one line the entry contributes to every later session;
-    /// when it is empty the renderer falls back to the body's first sentence, so
-    /// every caller that predates this argument keeps working.
+    /// `summary` is the one line the entry contributes to every later session; when it is
+    /// empty the renderer falls back to the body's first sentence, so every caller that
+    /// predates this argument keeps working.
     pub fn add_full(
         &self,
         scope: &str,
@@ -198,8 +197,8 @@ impl MemoryStore {
             anyhow::bail!("memory body must not be empty");
         }
         if scope.trim() == "system" {
-            // Checked before the duplicate scan so the answer is about authority,
-            // not about whether a matching entry happens to exist.
+            // Checked before the duplicate scan so the answer is about authority, not about
+            // whether a matching entry happens to exist.
             self.dir_for("system")?;
         }
         let scope = normalize_scope(scope)?;
@@ -239,9 +238,9 @@ impl MemoryStore {
             path: String::new(),
         };
         let dir = self.dir_for(&scope)?;
-        // `.md` rather than `.json`: the file is a Markdown document with front
-        // matter, so the extension should say so. `metadata_files` still reads the
-        // `.json` entries written before this changed.
+        // `.md` rather than `.json`: the file is a Markdown document with front matter, so
+        // the extension should say so. `metadata_files` still reads the `.json` entries
+        // written before this changed.
         let path = dir.join(format!("{}.md", memory.id));
         write_memory(&path, &MemoryFile::from_memory(&memory))?;
         Ok(Memory {
@@ -250,9 +249,9 @@ impl MemoryStore {
         })
     }
 
-    /// Rewrite an entry's body in place, keeping its file (and therefore its id and
-    /// its `git` history). This is the edit path `/memory edit` uses, and it is
-    /// also how a correction reaches a file the user edited by hand.
+    /// Rewrite an entry's body in place, keeping its file (and therefore its id and its `git`
+    /// history). This is the edit path `/memory edit` uses, and it is also how a correction
+    /// reaches a file the user edited by hand.
     pub fn update(&self, id: &str, body: &str, kind: Option<&str>) -> Result<Memory> {
         let edit = EntryEdit {
             body: body.to_string(),
@@ -262,13 +261,13 @@ impl MemoryStore {
         self.update_full(id, &edit)
     }
 
-    /// Rewrite an entry from a partial edit, leaving every field the edit does not
-    /// mention exactly as the file had it.
+    /// Rewrite an entry from a partial edit, leaving every field the edit does not mention
+    /// exactly as the file had it.
     ///
-    /// `/memorize` needs this: a consolidation rewrites the body *and* the summary
-    /// together, and a merge also records which ids it absorbed. One field at a
-    /// time would mean several whole-file writes for one logical change, which is
-    /// what makes an interrupted pass leave a half-rewritten entry.
+    /// `/memorize` needs this: a consolidation rewrites the body *and* the summary together,
+    /// and a merge also records which ids it absorbed. One field at a time would mean several
+    /// whole-file writes for one logical change, which is what makes an interrupted pass
+    /// leave a half-rewritten entry.
     pub fn update_full(&self, id: &str, edit: &EntryEdit) -> Result<Memory> {
         let body = edit.body.trim();
         if body.is_empty() {
@@ -279,8 +278,8 @@ impl MemoryStore {
         })?;
         self.ensure_writable(&memory)?;
         let path = PathBuf::from(&memory.path);
-        // Re-read from disk so unknown keys and the original header survive the
-        // rewrite: an edit must not drop a field this version does not know about.
+        // Re-read from disk so unknown keys and the original header survive the rewrite: an
+        // edit must not drop a field this version does not know about.
         let mut file = match fs::read_to_string(&path) {
             Ok(text) => {
                 MemoryFile::parse(&text).unwrap_or_else(|_| MemoryFile::from_memory(&memory))
@@ -335,17 +334,16 @@ impl MemoryStore {
         Ok(self.find(id)?.unwrap_or(memory))
     }
 
-    /// Move an entry's file into `<memory-dir>/.trash/`, so it stops being injected
-    /// without being destroyed.
+    /// Move an entry's file into `<memory-dir>/.trash/`, so it stops being injected without
+    /// being destroyed.
     ///
     /// `/memorize` needs a prune step to be useful, and a delete has no undo here:
     /// `.agents/` is git-ignored, so the file has no history to recover from.
-    /// [`memory_files`] only reads the top level of a memory directory, so a file
-    /// in `.trash/` is simply not seen any more.
+    /// [`memory_files`] only reads the top level of a memory directory, so a file in
+    /// `.trash/` is simply not seen any more.
     ///
-    /// The filename keeps the entry id and has the move time prefixed, so two
-    /// retirements of the same id (`/memory` cannot create one, but a hand-written
-    /// file can) never overwrite each other.
+    /// The filename keeps the entry id and has the move time prefixed, so two retirements of
+    /// the same id never overwrite each other.
     pub fn retire(&self, id: &str, reason: &str) -> Result<Memory> {
         let memory = self.find(id)?.ok_or_else(|| {
             anyhow::anyhow!("no memory matches '{id}'; run /memory to see the ids")
@@ -363,8 +361,8 @@ impl MemoryStore {
             .unwrap_or("entry");
         let stamp = now_iso().replace([':', '.'], "-");
         let target = trash.join(format!("{stamp}-{stem}.md"));
-        // A sidecar note keeps the *reason* next to the file, so a later reader can
-        // tell a deliberate prune from an accidental one.
+        // A sidecar note keeps the *reason* next to the file, so a later reader can tell a
+        // deliberate prune from an accidental one.
         if !reason.trim().is_empty() {
             let _ = fs::write(
                 trash.join(format!("{stamp}-{stem}.reason.txt")),
@@ -388,10 +386,9 @@ impl MemoryStore {
 
     /// Resolve a full id or a unique prefix of it.
     ///
-    /// Both the start and the end of the id are accepted. A hand-written file may
-    /// carry any id at all, and the handle the tools print is the *tail* (see
-    /// [`short_id`]), so matching only the start would make the printed handle
-    /// unusable.
+    /// Both the start and the end of the id are accepted. A hand-written file may carry any id
+    /// at all, and the handle the tools print is the *tail* (see [`short_id`]), so matching
+    /// only the start would make the printed handle unusable.
     pub fn find(&self, prefix: &str) -> Result<Option<Memory>> {
         match self.matching(prefix)? {
             matches if matches.is_empty() => Ok(None),
@@ -427,16 +424,16 @@ impl MemoryStore {
 
     /// Literal, ANDed full-text search over the entries, ranked by term frequency.
     ///
-    /// There is no FTS index any more: at this size (tens of entries) a linear scan
-    /// is faster than opening one, and it has no index to keep in sync with a file
-    /// the user just edited. Matching is case-insensitive and per term, so a code
-    /// query like `str_replace - exact` works without FTS5 quoting rules.
+    /// There is no FTS index any more: at this size (tens of entries) a linear scan is faster
+    /// than opening one, and it has no index to keep in sync with a file the user just edited.
+    /// Matching is case-insensitive and per term, so a code query like `str_replace - exact`
+    /// works without FTS5 quoting rules.
     pub fn search(&self, query: &str, limit: usize) -> Vec<MemoryHit> {
         search_entries(self.all(), query, limit, false)
     }
 
-    /// Like [`MemoryStore::search`], but matches entries containing *any* term.
-    /// Clustering wants recall, an explicit search wants precision.
+    /// Like [`MemoryStore::search`], but matches entries containing *any* term. Clustering
+    /// wants recall, an explicit search wants precision.
     pub fn search_any(&self, query: &str, limit: usize) -> Vec<MemoryHit> {
         search_entries(self.all(), query, limit, true)
     }
@@ -447,10 +444,9 @@ impl MemoryStore {
 
     /// Refuse to change an entry that belongs to the machine rather than the user.
     ///
-    /// The file lives in `/etc` (or another administrator-owned directory), so a
-    /// model turn or `/memory` must not rewrite it even by accident. Retiring,
-    /// editing and deleting all pass through here so no one of them can widen the
-    /// rule the others enforce.
+    /// The file lives in `/etc` (or another administrator-owned directory), so a model turn
+    /// or `/memory` must not rewrite it even by accident. Retiring, editing and deleting all
+    /// pass through here so no one of them can widen the rule the others enforce.
     fn ensure_writable(&self, memory: &Memory) -> Result<()> {
         if memory.scope != "system" {
             return Ok(());
@@ -489,8 +485,8 @@ pub(super) fn search_entries(
             if !matched {
                 return None;
             }
-            // More distinct terms found means a better match; the body length
-            // breaks ties in favour of the concise entry, like BM25 did.
+            // More distinct terms found means a better match; the body length breaks ties in
+            // favour of the concise entry, like BM25 did.
             let score = terms
                 .iter()
                 .filter(|term| haystack.contains(term.as_str()))
@@ -554,10 +550,10 @@ pub(super) fn write_memory(path: &Path, file: &MemoryFile) -> Result<()> {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     let text = file.write();
-    // Write then rename so an interrupted write cannot leave a half-file that the
-    // next history build would skip. The temp name keeps the target's own
-    // extension (`.json.tmp` / `.md.tmp`), so it is never picked up as a memory
-    // itself: only the exact `json`/`md` extensions are read.
+    // Write then rename so an interrupted write cannot leave a half-file that the next history
+    // build would skip. The temp name keeps the target's own extension (`.json.tmp` /
+    // `.md.tmp`), so it is never picked up as a memory itself: only the exact `json`/`md`
+    // extensions are read.
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
