@@ -16,7 +16,6 @@ use store::{NewMessage, NewSession, Session, Store};
 
 use app::config::{self, AgentsConfig, load_config};
 use app::dream;
-use app::mcp_cmd::{mcp_add, mcp_inspect, mcp_list, mcp_remove, mcp_search};
 use app::memory::{edit_memory_by_prefix, memory_report, remove_memory_by_prefix, short_id};
 use app::mentions::{self, expand_with_installed_agents};
 use app::models::{fetch_models_timeout, models_page};
@@ -30,6 +29,7 @@ use std::sync::Arc;
 mod agent_cli;
 mod knowledge;
 mod loop_run;
+mod mcp_command;
 mod project;
 mod provider;
 mod review;
@@ -54,24 +54,6 @@ pub use usage::record_usage;
 #[cfg(test)]
 #[path = "../test/agent_activation.rs"]
 mod agent_activation_tests;
-
-async fn handle_mcp(action: commands::McpAction) -> Result<String, String> {
-    match action {
-        commands::McpAction::Search(term) => mcp_search(&term).await,
-        commands::McpAction::Inspect(name) => mcp_inspect(&name).await,
-        commands::McpAction::Add { name, global } => {
-            let scope = if global {
-                app::mcp_cmd::Scope::Global
-            } else {
-                app::mcp_cmd::Scope::Project
-            };
-            mcp_add(&name, scope).await
-        }
-        commands::McpAction::List => mcp_list(),
-        commands::McpAction::Remove(name) => mcp_remove(&name),
-        commands::McpAction::Unknown(message) => Err(message),
-    }
-}
 
 /// The skill invocation in a one-line prompt, or `None` when the prompt is
 /// ordinary text.
@@ -1328,7 +1310,7 @@ pub async fn run_chat(
                     // nested `Runtime::new().block_on` panicked with "Cannot
                     // start a runtime from within a runtime" for every `/mcp`
                     // subcommand, which is how `/mcp` came to look broken.
-                    match handle_mcp(action).await {
+                    match mcp_command::handle_mcp(action).await {
                         Ok(text) => println!("{text}"),
                         Err(error) => eprintln!("mcp error: {error}"),
                     }
