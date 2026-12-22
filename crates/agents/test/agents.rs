@@ -1,6 +1,7 @@
 //! Unit tests for `agents`.
 
 use super::*;
+use anyhow::Result;
 use std::fs;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -17,9 +18,7 @@ impl TempDir {
     }
 
     fn store(&self) -> AgentStore {
-        AgentStore {
-            dir: self.0.clone(),
-        }
+        AgentStore::at(self.0.clone())
     }
 }
 
