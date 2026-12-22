@@ -15,6 +15,7 @@ use permissions::{Approval, Decision, Rule};
 use shells::{Shells, State};
 
 mod access;
+mod agent_form_state;
 mod input;
 mod keys;
 mod panels;
@@ -24,6 +25,7 @@ mod transcript_view;
 mod types;
 mod util;
 
+pub use agent_form_state::{AgentForm, AgentFormStep};
 pub(crate) use selection::highlight_line;
 use transcript_view::TranscriptView;
 pub use types::*;

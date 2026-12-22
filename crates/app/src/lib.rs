@@ -28,9 +28,42 @@ pub mod workers;
 
 use store::Store;
 
-/// Build the generated part of the system prompt for this run: the launch
-/// directory the tools resolve against, the memory that applies to it, and the
-/// project's `HANDOFF.md` if an earlier session left one.
+/// The administrator-owned instructions file, injected into every session's
+/// system prompt. `HARNESS_SYSTEM_INSTRUCTIONS` overrides it for an installer or
+/// a test without touching `/etc`.
+pub const SYSTEM_INSTRUCTIONS_FILE: &str = "/etc/my-harness/AGENTS.md";
+
+/// The machine-wide instructions path, honoring `HARNESS_SYSTEM_INSTRUCTIONS`.
+pub fn system_instructions_path() -> std::path::PathBuf {
+    system_instructions_path_from(std::env::var_os("HARNESS_SYSTEM_INSTRUCTIONS"))
+}
+
+/// Resolve the instructions path from an explicit override, so tests need not
+/// mutate the process environment.
+fn system_instructions_path_from(override_path: Option<std::ffi::OsString>) -> std::path::PathBuf {
+    match override_path {
+        Some(path) if !path.to_string_lossy().trim().is_empty() => std::path::PathBuf::from(path),
+        _ => std::path::PathBuf::from(SYSTEM_INSTRUCTIONS_FILE),
+    }
+}
+
+/// Read machine-wide instructions from the configured path. A missing, unreadable
+/// or invalid-UTF-8 file means "no machine-wide instructions" rather than failing
+/// the session.
+pub fn read_system_instructions() -> String {
+    read_system_instructions_from(&system_instructions_path())
+}
+
+/// Read machine-wide instructions from an explicit path, so tests do not touch
+/// the host's `/etc`.
+pub fn read_system_instructions_from(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// Build the generated parts of the system prompt for this run: the launch
+/// directory the tools resolve against, machine-wide instructions, the memory
+/// that applies to it, and the project's `HANDOFF.md` if an earlier session left
+/// one.
 ///
 /// Memory is re-read from `<launch>/.agents/memory/` and `~/.agents/memory/` each
 /// time a history is built, so `memory_add` during a session is visible to the next
@@ -39,17 +72,31 @@ use store::Store;
 /// cannot be read degrades to "no memory" rather than failing the session: recall
 /// is an enhancement, not a prerequisite. The handoff is read the same way for the
 /// same reason — `/clear` writes the file and starts a new session, so the file is
-/// the only channel through which continuity survives the reset.
-pub fn prompt_parts(_store: &Store) -> (String, String, String) {
+/// the only channel through which continuity survives the reset. Machine-wide
+/// instructions are read from `/etc/my-harness/AGENTS.md` (or
+/// `HARNESS_SYSTEM_INSTRUCTIONS`) on every history build, including sub-agents
+/// and unattended runs.
+pub fn prompt_parts(_store: &Store) -> (String, String, String, String) {
     prompt_parts_for(_store, &chat::launch_dir())
 }
 
 /// [`prompt_parts`] with an explicit directory, so a test can point it at a temp
 /// project instead of the real launch directory.
-pub fn prompt_parts_for(_store: &Store, launch_dir: &str) -> (String, String, String) {
+pub fn prompt_parts_for(_store: &Store, launch_dir: &str) -> (String, String, String, String) {
+    prompt_parts_with_instructions_for(_store, launch_dir, &read_system_instructions())
+}
+
+/// [`prompt_parts_for`] with explicit machine-wide instructions, so tests can
+/// exercise the wiring without reading the host's `/etc`.
+fn prompt_parts_with_instructions_for(
+    _store: &Store,
+    launch_dir: &str,
+    global_instructions: &str,
+) -> (String, String, String, String) {
     let memory = store::MemoryStore::new(launch_dir);
     (
         launch_dir.to_string(),
+        global_instructions.to_string(),
         store::render_memory_block(&memory.all()),
         handoff::read(launch_dir),
     )

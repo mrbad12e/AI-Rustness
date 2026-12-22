@@ -83,6 +83,7 @@ impl WorkerHost for FakeHost {
             api_key: "fake-key".to_string(),
             agent: spec.agent.clone(),
             persona: String::new(),
+            global_instructions: String::new(),
             permissions: Vec::new(),
         })
     }

@@ -97,8 +97,15 @@ pub use permissions::bounded_rules;
 
 impl SubagentHost for HarnessSubagentHost {
     fn resolve(&self, request: &SubagentRequest, parent: &Session) -> Result<SubagentTarget> {
-        let store = agents::AgentStore::open().context("opening the agent directory")?;
-        let agent = store.get(&request.agent)?.ok_or_else(|| {
+        let global_store = agents::AgentStore::open().context("opening the agent directory")?;
+        let project_store = agents::AgentStore::for_project(std::path::Path::new(&parent.cwd));
+        let agent = agents::AgentStore::resolve(
+            std::path::Path::new(&parent.cwd),
+            &global_store,
+            &request.agent,
+        )?
+        .map(|(agent, _)| agent)
+        .ok_or_else(|| {
             anyhow::anyhow!(
                 "no agent called '{}'; use list_subagents or /agents to see installed agents",
                 request.agent
@@ -133,13 +140,21 @@ impl SubagentHost for HarnessSubagentHost {
             dialect,
             agent: agent.name,
             system_prompt: agent.system_prompt,
+            global_instructions: app::read_system_instructions(),
             // A skill is readable by now (`skill_read_rules` in the scope below),
             // but its path is absolute and outside the child's cwd, so the prompt
             // has to name it. `None` when nothing is installed.
-            skills: commands::SkillStore::default()
-                .ok()
-                .and_then(|skills| skills.hint())
-                .unwrap_or_default(),
+            skills: {
+                let global = commands::SkillStore::default();
+                let project = commands::SkillStore::for_project(&parent.cwd);
+                global.ok().map(|global| {
+                    let mut entries = project.list().unwrap_or_default();
+                    let names: Vec<_> = entries.iter().map(|s| s.name.clone()).collect();
+                    entries.extend(global.list().unwrap_or_default().into_iter().filter(|s| !names.contains(&s.name)));
+                    let names: Vec<_> = entries.iter().map(|s| s.name.as_str()).collect();
+                    if names.is_empty() { None } else { Some(format!("Installed skills in project `{}` and global `~/.agents/skills`: {}.", project.dir().display(), names.join(", "))) }
+                }).flatten().unwrap_or_default()
+            },
             permissions,
             thinking: agent.thinking,
             effort: agent.effort,

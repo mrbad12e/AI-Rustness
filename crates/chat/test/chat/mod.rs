@@ -91,6 +91,7 @@ impl Drop for TempDir {
 
 mod admin;
 mod compaction;
+mod global_instructions;
 mod grants;
 mod handoff;
 mod history_build;

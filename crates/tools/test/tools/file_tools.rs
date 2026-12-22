@@ -27,7 +27,7 @@ fn read_file_returns_the_whole_file_when_it_fits() {
     let body: String = (1..=1_000).map(|n| format!("line {n}\n")).collect();
     fs::write(&path, &body).expect("write");
 
-    let result = read_file(path.to_str().expect("utf-8 path")).expect("read");
+    let result = read_file(path.to_str().expect("utf-8 path"), 1, None).expect("read");
     // Transparent pagination means no page at all for a file that fits: the
     // model gets every line, in order, with no footer to follow.
     assert_eq!(result, body);
@@ -44,7 +44,7 @@ fn read_file_preserves_crlf_line_endings() {
     let body = "one\r\ntwo\r\n";
     fs::write(&path, body).expect("write");
 
-    let result = read_file(path.to_str().expect("utf-8 path")).expect("read");
+    let result = read_file(path.to_str().expect("utf-8 path"), 1, None).expect("read");
     assert_eq!(result, body);
 }
 
@@ -55,7 +55,7 @@ fn read_file_stops_at_the_read_budget_and_names_the_rest() {
     let body: String = (1..=8_000).map(|n| format!("line {n}\n")).collect();
     fs::write(&path, body).expect("write");
 
-    let result = read_file(path.to_str().expect("utf-8 path")).expect("read");
+    let result = read_file(path.to_str().expect("utf-8 path"), 1, None).expect("read");
     assert!(
         result.contains("has 8000 lines; showing lines 1-"),
         "{}",
@@ -76,7 +76,7 @@ fn read_file_returns_a_long_line_whole_when_it_fits() {
     let line = "x".repeat(10_000);
     fs::write(&path, format!("{line}\ntail\n")).expect("write");
 
-    let result = read_file(path.to_str().expect("utf-8 path")).expect("read");
+    let result = read_file(path.to_str().expect("utf-8 path"), 1, None).expect("read");
     assert!(result.contains(&line), "long line was clipped");
     assert!(result.contains("tail"), "{}", result);
     assert!(!result.contains("[read_file:"), "{}", result);
@@ -89,7 +89,7 @@ fn read_file_clips_a_line_larger_than_the_whole_budget() {
     let line = "z".repeat(READ_MAX_CHARS + 10_000);
     fs::write(&path, line).expect("write");
 
-    let result = read_file(path.to_str().expect("utf-8 path")).expect("read");
+    let result = read_file(path.to_str().expect("utf-8 path"), 1, None).expect("read");
     assert!(result.contains("(line 1 is clipped)"), "{}", result);
     assert!(result.contains("use grep to find offsets"), "{}", result);
     assert!(result.chars().count() <= READ_MAX_CHARS + 500);
@@ -122,6 +122,30 @@ fn read_lines_is_bounded_and_says_where_to_continue() {
     assert!(result.contains("of 8000 lines"), "{}", result);
     assert!(result.contains("call again with start="), "{}", result);
     assert!(result.chars().count() <= READ_MAX_CHARS + 500);
+}
+
+#[test]
+fn read_file_returns_a_requested_line_range() {
+    let dir = temp_dir("read-file-range");
+    let path = dir.join("small.txt");
+    fs::write(&path, "one\ntwo\nthree\n").expect("write");
+
+    let result = read_file(path.to_str().expect("utf-8 path"), 2, Some(3)).expect("read");
+    assert_eq!(result, "two\nthree\n");
+}
+
+#[test]
+fn read_file_reports_a_start_past_the_end() {
+    let dir = temp_dir("read-file-past-end");
+    let path = dir.join("small.txt");
+    fs::write(&path, "one\ntwo\nthree\n").expect("write");
+
+    let result = read_file(path.to_str().expect("utf-8 path"), 10, None).expect("read");
+    assert!(
+        result.contains("past the end of the file (3 lines)"),
+        "{}",
+        result
+    );
 }
 
 #[test]

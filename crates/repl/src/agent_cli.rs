@@ -143,11 +143,12 @@ pub fn activate_agent(
             new_session.provider
         ));
         *current_session = new_session;
-        let (launch_dir, memory, handoff) = crate::prompt_parts(store);
+        let (launch_dir, global_instructions, memory, handoff) = crate::prompt_parts(store);
         *history = initial_history(
             current_session,
             &chat::PromptParts {
                 launch_dir: &launch_dir,
+                global_instructions: &global_instructions,
                 memory: &memory,
                 handoff: &handoff,
             },
@@ -165,9 +166,10 @@ pub fn activate_agent(
     // Rebuild the system message rather than overwriting it with the bare prompt:
     // the generated launch-directory and memory sections must survive an agent
     // activation.
-    let (launch_dir, memory, handoff) = crate::prompt_parts(store);
+    let (launch_dir, global_instructions, memory, handoff) = crate::prompt_parts(store);
     let parts = chat::PromptParts {
         launch_dir: &launch_dir,
+        global_instructions: &global_instructions,
         memory: &memory,
         handoff: &handoff,
     };

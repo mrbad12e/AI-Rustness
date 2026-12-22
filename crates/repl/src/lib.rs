@@ -16,20 +16,20 @@ use store::{NewMessage, NewSession, Session, Store};
 
 use app::config::{self, AgentsConfig, load_config};
 use app::dream;
-use app::mcp_cmd::{mcp_add, mcp_inspect, mcp_list, mcp_remove, mcp_search};
 use app::memory::{edit_memory_by_prefix, memory_report, remove_memory_by_prefix, short_id};
 use app::mentions::{self, expand_with_installed_agents};
 use app::models::{fetch_models_timeout, models_page};
 use app::prompt::{prompt, prompt_or_eof};
 use app::{prompt_parts, remember_active, short_session_id};
-use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod agent_cli;
+mod embed;
 mod knowledge;
 mod loop_run;
+mod mcp_command;
 mod project;
 mod provider;
 mod review;
@@ -37,10 +37,13 @@ pub mod schedule;
 mod session;
 mod skill;
 mod turn;
+mod turn_decision;
+mod turn_images;
 mod usage;
 mod workflow;
 
 pub use agent_cli::*;
+pub use embed::{embedding_config, embedding_kind, run_embed};
 pub use knowledge::*;
 pub use loop_run::*;
 pub use project::*;
@@ -48,30 +51,14 @@ use provider::*;
 use review::*;
 pub use session::*;
 use skill::*;
-use turn::{StdinApprover, StdinDecisionResponder};
+use turn::StdinApprover;
+use turn_decision::StdinDecisionResponder;
+pub use turn_images::{PendingImage, load_pending_images, read_pending_images};
 pub use usage::record_usage;
 
 #[cfg(test)]
 #[path = "../test/agent_activation.rs"]
 mod agent_activation_tests;
-
-async fn handle_mcp(action: commands::McpAction) -> Result<String, String> {
-    match action {
-        commands::McpAction::Search(term) => mcp_search(&term).await,
-        commands::McpAction::Inspect(name) => mcp_inspect(&name).await,
-        commands::McpAction::Add { name, global } => {
-            let scope = if global {
-                app::mcp_cmd::Scope::Global
-            } else {
-                app::mcp_cmd::Scope::Project
-            };
-            mcp_add(&name, scope).await
-        }
-        commands::McpAction::List => mcp_list(),
-        commands::McpAction::Remove(name) => mcp_remove(&name),
-        commands::McpAction::Unknown(message) => Err(message),
-    }
-}
 
 /// The skill invocation in a one-line prompt, or `None` when the prompt is
 /// ordinary text.
@@ -80,24 +67,24 @@ async fn handle_mcp(action: commands::McpAction) -> Result<String, String> {
 /// meaning in `--prompt` (a literal message), and widening that here would make
 /// `--prompt "/help"` a different program from today's.
 fn skill_invocation_from_line(text: &str) -> Option<commands::SkillInvocation> {
-    let store = commands::SkillStore::default().ok()?;
+    let global = commands::SkillStore::default().ok()?;
+    let project = commands::SkillStore::for_project(std::env::current_dir().ok()?);
     match commands::Command::parse(text) {
-        Some(commands::Command::Skill(subcommand)) => match subcommand.report(&store) {
-            commands::SkillReport::Invoke(invocation) => Some(invocation),
-            commands::SkillReport::Error(message) => {
-                eprintln!("{}", message);
-                None
+        Some(commands::Command::Skill(commands::SkillSubcommand::Invoke(name, task))) => {
+            match commands::SkillStore::resolve_invocation_scoped(&project, &global, &name, &task) {
+                Ok(invocation) => Some(invocation),
+                Err(message) => {
+                    eprintln!("{}", message);
+                    None
+                }
             }
-            // `list`, `show`, `edit`, `remove`: management, not a turn. Leaving
-            // them as text would send `/skill list` to the model as prose.
-            _ => {
-                eprintln!(
-                    "--prompt: only /skill:<name> <task> runs a skill; use the interactive \
-                     session for /skill list, show, edit, and remove."
-                );
-                None
-            }
-        },
+        }
+        Some(commands::Command::Skill(_)) => {
+            eprintln!(
+                "--prompt: only /skill:<name> <task> runs a skill; use the interactive session for management."
+            );
+            None
+        }
         _ => None,
     }
 }
@@ -309,55 +296,6 @@ pub async fn run_once_report(
     .await
 }
 
-/// One image read from disk, waiting to be attached to the user message.
-///
-/// The bytes are here rather than in `mentions` because reading a file is the
-/// caller's job: that crate stays unable to touch a session or a database.
-pub struct PendingImage {
-    pub mime: String,
-    pub name: String,
-    pub data: Vec<u8>,
-}
-
-/// Reads the bytes behind mention images, naming any that cannot be read.
-///
-/// One reader for every path that can attach an image — a typed turn, a `/skill`
-/// invocation, a composed prompt — so the caps, the warnings and the caption
-/// cannot drift between them.
-pub fn load_pending_images(
-    images: &[app::mentions::ImageRef],
-    observer: &mut dyn ChatObserver,
-) -> Vec<PendingImage> {
-    let (pending, warnings) = read_pending_images(images);
-    for warning in warnings {
-        observer.warning(&warning);
-    }
-    pending
-}
-
-/// The same read, with its warnings returned instead of reported.
-///
-/// The TUI has no `ChatObserver` at this point in a skill invocation — it reports
-/// through `Update` — so the split lets both front ends share one reader.
-pub fn read_pending_images(images: &[app::mentions::ImageRef]) -> (Vec<PendingImage>, Vec<String>) {
-    let mut pending = Vec::with_capacity(images.len());
-    let mut warnings = Vec::new();
-    for image in images {
-        match fs::read(&image.path) {
-            Ok(data) => pending.push(PendingImage {
-                mime: image.mime.clone(),
-                name: image.display.clone(),
-                data,
-            }),
-            Err(error) => warnings.push(format!(
-                "could not read image '{}': {}",
-                image.display, error
-            )),
-        }
-    }
-    (pending, warnings)
-}
-
 /// Appends an already-composed user message and runs the turn over it.
 ///
 /// Split out of [`run_once_report`] because a `/skill` invocation hands over a
@@ -452,113 +390,6 @@ pub async fn submit_turn_with_images(
     .await
 }
 
-/// The embedding endpoint for this run, or `None` when semantic search is off.
-///
-/// Reads the project config plus the provider table and installs the result for the
-/// `semantic_search` tool as a side effect, so `/embed` and the tool always agree
-/// about which endpoint they are talking to — a mismatch there would fill the index
-/// with vectors no query could ever match. `app` owns the installation because
-/// `repl` does not depend on `tools` and the tool's process-wide handle belongs to
-/// the crate that defines it.
-pub fn embedding_config(store: &Store) -> Option<app::semantic::EmbeddingConfig> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    match app::semantic::install(Path::new(&chat::launch_dir()), home.as_deref()) {
-        Ok(config) => {
-            let _ = store;
-            config
-        }
-        Err(error) => {
-            eprintln!("warning: {error:#}");
-            None
-        }
-    }
-}
-
-/// The storage spelling of a `/embed` kind.
-pub fn embedding_kind(kind: commands::EmbedKind) -> store::EmbeddingKind {
-    match kind {
-        commands::EmbedKind::Transcript => store::EmbeddingKind::Message,
-        commands::EmbedKind::Notes => store::EmbeddingKind::Note,
-        commands::EmbedKind::Memory => store::EmbeddingKind::Memory,
-    }
-}
-
-/// Runs `/embed` and returns the lines to show, so the REPL and the TUI cannot
-/// disagree about what indexing reports.
-///
-/// The kinds are processed in [`commands::EmbedKind::ALL`] order rather than the order
-/// they were typed, so `all` finishes the cheap half (notes, memory) before the
-/// transcript even when the user wrote `transcript notes memory`. A failing kind does
-/// not stop the next: a transcript pass over a large database is far more likely to
-/// hit a rate limit than the notes pass before it, and reporting four lines where the
-/// first is an error is more useful than reporting one.
-pub async fn run_embed(
-    client: &Client,
-    store: &mut Store,
-    action: commands::EmbedAction,
-) -> Vec<String> {
-    let config = match embedding_config(store) {
-        Some(config) => config,
-        // Not configured is the default, so it reads as a fact plus the reason the
-        // keyword tools still work — not as an error.
-        None => return app::semantic::status_lines(store, None),
-    };
-    let (kinds, rebuild) = match action {
-        commands::EmbedAction::Status => {
-            return app::semantic::status_lines(store, Some(&config));
-        }
-        commands::EmbedAction::Index { kinds, rebuild } => (kinds, rebuild),
-    };
-    if kinds.is_empty() {
-        return vec![
-            "Usage: /embed [notes|memory|transcript|all] [--rebuild] — a bare /embed shows \
-             what is indexed and whether the layer is configured."
-                .to_string(),
-        ];
-    }
-    let mut lines = Vec::new();
-    // Re-derived in the canonical order rather than trusting the request: the parser
-    // already sorts, but a second front end (or a future caller) must not be able to
-    // index the transcript before the cheap half, and filtering `ALL` also removes
-    // duplicates, which would be a second bill for one corpus.
-    let ordered: Vec<commands::EmbedKind> = commands::EmbedKind::ALL
-        .into_iter()
-        .filter(|kind| kinds.contains(kind))
-        .collect();
-    let memories = store::MemoryStore::new(chat::launch_dir());
-    for kind in ordered {
-        let store_kind = embedding_kind(kind);
-        if rebuild {
-            match store.clear_embeddings(Some(store_kind)) {
-                Ok(removed) => lines.push(format!(
-                    "Dropped {removed} stored {} vector(s); they are being rebuilt now.",
-                    kind.as_str()
-                )),
-                Err(error) => lines.push(format!(
-                    "Could not drop the {} vectors: {}",
-                    kind.as_str(),
-                    error
-                )),
-            }
-        }
-        match app::semantic::index_kind(client, store, &config, store_kind, Some(&memories)).await {
-            Ok(report) => lines.push(report.describe()),
-            Err(error) => lines.push(format!("Could not index {}: {:#}", kind.as_str(), error)),
-        }
-    }
-    if rebuild {
-        // Rebuilding one kind leaves the others, which is deliberate: a model change
-        // needs every kind refreshed, so `/embed all --rebuild` is the one command
-        // that does it.
-        lines.push(
-            "Rebuild finished. Vectors from two models are not comparable, so a changed \
-             embedding model needs `/embed all --rebuild` to refresh every corpus."
-                .to_string(),
-        );
-    }
-    lines
-}
-
 /// The chat side of a REPL session: the live session, the transcript, and the
 /// pieces a command needs that `commands::CommandContext` does not carry.
 ///
@@ -647,11 +478,12 @@ impl<'a> ReplContext<'a> {
         *self.session = new_session;
         // The handoff was just written (for `/clear`), so this rebuild is what
         // carries the work into the fresh session.
-        let (launch_dir, memory, handoff) = crate::prompt_parts(self.store);
+        let (launch_dir, global_instructions, memory, handoff) = crate::prompt_parts(self.store);
         *self.history = initial_history(
             self.session,
             &chat::PromptParts {
                 launch_dir: &launch_dir,
+                global_instructions: &global_instructions,
                 memory: &memory,
                 handoff: &handoff,
             },
@@ -894,9 +726,10 @@ impl<'a> ReplContext<'a> {
             observer.warning(warning);
         }
         let loaded = self.store.load_session(&outcome.session.id)?;
-        let (launch_dir, memory, handoff) = crate::prompt_parts(self.store);
+        let (launch_dir, global_instructions, memory, handoff) = crate::prompt_parts(self.store);
         let parts = chat::PromptParts {
             launch_dir: &launch_dir,
+            global_instructions: &global_instructions,
             memory: &memory,
             handoff: &handoff,
         };
@@ -1246,6 +1079,46 @@ pub async fn run_chat(
                 Handled::Models => ctx.models().await?,
                 Handled::Review(path) => ctx.review(path.as_deref()).await?,
                 Handled::Loop(request) => ctx.run_loop(request).await?,
+                Handled::SkillAdd(name) => {
+                    println!(
+                        "Choose where to store skill '{}': [p]roject or [g]lobal?",
+                        name
+                    );
+                    let choice = prompt("Scope [p/g]: ")?;
+                    let (root, label) = if choice.trim().eq_ignore_ascii_case("g")
+                        || choice.trim().eq_ignore_ascii_case("global")
+                    {
+                        (commands::SkillStore::default()?, "global")
+                    } else {
+                        (
+                            commands::SkillStore::for_project(&current_session.cwd),
+                            "project",
+                        )
+                    };
+                    if root.skill_path(&name)?.exists() {
+                        eprintln!("Skill '{}' already exists in {} scope.", name, label);
+                    } else {
+                        let content = format!(
+                            "---\nname: {}\ndescription: \"\"\n---\n\n# {}\n\nAdd your instructions here.\n",
+                            name, name
+                        );
+                        let path = root.create(&name, &content)?;
+                        println!(
+                            "Created {} skill at {}. Opening editor...",
+                            label,
+                            path.display()
+                        );
+                        let editor = std::env::var("VISUAL")
+                            .or_else(|_| std::env::var("EDITOR"))
+                            .unwrap_or_else(|_| "vi".to_string());
+                        std::process::Command::new("sh")
+                            .arg("-c")
+                            .arg(format!("{} \\\"$1\\\"", editor))
+                            .arg("sh")
+                            .arg(path)
+                            .status()?;
+                    }
+                }
                 Handled::SkillInvoke(invocation) => ctx.skill(invocation).await?,
                 Handled::WorkflowDraft { name, draft } => ctx.workflow_draft(&name, &draft)?,
                 Handled::WorkflowEdit(workflow) => ctx.workflow_edit(&workflow)?,
@@ -1286,7 +1159,7 @@ pub async fn run_chat(
                     // nested `Runtime::new().block_on` panicked with "Cannot
                     // start a runtime from within a runtime" for every `/mcp`
                     // subcommand, which is how `/mcp` came to look broken.
-                    match handle_mcp(action).await {
+                    match mcp_command::handle_mcp(action).await {
                         Ok(text) => println!("{text}"),
                         Err(error) => eprintln!("mcp error: {error}"),
                     }

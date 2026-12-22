@@ -79,27 +79,30 @@ impl ChatSession<'_> {
                 }
             }
             Command::Skill(subcommand) => {
-                let Ok(store) = commands::SkillStore::default() else {
-                    return Ok(CommandOutcome::None);
-                };
-                match subcommand.report(&store) {
+                let project = commands::SkillStore::for_project(std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
+                let Ok(global) = commands::SkillStore::default() else { return Ok(CommandOutcome::None); };
+                match subcommand.report_scoped(&project, &global) {
                     commands::SkillReport::Info(text) => self.info(text),
                     commands::SkillReport::Error(text) => self.error(text),
-                    commands::SkillReport::Edit(name) => {
-                        return Ok(CommandOutcome::SkillEdit(name))
+                    commands::SkillReport::Add(name) => {
+                        if name.trim().is_empty() {
+                            self.error("Usage: /skill add <name>".to_string());
+                        } else if project.skill_path(&name).is_ok_and(|p| p.exists()) || global.skill_path(&name).is_ok_and(|p| p.exists()) {
+                            self.error(format!("Skill '{}' already exists.", name));
+                        } else {
+                            self.info(format!("Choose storage scope for skill '{}' in the picker.", name));
+                            self.app().open_skill_scopes();
+                            return Ok(CommandOutcome::SkillAdd(name));
+                        }
                     }
-                    commands::SkillReport::Remove(name) => {
-                        self.info(format!(
-                            "Remove skill '{}' and its directory? Type 'y' to confirm, anything else to cancel.",
-                            name
-                        ));
-                        return Ok(CommandOutcome::SkillRemove(name));
+                    commands::SkillReport::Edit(name, scope) => {
+                        return Ok(CommandOutcome::SkillEdit(name, scope));
                     }
-                    // The skill file is already read and the prompt composed; the
-                    // caller runs the turn, because it owns the client and the loop.
-                    commands::SkillReport::Invoke(invocation) => {
-                        return Ok(CommandOutcome::SkillInvoke(invocation));
+                    commands::SkillReport::Remove(name, scope) => {
+                        self.info(format!("Remove skill '{}' [{} scope]? Type 'y' to confirm, anything else to cancel.", name, if scope == commands::SkillScope::Project { "project" } else { "global" }));
+                        return Ok(CommandOutcome::SkillRemove(name, scope));
                     }
+                    commands::SkillReport::Invoke(invocation) => return Ok(CommandOutcome::SkillInvoke(invocation)),
                 }
             }
             Command::Agent(subcommand) => match subcommand {
@@ -302,10 +305,11 @@ pub(super) enum CommandOutcome {
     Review(Option<String>),
     /// Run the task across several turns; the caller owns the turn runner.
     Loop(commands::LoopRequest),
-    /// `/skill:<name> remove` is waiting for a `y` confirmation.
-    SkillRemove(String),
+    /// `/skill add <name>` is waiting for a project/global choice.
+    SkillAdd(String),
+    SkillRemove(String, commands::SkillScope),
     /// Open a skill's `SKILL.md` in `$EDITOR`; the caller owns the terminal.
-    SkillEdit(String),
+    SkillEdit(String, commands::SkillScope),
     /// `/workflow add` proposed a draft; the caller shows the review and takes
     /// the confirmation from the input line.
     WorkflowDraft {

@@ -489,6 +489,27 @@ impl App {
         });
     }
 
+    /// Opens the project/global chooser for `/skill add`.
+    pub fn open_skill_scopes(&mut self) {
+        self.shells_panel = None;
+        self.picker = Some(Picker {
+            kind: PickerKind::SkillScope,
+            items: vec![
+                SessionChoice {
+                    id: "project".to_string(),
+                    title: "Project".to_string(),
+                    detail: "<project>/.agents/skills".to_string(),
+                },
+                SessionChoice {
+                    id: "global".to_string(),
+                    title: "Global".to_string(),
+                    detail: "~/.agents/skills".to_string(),
+                },
+            ],
+            selected: 0,
+        });
+    }
+
     /// Opens the model picker used by the `/provider` flow.
     pub fn open_provider_models(&mut self, items: Vec<SessionChoice>) {
         self.shells_panel = None;

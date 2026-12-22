@@ -9,6 +9,7 @@ fn a_handoff_is_injected_as_a_previous_session_report() {
         &session,
         &PromptParts {
             launch_dir: "/work/project",
+            global_instructions: "",
             memory: "",
             handoff: "## Goal\n- finish the schedule daemon",
         },
@@ -29,6 +30,7 @@ fn an_absent_handoff_leaves_the_prompt_alone() {
         &session,
         &PromptParts {
             launch_dir: "/work/project",
+            global_instructions: "",
             memory: "",
             handoff: "",
         },
@@ -46,6 +48,7 @@ fn recomposing_replaces_a_stale_handoff_instead_of_appending_a_second() {
         "base",
         &PromptParts {
             launch_dir: "/old",
+            global_instructions: "",
             memory: "",
             handoff: "## Goal\n- an old handoff",
         },
@@ -54,6 +57,7 @@ fn recomposing_replaces_a_stale_handoff_instead_of_appending_a_second() {
         &stale,
         &PromptParts {
             launch_dir: "/new",
+            global_instructions: "",
             memory: "",
             handoff: "## Goal\n- a new handoff",
         },

@@ -32,6 +32,7 @@ fn resumed_history_replays_the_compaction_summary() {
         &messages,
         &PromptParts {
             launch_dir: "/tmp",
+            global_instructions: "",
             memory: "",
             handoff: "",
         },

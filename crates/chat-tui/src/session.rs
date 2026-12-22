@@ -142,9 +142,10 @@ impl ChatSession<'_> {
 
         // Memory is re-read for the session being loaded: a switch re-applies the
         // process's current memory instead of dropping the generated block.
-        let (launch_dir, memory, handoff) = crate::prompt_parts(self.store);
+        let (launch_dir, global_instructions, memory, handoff) = crate::prompt_parts(self.store);
         let parts = chat::PromptParts {
             launch_dir: &launch_dir,
+            global_instructions: &global_instructions,
             memory: &memory,
             handoff: &handoff,
         };
@@ -253,9 +254,10 @@ impl ChatSession<'_> {
     /// Reload the session row, history and sequence from the database.
     pub(super) fn reload_from_store(&mut self) -> Result<()> {
         let loaded = self.store.load_session(&self.session.id)?;
-        let (launch_dir, memory, handoff) = crate::prompt_parts(self.store);
+        let (launch_dir, global_instructions, memory, handoff) = crate::prompt_parts(self.store);
         let parts = chat::PromptParts {
             launch_dir: &launch_dir,
+            global_instructions: &global_instructions,
             memory: &memory,
             handoff: &handoff,
         };
@@ -340,11 +342,12 @@ impl ChatSession<'_> {
     }
 
     fn rebuild_history(&mut self) {
-        let (launch_dir, memory, handoff) = crate::prompt_parts(self.store);
+        let (launch_dir, global_instructions, memory, handoff) = crate::prompt_parts(self.store);
         self.history = initial_history(
             &self.session,
             &chat::PromptParts {
                 launch_dir: &launch_dir,
+                global_instructions: &global_instructions,
                 memory: &memory,
                 handoff: &handoff,
             },
@@ -640,17 +643,16 @@ impl ChatSession<'_> {
 /// Registers the installed skill names with the input palette so `/skill:<name>`
 /// can be completed instead of typed from a long list of long names.
 pub(super) fn set_skill_entries(app: &mut App) {
-    let entries = match commands::SkillStore::default().and_then(|store| store.list()) {
-        Ok(skills) => skills
-            .into_iter()
-            .map(|skill| CommandEntry {
-                name: skill.name,
-                arguments: String::new(),
-                description: skill.description,
-            })
-            .collect(),
-        Err(_) => Vec::new(),
-    };
+    let entries = app::mentions::installed_skills_for(
+        &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+    )
+    .into_iter()
+    .map(|skill| CommandEntry {
+        name: skill.name,
+        arguments: String::new(),
+        description: skill.description,
+    })
+    .collect();
     app.set_skills(entries);
 }
 

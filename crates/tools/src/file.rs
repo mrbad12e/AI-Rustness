@@ -20,14 +20,23 @@ fn check_file_size(path: &str, tool: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn read_file(path: &str) -> Result<String, String> {
+pub(super) fn read_file(path: &str, start: usize, end: Option<usize>) -> Result<String, String> {
     check_file_size(path, "read_file")?;
     let content = fs::read_to_string(path).map_err(|e| format!("read_file({}): {}", path, e))?;
     let total = content.lines().count();
     if total == 0 {
         return Ok(format!("{}: (empty)", path));
     }
-    Ok(Rendered::plain(path, &content, total).into_string())
+
+    let start = start.max(1);
+    if start > total {
+        return Ok(format!(
+            "{}: start {} is past the end of the file ({} lines)",
+            path, start, total
+        ));
+    }
+    let end = end.unwrap_or(total).clamp(start, total);
+    Ok(Rendered::plain(path, &content, start, end, total).into_string())
 }
 
 pub(super) fn read_file_lines(
@@ -80,50 +89,56 @@ impl Rendered {
 
     /// `read_file`'s plain-text form, unnumbered because the body is what the
     /// model copies into `str_replace`.
-    fn plain(path: &str, content: &str, total: usize) -> Self {
+    fn plain(path: &str, content: &str, start: usize, end: usize, total: usize) -> Self {
         let mut rendered = Self {
             text: String::new(),
             footer: None,
         };
         let mut chars = 0usize;
-        let mut shown = 0usize;
+        let mut last = start - 1;
         let mut clipped = false;
         // `split_inclusive` keeps each line's own terminator, so a CRLF file comes
         // back with CRLF intact. `lines()` would strip the `\r`, and the model
         // would then copy an LF snippet that `str_replace` cannot match.
-        for line in content.split_inclusive('\n') {
+        for (offset, line) in content
+            .split_inclusive('\n')
+            .enumerate()
+            .skip(start - 1)
+            .take(end - start + 1)
+        {
+            let number = start + offset;
             let line_chars = line.chars().count();
             let room = READ_MAX_CHARS.saturating_sub(chars);
             if line_chars > room {
-                // Only the first line can be too large to render at all; show the
-                // prefix so a minified file still gives the model something to work
-                // with.
-                if shown == 0 && room > 2 {
+                // Only the first line of the range can be too large to render at
+                // all; show the prefix so a minified file still gives the model
+                // something to work with.
+                if last < start && room > 2 {
                     rendered.text.extend(line.chars().take(room - 2));
                     rendered.text.push('…');
                     rendered.text.push('\n');
-                    shown = 1;
+                    last = number;
                     clipped = true;
                 }
                 break;
             }
             rendered.text.push_str(line);
             chars += line_chars;
-            shown += 1;
+            last = number;
         }
 
-        if shown != total || clipped {
+        if last < end || clipped {
             let mut footer = format!(
-                "\n[read_file: {} has {} lines; showing lines 1-{}",
-                path, total, shown
+                "\n[read_file: {} has {} lines; showing lines {}-{}",
+                path, total, start, last
             );
             if clipped {
-                footer.push_str(&format!(" (line {shown} is clipped)"));
+                footer.push_str(&format!(" (line {last} is clipped)"));
             }
-            if shown < total {
+            if last < end {
                 footer.push_str(&format!(
                     "; call read_lines with start={} for the rest",
-                    shown + 1
+                    last + 1
                 ));
             } else if clipped {
                 footer.push_str(

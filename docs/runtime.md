@@ -10,10 +10,12 @@
    loads the stored endpoint, model and dialect, then looks up the key by provider name.
    `--continue` (`-c`) selects the latest nonempty root session in this directory.
 2. **Build history.** `create_session` stores the system message at sequence zero.
-   `chat::initial_history` and `history_from_session` add the live launch directory
-   when building the request. Don't persist the augmented prompt: a resumed session
-   may be running elsewhere. [Curated memory](notes-memory-dream.md) lives in Markdown,
-   not in the transcript database.
+   `chat::initial_history` and `history_from_session` add the live launch directory,
+   machine-wide instructions from `/etc/my-harness/AGENTS.md` (or
+   `HARNESS_SYSTEM_INSTRUCTIONS`), [curated memory](notes-memory-dream.md), and
+   `HANDOFF.md` when building the request. Don't persist the augmented prompt: a
+   resumed session may be running elsewhere. Memory and instructions live in
+   Markdown files, not in the transcript database.
 3. **Resolve input.** Interactive terminals use `chat-tui`; pipes use `repl`.
    Slash commands are parsed locally. For a model turn, the app adapter resolves
    mentions before persistence. A replay uses the original attachments rather than
@@ -29,6 +31,39 @@
    saved summary, not raw message previews, both after compaction and on resume
    (`-c` / `--resume`). Original messages remain stored.
    `/export` renders live history; `/import` creates a new session.
+
+## Shared runtime operations
+
+The main execution paths already converge on `chat::run_turn` rather than owning
+separate tool loops. Keep the frontend adapters thin and preserve these intentional
+differences when changing the use-case seams:
+
+| Entry point | Current shared operation | Intentional difference |
+| --- | --- | --- |
+| Interactive line REPL | `repl::run_chat` → `ReplContext::submit` → `submit_turn` → `chat::run_turn` | Stdin approver, stdout observer, interactive decision responder and line-command loop. |
+| One-shot `--prompt` | `repl::run_once` → `run_once_report` / `submit_turn` → `chat::run_turn` | `DenyApprover`, no decision responder/listener, plain-output observer; refuses `@swarm-god`. Only the documented one-line `/skill:<name> <task>` spelling is interpreted as a skill. |
+| TUI typed turns | `chat-tui` turn adapter → `repl::run_once_with` → `run_once_report` / `submit_turn` → `chat::run_turn` | UI observer and interactive TUI approver/responder; steering, cancellation, screen updates and auto-compaction belong to the TUI loop. |
+| Scheduled apply job | `repl::schedule::ScheduleRun::apply` → `repl::submit_turn` → `chat::run_turn` | Silent observer and deny-on-ask approver; the job's explicit stored permissions are attached to its session. Propose jobs instead use a tool-less completion request and cannot apply changes. |
+| Child turn | `chat::subagent`/turn delegation path → shared chat turn machinery | Child permissions are bounded by parent authority and child tool availability; child reporting is adapted to its parent tool result. |
+| Swarm worker | `swarm` worker host invokes its configured turn runner | Worker-specific budgets, ledger and host policy remain separate; audit the installed host before changing its runtime contract. |
+
+These are current code-path mappings, not a claim that all setup is already a single
+application use case. In particular, session/provider resolution and construction
+still live in the binary or frontend adapters, while scheduled-job session creation
+has its own explicit policy. Do not unify them by introducing an all-purpose runtime
+context or by making unattended execution interactive.
+
+Existing invariant coverage to preserve and extend includes `crates/chat/test/cancel/`
+(policy checks, denials, cancellation and persisted tool results), including
+`an_unoffered_tool_call_is_rejected_and_persisted` for a provider returning a call
+outside the explicit offered set; `crates/chat/test/subagent/` (delegation bounds),
+`crates/tools/test/tools/` (disabled tools and background grant lifetime), and
+`crates/repl/test/schedule.rs` (scheduled permission rules and fail-closed behavior).
+The entry-point parity matrix is not yet fully evidenced: most tests exercise the
+shared loop or policy builders directly, not equivalent REPL/TUI/one-shot/schedule
+execution. New parity tests should compare entry points only where their contracts
+match; an `ask` must remain interactive in the REPL/TUI and fail closed in
+one-shot/scheduled paths.
 
 ## Add a slash command
 

@@ -17,6 +17,7 @@ pub(super) struct Polled {
     pub(super) cancel_provider: bool,
     pub(super) pick_model: Option<String>,
     pub(super) pick_effort: Option<String>,
+    pub(super) pick_skill_scope: Option<commands::SkillScope>,
     pub(super) rewind: Option<i64>,
     pub(super) interrupt: bool,
     /// `Ctrl-B` asked for the running `bash` call to move to the background.
@@ -85,6 +86,13 @@ pub(super) fn poll_ui(
                     }
                     Some(Action::PickSession(id)) => {
                         polled.pick_session = Some(id);
+                        break;
+                    }
+                    Some(Action::PickSkillScope(scope)) => {
+                        polled.pick_skill_scope = match scope.as_str() {
+                            "global" => Some(commands::SkillScope::Global),
+                            _ => Some(commands::SkillScope::Project),
+                        };
                         break;
                     }
                     Some(Action::PickProvider(provider)) => {

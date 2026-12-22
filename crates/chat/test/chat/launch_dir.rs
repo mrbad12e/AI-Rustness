@@ -34,6 +34,7 @@ fn initial_history_carries_the_launch_dir_note() {
         &session,
         &PromptParts {
             launch_dir: "/work/project",
+            global_instructions: "",
             memory: "",
             handoff: "",
         },
@@ -54,6 +55,7 @@ fn resumed_history_replaces_a_disagreeing_stored_note() {
         &messages,
         &PromptParts {
             launch_dir: "/new/place",
+            global_instructions: "",
             memory: "",
             handoff: "",
         },

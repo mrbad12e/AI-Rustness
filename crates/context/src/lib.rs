@@ -11,6 +11,9 @@ use std::future::Future;
 use anyhow::{Result, anyhow};
 use chat_protocol::{ChatMessage, Role, ToolCall};
 
+mod usage;
+pub use usage::estimate_tokens;
+
 /// Messages kept verbatim after a compaction; everything older becomes summary.
 pub const DEFAULT_KEEP_RECENT: usize = 8;
 
@@ -91,16 +94,6 @@ pub fn thresholds() -> Thresholds {
     THRESHOLDS.get().copied().unwrap_or_default().sanitized()
 }
 
-/// Roughly four characters per token, the usual English/code estimate.
-const CHARS_PER_TOKEN: usize = 4;
-/// A conservative per-image estimate for the gauge.
-///
-/// OpenAI's high-detail formula is a base plus one 170-token unit per 512×512
-/// tile, so a 1024×1024 image is ~765 tokens and a 4k screenshot is well over
-/// 1k. Without a decoder the dimensions are unknown, so the estimate assumes a
-/// large image: over-reporting a budget is recoverable, under-reporting is how a
-/// turn hits a hard context error mid-conversation.
-const IMAGE_TOKENS: usize = 1_200;
 /// Input budget for a single summarization request (keeps one request inside
 /// most context windows even when the whole transcript is much larger).
 const SUMMARY_INPUT_CHARS: usize = 48_000;
@@ -274,36 +267,6 @@ impl ContextAlert {
     pub fn level(&self) -> Option<ContextLevel> {
         self.level
     }
-}
-
-/// Approximate token count, used for user-facing reporting rather than billing.
-pub fn estimate_tokens(history: &[ChatMessage]) -> usize {
-    history
-        .iter()
-        .map(|message| {
-            let content = message.content.as_deref().unwrap_or("").chars().count();
-            let calls: usize = message
-                .tool_calls
-                .as_ref()
-                .map(|calls| {
-                    calls
-                        .iter()
-                        .map(|call| {
-                            call.function.name.chars().count()
-                                + call.function.arguments.chars().count()
-                        })
-                        .sum()
-                })
-                .unwrap_or(0);
-            // An image has no characters to count, and providers bill it far above
-            // its byte size: OpenAI charges a base plus one unit per 512×512 tile.
-            // The dimensions are not known here (no decoder, deliberately), so this
-            // is the conservative high-detail estimate for a large image. It drives
-            // the gauge and the pre-send warning, never a bill.
-            let images = message.parts.iter().filter(|part| part.is_image()).count();
-            (content + calls) / CHARS_PER_TOKEN + 4 + images * IMAGE_TOKENS
-        })
-        .sum()
 }
 
 /// Index where the retained suffix starts, or `None` when there is nothing

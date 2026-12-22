@@ -21,6 +21,14 @@ fn parses_known_commands_and_toggle_values() {
         Some(Command::Skill(SkillSubcommand::List))
     );
     assert_eq!(
+        Command::parse("/skill add review"),
+        Some(Command::Skill(SkillSubcommand::Add("review".to_string())))
+    );
+    assert_eq!(
+        Command::parse("/skill add"),
+        Some(Command::Skill(SkillSubcommand::Add(String::new())))
+    );
+    assert_eq!(
         Command::parse("/skill find-skills"),
         Some(Command::Skill(SkillSubcommand::Show(
             "find-skills".to_string()
