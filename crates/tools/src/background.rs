@@ -841,10 +841,6 @@ fn validate_workdir(workdir: &str) -> Result<String, String> {
     Ok(path.to_string_lossy().to_string())
 }
 
-pub fn run_bash(command: &str, deadline: Instant, escalate_after: Option<Duration>) -> String {
-    run_bash_in(command, deadline, escalate_after, "")
-}
-
 pub fn run_bash_in(
     command: &str,
     deadline: Instant,

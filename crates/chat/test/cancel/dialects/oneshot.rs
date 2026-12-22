@@ -1,5 +1,6 @@
 use super::*;
 
+#[tokio::test]
 async fn a_one_shot_completion_speaks_the_sessions_dialect() {
     let anthropic_reply = r#"{"id":"m","type":"message","role":"assistant","content":[{"type":"text","text":"You are a reviewer."}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":4}}"#;
     let (base_url, captured) = serve(vec![anthropic_reply.to_string()], "application/json");

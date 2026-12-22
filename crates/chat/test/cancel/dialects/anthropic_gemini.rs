@@ -1,5 +1,6 @@
 use super::*;
 
+#[tokio::test]
 async fn an_anthropic_turn_speaks_the_messages_protocol() {
     let tool_use = r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"reading"},{"type":"tool_use","id":"toolu_01","name":"list_dir","input":{"path":"/tmp"}}],"stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":5}}"#;
     let done = r#"{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"text","text":"there are files"}],"stop_reason":"end_turn","usage":{"input_tokens":20,"output_tokens":3}}"#;

@@ -1,5 +1,6 @@
 use super::*;
 
+#[tokio::test]
 async fn repeated_miss_hint_reaches_the_next_request_and_transcript_once() {
     use serde_json::json;
     let args = json!({"pattern":"absent_identifier_39802", "path":"Cargo.toml"});
