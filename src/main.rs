@@ -647,6 +647,7 @@ impl WorkerHost for SwarmWorkerHost {
             api_key,
             agent: spec.agent.clone(),
             persona,
+            global_instructions: app::read_system_instructions(),
             permissions,
         })
     }
@@ -1288,9 +1289,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             &loaded.session.model,
         );
 
-        let (launch, memory, handoff) = prompt_parts(&store);
+        let (launch, global_instructions, memory, handoff) = prompt_parts(&store);
         let parts = chat::PromptParts {
             launch_dir: &launch,
+            global_instructions: &global_instructions,
             memory: &memory,
             handoff: &handoff,
         };
@@ -1427,9 +1429,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         session.id, short_id
     );
 
-    let (launch, memory, handoff) = prompt_parts(&store);
+    let (launch, global_instructions, memory, handoff) = prompt_parts(&store);
     let parts = chat::PromptParts {
         launch_dir: &launch,
+        global_instructions: &global_instructions,
         memory: &memory,
         handoff: &handoff,
     };

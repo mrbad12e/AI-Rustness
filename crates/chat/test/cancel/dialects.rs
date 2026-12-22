@@ -162,6 +162,7 @@ async fn init_runs_read_only_explorer_before_prompting_the_writer() {
                 dialect: Dialect::OpenAi,
                 agent: request.agent.clone(),
                 system_prompt: "Explore the repository.".to_owned(),
+                global_instructions: String::new(),
                 skills: String::new(),
                 permissions: Vec::new(),
                 thinking: None,

@@ -231,10 +231,12 @@ impl<'a> ScheduleRun<'a> {
     async fn apply(&mut self, session_id: &mut Option<String>) -> Result<RunOutcome> {
         let mut session = self.ensure_session()?;
         *session_id = Some(session.id.clone());
+        let global_instructions = app::read_system_instructions();
         let mut history = chat::initial_history(
             &session,
             &chat::PromptParts {
                 launch_dir: &self.project_dir(),
+                global_instructions: &global_instructions,
                 memory: "",
                 // A scheduled run is unattended: handing it the *interactive*
                 // session's work-in-progress would let a background job act on

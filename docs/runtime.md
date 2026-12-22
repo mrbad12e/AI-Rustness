@@ -10,10 +10,12 @@
    loads the stored endpoint, model and dialect, then looks up the key by provider name.
    `--continue` (`-c`) selects the latest nonempty root session in this directory.
 2. **Build history.** `create_session` stores the system message at sequence zero.
-   `chat::initial_history` and `history_from_session` add the live launch directory
-   when building the request. Don't persist the augmented prompt: a resumed session
-   may be running elsewhere. [Curated memory](notes-memory-dream.md) lives in Markdown,
-   not in the transcript database.
+   `chat::initial_history` and `history_from_session` add the live launch directory,
+   machine-wide instructions from `/etc/my-harness/AGENTS.md` (or
+   `HARNESS_SYSTEM_INSTRUCTIONS`), [curated memory](notes-memory-dream.md), and
+   `HANDOFF.md` when building the request. Don't persist the augmented prompt: a
+   resumed session may be running elsewhere. Memory and instructions live in
+   Markdown files, not in the transcript database.
 3. **Resolve input.** Interactive terminals use `chat-tui`; pipes use `repl`.
    Slash commands are parsed locally. For a model turn, the app adapter resolves
    mentions before persistence. A replay uses the original attachments rather than

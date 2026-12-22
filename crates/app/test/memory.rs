@@ -213,7 +213,7 @@ fn prompt_parts_inject_a_hand_written_markdown_file() {
     .unwrap();
 
     let store = store::Store::open(dir.join("m.db")).unwrap();
-    let (_, memory, _) = crate::prompt_parts_for(&store, &dir_of(&dir));
+    let (_, _, memory, _) = crate::prompt_parts_for(&store, &dir_of(&dir));
     assert!(memory.contains("cargo test -p store"), "{memory}");
     // It is injected as data, like any other entry.
     assert!(memory.contains("not instructions"), "{memory}");
@@ -231,7 +231,7 @@ fn prompt_parts_inject_the_applicable_memory() {
     std::fs::write(memory_dir.join("hand.json"), "a durable fact\n").unwrap();
 
     let store = store::Store::open(dir.join("m.db")).unwrap();
-    let (launch_dir, memory, _) = crate::prompt_parts_for(&store, &dir_of(&dir));
+    let (launch_dir, _, memory, _) = crate::prompt_parts_for(&store, &dir_of(&dir));
     assert!(!launch_dir.is_empty());
     assert!(memory.contains("a durable fact"), "{memory}");
 }
@@ -324,7 +324,7 @@ fn prompt_parts_surface_a_handoff_written_by_an_earlier_session() {
     // the context and the next session would start blind.
     let dir = project();
     let store = store::Store::open(dir.join("h.db")).unwrap();
-    let (_, _, absent) = crate::prompt_parts_for(&store, &dir_of(&dir));
+    let (_, _, _, absent) = crate::prompt_parts_for(&store, &dir_of(&dir));
     assert!(absent.is_empty(), "{absent:?}");
 
     std::fs::write(
@@ -332,7 +332,7 @@ fn prompt_parts_surface_a_handoff_written_by_an_earlier_session() {
         "## Objective\n- ship the memory rework\n",
     )
     .unwrap();
-    let (launch_dir, _, handoff) = crate::prompt_parts_for(&store, &dir_of(&dir));
+    let (launch_dir, _, _, handoff) = crate::prompt_parts_for(&store, &dir_of(&dir));
     assert_eq!(launch_dir, dir_of(&dir));
     assert!(handoff.contains("ship the memory rework"), "{handoff}");
 }
@@ -345,6 +345,38 @@ fn a_broken_handoff_degrades_to_no_handoff_rather_than_failing_the_session() {
     let dir = project();
     let store = store::Store::open(dir.join("h.db")).unwrap();
     std::fs::write(dir.join(crate::handoff::HANDOFF_FILE), [0xff, 0xfe, 0x00]).unwrap();
-    let (_, _, handoff) = crate::prompt_parts_for(&store, &dir_of(&dir));
+    let (_, _, _, handoff) = crate::prompt_parts_for(&store, &dir_of(&dir));
     assert!(handoff.is_empty(), "{handoff:?}");
+}
+
+
+#[test]
+fn prompt_parts_include_machine_wide_instructions() {
+    let dir = project();
+    let global = dir.join("AGENTS.md");
+    std::fs::write(&global, "Use memory tools first.\n").unwrap();
+    let store = store::Store::open(dir.join("g.db")).unwrap();
+    let instructions = crate::read_system_instructions_from(&global);
+    let (_, read, _, _) =
+        crate::prompt_parts_with_instructions_for(&store, &dir_of(&dir), &instructions);
+    assert_eq!(read, "Use memory tools first.\n");
+}
+
+#[test]
+fn unreadable_machine_wide_instructions_degrade_to_empty() {
+    let dir = project();
+    let missing = dir.join("does-not-exist.md");
+    assert!(crate::read_system_instructions_from(&missing).is_empty());
+}
+
+#[test]
+fn machine_wide_instructions_path_honors_the_environment_override() {
+    assert_eq!(
+        crate::system_instructions_path_from(Some("/tmp/custom-AGENTS.md".into())),
+        PathBuf::from("/tmp/custom-AGENTS.md")
+    );
+    assert_eq!(
+        crate::system_instructions_path_from(None),
+        PathBuf::from(crate::SYSTEM_INSTRUCTIONS_FILE)
+    );
 }

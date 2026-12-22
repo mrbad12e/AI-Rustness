@@ -122,6 +122,7 @@ fn activating_swarm_god_keeps_the_main_session_and_subagent_tool() {
         .unwrap();
     let parts = PromptParts {
         launch_dir: project.to_str().unwrap(),
+        global_instructions: "",
         memory: "",
         handoff: "",
     };
@@ -237,6 +238,7 @@ fn activating_an_agent_repairs_a_session_whose_snapshot_denied_its_workspace() {
         .unwrap();
     let parts = PromptParts {
         launch_dir: project.to_str().unwrap(),
+        global_instructions: "",
         memory: "",
         handoff: "",
     };

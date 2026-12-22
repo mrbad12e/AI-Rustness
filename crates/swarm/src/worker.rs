@@ -49,6 +49,8 @@ pub struct WorkerTarget {
     pub agent: String,
     /// The persona text, or empty. It sits beside the code-owned worker prompt.
     pub persona: String,
+    /// Machine-wide instructions from the host's administrator file.
+    pub global_instructions: String,
     /// The named agent's rules, or empty when the task named none. The host reads
     /// `~/.agents/agents/<name>.json`; this crate never does, and bounds them with
     /// the orchestrator's denies before writing them on the session.
@@ -301,6 +303,7 @@ pub async fn run_attempt(
         &loaded.messages,
         &chat::PromptParts {
             launch_dir: project_root,
+            global_instructions: &target.global_instructions,
             memory: "",
             handoff: "",
         },

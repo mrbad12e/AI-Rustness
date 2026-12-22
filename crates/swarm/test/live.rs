@@ -241,6 +241,7 @@ impl crate::WorkerHost for LiveNvidiaHost {
             api_key: self.api_key.clone(),
             agent: spec.agent.clone(),
             persona: String::new(),
+            global_instructions: String::new(),
             permissions: Vec::new(),
         })
     }

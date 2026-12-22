@@ -140,6 +140,7 @@ impl SubagentHost for HarnessSubagentHost {
             dialect,
             agent: agent.name,
             system_prompt: agent.system_prompt,
+            global_instructions: app::read_system_instructions(),
             // A skill is readable by now (`skill_read_rules` in the scope below),
             // but its path is absolute and outside the child's cwd, so the prompt
             // has to name it. `None` when nothing is installed.

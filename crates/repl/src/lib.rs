@@ -647,11 +647,12 @@ impl<'a> ReplContext<'a> {
         *self.session = new_session;
         // The handoff was just written (for `/clear`), so this rebuild is what
         // carries the work into the fresh session.
-        let (launch_dir, memory, handoff) = crate::prompt_parts(self.store);
+        let (launch_dir, global_instructions, memory, handoff) = crate::prompt_parts(self.store);
         *self.history = initial_history(
             self.session,
             &chat::PromptParts {
                 launch_dir: &launch_dir,
+                global_instructions: &global_instructions,
                 memory: &memory,
                 handoff: &handoff,
             },
@@ -894,9 +895,10 @@ impl<'a> ReplContext<'a> {
             observer.warning(warning);
         }
         let loaded = self.store.load_session(&outcome.session.id)?;
-        let (launch_dir, memory, handoff) = crate::prompt_parts(self.store);
+        let (launch_dir, global_instructions, memory, handoff) = crate::prompt_parts(self.store);
         let parts = chat::PromptParts {
             launch_dir: &launch_dir,
+            global_instructions: &global_instructions,
             memory: &memory,
             handoff: &handoff,
         };

@@ -17,6 +17,9 @@ use store::{Session, StoredMessage};
 /// likely to appear in a hand-written agent prompt than a bare heading.
 const CWD_NOTE_MARKER: &str = "\n\n<!-- harness:launch-dir -->\n";
 
+/// Marks the machine-wide instructions loaded from `/etc/my-harness/AGENTS.md`.
+const GLOBAL_INSTRUCTIONS_MARKER: &str = "\n\n<!-- harness:global-instructions -->";
+
 /// Marks the generated memory block. Rendered by `store::render_memory_block`,
 /// which owns the budget and the data-not-instructions framing.
 const MEMORY_MARKER: &str = "\n\n<!-- harness:memory -->";
@@ -38,6 +41,8 @@ const HANDOFF_MARKER: &str = "\n\n<!-- harness:handoff -->";
 pub struct PromptParts<'a> {
     /// The directory the tools resolve relative paths against.
     pub launch_dir: &'a str,
+    /// Machine-wide instructions from `/etc/my-harness/AGENTS.md`, empty when absent.
+    pub global_instructions: &'a str,
     /// Curated memory block, empty when nothing applies.
     pub memory: &'a str,
     /// The project's `HANDOFF.md`, empty when there is none.
@@ -60,6 +65,13 @@ pub fn compose_system_prompt(base: &str, parts: &PromptParts<'_>) -> String {
              tools), so pass paths relative to it, such as `crates/todo/src/lib.rs`, \
              instead of prefixing commands with `cd`.\n",
             parts.launch_dir
+        ));
+    }
+    let global_instructions = parts.global_instructions.trim();
+    if !global_instructions.is_empty() {
+        prompt.push_str(&format!(
+            "{GLOBAL_INSTRUCTIONS_MARKER}\nThe following machine-wide instructions were \
+             installed by the administrator and apply to every session:\n\n{global_instructions}\n"
         ));
     }
     let memory = parts.memory.trim();
@@ -87,10 +99,15 @@ pub fn compose_system_prompt(base: &str, parts: &PromptParts<'_>) -> String {
 
 /// Drop every generated section, leaving only the stored prompt.
 ///
-/// Both markers are searched and the earliest wins, so the result does not depend
+/// Every marker is searched and the earliest wins, so the result does not depend
 /// on the order the sections were appended in.
 fn strip_generated(prompt: &str) -> &str {
-    let cut = [CWD_NOTE_MARKER, MEMORY_MARKER, HANDOFF_MARKER]
+    let cut = [
+        CWD_NOTE_MARKER,
+        GLOBAL_INSTRUCTIONS_MARKER,
+        MEMORY_MARKER,
+        HANDOFF_MARKER,
+    ]
         .iter()
         .filter_map(|marker| prompt.find(marker))
         .min()
@@ -113,6 +130,7 @@ pub fn with_launch_dir(prompt: &str, cwd: &str) -> String {
         prompt,
         &PromptParts {
             launch_dir: cwd,
+            global_instructions: "",
             memory: "",
             handoff: "",
         },

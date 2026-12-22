@@ -94,6 +94,8 @@ pub struct SubagentTarget {
     pub agent: String,
     /// The instructions the sub-agent runs under.
     pub system_prompt: String,
+    /// Machine-wide instructions from the host's administrator file.
+    pub global_instructions: String,
     /// Where the installed skills are, and which ones exist, as one line for the
     /// child's prompt; empty to omit it.
     ///
@@ -593,6 +595,8 @@ pub async fn run_subagent(
         &session,
         &crate::PromptParts {
             launch_dir: &cwd,
+            // Machine-wide instructions apply to every session, including children.
+            global_instructions: &target.global_instructions,
             // The child of a different project would otherwise carry this one's
             // curated memory into its prompt. Memory belongs to a directory.
             memory: "",
