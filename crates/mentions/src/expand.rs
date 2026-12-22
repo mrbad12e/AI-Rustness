@@ -26,7 +26,11 @@ pub struct AgentInfo {
 }
 
 impl AgentInfo {
-    pub fn new(name: impl Into<String>, description: impl Into<String>, system_prompt: impl Into<String>) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        system_prompt: impl Into<String>,
+    ) -> Self {
         Self {
             name: name.into(),
             description: description.into(),
@@ -461,7 +465,11 @@ fn workflow_directory_hint() -> &'static str {
 /// The tool descriptions are the server's own text and are therefore untrusted —
 /// they are passed through `defuse_block_close` like every other attachment body
 /// so a description cannot end the block and speak as the harness.
-fn attach_mcp(server: &McpInfo, remaining: &mut usize, warnings: &mut Vec<String>) -> Option<String> {
+fn attach_mcp(
+    server: &McpInfo,
+    remaining: &mut usize,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
     if *remaining == 0 {
         warnings.push(format!(
             "attachment budget exhausted; skipped MCP server '{}'",
@@ -491,7 +499,10 @@ fn attach_mcp(server: &McpInfo, remaining: &mut usize, warnings: &mut Vec<String
     *remaining -= body.len().min(limit);
 
     let mut block = format!("<mcp name=\"{}\">\n", escape_attribute(&server.name));
-    block.push_str(&defuse_block_close(&body[..body.len().min(limit)], BLOCK_CLOSERS));
+    block.push_str(&defuse_block_close(
+        &body[..body.len().min(limit)],
+        BLOCK_CLOSERS,
+    ));
     if truncated {
         block.push_str(&format!("[truncated after {} bytes]\n", limit));
     }
@@ -737,11 +748,7 @@ fn attach_file(
     Some(block)
 }
 
-fn attach_directory(
-    path: &Path,
-    display: &str,
-    warnings: &mut Vec<String>,
-) -> Option<String> {
+fn attach_directory(path: &Path, display: &str, warnings: &mut Vec<String>) -> Option<String> {
     let entries = match fs::read_dir(path) {
         Ok(entries) => entries,
         Err(error) => {
@@ -755,11 +762,7 @@ fn attach_directory(
         .map(|entry| {
             let name = entry.file_name().to_string_lossy().to_string();
             let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-            if is_dir {
-                format!("{}/", name)
-            } else {
-                name
-            }
+            if is_dir { format!("{}/", name) } else { name }
         })
         .collect();
     names.sort();

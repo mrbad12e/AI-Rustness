@@ -9,14 +9,12 @@ fn system_prompt_prioritizes_builtin_tools_and_agents_md() {
     assert!(prompt.contains("bash"), "{}", prompt);
 }
 
-
 #[test]
 fn system_prompt_discourages_over_thinking() {
     let prompt = system_prompt();
     assert!(prompt.contains("over-think"), "{}", prompt);
     assert!(prompt.contains("code first"), "{}", prompt);
 }
-
 
 #[test]
 fn system_prompt_explains_that_bash_state_does_not_persist() {
@@ -27,5 +25,3 @@ fn system_prompt_explains_that_bash_state_does_not_persist() {
     assert!(prompt.contains("do not share state"), "{}", prompt);
     assert!(prompt.contains("repo-root-relative"), "{}", prompt);
 }
-
-

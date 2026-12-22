@@ -12,7 +12,7 @@ use chat_protocol::{ChatObserver, SessionOptions, TokenUsage, ToolCall};
 
 use crate::cancel::CancelToken;
 use crate::dialect::Wire;
-use crate::retry::{retry_after_seconds, wait_before_retry, Failure};
+use crate::retry::{Failure, retry_after_seconds, wait_before_retry};
 
 /// The assistant reply, normalized out of whichever dialect produced it.
 ///
@@ -263,9 +263,29 @@ where
             continue;
         }
 
-        return attempt
+        // A *successful* response can still carry a provider error in its stream —
+        // gateways answer `200` and then send an SSE `error` event with a `5xx` inside.
+        // That failure only becomes retryable when nothing has reached the user yet:
+        // [`payload_failure`] classifies an in-stream server error as
+        // [`Failure::ServerError`] only before the first delta, so a retry here cannot
+        // duplicate output. Every other read failure is not retryable and `back_off`
+        // stops the loop at once.
+        match attempt
             .read(response, wire, stream, thinking, observer)
-            .await;
+            .await
+        {
+            Ok(done) => return Ok(done),
+            Err(failure) => {
+                last_error = failure;
+                if let Some(done) = attempt
+                    .back_off(&last_error, number, observer, cancel)
+                    .await
+                {
+                    return Err(done);
+                }
+                continue;
+            }
+        }
     }
 
     Err(last_error)
@@ -433,7 +453,9 @@ impl Attempt {
             buffer.extend_from_slice(&chunk);
             while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
                 let line: Vec<u8> = buffer.drain(..=position).collect();
-                apply_sse_line(&line, &mut *streamer).map_err(Failure::malformed)?;
+                if let Err(error) = apply_sse_line(&line, &mut *streamer) {
+                    return Err(payload_failure(error, streamer.started()));
+                }
             }
         }
 
@@ -441,7 +463,9 @@ impl Attempt {
         // unterminated line should still be processed.
         if !buffer.is_empty() {
             let line = std::mem::take(&mut buffer);
-            apply_sse_line(&line, &mut *streamer).map_err(Failure::malformed)?;
+            if let Err(error) = apply_sse_line(&line, &mut *streamer) {
+                return Err(payload_failure(error, streamer.started()));
+            }
         }
 
         Ok(streamer.finish())
@@ -473,7 +497,7 @@ fn clip_body_for_error(body: &str) -> String {
 /// lines are deliberately ignored: every payload in every dialect carries its own
 /// `type`, and trusting the payload means a provider that omits or renames the
 /// event name still decodes.
-pub(crate) fn apply_sse_line(line: &[u8], streamer: &mut dyn Streamer) -> Result<(), String> {
+pub(crate) fn apply_sse_line(line: &[u8], streamer: &mut dyn Streamer) -> Result<(), PayloadError> {
     let line = String::from_utf8_lossy(line);
     let line = line.trim_end_matches(['\r', '\n']);
     if line.is_empty() || line.starts_with(':') {
@@ -489,6 +513,96 @@ pub(crate) fn apply_sse_line(line: &[u8], streamer: &mut dyn Streamer) -> Result
     streamer.payload(data)
 }
 
+/// Why a stream payload could not be folded in.
+///
+/// Two causes, kept apart because they want opposite answers: an unreadable payload
+/// is the provider/harness mismatch nothing can retry, while a provider *error event*
+/// may carry a status that says "try again". A `String` alone could not tell them
+/// apart, which is how an in-stream `504` was reported as a permanent failure before
+/// its first token ever arrived.
+#[derive(Debug)]
+pub(crate) enum PayloadError {
+    /// Bytes that are not the dialect's shape: bad JSON, a chunk that is not a delta.
+    Malformed(String),
+    /// The provider's own error event, with the numeric status when it gave one.
+    Provider { status: Option<u16>, body: String },
+}
+
+impl From<String> for PayloadError {
+    fn from(detail: String) -> Self {
+        PayloadError::Malformed(detail)
+    }
+}
+
+/// The message a payload failure is reported as.
+///
+/// One spelling for both causes, so the three dialect tests that read the text of an
+/// error event (`bad key`, `Overloaded`, `Quota exceeded`) keep working while the
+/// classification stays available beside it.
+impl std::fmt::Display for PayloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PayloadError::Malformed(detail) => f.write_str(detail),
+            PayloadError::Provider {
+                status: Some(code),
+                body,
+            } => write!(f, "Stream returned an error ({code}): {body}"),
+            PayloadError::Provider { status: None, body } => {
+                write!(f, "Stream returned an error: {body}")
+            }
+        }
+    }
+}
+
+/// Turns a stream payload failure into the failure the retry policy reads.
+///
+/// The `started` flag is the whole safety argument for retrying: an error event that
+/// arrives **before any delta** lost nothing, so a `429`/`5xx` is the same transient
+/// failure the status line would have produced; once output has been forwarded, a
+/// second attempt would duplicate it, so the identical event is reported as a
+/// malformed stream instead.
+pub(crate) fn payload_failure(error: PayloadError, started: bool) -> Failure {
+    match error {
+        PayloadError::Malformed(detail) => Failure::malformed(detail),
+        PayloadError::Provider {
+            status: Some(code),
+            body,
+        } if !started && (code == 429 || (500..600).contains(&code)) => {
+            match reqwest::StatusCode::from_u16(code) {
+                Ok(status) => Failure::from_status(status, body, None),
+                Err(_) => Failure::malformed(format!("Stream returned an error ({code}): {body}")),
+            }
+        }
+        PayloadError::Provider { status, body } => Failure::malformed(match status {
+            Some(code) => format!("Stream returned an error ({code}): {body}"),
+            None => format!("Stream returned an error: {body}"),
+        }),
+    }
+}
+
+/// The numeric status inside a provider's streamed error object, when it sent one.
+///
+/// Providers disagree on where it lives (`error.code` for Gemini, `error.status` for
+/// gateways, a top-level `code` for some proxies), and the message alone is not enough
+/// to distinguish "server broke" from "request was wrong". Only an integer counts: a
+/// symbolic `overloaded_error` is not a status and is left to the message.
+pub(crate) fn provider_status(value: &serde_json::Value) -> Option<u16> {
+    fn as_status(value: &serde_json::Value) -> Option<u16> {
+        value.as_u64().and_then(|code| u16::try_from(code).ok())
+    }
+    let error = value.get("error");
+    error
+        .and_then(|error| error.get("status"))
+        .and_then(as_status)
+        .or_else(|| {
+            error
+                .and_then(|error| error.get("code"))
+                .and_then(as_status)
+        })
+        .or_else(|| value.get("status").and_then(as_status))
+        .or_else(|| value.get("code").and_then(as_status))
+}
+
 /// One dialect's SSE decoder, fed one `data:` payload at a time.
 ///
 /// Each implementation owns its own accumulation because the three providers
@@ -501,7 +615,7 @@ pub(crate) fn apply_sse_line(line: &[u8], streamer: &mut dyn Streamer) -> Result
 /// decoder that secretly holds an `Rc`.
 pub(crate) trait Streamer: Send {
     /// Folds one payload in, forwarding text and reasoning deltas to the observer.
-    fn payload(&mut self, data: &str) -> Result<(), String>;
+    fn payload(&mut self, data: &str) -> Result<(), PayloadError>;
 
     /// Whether anything has reached the user yet. A stream that died before this
     /// was true lost nothing and says so; one that died after it keeps its partial
@@ -562,7 +676,13 @@ impl Assembled {
     /// why this replaces.
     pub(crate) fn push_usage(&mut self, usage: TokenUsage) {
         if usage.is_reported() {
-            self.usage = Some(usage);
+            let previous = self.usage.and_then(|counts| counts.reasoning);
+            self.usage = Some(TokenUsage {
+                reasoning: usage.reasoning.or(previous),
+                ..usage
+            });
+        } else if usage.reasoning.is_some() {
+            self.usage.get_or_insert_default().reasoning = usage.reasoning;
         }
     }
 
@@ -573,8 +693,7 @@ impl Assembled {
     /// one, rather than dropping work the model asked for.
     pub(crate) fn call_slot(&mut self, index: usize) -> &mut ToolCall {
         while self.tool_calls.len() <= index {
-            self.tool_calls
-                .push(ToolCall::function("", "", ""));
+            self.tool_calls.push(ToolCall::function("", "", ""));
         }
         &mut self.tool_calls[index]
     }

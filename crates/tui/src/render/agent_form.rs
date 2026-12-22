@@ -13,7 +13,7 @@ use crate::markdown::{Span, Style};
 
 use super::input::InputLayout;
 use super::wrap::{clip_to_width, push_span_merged, spans_width, text_width};
-use super::{draw_spans, Cursor};
+use super::{Cursor, draw_spans};
 
 const FORM_WIDTH: usize = 86;
 /// Room left for the box border and padding when wrapping "Label: value" rows.
@@ -299,19 +299,69 @@ impl<'a> FormView<'a> {
     ) -> io::Result<()> {
         match self.form.step {
             AgentFormStep::Name => {
-                self.text_step(out, left, inner, border, body_end, row, cursor, "Agent name:", "e.g. code-reviewer")?;
+                self.text_step(
+                    out,
+                    left,
+                    inner,
+                    border,
+                    body_end,
+                    row,
+                    cursor,
+                    "Agent name:",
+                    "e.g. code-reviewer",
+                )?;
             }
             AgentFormStep::Description => {
-                self.text_step(out, left, inner, border, body_end, row, cursor, "Brief description:", "What is this agent for?")?;
+                self.text_step(
+                    out,
+                    left,
+                    inner,
+                    border,
+                    body_end,
+                    row,
+                    cursor,
+                    "Brief description:",
+                    "What is this agent for?",
+                )?;
             }
             AgentFormStep::Model => {
-                self.text_step(out, left, inner, border, body_end, row, cursor, "Preferred model:", "blank = keep session default")?;
+                self.text_step(
+                    out,
+                    left,
+                    inner,
+                    border,
+                    body_end,
+                    row,
+                    cursor,
+                    "Preferred model:",
+                    "blank = keep session default",
+                )?;
             }
             AgentFormStep::Provider => {
-                self.text_step(out, left, inner, border, body_end, row, cursor, "Preferred provider:", "blank = keep session default")?;
+                self.text_step(
+                    out,
+                    left,
+                    inner,
+                    border,
+                    body_end,
+                    row,
+                    cursor,
+                    "Preferred provider:",
+                    "blank = keep session default",
+                )?;
             }
             AgentFormStep::Generate => {
-                self.text_step(out, left, inner, border, body_end, row, cursor, "AI-generated system prompt:", "System prompt")?;
+                self.text_step(
+                    out,
+                    left,
+                    inner,
+                    border,
+                    body_end,
+                    row,
+                    cursor,
+                    "AI-generated system prompt:",
+                    "System prompt",
+                )?;
                 if self.form.generating {
                     self.draw_row_line(
                         out,
@@ -420,21 +470,46 @@ impl<'a> FormView<'a> {
         row: &mut usize,
     ) -> io::Result<()> {
         let text_width = inner.saturating_sub(TEXT_WRAP_PAD);
-        self.draw_label_row(out, *row, left, inner, border, body_end, &format!("Name: {}", self.form.name))?;
+        self.draw_label_row(
+            out,
+            *row,
+            left,
+            inner,
+            border,
+            body_end,
+            &format!("Name: {}", self.form.name),
+        )?;
         *row += 1;
 
         let description = wrapped_label_rows(
             &format!("Description: {}", self.form.description),
             text_width,
         );
-        *row += self.draw_wrapped_label_rows(out, *row, left, inner, border, body_end, &description)?;
+        *row +=
+            self.draw_wrapped_label_rows(out, *row, left, inner, border, body_end, &description)?;
 
         if let Some(model) = &self.form.model {
-            self.draw_label_row(out, *row, left, inner, border, body_end, &format!("Preferred model: {model}"))?;
+            self.draw_label_row(
+                out,
+                *row,
+                left,
+                inner,
+                border,
+                body_end,
+                &format!("Preferred model: {model}"),
+            )?;
             *row += 1;
         }
         if let Some(provider) = &self.form.provider {
-            self.draw_label_row(out, *row, left, inner, border, body_end, &format!("Preferred provider: {provider}"))?;
+            self.draw_label_row(
+                out,
+                *row,
+                left,
+                inner,
+                border,
+                body_end,
+                &format!("Preferred provider: {provider}"),
+            )?;
             *row += 1;
         }
 
@@ -456,7 +531,15 @@ impl<'a> FormView<'a> {
         body_end: usize,
         row: &mut usize,
     ) -> io::Result<()> {
-        self.draw_label_row(out, *row, left, inner, border, body_end, "Grant permissions:")?;
+        self.draw_label_row(
+            out,
+            *row,
+            left,
+            inner,
+            border,
+            body_end,
+            "Grant permissions:",
+        )?;
         *row += 1;
         if self.form.permissions.is_empty() {
             self.draw_row_line(

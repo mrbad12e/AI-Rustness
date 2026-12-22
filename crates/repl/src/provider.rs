@@ -14,9 +14,23 @@ pub(super) fn prompt_new_provider(
     if base_url.is_empty() {
         return Ok(None);
     }
+    let adapter = prompt(
+        "Choose adapter (0 OpenAI-compatible, 1 OpenAI Responses, 2 Anthropic, 3 Gemini): ",
+    )?;
+    let dialect = match adapter.trim() {
+        "0" => chat::Dialect::OpenAi,
+        "1" => chat::Dialect::Responses,
+        "2" => chat::Dialect::Anthropic,
+        "3" => chat::Dialect::Gemini,
+        _ => {
+            observer.error("Invalid adapter choice.");
+            return Ok(None);
+        }
+    };
     let api_key = prompt("Input api key (blank for none): ")?;
-    let saved_path = save_provider_config(&name, &base_url, &api_key)
-        .map_err(|error| anyhow::anyhow!("{}", error))?;
+    let saved_path =
+        crate::config::save_provider_config_as(&name, &base_url, &api_key, Some(dialect))
+            .map_err(|error| anyhow::anyhow!("{}", error))?;
     observer.info(&format!(
         "Saved provider '{}' to {}.",
         name,
@@ -106,18 +120,11 @@ pub(super) async fn fetch_provider_models(
     }
 }
 
-/// Handles `/provider`: shows the saved providers, can add one, fetches the
-/// chosen provider's models, and starts a new session with the selected
-/// provider/model. A new session is used because the persisted session row
-/// carries its provider and model (the same rule `/agents` follows).
-#[allow(clippy::too_many_arguments)]
+/// Pick a provider and model for the current conversation.
 pub(super) async fn handle_provider_command(
     client: &Client,
     session: &mut Session,
     api_key: &mut String,
-    options: &SessionOptions,
-    history: &mut Vec<ChatMessage>,
-    next_seq: &mut i64,
     store: &mut Store,
     observer: &mut dyn ChatObserver,
 ) -> Result<()> {
@@ -131,9 +138,22 @@ pub(super) async fn handle_provider_command(
         .get(&provider)
         .map(|provider| provider.dialect())
         .unwrap_or_else(|| chat::Dialect::infer(&base_url));
-    let Some(models) = fetch_provider_models(client, &provider, &base_url, &new_key, observer).await
+    let Some(models) =
+        fetch_provider_models(client, &provider, &base_url, &new_key, observer).await
     else {
-        return Ok(());
+        // Some gateways serve chat completions but refuse or omit `/models`
+        // (a free-tier key can get `402 quota exhausted` there while chat still
+        // works). Let the user name a model directly instead of dead-ending the
+        // provider switch.
+        observer.info("Enter a model ID manually, or leave blank to cancel.");
+        let model = prompt("\nModel ID: ")?;
+        let model = model.trim();
+        if model.is_empty() {
+            return Ok(());
+        }
+        return switch_to_model(
+            session, api_key, store, &provider, &base_url, dialect, model, None, new_key, observer,
+        );
     };
 
     observer.info(&format!("Available models for provider '{}':", provider));
@@ -146,7 +166,13 @@ pub(super) async fn handle_provider_command(
         ));
     }
 
-    let choice = prompt("\nChoose model index to chat (default 0): ")?;
+    observer.info(
+        "The next turn will share this conversation and tool results with the selected provider.",
+    );
+    let choice = prompt("\nChoose model index to chat (default 0, 'cancel' to abort): ")?;
+    if choice.trim().eq_ignore_ascii_case("cancel") {
+        return Ok(());
+    }
     let index: usize = choice.parse().unwrap_or(0);
     let Some((model, context_window)) = models.get(index).cloned() else {
         observer.error(&format!("Invalid model index {}.", index));
@@ -155,9 +181,6 @@ pub(super) async fn handle_provider_command(
     switch_to_model(
         session,
         api_key,
-        options,
-        history,
-        next_seq,
         store,
         &provider,
         &base_url,
@@ -169,12 +192,7 @@ pub(super) async fn handle_provider_command(
     )
 }
 
-/// Starts a new session on `provider`/`model` carrying over this session's
-/// working directory, prompt, options and tool policy, then adopts it.
-///
-/// A new session row is the switch mechanism because the persisted session
-/// carries its provider and model (the same rule `/agents` follows), so
-/// `/provider` and `/models` both build on it.
+/// Switch the current session in place for `/provider` and `/models`.
 ///
 /// The **dialect** follows the endpoint: switching to a provider that speaks a
 /// different protocol has to switch the wire with it, or the next turn sends an
@@ -184,9 +202,6 @@ pub(super) async fn handle_provider_command(
 pub(super) fn switch_to_model(
     session: &mut Session,
     api_key: &mut String,
-    options: &SessionOptions,
-    history: &mut Vec<ChatMessage>,
-    next_seq: &mut i64,
     store: &mut Store,
     provider: &str,
     base_url: &str,
@@ -196,34 +211,18 @@ pub(super) fn switch_to_model(
     new_key: String,
     observer: &mut dyn ChatObserver,
 ) -> Result<()> {
-    let new_session = store.create_session(NewSession {
+    store.switch_model(
+        session,
         provider,
         base_url,
         model,
-        dialect: dialect.as_str(),
-        cwd: &session.cwd,
-        system_prompt: &session.system_prompt,
-        options_json: &options.to_json(),
-        context_window: context_window.map_or(0, |window| window as i64),
-        // Keep the current tool policy across the switch.
-        permissions: &session.permissions,
-        ..NewSession::default()
-    })?;
+        dialect.as_str(),
+        context_window,
+    )?;
     *api_key = new_key;
-    *session = new_session;
-    let (launch_dir, memory, handoff) = crate::prompt_parts(store);
-    *history = initial_history(
-        session,
-        &chat::PromptParts {
-            launch_dir: &launch_dir,
-            memory: &memory,
-            handoff: &handoff,
-        },
-    );
-    *next_seq = 1;
     crate::remember_active(&session.provider, &session.base_url, &session.model);
     observer.info(&format!(
-        "Switched to provider '{}' ({}, model '{}'; new session {}).",
+        "Switched to provider '{}' ({}, model '{}'; session {}).",
         session.provider,
         chat::Dialect::parse(&session.dialect).label(),
         session.model,
@@ -268,9 +267,6 @@ pub(super) async fn list_models_command(
     client: &Client,
     session: &mut Session,
     api_key: &mut String,
-    options: &SessionOptions,
-    history: &mut Vec<ChatMessage>,
-    next_seq: &mut i64,
     store: &mut Store,
     observer: &mut dyn ChatObserver,
 ) -> Result<()> {
@@ -320,9 +316,6 @@ pub(super) async fn list_models_command(
         return switch_to_model(
             session,
             api_key,
-            options,
-            history,
-            next_seq,
             store,
             &provider,
             &base_url,
@@ -334,4 +327,3 @@ pub(super) async fn list_models_command(
         );
     }
 }
-

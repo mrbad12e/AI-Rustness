@@ -13,7 +13,6 @@ fn the_step_counter_counts_without_a_cap() {
 
 // ---------------------------------------------------------------- the depth
 
-
 #[test]
 fn depth_counts_nesting_and_is_restored() {
     assert_eq!(current_depth(), 0);
@@ -30,7 +29,6 @@ fn depth_counts_nesting_and_is_restored() {
     assert_eq!(current_depth(), 0);
 }
 
-
 #[test]
 fn a_panic_still_restores_the_depth() {
     // A panicking sub-agent must not leave the parent looking like a child, or
@@ -39,7 +37,6 @@ fn a_panic_still_restores_the_depth() {
     assert!(outcome.is_err());
     assert_eq!(current_depth(), 0);
 }
-
 
 #[test]
 fn a_child_may_not_delegate_again() {
@@ -51,5 +48,3 @@ fn a_child_may_not_delegate_again() {
     assert!(tools.contains(&"bash"));
     assert_eq!(MAX_SUBAGENT_DEPTH, 1);
 }
-
-

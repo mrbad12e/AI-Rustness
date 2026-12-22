@@ -9,7 +9,10 @@ use permissions::{Action, Decision, Policy, Rule, Verdict};
 use crate::subagent::bounded_rules;
 
 fn allows(rules: &[Rule], action: &Action) -> Verdict {
-    Policy::new().with_rules(rules.to_vec()).allows(action).unwrap()
+    Policy::new()
+        .with_rules(rules.to_vec())
+        .allows(action)
+        .unwrap()
 }
 
 #[test]
@@ -244,7 +247,10 @@ fn a_child_can_read_an_installed_skill_but_not_the_provider_keys() {
     let bounded = bounded_rules(&parent, &agent, "/work/repo");
 
     let home = permissions::home_dir();
-    assert!(!home.trim().is_empty(), "a test machine needs a home directory");
+    assert!(
+        !home.trim().is_empty(),
+        "a test machine needs a home directory"
+    );
 
     assert_eq!(
         allows(

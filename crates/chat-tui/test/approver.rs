@@ -55,7 +55,10 @@ fn a_second_ask_in_the_same_turn_raises_a_second_prompt() {
 
     // Polling again for the same question must not re-raise it every 20 ms.
     assert_eq!(approver.poll(&ask), None);
-    assert!(prompts(&updates).is_empty(), "the panel must not be re-sent");
+    assert!(
+        prompts(&updates).is_empty(),
+        "the panel must not be re-sent"
+    );
 
     // The user approves once.
     answers.send(Approval::Once).unwrap();

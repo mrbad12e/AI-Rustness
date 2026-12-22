@@ -95,7 +95,11 @@ impl<'a> ScheduleRun<'a> {
         // is not the one path that speaks the wrong protocol.
         let dialect = app::config::load_config()
             .ok()
-            .and_then(|config| config.get(&active.provider).map(|provider| provider.dialect()))
+            .and_then(|config| {
+                config
+                    .get(&active.provider)
+                    .map(|provider| provider.dialect())
+            })
             .unwrap_or_else(|| chat::Dialect::infer(&active.base_url));
         self.store
             .create_session(store::NewSession {
@@ -185,8 +189,8 @@ impl<'a> ScheduleRun<'a> {
     async fn propose(&mut self, session_id: &mut Option<String>) -> Result<RunOutcome> {
         let session = self.ensure_session()?;
         *session_id = Some(session.id.clone());
-        // `complete_responses` sends `{model, input}` and no `tools` field at
-        // all, so this run cannot execute anything even if asked.
+        // `complete_responses` sends `{model, input, stream}` and no `tools`
+        // field at all, so this run cannot execute anything even if asked.
         let mut usage = None;
         let input = format!(
             "You are running as an unattended scheduled job named '{}'. This run may only \
@@ -227,10 +231,12 @@ impl<'a> ScheduleRun<'a> {
     async fn apply(&mut self, session_id: &mut Option<String>) -> Result<RunOutcome> {
         let mut session = self.ensure_session()?;
         *session_id = Some(session.id.clone());
+        let global_instructions = app::read_system_instructions();
         let mut history = chat::initial_history(
             &session,
             &chat::PromptParts {
                 launch_dir: &self.project_dir(),
+                global_instructions: &global_instructions,
                 memory: "",
                 // A scheduled run is unattended: handing it the *interactive*
                 // session's work-in-progress would let a background job act on
@@ -282,6 +288,9 @@ impl<'a> ScheduleRun<'a> {
         let mut session_id: Option<String> = None;
         let result = match self.schedule.kind {
             Kind::Dream => self.run_dream_job(&mut session_id).await,
+            Kind::Task if app::mentions::swarm_god_goal(&self.schedule.task).is_some() => Err(
+                anyhow::anyhow!("`@swarm-god` requires an interactive session"),
+            ),
             Kind::Task => match self.schedule.mode {
                 Mode::Propose => self.propose(&mut session_id).await,
                 Mode::Apply => self.apply(&mut session_id).await,

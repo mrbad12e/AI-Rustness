@@ -19,12 +19,14 @@
 //! point at `/responses`. See `Dialect::after_chat_completions_disabled`.
 
 use chat_protocol::{ChatMessage, ChatObserver, ContentPart, TokenUsage, ToolCall};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use tools::ToolSpec;
 
 use super::{Authorization, Conversation, Plan, Request, Turn, Wire};
 use crate::retry::Failure;
-use crate::stream::{split_data_url, Assembled, ChatResponseMessage, StreamedOutput, Streamer};
+use crate::stream::{
+    Assembled, ChatResponseMessage, PayloadError, StreamedOutput, Streamer, split_data_url,
+};
 
 /// The endpoint: `{base}/responses`.
 pub(crate) fn endpoint(base_url: &str, _model: &str, _stream: bool) -> String {
@@ -75,8 +77,16 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
     // Reasoning is a separate object here, and only `effort` is meaningful. It is
     // sent only when the session named one: a provider that implements a subset of
     // the field rejects an empty `reasoning` object.
-    if request.thinking && let Some(effort) = request.effort {
+    if request.thinking
+        && let Some(effort) = request.effort
+    {
         body.insert("reasoning".into(), json!({ "effort": effort }));
+    }
+    // Sent only when a caller asked for a ceiling (a swarm attempt). Absent
+    // otherwise: providers disagree about whether this field is supported, and a
+    // default here would be a behaviour change for every turn.
+    if let Some(cap) = request.max_output_tokens {
+        body.insert("max_output_tokens".into(), json!(cap));
     }
     if let Some(format) = request.format {
         // `text.format` — the same inner object chat-completions calls
@@ -311,8 +321,9 @@ fn flatten_text(value: &Value) -> Option<String> {
 fn usage_of(parsed: &Value) -> Option<TokenUsage> {
     let usage = parsed.get("usage")?;
     let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-    let reported = TokenUsage::new(count("input_tokens"), count("output_tokens"));
-    reported.is_reported().then_some(reported)
+    let mut reported = TokenUsage::new(count("input_tokens"), count("output_tokens"));
+    reported.reasoning = usage["output_tokens_details"]["reasoning_tokens"].as_u64();
+    (reported.is_reported() || reported.reasoning.is_some()).then_some(reported)
 }
 
 fn error_message(error: &Value) -> Option<String> {
@@ -322,7 +333,12 @@ fn error_message(error: &Value) -> Option<String> {
             .get("message")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .or_else(|| fields.get("code").and_then(Value::as_str).map(str::to_string)),
+            .or_else(|| {
+                fields
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            }),
         _ => None,
     }
 }
@@ -347,12 +363,15 @@ pub(crate) struct ResponsesStream<'a> {
 }
 
 impl Streamer for ResponsesStream<'_> {
-    fn payload(&mut self, data: &str) -> Result<(), String> {
+    fn payload(&mut self, data: &str) -> Result<(), PayloadError> {
         let parsed: Value = serde_json::from_str(data).map_err(|error| {
             let preview: String = data.chars().take(200).collect();
             format!("Failed to parse stream event: {error}\n{preview}")
         })?;
-        let event = parsed.get("type").and_then(Value::as_str).unwrap_or_default();
+        let event = parsed
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
 
         // Three shapes carry an error: a bare `error` payload, `response.failed`
         // with a nested error, and an `error` object on any payload.
@@ -367,7 +386,10 @@ impl Streamer for ResponsesStream<'_> {
                         .and_then(error_message)
                 })
                 .unwrap_or_else(|| "the stream returned an error".to_string());
-            return Err(format!("Stream returned an error: {message}"));
+            return Err(PayloadError::Provider {
+                status: crate::stream::provider_status(&parsed),
+                body: message,
+            });
         }
 
         match event {
@@ -383,7 +405,8 @@ impl Streamer for ResponsesStream<'_> {
                 if let Some(delta) = parsed.get("delta").and_then(Value::as_str) {
                     let thinking = self.thinking;
                     let delta = delta.to_string();
-                    self.assembled.push_reasoning(&delta, thinking, self.observer);
+                    self.assembled
+                        .push_reasoning(&delta, thinking, self.observer);
                 }
             }
             "response.output_item.added" => {
@@ -408,9 +431,7 @@ impl Streamer for ResponsesStream<'_> {
                     // anything the deltas accumulated.
                     if item.get("type").and_then(Value::as_str) == Some("function_call") {
                         let call = self.start_item(item);
-                        if let Some(arguments) =
-                            item.get("arguments").and_then(Value::as_str)
-                        {
+                        if let Some(arguments) = item.get("arguments").and_then(Value::as_str) {
                             self.assembled.call_slot(call).function.arguments =
                                 arguments.to_string();
                         }
@@ -418,11 +439,7 @@ impl Streamer for ResponsesStream<'_> {
                 }
             }
             "response.completed" => {
-                if let Some(usage) = parsed
-                    .get("response")
-                    .and_then(usage_of)
-                    .map(|usage| usage)
-                {
+                if let Some(usage) = parsed.get("response").and_then(usage_of).map(|usage| usage) {
                     self.assembled.push_usage(usage);
                 }
             }

@@ -19,7 +19,10 @@ use crate::stream::Streamer;
 fn feed(
     mut streamer: Box<dyn Streamer + '_>,
     lines: &[&str],
-) -> (crate::stream::ChatResponseMessage, crate::stream::StreamedOutput) {
+) -> (
+    crate::stream::ChatResponseMessage,
+    crate::stream::StreamedOutput,
+) {
     for line in lines {
         crate::stream::apply_sse_line(line.as_bytes(), &mut *streamer).unwrap();
     }
@@ -94,7 +97,7 @@ fn openai_stream_errors_are_reported() {
     let error = streamer
         .payload(r#"{"error":{"message":"bad key"}}"#)
         .unwrap_err();
-    assert!(error.contains("bad key"));
+    assert!(error.to_string().contains("bad key"));
 }
 
 #[test]
@@ -281,7 +284,7 @@ fn anthropic_stream_reports_a_mid_stream_error_event() {
     let error = streamer
         .payload(r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#)
         .unwrap_err();
-    assert!(error.contains("Overloaded"), "{error}");
+    assert!(error.to_string().contains("Overloaded"), "{error}");
 }
 
 #[test]
@@ -299,7 +302,9 @@ fn anthropic_stream_keeps_the_input_count_when_the_stream_ends_early() {
     });
     let (_, streamed) = feed(
         streamer,
-        &[r#"data: {"type":"message_start","message":{"usage":{"input_tokens":17,"output_tokens":1}}}"#],
+        &[
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":17,"output_tokens":1}}}"#,
+        ],
     );
     let usage = streamed.usage.expect("usage");
     // Both halves come from the only event that spoke, so the prompt is not
@@ -345,6 +350,7 @@ fn gemini_stream_appends_parts_and_keeps_whole_function_calls() {
     // Thoughts are billed on some tiers and not others, so they are left out: a
     // `/cost` that changed with the tier would be worse than one that is low.
     assert_eq!(usage.output, 9);
+    assert_eq!(usage.reasoning, Some(5));
 }
 
 #[test]
@@ -380,7 +386,7 @@ fn gemini_stream_reports_an_error_frame() {
     let error = streamer
         .payload(r#"{"error":{"code":429,"message":"Quota exceeded"}}"#)
         .unwrap_err();
-    assert!(error.contains("Quota exceeded"), "{error}");
+    assert!(error.to_string().contains("Quota exceeded"), "{error}");
 }
 
 #[test]

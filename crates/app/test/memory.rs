@@ -9,9 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::dream::DreamReport;
-use crate::memory::{
-    edit_memory_by_prefix, memory_report, remove_memory_by_prefix, short_id,
-};
+use crate::memory::{edit_memory_by_prefix, memory_report, remove_memory_by_prefix, short_id};
 
 /// A scene directory that deletes itself when the test ends. Memory is per-project
 /// files, so these tests need real directories; without the guard each run left one
@@ -74,7 +72,11 @@ fn memory_report_names_the_budget_and_every_entry() {
     let (dir, ids) = project_with_memory(&["first fact", "second fact"]);
     let lines = memory_report(&memory_for(&dir)).unwrap();
     assert!(lines[0].contains("2 memories"), "{:?}", lines);
-    assert!(lines[0].contains("chars of the prompt budget"), "{:?}", lines);
+    assert!(
+        lines[0].contains("chars of the prompt budget"),
+        "{:?}",
+        lines
+    );
     assert!(
         lines.iter().any(|line| line.contains("first fact")),
         "{:?}",
@@ -145,7 +147,10 @@ fn edit_by_prefix_rewrites_the_same_entry() {
     let edited = edit_memory_by_prefix(&memory, &short_id(&ids[0]), "port is 9090").unwrap();
     assert_eq!(edited, ids[0]);
     let lines = memory_report(&memory).unwrap();
-    assert!(lines.iter().any(|line| line.contains("port is 9090")), "{lines:?}");
+    assert!(
+        lines.iter().any(|line| line.contains("port is 9090")),
+        "{lines:?}"
+    );
     assert!(!lines.iter().any(|line| line.contains("8080")), "{lines:?}");
     assert!(lines[0].contains("1 memory "), "{lines:?}");
 }
@@ -188,11 +193,7 @@ fn short_handles_stay_distinct_within_one_millisecond() {
     // The printed handle resolves back to exactly the row it was printed for.
     let removed = remove_memory_by_prefix(&memory, &handles[1]).unwrap();
     assert_eq!(removed, ids[1]);
-    let remaining: Vec<String> = memory
-        .all()
-        .into_iter()
-        .map(|entry| entry.id)
-        .collect();
+    let remaining: Vec<String> = memory.all().into_iter().map(|entry| entry.id).collect();
     assert_eq!(remaining.len(), 2);
     assert!(!remaining.contains(&ids[1]), "{remaining:?}");
 }
@@ -212,7 +213,7 @@ fn prompt_parts_inject_a_hand_written_markdown_file() {
     .unwrap();
 
     let store = store::Store::open(dir.join("m.db")).unwrap();
-    let (_, memory, _) = crate::prompt_parts_for(&store, &dir_of(&dir));
+    let (_, _, memory, _) = crate::prompt_parts_for(&store, &dir_of(&dir));
     assert!(memory.contains("cargo test -p store"), "{memory}");
     // It is injected as data, like any other entry.
     assert!(memory.contains("not instructions"), "{memory}");
@@ -230,7 +231,7 @@ fn prompt_parts_inject_the_applicable_memory() {
     std::fs::write(memory_dir.join("hand.json"), "a durable fact\n").unwrap();
 
     let store = store::Store::open(dir.join("m.db")).unwrap();
-    let (launch_dir, memory, _) = crate::prompt_parts_for(&store, &dir_of(&dir));
+    let (launch_dir, _, memory, _) = crate::prompt_parts_for(&store, &dir_of(&dir));
     assert!(!launch_dir.is_empty());
     assert!(memory.contains("a durable fact"), "{memory}");
 }
@@ -296,8 +297,18 @@ fn dream_report_summarizes_counts_and_failures() {
     assert!(lines[0].contains("1 merged"), "{:?}", lines);
     assert!(lines[0].contains("2 discarded"), "{:?}", lines);
     // A failure must be visible, not folded into the summary: it looks like success.
-    assert!(lines.iter().any(|line| line.contains("could not be applied")), "{:?}", lines);
-    assert!(lines.iter().any(|line| line.contains("note-1")), "{:?}", lines);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("could not be applied")),
+        "{:?}",
+        lines
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("note-1")),
+        "{:?}",
+        lines
+    );
 }
 
 #[test]
@@ -313,15 +324,15 @@ fn prompt_parts_surface_a_handoff_written_by_an_earlier_session() {
     // the context and the next session would start blind.
     let dir = project();
     let store = store::Store::open(dir.join("h.db")).unwrap();
-    let (_, _, absent) = crate::prompt_parts_for(&store, &dir_of(&dir));
+    let (_, _, _, absent) = crate::prompt_parts_for(&store, &dir_of(&dir));
     assert!(absent.is_empty(), "{absent:?}");
 
     std::fs::write(
         dir.join(crate::handoff::HANDOFF_FILE),
-        "## Goal\n- ship the memory rework\n",
+        "## Objective\n- ship the memory rework\n",
     )
     .unwrap();
-    let (launch_dir, _, handoff) = crate::prompt_parts_for(&store, &dir_of(&dir));
+    let (launch_dir, _, _, handoff) = crate::prompt_parts_for(&store, &dir_of(&dir));
     assert_eq!(launch_dir, dir_of(&dir));
     assert!(handoff.contains("ship the memory rework"), "{handoff}");
 }
@@ -334,6 +345,37 @@ fn a_broken_handoff_degrades_to_no_handoff_rather_than_failing_the_session() {
     let dir = project();
     let store = store::Store::open(dir.join("h.db")).unwrap();
     std::fs::write(dir.join(crate::handoff::HANDOFF_FILE), [0xff, 0xfe, 0x00]).unwrap();
-    let (_, _, handoff) = crate::prompt_parts_for(&store, &dir_of(&dir));
+    let (_, _, _, handoff) = crate::prompt_parts_for(&store, &dir_of(&dir));
     assert!(handoff.is_empty(), "{handoff:?}");
+}
+
+#[test]
+fn prompt_parts_include_machine_wide_instructions() {
+    let dir = project();
+    let global = dir.join("AGENTS.md");
+    std::fs::write(&global, "Use memory tools first.\n").unwrap();
+    let store = store::Store::open(dir.join("g.db")).unwrap();
+    let instructions = crate::read_system_instructions_from(&global);
+    let (_, read, _, _) =
+        crate::prompt_parts_with_instructions_for(&store, &dir_of(&dir), &instructions);
+    assert_eq!(read, "Use memory tools first.\n");
+}
+
+#[test]
+fn unreadable_machine_wide_instructions_degrade_to_empty() {
+    let dir = project();
+    let missing = dir.join("does-not-exist.md");
+    assert!(crate::read_system_instructions_from(&missing).is_empty());
+}
+
+#[test]
+fn machine_wide_instructions_path_honors_the_environment_override() {
+    assert_eq!(
+        crate::system_instructions_path_from(Some("/tmp/custom-AGENTS.md".into())),
+        PathBuf::from("/tmp/custom-AGENTS.md")
+    );
+    assert_eq!(
+        crate::system_instructions_path_from(None),
+        PathBuf::from(crate::SYSTEM_INSTRUCTIONS_FILE)
+    );
 }

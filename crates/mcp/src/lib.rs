@@ -19,12 +19,18 @@ mod registry;
 mod registry_api;
 mod server;
 
-pub use activate::{already_active, is_useful, summary as activation_summary, tool_narrowings, Activation};
-pub use config::{load, InstallScope, LoadedServers, McpServerConfig, Origin, validate_server_name};
+pub use activate::{
+    Activation, already_active, is_useful, summary as activation_summary, tool_narrowings,
+};
+pub use config::{
+    InstallScope, LoadedServers, McpServerConfig, Origin, load, validate_server_name,
+};
 pub use convert::{alias, call_result_text, split_alias, tool_spec};
-pub use manifest::{remove_manifest, validate_env_value, write_manifest};
+pub use manifest::{remove_manifest, validate_env_value, write_manifest, write_manifest_rules};
 pub use registry::{McpHub, Route};
-pub use registry_api::{Class, EnvVar, Package, Remote, RegistryServer, classify, local_name, parse_detail, parse_list};
+pub use registry_api::{
+    Class, EnvVar, Package, RegistryServer, Remote, classify, local_name, parse_detail, parse_list,
+};
 pub use server::{JsonRpcPeer, McpServer};
 
 /// The wire types the scripted test server manipulates directly.
@@ -37,7 +43,7 @@ pub use convert::{CallToolResult, ContentBlock, McpTool, McpToolsList};
 /// nothing. This is the single place the turn loop's routing decision and the
 /// tests agree on.
 pub fn is_mcp_tool(name: &str) -> bool {
-	name.starts_with("mcp__")
+    name.starts_with("mcp__")
 }
 
 /// Per-call budget for `tools/call` (below sandbox COMMAND_TIMEOUT=300s because
@@ -58,12 +64,12 @@ static HUB: OnceLock<McpHub> = OnceLock::new();
 /// Install the process-wide hub from loaded configs. Only the first call has
 /// an effect (mirrors `tools::set_knowledge_db`). Returns true if installed.
 pub fn install(hub: McpHub) -> bool {
-	HUB.set(hub).is_ok()
+    HUB.set(hub).is_ok()
 }
 
 /// Return the installed hub, if any.
 pub fn hub() -> Option<&'static McpHub> {
-	HUB.get()
+    HUB.get()
 }
 
 #[cfg(test)]

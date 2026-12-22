@@ -34,34 +34,29 @@ use std::process::ExitStatus;
 
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, GetLastError, LocalFree, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
+        CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
         WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
+    Security::Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName},
     Security::{
         Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW},
         PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
     },
-    Security::Isolation::{
-        CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
-    },
-    Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    },
+    Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING},
     System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_JOB_TIME,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+        JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_JOB_TIME, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
     },
     System::Pipes::CreatePipe,
     System::SystemServices::SE_GROUP_ENABLED,
     System::Threading::{
-        CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-        InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
-        WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-        EXTENDED_STARTUPINFO_PRESENT, INFINITE, PROCESS_INFORMATION,
-        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-        STARTUPINFOW,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+        InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+        PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+        TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
     },
 };
 
@@ -122,9 +117,8 @@ impl Profile {
         };
         if created == HRESULT_ALREADY_EXISTS {
             // SAFETY: same arguments as above; deriving an existing profile.
-            let derived = unsafe {
-                DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid)
-            };
+            let derived =
+                unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
             if derived < 0 {
                 return Err(format!(
                     "sandbox unavailable: the AppContainer profile '{APP_CONTAINER_NAME}' exists but \
@@ -144,7 +138,7 @@ impl Profile {
             return Err(
                 "sandbox unavailable: the AppContainer profile has no SID, so the command was not \
                  run"
-                    .to_string(),
+                .to_string(),
             );
         }
         let sid_string = sid_to_string(sid)?;
@@ -153,9 +147,8 @@ impl Profile {
             // SAFETY: `value` is NUL-terminated and `capability` is a valid
             // out-parameter.
             let mut capability: PSID = std::ptr::null_mut();
-            let converted = unsafe {
-                ConvertStringSidToSidW(wide(value).as_ptr(), &mut capability)
-            };
+            let converted =
+                unsafe { ConvertStringSidToSidW(wide(value).as_ptr(), &mut capability) };
             if converted != 0 && !capability.is_null() {
                 capability_sids.push(SID_AND_ATTRIBUTES {
                     Sid: capability,
@@ -224,10 +217,7 @@ pub(super) fn availability() -> Result<String, String> {
 /// `SetNamedSecurityInfoW` with a hand-built ACL. An ACE left behind by a grant
 /// is a permanent, per-directory side effect of running a confined command; the
 /// profile name is stable so the same ACE is reused rather than duplicated.
-pub(super) fn grant_paths(
-    project: &Path,
-    grants: &[AccessGrant],
-) -> Result<(), String> {
+pub(super) fn grant_paths(project: &Path, grants: &[AccessGrant]) -> Result<(), String> {
     let profile = profile()?;
     grant(profile, project, true)?;
     // The child needs a writable temp directory; `%TEMP%` lives under the user
@@ -318,10 +308,7 @@ fn granted_paths() -> &'static Mutex<std::collections::HashSet<String>> {
 }
 
 /// Spawns a command under the AppContainer profile and a Job Object.
-pub(super) fn spawn(
-    command: &mut Command,
-    limits: ResourceLimits,
-) -> io::Result<SpawnedCommand> {
+pub(super) fn spawn(command: &mut Command, limits: ResourceLimits) -> io::Result<SpawnedCommand> {
     let profile = profile().map_err(unsupported)?;
     let project = command
         .get_current_dir()
@@ -542,7 +529,8 @@ fn create_job(limits: ResourceLimits) -> io::Result<HANDLE> {
     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if limits.processes > 0 {
         info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-        info.BasicLimitInformation.ActiveProcessLimit = limits.processes.min(u32::MAX as u64) as u32;
+        info.BasicLimitInformation.ActiveProcessLimit =
+            limits.processes.min(u32::MAX as u64) as u32;
     }
     if limits.address_space_bytes > 0 {
         info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
@@ -687,7 +675,11 @@ fn command_line(command: &Command) -> Vec<u16> {
 }
 
 fn quote_into(line: &mut String, argument: &str) {
-    if !argument.is_empty() && !argument.chars().any(|ch| ch == ' ' || ch == '\t' || ch == '"') {
+    if !argument.is_empty()
+        && !argument
+            .chars()
+            .any(|ch| ch == ' ' || ch == '\t' || ch == '"')
+    {
         line.push_str(argument);
         return;
     }

@@ -121,9 +121,9 @@ impl MemoryStore {
                     .map(|dir| dir.display().to_string())
                     .unwrap_or_else(|| SYSTEM_MEMORY_DEFAULT_DIR.to_string())
             ),
-            other => anyhow::bail!(
-                "unknown memory scope '{other}'; use 'system', 'global' or 'project'"
-            ),
+            other => {
+                anyhow::bail!("unknown memory scope '{other}'; use 'system', 'global' or 'project'")
+            }
         }
     }
 
@@ -151,7 +151,13 @@ impl MemoryStore {
         }
         if !self.project.trim().is_empty() {
             if let Ok(dir) = self.project_dir() {
-                read_scope(&dir, "project", &self.project, &mut memories, &mut unreadable);
+                read_scope(
+                    &dir,
+                    "project",
+                    &self.project,
+                    &mut memories,
+                    &mut unreadable,
+                );
             }
         }
         if let Ok(dir) = self.global_dir() {
@@ -268,37 +274,47 @@ impl MemoryStore {
         if body.is_empty() {
             anyhow::bail!("memory body must not be empty");
         }
-        let memory = self
-            .find(id)?
-            .ok_or_else(|| anyhow::anyhow!("no memory matches '{id}'; run /memory to see the ids"))?;
+        let memory = self.find(id)?.ok_or_else(|| {
+            anyhow::anyhow!("no memory matches '{id}'; run /memory to see the ids")
+        })?;
         self.ensure_writable(&memory)?;
         let path = PathBuf::from(&memory.path);
         // Re-read from disk so unknown keys and the original header survive the
         // rewrite: an edit must not drop a field this version does not know about.
         let mut file = match fs::read_to_string(&path) {
-            Ok(text) => MemoryFile::parse(&text).unwrap_or_else(|_| MemoryFile::from_memory(&memory)),
+            Ok(text) => {
+                MemoryFile::parse(&text).unwrap_or_else(|_| MemoryFile::from_memory(&memory))
+            }
             Err(_) => MemoryFile::from_memory(&memory),
         };
         file.header
             .insert("version".to_string(), Value::from(FORMAT_VERSION));
         if !file.header.contains_key("id") {
-            file.header.insert("id".to_string(), Value::from(memory.id.clone()));
+            file.header
+                .insert("id".to_string(), Value::from(memory.id.clone()));
         }
-        if let Some(kind) = edit.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        if let Some(kind) = edit
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
             file.header.insert("kind".to_string(), Value::from(kind));
         }
         if let Some(summary) = edit.summary.as_deref().map(str::trim) {
             if summary.is_empty() {
                 file.header.remove("summary");
             } else {
-                file.header.insert("summary".to_string(), Value::from(summary));
+                file.header
+                    .insert("summary".to_string(), Value::from(summary));
             }
         }
         if let Some(subject) = edit.subject.as_deref().map(str::trim) {
             if subject.is_empty() {
                 file.header.remove("subject");
             } else {
-                file.header.insert("subject".to_string(), Value::from(subject));
+                file.header
+                    .insert("subject".to_string(), Value::from(subject));
             }
         }
         if !edit.merged_from.is_empty() {
@@ -309,10 +325,8 @@ impl MemoryStore {
                     merged.push(absorbed.clone());
                 }
             }
-            file.header.insert(
-                "merged_from".to_string(),
-                Value::from(merged.join(", ")),
-            );
+            file.header
+                .insert("merged_from".to_string(), Value::from(merged.join(", ")));
         }
         file.header
             .insert("updated_at".to_string(), Value::from(now_iso()));
@@ -333,17 +347,16 @@ impl MemoryStore {
     /// retirements of the same id (`/memory` cannot create one, but a hand-written
     /// file can) never overwrite each other.
     pub fn retire(&self, id: &str, reason: &str) -> Result<Memory> {
-        let memory = self
-            .find(id)?
-            .ok_or_else(|| anyhow::anyhow!("no memory matches '{id}'; run /memory to see the ids"))?;
+        let memory = self.find(id)?.ok_or_else(|| {
+            anyhow::anyhow!("no memory matches '{id}'; run /memory to see the ids")
+        })?;
         self.ensure_writable(&memory)?;
         let path = PathBuf::from(&memory.path);
         let parent = path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("memory {} has no directory", memory.path))?;
         let trash = parent.join(MEMORY_TRASH_DIR);
-        fs::create_dir_all(&trash)
-            .with_context(|| format!("creating {}", trash.display()))?;
+        fs::create_dir_all(&trash).with_context(|| format!("creating {}", trash.display()))?;
         let stem = path
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -358,20 +371,18 @@ impl MemoryStore {
                 format!("retired: {}\nreason: {}\n", now_iso(), reason.trim()),
             );
         }
-        fs::rename(&path, &target).with_context(|| {
-            format!("moving {} into {}", path.display(), trash.display())
-        })?;
+        fs::rename(&path, &target)
+            .with_context(|| format!("moving {} into {}", path.display(), trash.display()))?;
         Ok(memory)
     }
 
     /// Delete an entry's file.
     pub fn remove(&self, id: &str) -> Result<Memory> {
-        let memory = self
-            .find(id)?
-            .ok_or_else(|| anyhow::anyhow!("no memory matches '{id}'; run /memory to see the ids"))?;
+        let memory = self.find(id)?.ok_or_else(|| {
+            anyhow::anyhow!("no memory matches '{id}'; run /memory to see the ids")
+        })?;
         self.ensure_writable(&memory)?;
-        fs::remove_file(&memory.path)
-            .with_context(|| format!("removing {}", memory.path))?;
+        fs::remove_file(&memory.path).with_context(|| format!("removing {}", memory.path))?;
         Ok(memory)
     }
 
@@ -503,9 +514,9 @@ pub(super) fn normalize_scope(scope: &str) -> Result<String> {
         "system" => Ok("system".to_string()),
         "global" => Ok("global".to_string()),
         "project" => Ok("project".to_string()),
-        other => anyhow::bail!(
-            "unknown memory scope '{other}'; use 'system', 'global' or 'project'"
-        ),
+        other => {
+            anyhow::bail!("unknown memory scope '{other}'; use 'system', 'global' or 'project'")
+        }
     }
 }
 
@@ -540,8 +551,7 @@ pub(super) fn read_scope(
 
 pub(super) fn write_memory(path: &Path, file: &MemoryFile) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     let text = file.write();
     // Write then rename so an interrupted write cannot leave a half-file that the
@@ -557,4 +567,3 @@ pub(super) fn write_memory(path: &Path, file: &MemoryFile) -> Result<()> {
     fs::rename(&temporary, path).with_context(|| format!("renaming into {}", path.display()))?;
     Ok(())
 }
-

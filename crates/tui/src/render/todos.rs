@@ -13,13 +13,13 @@ use crossterm::style::Color;
 use crate::app::{App, PanelSection, TodoRow, Todos};
 use crate::markdown::{Span, Style};
 
+use super::RenderedLine;
 use super::draw_spans_at;
 use super::draw_text_at;
 use super::progress::ProgressBar;
 use super::wrap::wrap_spans;
-use super::RenderedLine;
 
-/// One owner's slice of the list, in the order its items first appeared.
+/// One owner's slice of the list, in queue order (oldest item first).
 struct Group<'a> {
     owner: &'a str,
     label: &'a str,
@@ -32,7 +32,7 @@ impl Todos {
     /// Owner groups, with the presented session's group first.
     fn groups(&self) -> Vec<Group<'_>> {
         let mut grouped: Vec<Group<'_>> = Vec::new();
-        for item in &self.items {
+        for item in self.items.iter().rev() {
             let index = match grouped.iter().position(|group| group.owner == item.owner) {
                 Some(index) => index,
                 None => {
@@ -71,7 +71,7 @@ impl Todos {
         })
     }
 
-    /// Every row the pane draws for the list, in display order.
+    /// Every row the pane draws for the list, in queue order.
     fn content_lines(&self, width: usize) -> Vec<RenderedLine> {
         let grouped = self.groups();
         let multi = grouped.len() > 1;
@@ -258,8 +258,7 @@ pub(super) fn draw_todos_pane(
 
 /// Rows the TODO section needs to draw every row of this snapshot.
 pub(super) fn todos_pane_height(app: &App, width: usize) -> usize {
-    app.todos()
-        .pane_height(app.todos_pane_collapsed(), width)
+    app.todos().pane_height(app.todos_pane_collapsed(), width)
 }
 
 /// The status-line gauge for the TODO list.
@@ -288,9 +287,18 @@ mod todo_panel_tests {
     #[test]
     fn progress_shows_the_count_and_percent() {
         // Any width past the bar's own fits the full 20-column bar.
-        assert_eq!(ProgressBar::new(0, 4).row(40), "[--------------------] 0/4 (0%)");
-        assert_eq!(ProgressBar::new(2, 4).row(40), "[##########----------] 2/4 (50%)");
-        assert_eq!(ProgressBar::new(4, 4).row(40), "[####################] 4/4 (100%)");
+        assert_eq!(
+            ProgressBar::new(0, 4).row(40),
+            "[--------------------] 0/4 (0%)"
+        );
+        assert_eq!(
+            ProgressBar::new(2, 4).row(40),
+            "[##########----------] 2/4 (50%)"
+        );
+        assert_eq!(
+            ProgressBar::new(4, 4).row(40),
+            "[####################] 4/4 (100%)"
+        );
     }
 
     #[test]

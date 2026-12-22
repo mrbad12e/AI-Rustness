@@ -1,6 +1,8 @@
 # Swarm runtime architecture
 
-**Status: technical proposal.** This doc specifies an intended runtime shape, not implemented behavior. It uses internal ACP as specified in [`mailbox-acp.md`](mailbox-acp.md). The human-facing entry point remains deliberately undecided.
+**Technical proposal.** This document describes the intended architecture and
+[internal ACP](mailbox-acp.md). See [Swarm status](swarm.md) for the implemented
+library and the proposed interactive entry point.
 
 ## 1. System context
 
@@ -39,9 +41,9 @@ The current `subagent` path remains a separate synchronous feature until there i
 
 Roles such as `leader`, `explorer`, `builder`, `reviewer`, `integrator`, and `critic` are strings/enum labels for task routing and prompt composition. They are not permission classes. The same `builder` role may be read-only in one run and writable in another, depending on explicit run policy and workspace.
 
-## 3. `swarm-god` orchestrator skill
+## 3. `swarm-god` orchestrator prompt
 
-Propose a user-installed or bundled skill named **`swarm-god`** that teaches the orchestrator procedure. Skills in this harness are prompt inputs, not executable modules and not permission grants; see [`skillZ.md`](skillZ.md). The skill should explain how to:
+The orchestrator procedure ships as a **user-installed agent** (a persona under `~/.agents/agents/`, with the procedure text beside it). That is what makes it leader-only without a visibility mechanism: an agent is inert until activated, while a skill is advertised in the palette and forwarded to every sub-agent's hint. Prompts in this harness are prompt inputs, not executable modules and not permission grants; see [skills](skills.md) for skills and [`subagents.md`](subagents.md) for agents. The prompt should explain how to:
 
 1. Restate the goal and list assumptions/constraints.
 2. Produce a typed, bounded plan: task IDs assigned by coordinator, task brief, role, dependencies, required capability profile, workspace mode, completion evidence, and estimated budget.
@@ -53,7 +55,7 @@ Propose a user-installed or bundled skill named **`swarm-god`** that teaches the
 
 ### Skill trust boundary
 
-`swarm-god` is a **workflow prompt**, not the orchestrator's authority source. The coordinator validates its structured output against hard limits and allowlists. The skill cannot:
+`swarm-god` is a **workflow prompt**, not the orchestrator's authority source. The coordinator validates its structured output against hard limits and allowlists. The prompt cannot:
 
 - raise the maximum workers/tasks/retries/budget;
 - grant tools, filesystem paths, network, permissions, or approval authority;
@@ -61,7 +63,7 @@ Propose a user-installed or bundled skill named **`swarm-god`** that teaches the
 - spawn a worker or execute commands directly;
 - override user constraints, project instructions, or permission policy.
 
-Prefer a packaged/default skill that is versioned with code, with optional user override under existing skill conventions. If the skill is absent or malformed, the coordinator should fail with a configuration error or use a minimal built-in orchestrator prompt explicitly; it must not fall back to a general worker prompt while retaining coordinator APIs.
+**Decided: the coordinator's copy is versioned with the code.** The run reads a prompt compiled into the coordinator crate (an `.md` beside it, `include_str!`d), while the user-installed agent stays the persona a human activates in an ordinary session. The prompt names the coordinator's plan/action tools, so prompt and tool contract must ship in one diff and be pinned by one test; a data prompt could describe tools that do not exist, and could be deleted, which no `--prompt` or scheduled run can repair. Budgets and candidates are appended per turn from the request, never restated in the prose. An absent prompt is therefore impossible rather than handled; a user override is out of scope for v1, and if added must fall back to the built-in prompt, never to none. See the decision in [`swarm.md`](swarm.md).
 
 The orchestrator turn should receive a **plan/action tool set**, not the full worker tool catalog by default. Candidate operations: `swarm_propose_plan`, `swarm_assign_task`, `mailbox_receive`, `mailbox_send`, `swarm_inspect_task`, `swarm_propose_finish`, and `swarm_request_user_input`. These tools submit typed proposals to the coordinator. They are not direct SQL writes and not general `bash` wrappers.
 
@@ -70,11 +72,17 @@ The orchestrator turn should receive a **plan/action tool set**, not the full wo
 ### Run
 
 ```text
-created -> planning -> active -> (sleeping | blocked | completed | failed | cancelling)
+created -> planning | failed
+planning -> active | failed | cancelling
+active -> sleeping | blocked | completed | failed | cancelling
 sleeping -> active | blocked | cancelling
 blocked -> planning | active | cancelling
 cancelling -> cancelled | failed
 ```
+
+`created -> failed` and `planning -> failed | cancelling` exist so a run whose plan
+cannot be produced can terminate instead of leaking a row; there is deliberately no
+`created -> completed` shortcut, because a run must not claim work it never planned.
 
 `completed`, `failed`, and `cancelled` are terminal unless a future explicit `reopen` transition is designed. A new user request should ordinarily create a new run linked to the previous run rather than mutate its history.
 
@@ -86,7 +94,7 @@ failed -> queued                    # explicit retry creates a new attempt
 blocked -> queued | cancelled      # after a resolved question/condition
 ```
 
-A task transition function validates the prior state and required data. Examples: `completed` requires a result record; `sleeping` requires a checkpoint; `assigned` requires a valid worker and workspace; `cancelled` records who requested it. The database stores events and current-state projections; state transitions occur through one domain API, not arbitrary `UPDATE` calls from UI code.
+A task transition function validates the prior state and required data. Examples: `completed` requires a result record; `sleeping` requires a checkpoint; `assigned` requires a valid worker and workspace; `cancelled` records who requested it. The database stores events and current-state projections; state transitions occur through one domain API, not arbitrary `UPDATE` calls from UI code. For runs that API exists: `store::SwarmStatus` is the typed form of this diagram, and `Store::set_run_status` refuses an edge the diagram does not draw and stamps `updated_at` in the same statement.
 
 ### Task plan schema (conceptual)
 
@@ -271,7 +279,13 @@ Tentative boundary, to validate with dependency graph before code:
 
 - `crates/mailbox`: ACP envelope/payload types, validation, actor/recipient/cursor domain types, `Mailbox` trait. No SQLite, HTTP, model/provider, or terminal UI dependency.
 - `crates/store`: migration and SQLite persistence for swarm rows/events/messages/mailbox. Expose domain-oriented methods or an implementation adapter without depending on `tools`/`chat`.
-- `crates/swarm` (candidate): state machine, command validation, scheduler/coordinator interfaces, budgets, plan validation. Could depend on `mailbox`, `store` adapter traits, and lightweight protocol types; must not depend on terminal UI.
+- `crates/swarm`: **exists, both halves** — `plan`/`limits`/`candidates`/`validate` are
+  the offline contract, and `coordinator` + `format` are the run's first step. The
+  validator modules still depend only on `agents`, `serde` and `serde_json`, so the plan
+  tests need no provider; `coordinator` adds `chat`, `store` and `reqwest`, which is why
+  the split matters — a validation test never compiles the HTTP client's request path,
+  and the end-to-end tests are `#[ignore]`d so `cargo test` stays offline. `mailbox` and
+  `store` stay below both halves.
 - `crates/chat`: existing provider turn loop. Add explicit runtime context/worker-turn seams only as needed; avoid putting durable run state machine here.
 - `crates/tools`: worker tools and `ToolRuntimeContext` adapters; maintain permission and sandbox enforcement. Do not add a second shell execution path.
 - binary/app/repl/TUI: host provider/persona configuration, user-facing entry point (TBD), interaction/approval responder, dashboard/event forwarding.
@@ -293,9 +307,72 @@ Build a coordinator that creates a run, calls a dedicated orchestrator model tur
 
 **Done when:** malformed, over-budget, cyclic, unauthorized, unknown-agent, or workspace-escaping plans are rejected in code, with an audit reason.
 
+**Status: landed, except the entry point.** `crates/swarm` holds the plan contract (the
+proposal shape, `Limits`, `Candidates`, and a validator that returns every fault in one
+pass with a stable code and audit sentence) and `coordinator::start`, which creates a run,
+asks for one plan through a tool-less request held to a response schema, judges it, and
+records every outcome in the ledger. Proven end to end against the scripted provider
+(`python3 fake-model/run_swarm_plan.py`: accepted first try, refused-then-corrected,
+never-planned → `failed`). Decisions taken while building it, because they are easier to
+defend in code:
+
+- **A role is a label and grants nothing**, so only its shape is checked; a
+  user-defined role is legitimate. `capability_profile` is the axis that decides the
+  tool set, and it is the axis the validator refuses on.
+- **Writes are refused wholesale in v1.** `repo_write` and `isolated_worktree` are
+  rejected through one `Context::allow_writes` flag rather than a hardcoded rule, so
+  Slice F flips one value — and the rejection says which slice is missing, because a
+  generic "not allowed" would leave an orchestrator guessing.
+- **The default `Candidates` is empty**, so a caller that forgets to fill it in
+  refuses every named provider or agent instead of launching an unknown model.
+- **`..` in a workspace path is refused, not normalised**: the worktree may not exist
+  yet, so no canonical path is available, and refusing the component is the
+  fail-closed reading.
+- **A task with no acceptance criterion is refused**: otherwise "completed" is the
+  worker's own opinion, the one judgement a swarm must not take on trust.
+
+**The plan is read as structured output, not a `swarm_propose_plan` tool.** A
+coordinator-owned tool would have to be executed by the harness tool loop, and
+`execute_tool` is its only executor — synchronous, with no seam for a call that belongs to
+a run rather than a session. The tool form earns its keep when the orchestrator has a
+*multi-action* loop (Slice C); for one bounded proposal a tool-less `chat::complete` cannot
+do anything else with the model. A test pins the schema's required fields and every enum
+spelling to what serde accepts, which is the "prompt and contract ship together" guarantee
+the code-owned prompt buys.
+
+**The run channel landed with it.** `mailbox_send` (any session in a run) and
+`mailbox_recv` (the orchestrator only) resolve their run **from the calling session**:
+`chat::run_turn` installs a `SwarmSession` scope around each tool call and
+`Store::run_for_orchestrator` turns it into a run, so no run id appears in a prompt or an
+argument and a model cannot address a foreign run. A worker's identity comes from
+`sessions.agent` (`swarm-worker:explorer` → `worker:explorer`), which is what makes a
+report attributable. `worker_tools()` is the worker's list — `mailbox_send` in,
+`mailbox_recv` and `spawn` out, refused twice (out of the list, and again in dispatch,
+because a replayed transcript can name a tool a config change removed).
+
+Still to come: `spawn` itself and the first worker turn. **There is no `/swarm` command** —
+the entry point is the `@swarm-god <goal>` mention, which the repl resolves to
+`coordinator::start`; see the entry-point decision in [`swarm.md`](swarm.md) for why a
+mention is root-only by construction while a slash command needed a refusal check. A bare
+"what did my run do?" report is a store read (`Store::latest_run_for_session`), which
+belongs with the monitor rather than with the verb that spends money. The first-run mode is
+sequential.
+
 ### Slice C — one sequential worker + mailbox tools
 
-Run one worker at a time with explicit context. Add `mailbox_send/receive/ack`, status and checkpoint tools. A task completes/sleeps/blocks at turn boundaries. Resume manually. The monitor/query API can inspect this run.
+Run one worker at a time with explicit context. The orchestrator gets **`spawn`** — the
+only tool that turns an accepted task into work, intercepted by the turn loop because a
+worker is a nested async turn and `execute_tool` is synchronous. Workers get
+**`mailbox_send`** only; **`mailbox_recv`** is the orchestrator's, and **there is no
+`ack`** in v1 — the reader advances its cursor as it returns, since one reader cannot
+usefully do a two-phase read. `DeliveryState::Acknowledged` therefore stays unused beside
+`delivery_state`. A task completes/sleeps/blocks at turn boundaries. Resume manually. The
+monitor/query API can inspect this run.
+
+Two rules that come from measurement, not taste (see [`swarm.md`](swarm.md)): a worker
+attempt carries an **output cap** (nothing sends `max_tokens` today, and one child reached
+the provider's 32,000 ceiling) and its report is **clipped** before it enters the
+orchestrator's context.
 
 **Done when:** end-to-end run survives harness restart, duplicate delivery, cancellation, and worker failure without repeating non-idempotent effects silently.
 
@@ -321,7 +398,7 @@ Implement managed worktrees, path-bound tools/sandbox, recovery/cleanup, diff an
 
 1. Which entry point creates a run, and can the current assistant invoke the same API as a tool?
 2. Is the first execution mode in-process sequential, or isolated subprocesses? Which failure/recovery guarantees justify process complexity?
-3. Is `swarm-god` bundled, user-installed, or both? How is a user override reviewed/versioned?
+3. Is `swarm-god` bundled, user-installed, or both? Resolved in §3: **both, with different jobs** — the run prompt is bundled with the coordinator, the interactive persona is user-installed, and v1 has no override.
 4. Which orchestrator provider/model and fallback policy are used? Can orchestrator and worker providers differ?
 5. Is an orchestrator allowed to create dynamic subtasks after the initial plan, and what hard ceiling applies?
 6. Are agent-to-agent messages permitted directly in v1, or must all messages route through the orchestrator? Mailbox can implement either; direct messages still require bounded routing.
@@ -329,3 +406,7 @@ Implement managed worktrees, path-bound tools/sandbox, recovery/cleanup, diff an
 8. Which workspace is initial default, and what is the consent UX before a worker can edit?
 9. Should sleeping tasks wake on mailbox delivery in v1, or only on explicit resume?
 10. How do run budgets roll into existing `usage_events` and `/cost` without double-counting orchestrator/worker calls?
+11. ~~§4 draws no failure edge out of `created` or `planning`.~~ **Resolved:** §4 now
+    draws `created -> failed` and `planning -> failed | cancelling`, and
+    `SwarmStatus` implements them. There is deliberately still no `created ->
+    completed` shortcut, so a run cannot claim work it never planned.

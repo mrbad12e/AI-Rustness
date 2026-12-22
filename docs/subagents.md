@@ -17,7 +17,7 @@ Companion documents: [`tools.md`](tools.md) (the `subagent` tool as a tool),
 | You want… | Look at |
 | --- | --- |
 | To delegate from a prompt | [`@<agent>` now means "delegate"](#the-user-facing-change-agent-means-delegate) |
-| To know why `@explorer` did not change the session | [It is one turn, not activation](#three-ways-to-reach-a-subagent) |
+| To know why `@explorer` did not change the session | [It is one turn, not activation](#how-to-reach-a-sub-agent) |
 | To know what the child may do | [The rules](#the-rules-a-child-runs-under) — this is the part to get right |
 | To run a sub-agent on another provider or model | [`agent` / `model` / `provider`](#choosing-provider-model-and-persona) |
 | To keep a web researcher out of the repository | [`scope`](#lanes-scope) |
@@ -57,7 +57,7 @@ Delegation is still **one turn**. It does not activate the agent, does not chang
 the session's prompt, and does not touch `sessions.permissions`. `/agents <name>`
 is still what activation means.
 
-## Three ways to reach a sub-agent
+## How to reach a sub-agent
 
 1. **`@<agent>` in a prompt** — the mention block tells the model to delegate to
    that agent. Works in the REPL, `--prompt`, and the TUI, because all three go
@@ -65,9 +65,10 @@ is still what activation means.
 2. **The model decides** — the system prompt says to use `subagent` when a request
    would otherwise mean reading many files, and to do the work directly when it is
    one edit. This is a heuristic, not a rule.
-3. **`agent` omitted or `general`** — no persona: the child gets the parent's tools
-   (minus the excluded ones) and a standalone sub-agent prompt. Useful for "summarize
-   this subsystem" without inventing an agent first.
+
+Both paths require an explicit `agent` from `list_subagents` or `/agents`.
+`general` is an ordinary name: it works only if installed. If no agents are
+installed, do the work directly or install an agent first.
 
 ## Choosing provider, model, and persona
 
@@ -286,9 +287,50 @@ The report itself is `SubagentReport::to_tool_text()`:
 
 ```
 sub-agent 'explorer' finished after 6 tool call(s) using aliyun/qwen3-max (session 0199ab…).
+adapter: Legacy; effort: low; duration: 12.50s; completed requests: 4; reasoning chars: 135; tokens in/out: 4200/531; reasoning tokens: N/A
+prompt token estimates (sum): instructions 900; notes 160; tool schemas 1800; history 1000 (first 0 → last 650); tool calls per reply: [1, 3, 2, 0]
 
 <the child's last assistant message>
 ```
+
+The completion notice and tool result summarize the child loop, including tool time.
+Completed requests count decoded chat replies, not HTTP retries or failed attempts.
+Effort is the child's requested setting, not a claim that the provider honored it;
+levels are a common vocabulary, and the provider/model adapter may map a requested
+level to its nearest supported value or to a switch-only behavior.
+
+Reasoning characters count Unicode scalar values received even with display off.
+No reasoning text is included in the diagnostic. A positive character or reasoning
+token count with effort off raises a warning. Zero characters alone cannot rule out
+hidden reasoning. Token counts come from provider usage, not estimates: `N/A`
+means no reports, and partial totals show coverage. Reasoning tokens are a separate
+diagnostic, never added to `/cost`.
+
+The second line estimates input size separately for instructions (including the
+child's task and request-time tool guidance), the rendered run-note digest,
+the provider-specific `tools` field, and the rest of the conversation. It sums each
+category across completed requests, so repeated input counts every time. First
+and last history estimates show how much the conversation grew. Message estimates
+use the context gauge; note text and serialized schemas use roughly four characters
+per token. These numbers are not provider tokenization, cache-hit counts, or billing
+and omit provider-specific framing. The diagnostic contains counts, not prompt text.
+
+`tool calls per reply` lists the number decoded in each reply, including a final
+`0` when the last reply contains no calls. It may include denied or cancelled calls,
+so it need not match the executed-call count at the top of the report. Children are
+encouraged to group independent calls in one reply, but the harness still executes
+them in order and checks each call's permissions. If project instructions must
+be read first, wait for that result before choosing the next calls. The same
+applies to any call whose arguments depend on an earlier result.
+
+To compare efforts, run the same task and agent/provider/model in fresh scratch
+sessions with the same tool scope, permissions and note state. Use tasks with a
+verifiable answer and independent reads after any required first read. Rotate the
+order across repetitions (`off, low, high`; `low, high, off`; `high, off, low`),
+and compare medians for duration, completed requests and reported input/output
+tokens. Check answer correctness and required ordering against the child transcript;
+compare batch sizes and prompt estimates to explain differences in request counts
+and repeated input. Do not treat failed runs or missing usage as zero.
 
 A stopped run puts `[stopped: …]` **before** the answer, so the caveat cannot be
 skimmed past. An empty answer says so rather than looking blank — and if the run
@@ -306,12 +348,17 @@ crashed server, and a prompt the child ignored were indistinguishable. The
 `[stopped: HTTP error 429 Too Many Requests: …]` caveat the parent reads comes from
 `TurnReport::failure`.
 
-Note what is **not** retried: nothing about a *stream*. A `429`, a `5xx`, and a
-connection failure are retried (five attempts by default over ~15s, `Retry-After`
-honoured and clamped to 15s, otherwise 1s → 2s → 4s → 8s), because those can be
-re-issued safely — but once a response has started streaming, a failure is
-reported instead of retried, since its deltas were already forwarded to the
-observer and a second attempt would duplicate them. The budget is not persisted
+Note what is **not** retried: nothing after output has reached the user. A `429`,
+a `5xx`, a connection failure, and a stream that died **before its first delta**
+are retried (five attempts by default over ~15s, `Retry-After` honoured and
+clamped to 15s, otherwise 1s → 2s → 4s → 8s), because those can be re-issued
+safely — but once a delta has been forwarded to the observer, a failure is
+reported instead of retried, since a second attempt would duplicate what is
+already in the transcript. The `started()` flag is that line, and it is the same
+line `payload_failure` draws for an in-stream provider error. Before it existed,
+whether a reset recovered depended on which side of the response headers it fell
+on: the identical `Connection reset by peer` during `send()` was a
+`Failure::Connection` and was retried. The budget is not persisted
 with the session (it describes the network the running binary sees, not the
 conversation), and the wait is interruptible by a cancel, so a wide budget cannot
 leave Esc dead. A child issues one request per tool-loop step, so a
@@ -319,8 +366,9 @@ quota-constrained provider used to fail it mid-run while the parent kept working
 the `[stopped: …]` caveat is now the *last* resort rather than the first.
 
 When the budget *is* spent, the report does not leave the parent guessing: a stop
-that looks transient (a rate limit, a server error, a dropped connection —
-`chat::retry::is_retryable_failure`) adds a `[retryable: …]` line to
+that looks transient (a rate limit, a server error, a dropped connection, or a
+stream that died before any output — `chat::retry::is_retryable_failure`) adds a
+`[retryable: …]` line to
 `to_tool_text` telling the model to re-issue the same `subagent` call with the
 same task. A `401`/`404` gets no such line, and neither does a cancellation —
 a user's Esc is a decision, not a transient failure.
@@ -334,7 +382,7 @@ already done in it:
 | Failure | Reported as |
 | --- | --- |
 | no `task` in the arguments | `'task' is required` |
-| unknown agent name | names `/agents`, and says to omit `agent` instead |
+| missing, blank, or unknown agent | asks for an installed name from `list_subagents`; no child starts |
 | provider not in `config.json` | names the provider and `/provider` |
 | already at the depth cap | "a sub-agent may not delegate to another one" |
 | no tools the child could use | says the delegation would have nothing to work with |

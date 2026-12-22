@@ -57,6 +57,16 @@ pub struct SessionOptions {
     pub thinking: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<ThinkingEffort>,
+    /// The reasoning adapter selected from the provider's `type` in
+    /// `~/.agents/credential/config.json`. `None` means infer from the
+    /// dialect, base URL and model (the historical behavior).
+    ///
+    /// This lives with the session options because it describes the endpoint
+    /// the conversation was created against, exactly like `thinking` and
+    /// `effort`. A provider type that names an adapter is copied here at
+    /// session creation and survives a resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_adapter: Option<ReasoningAdapter>,
     #[serde(default)]
     pub stream: bool,
     #[serde(default = "default_tool_choice")]
@@ -70,6 +80,14 @@ pub struct SessionOptions {
     pub retry_max_wait_secs: u64,
     #[serde(skip, default = "default_request_timeout_secs")]
     pub request_timeout_secs: u64,
+    /// An output ceiling for this session's requests, when one is needed.
+    ///
+    /// Not persisted for the same reason as the retry knobs: it describes one run's
+    /// budget, not the conversation. A swarm attempt sets it so a looping worker
+    /// stops at a number the coordinator can see, instead of a provider's own
+    /// ceiling four minutes later; every ordinary session leaves it `None`.
+    #[serde(skip, default)]
+    pub max_output_tokens: Option<u32>,
 }
 
 fn default_thinking() -> bool {
@@ -97,44 +115,170 @@ impl Default for SessionOptions {
         Self {
             thinking: default_thinking(),
             effort: None,
+            reasoning_adapter: None,
             stream: true,
             tool_choice: default_tool_choice(),
             retry_attempts: default_retry_attempts(),
             retry_max_wait_secs: default_retry_max_wait_secs(),
             request_timeout_secs: default_request_timeout_secs(),
+            max_output_tokens: None,
         }
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+/// How hard a reasoning model should think, as one ordered vocabulary.
+///
+/// The levels are the union of what providers name: OpenAI accepts
+/// `none..max` depending on the model, Anthropic `low..max`, Gemini
+/// `MINIMAL..XHIGH`, DeepSeek `low/high/max`, and local templates usually only
+/// a switch. A level this enum knows may still be unsupported by a given
+/// endpoint; translating it (and clamping) is the dialect's job.
+///
+/// The variants are ordered from least to most reasoning, and that order is
+/// load-bearing: clamping picks a neighbour by position, never by name.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum ThinkingEffort {
+    /// No reasoning at all. Only some models accept it.
+    None,
+    /// The smallest reasoning step (OpenAI `minimal`).
+    Minimal,
     Low,
     Medium,
     High,
+    /// Long-horizon agentic work (OpenAI/Gemini `xhigh`).
+    Xhigh,
+    /// The provider's own ceiling.
+    Max,
 }
 
 impl ThinkingEffort {
-    pub fn budget(self) -> u64 {
+    /// Every level, least to most. Front ends format their help and validate
+    /// user input from this list instead of repeating the names.
+    pub const ALL: [Self; 7] = [
+        Self::None,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Max,
+    ];
+
+    /// The level's canonical spelling, which is also its serde name.
+    pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Low => 1024,
-            Self::Medium => 8192,
-            Self::High => 16384,
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    /// Parses a canonical name (case-insensitive, surrounding blanks ignored).
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim().to_ascii_lowercase();
+        Self::ALL.into_iter().find(|level| level.as_str() == value)
+    }
+
+    /// Position in [`Self::ALL`], for clamping by distance.
+    pub fn rank(self) -> usize {
+        self as usize
+    }
+}
+
+impl std::fmt::Display for ThinkingEffort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Which request shape the reasoning adapter should use.
+///
+/// A provider entry in `~/.agents/credential/config.json` has a `type` field
+/// that already selects the wire dialect (`openai`, `responses`, `anthropic`
+/// or `gemini`). Some deployments need a *different* reasoning spelling than
+/// their dialect would otherwise imply: an Ollama or LM Studio server takes
+/// `chat_template_kwargs`, an OpenAI-compatible relay takes
+/// `reasoning_effort`, and a provider that exposes a router may advertise
+/// effort values the harness should forward unchanged.
+///
+/// Naming an adapter is explicit and stable. Inferred selection continues to
+/// work for old files that only say `"openai-compatible"`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReasoningAdapter {
+    /// Legacy OpenAI-compatible `chat_template_kwargs.thinking`.
+    Legacy,
+    /// OpenAI's Chat Completions `reasoning_effort` field.
+    ReasoningEffort,
+    /// A template with `enable_thinking`, with no effort levels.
+    EnableThinking,
+    /// DeepSeek's `chat_template_kwargs.thinking` switch.
+    Thinking,
+    /// Nemotron's `enable_thinking` and single `medium_effort` flag.
+    Nemotron,
+    /// No reasoning fields are supported; the request is sent unchanged.
+    Unsupported,
+}
+
+impl ReasoningAdapter {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "legacy" | "chat-template" | "openai-compatible" => Some(Self::Legacy),
+            "reasoning-effort" | "reasoning_effort" | "openai" => Some(Self::ReasoningEffort),
+            "enable-thinking" | "enable_thinking" | "qwen" => Some(Self::EnableThinking),
+            "thinking" | "deepseek" => Some(Self::Thinking),
+            "nemotron" | "nemotron35" | "nvidia" => Some(Self::Nemotron),
+            "unsupported" | "none" => Some(Self::Unsupported),
+            _ => None,
         }
     }
 }
 
 impl SessionOptions {
+    /// Applies a level word from the CLI, a slash command or an agent file.
+    ///
+    /// Three words are not levels: `default` clears the level (the provider's
+    /// own default applies), `off` clears it *and* turns thinking off, and `on`
+    /// turns thinking back on at the saved level. Every other word is a
+    /// [`ThinkingEffort`] name, and naming one enables thinking: asking for
+    /// `high` while thinking is off would otherwise be silently ignored.
     pub fn set_effort(&mut self, value: &str) -> Result<(), String> {
-        self.effort = match value {
-            "low" => Some(ThinkingEffort::Low),
-            "medium" => Some(ThinkingEffort::Medium),
-            "high" => Some(ThinkingEffort::High),
-            "default" | "off" => None,
-            _ => return Err("effort must be low, medium, high, default or off".into()),
-        };
-        self.thinking = value != "off";
+        let value = value.trim().to_ascii_lowercase();
+        match value.as_str() {
+            "default" => self.effort = None,
+            "off" => self.thinking = false,
+            "on" => self.thinking = true,
+            _ => match ThinkingEffort::parse(&value) {
+                Some(level) => {
+                    self.effort = Some(level);
+                    self.thinking = true;
+                }
+                None => return Err(self.effort_error()),
+            },
+        }
         Ok(())
+    }
+
+    /// The one message describing what `set_effort` accepts, built from
+    /// [`ThinkingEffort::ALL`] so a new level cannot be forgotten here.
+    pub fn effort_error(&self) -> String {
+        let levels = ThinkingEffort::ALL
+            .iter()
+            .map(|level| level.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("effort must be one of {levels}, on, off or default")
+    }
+
+    /// The level the provider actually receives: `None` while thinking is off,
+    /// because the switch wins over any saved level.
+    pub fn effective_effort(&self) -> Option<ThinkingEffort> {
+        self.effort.filter(|_| self.thinking)
     }
 
     /// Parses stored options, falling back to defaults for old or malformed rows.

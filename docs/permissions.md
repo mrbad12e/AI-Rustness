@@ -159,8 +159,12 @@ add your own `Tool` rules — an omission is a permission, not a denial.
 `RunCommand` rules come in two shapes, distinguished by whether the pattern
 names a program or a whole command line:
 
-- **program rules** — a bare name with no whitespace and no shell syntax, e.g.
-  `sed`, `cargo`, `*`. Matched against *each program the command invokes*.
+- **program rules** — a bare name with no whitespace or shell syntax, e.g.
+  `sed`, `cargo`, `*`. Matched against *each program the command invokes*. An
+  executable path such as `.venv/bin/python` is also a program rule: it matches
+  that exact path, while a bare rule such as `python` matches the basename of
+  an executable path. This lets a project approve `.venv/bin/python` without
+  approving every `python` on `PATH`.
 - **command rules** — anything containing whitespace or shell metacharacters,
   e.g. `cargo test`. Matched against *the whole line*.
 
@@ -184,7 +188,10 @@ xargs -n 1 sed -i
 because `parse_programs` splits the line into programs and unwraps `sudo`,
 `env`, `command`, `exec`, `time`, `nohup`, `nice`, `stdbuf`, `timeout`,
 `builtin`, then recurses into `sh -c`/`bash -c` and looks past `xargs`
-options. Meanwhile `allow_command("cargo test")` still matches the whole line.
+options. It preserves executable paths, so `.venv/bin/python` stays distinct
+from `python` while bare rules still match the basename.
+
+Meanwhile `allow_command("cargo test")` still matches the whole line.
 
 `allows_bash` returns a `BashVerdict { verdict, asks }`, where `asks` lists the
 *individual programs* that asked. That matters for the prompt: the user is
@@ -456,6 +463,17 @@ via `update_permissions`. Two consequences:
   change a session that is already running that agent.
 - An agent with an empty list does not restrict anything; it does not fall back
   to the default profile either.
+
+Activation bounds the agent's rules by the session's current rules through
+`bounded_rules`, the same way a delegated child is bounded: existing session
+denies stay in front, and the launch-directory, `/tmp` and installed-skills
+scope is placed before a blanket `/**` deny so relative patterns in the agent
+file still match the resolved absolute paths `run_turn` checks. Without that
+scope an installed persona with `deny_read("/**")`/`allow_read("**")` — or a
+relative-only rule such as `read src/**` — would refuse to read the project and
+the children it delegates to would inherit that refusal. A session saved by an
+older activation that has the blanket deny but no workspace grant is repaired
+from the default profile's scoped rules when the next agent is activated.
 
 Creating an agent through the TUI's `/agents add` form seeds a small allowlist,
 each rule toggleable between allow and deny:
@@ -762,6 +780,18 @@ permission denied: command sed -i s/a/b/ x
 The intended fix is not to approve it but to use `str_replace`, `read_lines`, or
 `grep`. The rules encode that preference; approving `sed` for the session works
 but goes against the grain of the profile.
+
+### "Why was an outside path refused when the user named it?"
+
+The default profile's `deny_read("/**")`/`deny_write("/**")` rejects every
+absolute path outside the launch directory, `/tmp`, and the skills directory;
+`request_access` is how the model turns that into an approval. A path denial
+therefore names the path the model wrote (plus its resolved target when `~` or a
+symlink changed it) and tells the model to call `request_access` — except for
+`~/.agents/credential`, which stays denied even after a grant. A repeated
+refusal carries the original reason forward, and the repeat cache is cleared
+whenever a user approval or a successful `request_access` grows the rules: a
+path refused earlier in the same turn can become allowed afterwards.
 
 ### "Why did it ask before writing, when reads are fine?"
 

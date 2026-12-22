@@ -82,4 +82,3 @@ pub fn edit_memory_by_prefix(
 pub fn short_id(id: &str) -> String {
     store::short_id(id)
 }
-

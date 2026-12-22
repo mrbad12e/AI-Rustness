@@ -9,8 +9,8 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
-use anyhow::Result;
 use agents::AgentStore;
+use anyhow::Result;
 use chat::{
     CancelToken, ChatMessage, ChatObserver, Role, SessionOptions, Steering, SubagentEvent,
     SubagentInfo, complete,
@@ -34,23 +34,25 @@ use app::{clip, prompt_parts, remember_active, short_session_id};
 use repl::{activate_agent, compact_history, run_once_report, window_suffix};
 use repl::{apply_memorize, plan_memorize};
 
-mod slash;
+mod clear;
+mod dispatch;
+mod effort_ui;
+mod mcp_flow;
 mod observer;
 mod provider;
 mod session;
+mod slash;
 mod turn;
-mod mcp_flow;
-mod clear;
-mod dispatch;
 
-use slash::*;
+use clear::*;
+use dispatch::*;
+use effort_ui::*;
+use mcp_flow::*;
 use observer::*;
 use provider::*;
 use session::*;
+use slash::*;
 use turn::*;
-use mcp_flow::*;
-use clear::*;
-use dispatch::*;
 
 /// Show a `/schedule` report in the transcript.
 ///
@@ -91,6 +93,10 @@ mod approver_tests;
 #[path = "../test/schedule_report.rs"]
 mod schedule_report_tests;
 
+#[cfg(test)]
+#[path = "../test/compaction.rs"]
+mod compaction_tests;
+
 /// What the event loop carries between passes: the steering queue shared with a
 /// running turn, the confirmations waiting for a `y`, and the repaint flag.
 #[derive(Default)]
@@ -103,8 +109,10 @@ pub(crate) struct LoopState {
     cancel: CancelToken,
     /// An in-flight agent-form system-prompt generation.
     generation: Option<AgentGeneration>,
-    pending_skill_remove: Option<String>,
-    pending_skill_edit: Option<String>,
+    pending_skill_remove: Option<(String, commands::SkillScope)>,
+    pending_skill_edit: Option<(String, commands::SkillScope)>,
+    /// `/skill add` waiting on the project/global picker.
+    pending_skill_add: Option<String>,
     /// A `/workflow add` draft waiting for a `y` confirmation.
     pending_workflow_draft: Option<(String, commands::WorkflowDraft)>,
     /// A `/workflow edit` waiting for `$EDITOR`.
@@ -282,10 +290,14 @@ pub async fn run_chat(
     let (reader, events) = EventReader::spawn()?;
     let (updates_tx, updates) = mpsc::channel::<Update>();
 
-    let mut app = App::new(session_title(&session));
+    let mut app = App::new(effort_session_title(&session, &options));
     configure_palette(&mut app);
     publish_todos(updates_tx.clone());
     publish_decisions(updates_tx.clone());
+    let jobs_tx = updates_tx.clone();
+    tools::set_background_job_listener(Some(std::sync::Arc::new(move |message| {
+        let _ = jobs_tx.send(Update::Info(message));
+    })));
     adopt_todos_for(&session, &mut app);
     seed_history(&mut app, &history);
     // A resumed session may already carry a compaction summary; show the span it
@@ -293,15 +305,9 @@ pub async fn run_chat(
     push_compacted_boundary(store, &session, &mut app);
 
     let mut chat = ChatSession::new(
-        store,
-        session,
-        api_key,
-        options,
-        history,
-        next_seq,
-        app,
-        terminal,
+        store, session, api_key, options, history, next_seq, app, terminal,
     );
+    chat.sync_effort_status();
     let mut state = LoopState::default();
     let mut context_alert = context::ContextAlert::default();
 
@@ -309,6 +315,8 @@ pub async fn run_chat(
         .auto_compact_on_threshold(client, &updates_tx, &events, &updates, &mut context_alert)
         .await?
     {
+        tools::set_background_job_listener(None);
+        tools::clear_background_session(&chat.row().id);
         return Ok(());
     }
 
@@ -320,7 +328,16 @@ pub async fn run_chat(
         }
         dirty |= polled.changed;
 
-        if let Some(text) = state.prefill_drained(std::mem::take(&mut polled.steer_drained), chat.app()) {
+        if let Some(text) = polled.copy.take() {
+            if let Err(error) = chat.terminal().copy_text(&text) {
+                chat.warning(format!("Could not copy selection: {error}"));
+            }
+            dirty = true;
+        }
+
+        if let Some(text) =
+            state.prefill_drained(std::mem::take(&mut polled.steer_drained), chat.app())
+        {
             state.steer_queue.push(text);
         }
 
@@ -330,18 +347,21 @@ pub async fn run_chat(
             dirty = true;
         }
 
+        if let Some(id) = polled.kill_managed_job.take() {
+            match tools::with_background_owner(Some(&chat.row().id), || {
+                tools::kill_background_job(&id)
+            }) {
+                Ok(message) => chat.info(message),
+                Err(error) => chat.warning(error),
+            }
+            dirty = true;
+        }
+
         if polled.background {
             // Only reachable out of a turn, which is the one case where there is
             // no `bash` call to move. Saying so beats swallowing the key: the user
             // pressed something and deserves to know why nothing happened.
             chat.info("Ctrl-B backgrounds a running bash call; nothing is running right now.");
-            dirty = true;
-        }
-
-        if polled.toggle_mouse_capture {
-            // Ctrl-G already flipped `App::mouse_capture`; this keeps the terminal
-            // and the status line in step with it.
-            chat.apply_mouse_capture();
             dirty = true;
         }
 
@@ -363,17 +383,59 @@ pub async fn run_chat(
             .await?;
         }
 
+        if let Some(provider) = polled.pick_provider.take() {
+            if let Some(flow) = state.provider_flow.take() {
+                state.provider_flow = chat
+                    .advance_provider_picker(flow, &provider, client)
+                    .await?;
+                dirty = true;
+            }
+        }
+
+        if let Some(model) = polled.pick_provider_model.take() {
+            if let Some(flow) = state.provider_flow.take() {
+                let previous_window = chat.row().context_window;
+                state.provider_flow = chat.advance_provider_picker(flow, &model, client).await?;
+                if chat.row().context_window != previous_window {
+                    context_alert = context::ContextAlert::default();
+                }
+                dirty = true;
+            }
+        }
+
+        if polled.cancel_provider {
+            state.provider_flow = None;
+            chat.info("Provider selection cancelled.");
+            dirty = true;
+        }
+
         if let Some(model) = polled.pick_model.take() {
             dirty |= handle_model_pick(&mut chat, model, &state.models_list, &mut context_alert);
             state.models_list.clear();
+        }
+
+        if let Some(effort) = polled.pick_effort.take() {
+            dirty |= handle_effort_pick(&mut chat, effort);
         }
 
         if let Some(seq) = polled.rewind.take() {
             dirty |= handle_rewind(&mut chat, seq, &mut context_alert);
         }
 
-        if let Some(name) = state.pending_skill_edit.take() {
-            run_editor(&name, &mut chat, &reader);
+        if let Some(scope) = polled.pick_skill_scope.take() {
+            if let Some(name) = state.pending_skill_add.take() {
+                let scope = if scope == commands::SkillScope::Global {
+                    "global"
+                } else {
+                    "project"
+                };
+                create_skill(&mut chat, &name, scope, &reader);
+                dirty = true;
+            }
+        }
+
+        if let Some((name, scope)) = state.pending_skill_edit.take() {
+            run_editor(&name, scope, &mut chat, &reader);
             dirty = true;
         }
 
@@ -428,23 +490,30 @@ pub async fn run_chat(
         }
 
         {
-                let (session, api_key) = (chat.row().clone(), chat.key().to_string());
-                let app = chat.app();
-                dirty |= state.pump_generation(client, &session, api_key, app);
-            }
+            let (session, api_key) = (chat.row().clone(), chat.key().to_string());
+            let app = chat.app();
+            dirty |= state.pump_generation(client, &session, api_key, app);
+        }
 
         // A background shell finishes without any chat update, so the loop has to
         // poll for it; `tick` reports whether reaping one changed the screen.
-        dirty |= chat.app().tick();
+        let model_jobs: Vec<_> = tools::list_background_jobs_for(&chat.row().id)
+            .into_iter()
+            .map(|job| tui::ManagedJobRow {
+                id: job.id,
+                command: job.command,
+                status: job.status,
+                log: job.log,
+            })
+            .collect();
+        let app = chat.app();
+        app.apply(Update::BackgroundJobs(model_jobs));
+        dirty |= app.tick();
 
-        // The shells panel draws each job's latest output line, and a running job
-        // appends to it with no update channel — so while one runs (or the panel is
-        // open) the panel is the only thing on screen that moves, and it must be
-        // repainted. An open agent form is likewise driven by its own key handling.
-        if chat.app().running_shells() > 0
-            || chat.app().shell_picker().is_some()
-            || chat.app().agent_form().is_some()
-        {
+        // Only the open shells panel needs periodic repaints: a running job
+        // can append output without sending an update. The shell count, form
+        // edits and form generation results are already covered above.
+        if chat.app().shell_picker().is_some() && chat.app().running_shells() > 0 {
             dirty = true;
         }
 
@@ -455,10 +524,11 @@ pub async fn run_chat(
         tokio::time::sleep(Duration::from_millis(33)).await;
     }
 
+    tools::set_background_job_listener(None);
+    tools::clear_background_session(&chat.row().id);
     Ok(())
 }
-
-/// Builds the `/`-command and `@`-mention palettes from the installed commands,
+/// Builds the `/`-command and `@`-mention palettes from installed commands,
 /// skills and agents.
 fn configure_palette(app: &mut App) {
     app.set_commands(
@@ -551,6 +621,21 @@ fn handle_model_pick(
     true
 }
 
+fn handle_effort_pick(chat: &mut ChatSession<'_>, effort: String) -> bool {
+    chat.app.close_picker();
+    if chat.app.busy() {
+        chat.warning("Wait for the current turn before changing effort.");
+        return true;
+    }
+    match chat.set_effort(&effort) {
+        Ok(()) => chat
+            .app
+            .set_title(effort_session_title(&chat.session, &chat.options)),
+        Err(error) => chat.error(format!("Could not set effort: {error:#}")),
+    }
+    true
+}
+
 /// Rewinds to a stored turn and reseeds the screen from the reloaded history.
 fn handle_rewind(
     chat: &mut ChatSession<'_>,
@@ -585,12 +670,74 @@ fn handle_rewind(
     true
 }
 
+fn create_skill(chat: &mut ChatSession<'_>, name: &str, scope: &str, reader: &EventReader) {
+    let store = if scope == "global" {
+        match commands::SkillStore::default() {
+            Ok(store) => store,
+            Err(error) => {
+                chat.error(format!("Could not open global skill store: {error:#}"));
+                return;
+            }
+        }
+    } else {
+        commands::SkillStore::for_project(
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        )
+    };
+    let content = format!(
+        "---\nname: {name}\ndescription: \"\"\n---\n\n# {name}\n\nAdd your instructions here.\n"
+    );
+    match store.create(name, &content) {
+        Ok(path) => match store.edit_command(name) {
+            Ok((mut command, _)) => {
+                reader.pause();
+                let result = chat.terminal().run_external(&mut command);
+                reader.resume();
+                match result {
+                    Ok(true) => chat.info(format!("Created {scope} skill at {}.", path.display())),
+                    Ok(false) => chat.warning(format!(
+                        "Created skill at {}, but the editor exited with an error.",
+                        path.display()
+                    )),
+                    Err(error) => chat.error(format!(
+                        "Created skill at {}, but could not run editor: {error}",
+                        path.display()
+                    )),
+                }
+            }
+            Err(error) => chat.error(format!(
+                "Created skill at {}, but could not open editor: {error:#}",
+                path.display()
+            )),
+        },
+        Err(error) => chat.error(format!("Could not create skill '{}': {error:#}", name)),
+    }
+}
+
 /// Opens a skill's `SKILL.md` in the user's editor.
 ///
 /// The editor needs raw mode off and stdin, so the background reader is paused
 /// for the duration or it steals the editor's keystrokes.
-fn run_editor(name: &str, chat: &mut ChatSession<'_>, reader: &EventReader) {
-    let outcome = match commands::SkillStore::default().and_then(|store| store.edit_command(name)) {
+fn run_editor(
+    name: &str,
+    scope: commands::SkillScope,
+    chat: &mut ChatSession<'_>,
+    reader: &EventReader,
+) {
+    let store = if scope == commands::SkillScope::Project {
+        commands::SkillStore::for_project(
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        )
+    } else {
+        match commands::SkillStore::default() {
+            Ok(store) => store,
+            Err(error) => {
+                chat.error(format!("Could not open skill store: {error:#}"));
+                return;
+            }
+        }
+    };
+    let outcome = match store.edit_command(name) {
         Ok((mut command, path)) => {
             // The editor needs raw mode off and stdin, so the background reader is
             // paused for the duration or it steals the editor's keystrokes.
@@ -599,7 +746,10 @@ fn run_editor(name: &str, chat: &mut ChatSession<'_>, reader: &EventReader) {
             reader.resume();
             match result {
                 Ok(true) => format!("Edited {}.", path.display()),
-                Ok(false) => format!("The editor exited with an error while editing {}.", path.display()),
+                Ok(false) => format!(
+                    "The editor exited with an error while editing {}.",
+                    path.display()
+                ),
                 Err(error) => format!("Could not run the editor for skill '{}': {}", name, error),
             }
         }
@@ -617,11 +767,20 @@ fn run_editor(name: &str, chat: &mut ChatSession<'_>, reader: &EventReader) {
 /// Opens a saved workflow TOML in `$EDITOR`, then re-reads and re-validates it
 /// in place. The editor needs raw mode off and stdin, so the background reader
 /// is paused for the duration.
-fn run_workflow_editor(workflow: commands::Workflow, chat: &mut ChatSession<'_>, reader: &EventReader) {
-    let path = match commands::WorkflowStore::default().and_then(|store| store.workflow_path(&workflow.name)) {
+fn run_workflow_editor(
+    workflow: commands::Workflow,
+    chat: &mut ChatSession<'_>,
+    reader: &EventReader,
+) {
+    let path = match commands::WorkflowStore::default()
+        .and_then(|store| store.workflow_path(&workflow.name))
+    {
         Ok(path) => path,
         Err(error) => {
-            chat.error(format!("Could not open workflow '{}': {error:#}", workflow.name));
+            chat.error(format!(
+                "Could not open workflow '{}': {error:#}",
+                workflow.name
+            ));
             return;
         }
     };
@@ -642,15 +801,23 @@ fn run_workflow_editor(workflow: commands::Workflow, chat: &mut ChatSession<'_>,
                 Err(error) => {
                     let message = error.to_string();
                     if message.contains("does not match its filename") {
-                        format!("{message}\n  Hint: the workflow name inside the file no longer matches the filename. The file was not moved or deleted — edit the name back, or rename the file to match, then try again.")
+                        format!(
+                            "{message}\n  Hint: the workflow name inside the file no longer matches the filename. The file was not moved or deleted — edit the name back, or rename the file to match, then try again."
+                        )
                     } else {
                         format!("{message}")
                     }
                 }
             }
         }
-        Ok(false) => format!("The editor exited with an error while editing {}.", path.display()),
-        Err(error) => format!("Could not run the editor for workflow '{}': {}", workflow.name, error),
+        Ok(false) => format!(
+            "The editor exited with an error while editing {}.",
+            path.display()
+        ),
+        Err(error) => format!(
+            "Could not run the editor for workflow '{}': {}",
+            workflow.name, error
+        ),
     };
     if outcome.starts_with("Could not") {
         chat.error(outcome);

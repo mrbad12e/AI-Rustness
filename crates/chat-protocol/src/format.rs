@@ -137,13 +137,20 @@ mod tests {
 
     #[test]
     fn a_name_is_made_safe_for_the_one_provider_that_requires_it() {
-        assert_eq!(ResponseFormat::new("dream verdicts!", json!({})).name(), "dream-verdicts-");
+        assert_eq!(
+            ResponseFormat::new("dream verdicts!", json!({})).name(),
+            "dream-verdicts-"
+        );
         assert_eq!(ResponseFormat::new("", json!({})).name(), "output");
         let long = ResponseFormat::new("a".repeat(200), json!({}));
         assert_eq!(long.name().len(), MAX_NAME_CHARS);
         // Nothing that would need escaping survives, so the name cannot make a
         // provider reject an otherwise valid request.
-        assert!(long.name().chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        assert!(
+            long.name()
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        );
     }
 
     /// The cache key covers the schema: a schema-carrying request must never be
@@ -154,12 +161,18 @@ mod tests {
         let schema = json!({"type": "object"});
         let other = json!({"type": "array"});
         let strict = ResponseFormat::new("verdicts", schema.clone());
-        assert_ne!(strict.cache_key(), ResponseFormat::new("verdicts", other).cache_key());
+        assert_ne!(
+            strict.cache_key(),
+            ResponseFormat::new("verdicts", other).cache_key()
+        );
         assert_ne!(
             strict.cache_key(),
             ResponseFormat::lenient("verdicts", schema.clone()).cache_key()
         );
-        assert_ne!(strict.cache_key(), ResponseFormat::new("plan", schema).cache_key());
+        assert_ne!(
+            strict.cache_key(),
+            ResponseFormat::new("plan", schema).cache_key()
+        );
         assert_eq!(
             strict.cache_key(),
             ResponseFormat::new("verdicts", json!({"type": "object"})).cache_key()

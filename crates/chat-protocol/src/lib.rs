@@ -21,14 +21,18 @@ pub use message::{
 };
 
 #[cfg(test)]
+#[path = "../test/options.rs"]
+mod option_tests;
+
+#[cfg(test)]
 #[path = "../test/wire.rs"]
 mod wire_tests;
 pub use observer::{ChatObserver, SubagentEvent, SubagentInfo};
 pub use options::{
     DEFAULT_REQUEST_TIMEOUT_SECS, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_MAX_WAIT_SECS,
     DEFAULT_TOOL_CHOICE, MAX_REQUEST_TIMEOUT_SECS, MAX_RETRY_ATTEMPTS, MAX_RETRY_MAX_WAIT_SECS,
-    REQUEST_TIMEOUT_ENV, RETRY_ATTEMPTS_ENV, RETRY_MAX_WAIT_ENV, RetryKnob, SessionOptions,
-    ThinkingEffort,
+    REQUEST_TIMEOUT_ENV, RETRY_ATTEMPTS_ENV, RETRY_MAX_WAIT_ENV, ReasoningAdapter, RetryKnob,
+    SessionOptions, ThinkingEffort,
 };
 pub use usage::{TokenUsage, UsageTotals};
 

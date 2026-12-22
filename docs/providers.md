@@ -54,7 +54,7 @@ ignored `Retry-After`.
 2. `crates/chat/src/dialect/<name>.rs`: a plan, a JSON decoder, a `Streamer`.
    A `StreamReader`-shaped accumulation is already provided
    (`stream::Assembled`) — reuse it, or you will re-derive `started()` wrongly and a
-   half-streamed reply will be retried.
+   half-streamed reply will be retried, or an empty one will not.
 3. `wire_for` in `dialect/mod.rs`: one arm. The compiler points at it.
 4. The `Authorization` variant, if the credential is not a bearer token.
 5. If the provider spells structured output some other way, `Request::format` is
@@ -96,14 +96,19 @@ must not make a session unusable.
 
 Then it is **stored on the session row** (`sessions.dialect`, migration `013`,
 `DEFAULT 'openai'`). Request paths read the row, never the config file. That matters
-for three cases:
+when switching models or resuming a session:
 
 - A **resume** after the provider entry was edited, renamed or removed — the row is
   the authority on what the conversation was talking to.
 - `/models`, `/new` and `/clear`, which stay on the same endpoint and therefore on
   the same protocol.
-- A **fallback** (`[[fallback]]` in `.agents/config.toml`), which is the one case
-  where the protocol genuinely changes mid-session: `FallbackTarget` carries a
+- `/models` and `/provider` keep the current session. If a model becomes unavailable,
+  switch and send `continue`. The next request includes the existing conversation,
+  tool calls and results, subject to normal context limits and compaction. Switching
+  does not automatically retry the failed request. **Changing providers sends this
+  context to the new provider on the next turn.** Use `/new` before switching if
+  you don't want to share the previous transcript.
+- A **fallback** (`[[fallback]]` in `.agents/config.toml`): `FallbackTarget` carries a
   `dialect`, and the turn loop writes it to the row with the new URL. A fallback to
   Gemini from an OpenAI-compatible primary is otherwise impossible.
 - A **retired `/chat/completions`** (see [Retired chat
@@ -118,6 +123,32 @@ parent's row value rather than re-resolving.
 ---
 
 ## What each dialect translates
+
+### Chat Completions reasoning adapters
+
+`crates/chat/src/dialect/openai/reasoning.rs` translates the current session's
+thinking switch and optional effort on every request, including child sessions.
+Thinking is off, but the TUI displays the saved effort beside the switch and marks provider mapping as `requested→effective`; when thinking is off, the level is explicitly labelled saved rather than active. OpenAI
+`reasoning_effort` levels and other vendor vocabularies are model-dependent. The
+harness's canonical names are accepted only when the provider/model pair is listed
+in the effort metadata; otherwise no named effort is offered and the provider's
+own default is used.
+
+| Model | Request controls |
+| --- | --- |
+| `nvidia/nemotron-3.5-super-vl-120b-a12b` and listed local variants | `chat_template_kwargs.enable_thinking`; low and medium set `medium_effort: true`, high and above set it to false, default omits it; off disables thinking |
+| Original hybrid `Qwen/Qwen3-*` IDs listed in the adapter | `chat_template_kwargs.enable_thinking` only |
+| `deepseek-ai/DeepSeek-V3.1` (or any `deepseek` host) | `chat_template_kwargs.thinking` plus the metadata-resolved `reasoning_effort` |
+| Native OpenAI `gpt-*` models at `https://api.openai.com/v1` | `reasoning_effort` for a metadata-resolved level; off sends `none`, default omits the field |
+| Other combinations | Legacy `chat_template_kwargs.thinking`; a metadata-resolved level is also sent as `reasoning_effort` |
+
+The adapter selects the wire shape and translates the resolved level (for example, a token budget versus a provider field); it does not decide which levels a model supports. Missing entries use the provider's own default when thinking is enabled.
+
+The [Nemotron template](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16/blob/main/chat_template.jinja)
+describe template controls, not guarantees that a gateway forwards them.
+OpenAI Responses uses the metadata-resolved effort under `reasoning.effort`.
+Both streamed deltas and full messages accept `reasoning_content` and `reasoning`;
+nonempty `reasoning_content` takes precedence so duplicated text appears once.
 
 ### Anthropic Messages
 
@@ -218,6 +249,12 @@ Traps, all found by driving a real request through a loopback server:
   reports a second, unrelated failure.
 
 #### Retired chat endpoints
+
+The refusal is not always spelled `chat_completions_disabled`: some gateways return a
+generic `404 unsupported_endpoint` and put the reason only in prose ("This service only
+supports the Responses API", "does not support Chat Completions"). The detector accepts
+that when the body names chat completions or the Responses API and says the endpoint is
+unsupported/disabled; an unrelated 404 still stays an ordinary 404.
 
 When a session on `openai` gets that refusal, `run_turn` changes the session's stored
 `dialect` to `responses` (`store.update_provider`, so a resume keeps it) and retries
@@ -367,12 +404,17 @@ the header, not the key.
 ### Gateways that only answer streamed requests
 
 A second, unrelated rule of the same kind: some relays refuse non-streamed
-responses (`403 batch_processing_not_allowed`, "Error error error").
-The tool loop streams by default (`SessionOptions::stream` is `true`), so a session
-works; a **one-shot** — `/compact`, `/dream`, `/memorize`, a scheduled `propose` run,
-an agent's generated system prompt — is non-streaming by construction (`complete` and
-`complete_responses` force `stream: false`) and will be refused by such a gateway.
-The advice for that `403` says so instead of suggesting a flag that cannot help.
+requests. The refusal is not always specific — `403 batch_processing_not_allowed`
+and `"Error error error"` are two spellings, and one relay answers
+`400 {"error":{"message":"Upstream request failed","type":"upstream_error"}}`,
+which no schema or other field fallback can recognise.
+
+Every request the harness sends is streamed, including the **one-shots** —
+`/compact`, `/dream`, `/memorize`, a scheduled `propose` run, an agent's generated
+system prompt and a swarm plan. `complete` and `complete_responses` ask for a
+stream and reassemble the deltas, because a background job has no user to retry a
+refused request. Nothing has to be configured for such a relay; it is the reason
+the one-shots are not cheaper non-streamed calls.
 
 ---
 
@@ -381,12 +423,13 @@ The advice for that `403` says so instead of suggesting a flag that cannot help.
 | Where | What it pins |
 | --- | --- |
 | `crates/chat/test/chat/stream_tests.rs` | per-dialect SSE assembly: fragment keys, block indices, whole `parts`, usage from two events, error frames, positional ids |
-| `crates/chat/test/cancel/dialects.rs` | a real `run_turn` against a loopback server per protocol — path, auth header, where the system prompt went, what a tool result is keyed by, translated tool declarations, `alt=sse`, a blocked prompt; the Responses item shapes and named events; the switch when `/chat/completions` is disabled (and that an unrelated `400` is not); plus the four schema spellings, and the re-ask without a schema when one is refused |
+| `crates/chat/test/cancel/dialects.rs` | a real `run_turn` against a loopback server per protocol — path, auth header, where the system prompt went, what a tool result is keyed by, translated tool declarations, `alt=sse`, a blocked prompt; the Responses item shapes and named events; the switch when `/chat/completions` is disabled (and that an unrelated `400` is not); plus the four schema spellings, the re-ask without a schema when one is refused, and a one-shot that asks for a stream and reassembles it |
 | `crates/chat-protocol/src/dialect.rs` | the spellings, the URL guess, explicit-vs-legacy resolution, and which dialects have a Responses fallback |
 | `crates/chat-protocol/src/format.rs` | the response-format name alphabet, and that the cache key covers the schema |
 | `crates/app/test/config_dialect.rs` | the credential-file rules: legacy constant, explicit type, missing field, typo |
 | `crates/app/test/knowledge/schema.rs` | the dream schema's fields versus the parser that reads the reply |
 | `crates/store/test/store/migrations.rs` | an older database gains the column as `openai` |
+| `crates/chat/test/cancel/retry_tests.rs` | the retry policy end to end: a `429` recovers, a `Retry-After` past the clamp stops, a `401` is not retried, and a connection reset **before any delta** is re-issued |
 
 `crates/chat/test/cancel/dialects.rs` is the one to extend when a provider misbehaves:
 it asserts on the **request the server received**, which is the only way to prove
@@ -397,12 +440,14 @@ request the provider would reject.
 
 ## Adding a provider
 
-Interactive: `/provider` → `N`. The prompt asks for a name, a base URL and a key, and
-writes `"type"` from the URL's guess (`save_provider_config`): `api.anthropic.com` is
-answer enough to know which protocol to speak. A gateway that only serves
-`/responses` will still be guessed as `openai` (its URL says nothing), but the first
-turn's `400 chat_completions_disabled` switches the session automatically and
-persists `"responses"`, so a manual edit is only needed to skip one round trip.
+Interactive: `/provider` → `N`. The prompt asks for a name, a base URL, an adapter
+(OpenAI-compatible, OpenAI Responses API, Anthropic Messages, or Gemini) and a key.
+The selected adapter is saved as the provider's explicit `"type"`; it is not inferred
+from the URL. This matters for custom domains and gateways, where a base URL cannot
+reliably identify the wire protocol. Choose the adapter the endpoint speaks, not the
+vendor whose model it hosts. If the provider's `/models` request fails or lists
+nothing (some gateways refuse `/models` while serving chat), `/provider` asks for a
+model ID directly instead of ending the switch.
 
 By hand, in `~/.agents/credential/config.json`:
 
@@ -436,6 +481,44 @@ out because an explicit `openai` is how a proxy in front of a vendor-hosted mode
 keeps its own protocol. `"type": "responses"` is the spelling for a gateway whose
 `/chat/completions` is gone or unhelpful; it cannot be inferred from a URL, so it has
 to be explicit or discovered by the automatic switch.
+
+## Per-model thinking levels
+
+Optional capability metadata can be kept in `~/.agents/api.json` or `~/.agents/efforts.json`,
+`<project>/.agents/efforts.json`, or a project-root `api.json`. The provider key is the
+provider name in `~/.agents/credential/config.json`, and model keys must exactly match
+the IDs returned by that provider's `/models` endpoint (or entered manually). This is a
+lookup map: selecting `/provider`, then a model, then `/effort` uses the selected
+provider/model pair to find its configured levels.
+
+The compact direct-map format is recommended for `api.json`:
+
+```json
+{
+  "localhost": {
+    "models": {
+      "my-model": { "efforts": ["low", "high"] }
+    }
+  },
+  "localhost-2": {
+    "models": {
+      "another-model": { "efforts": ["minimal", "xhigh"] }
+    }
+  }
+}
+```
+
+The older wrapped format (`{"providers": { ... }}`) remains accepted. Optional `docs`
+URLs may be added to a model entry. Project entries override matching user entries.
+
+Valid levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. The
+registry controls TUI picker choices and status descriptions, and is authoritative for
+named effort levels. Wire translation remains adapter-specific. Missing entries offer no
+named levels: thinking can still be enabled, but the provider's own default is used.
+Public catalogs such as
+[models.dev](https://models.dev/api.json) and [OpenRouter's model catalog](https://openrouter.ai/api/v1/models)
+expose reasoning metadata, but their IDs and vocabularies may not match a configured
+endpoint. Check the linked provider/model documentation before adding entries.
 
 `/doctor` reports the sandbox, the provider config, the database, MCP manifests and
 model reachability; a provider whose base URL is not `http(s)` is a failed check, and

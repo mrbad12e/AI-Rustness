@@ -69,7 +69,6 @@ fn agent_form_starts_at_name_and_steps_through() {
     assert!(app.agent_form().is_none());
 }
 
-
 #[test]
 fn agent_form_cancel_removes_it() {
     let mut app = App::new("test");
@@ -78,7 +77,6 @@ fn agent_form_cancel_removes_it() {
     app.cancel_agent_form();
     assert!(app.agent_form().is_none());
 }
-
 
 #[test]
 fn agent_form_rejects_invalid_name() {
@@ -90,7 +88,6 @@ fn agent_form_rejects_invalid_name() {
     assert_eq!(form.step, AgentFormStep::Name);
     assert!(form.error.is_some());
 }
-
 
 #[test]
 fn agent_form_rendered_in_terminal() {
@@ -112,7 +109,6 @@ fn agent_form_rendered_in_terminal() {
     assert!(rendered.contains("reviews code"));
     assert!(rendered.contains("Review carefully."));
 }
-
 
 #[test]
 fn agent_form_is_a_dedicated_screen_with_a_field_cursor() {
@@ -137,9 +133,15 @@ fn agent_form_is_a_dedicated_screen_with_a_field_cursor() {
 
     // Header row 0, top border 1, label 2, field 3; the `❯ ` prefix is two
     // columns after the box border, so the cursor follows the typed name.
-    assert_eq!(cursor, Cursor { x: 12, y: 3, visible: true });
+    assert_eq!(
+        cursor,
+        Cursor {
+            x: 12,
+            y: 3,
+            visible: true
+        }
+    );
 }
-
 
 #[test]
 fn agent_form_description_accepts_shift_enter_newlines() {
@@ -162,7 +164,6 @@ fn agent_form_description_accepts_shift_enter_newlines() {
     assert_eq!(form.description, "first line\nsecond line");
 }
 
-
 #[test]
 fn agent_form_review_wraps_long_description_and_prompt() {
     let mut app = App::new("test");
@@ -170,16 +171,14 @@ fn agent_form_review_wraps_long_description_and_prompt() {
     app.set_input("agent");
     app.handle_key(key(KeyCode::Enter)); // name -> description
 
-    let description =
-        "This description is long enough that it must wrap across several rows inside \
+    let description = "This description is long enough that it must wrap across several rows inside \
          the review panel instead of being clipped at the right edge.";
     app.set_input(description);
     app.handle_key(key(KeyCode::Enter)); // description -> model
     app.handle_key(key(KeyCode::Enter)); // blank model -> provider
     app.handle_key(key(KeyCode::Enter)); // blank provider -> generate
 
-    let prompt =
-        "You are a careful reviewer. Inspect the diff, run the tests, and report every \
+    let prompt = "You are a careful reviewer. Inspect the diff, run the tests, and report every \
          problem you find in a concise list.\nEnd marker.";
     app.set_agent_generated_prompt(prompt);
 
@@ -192,7 +191,6 @@ fn agent_form_review_wraps_long_description_and_prompt() {
     assert!(rendered.contains("right edge."));
     assert!(rendered.contains("End marker."));
 }
-
 
 #[test]
 fn agent_form_review_owns_the_screen() {
@@ -217,7 +215,6 @@ fn agent_form_review_owns_the_screen() {
     assert!(!rendered.contains("Type a message…"));
 }
 
-
 #[test]
 fn agent_form_back_navigation_keeps_the_prompt_editable() {
     let mut app = App::new("test");
@@ -233,7 +230,6 @@ fn agent_form_back_navigation_keeps_the_prompt_editable() {
     assert_eq!(app.input(), "generated prompt");
 }
 
-
 #[test]
 fn agent_form_default_permissions_are_basic_commands_with_an_ask_catch_all() {
     let mut app = App::new("test");
@@ -248,9 +244,9 @@ fn agent_form_default_permissions_are_basic_commands_with_an_ask_catch_all() {
             .any(|rule| rule.pattern == "git" && rule.is_allow())
     );
     assert!(
-        form.permissions.iter().any(|rule| {
-            rule.pattern == "*" && rule.decision == permissions::Decision::Ask
-        })
+        form.permissions
+            .iter()
+            .any(|rule| { rule.pattern == "*" && rule.decision == permissions::Decision::Ask })
     );
     assert!(
         !form
@@ -260,7 +256,6 @@ fn agent_form_default_permissions_are_basic_commands_with_an_ask_catch_all() {
         "cargo must not be pre-approved for a new agent"
     );
 }
-
 
 #[test]
 fn agent_form_permissions_toggle_and_save() {
@@ -290,7 +285,6 @@ fn agent_form_permissions_toggle_and_save() {
     assert!(!agent.permissions[1].is_allow());
 }
 
-
 #[test]
 fn agent_form_allow_all_clears_rules_and_toggles_back() {
     let mut app = App::new("test");
@@ -318,7 +312,6 @@ fn agent_form_allow_all_clears_rules_and_toggles_back() {
     assert!(agent.permissions.is_empty());
 }
 
-
 #[test]
 fn agent_form_done_is_not_cancelled_by_a_stray_key() {
     // A second Enter can arrive in the same input batch as the one that
@@ -339,7 +332,6 @@ fn agent_form_done_is_not_cancelled_by_a_stray_key() {
     assert!(app.take_agent_form().is_some());
 }
 
-
 #[test]
 fn agent_form_esc_cancels() {
     let mut app = App::new("test");
@@ -349,7 +341,6 @@ fn agent_form_esc_cancels() {
     assert_eq!(app.handle_key(key(KeyCode::Esc)), None);
     assert!(app.agent_form().is_none());
 }
-
 
 #[test]
 fn agent_form_needs_generation_flag() {
@@ -365,5 +356,3 @@ fn agent_form_needs_generation_flag() {
 }
 
 // ------------------------------------------------------- `@` mention palette
-
-

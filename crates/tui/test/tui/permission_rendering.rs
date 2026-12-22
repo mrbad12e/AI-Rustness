@@ -105,7 +105,6 @@ fn permission_band_docks_above_the_composer_instead_of_floating() {
     );
 }
 
-
 #[test]
 fn permission_band_keeps_the_call_and_the_keys_when_the_band_is_clipped() {
     // A long command wraps past what a short terminal can give the band. The
@@ -121,10 +120,12 @@ fn permission_band_keeps_the_call_and_the_keys_when_the_band_is_clipped() {
     let screen = draw_screen(&mut app, 60, 10);
 
     assert!(screen.contains("Permission required"), "{screen}");
-    assert!(screen.contains("bash: command very-long-argument"), "{screen}");
+    assert!(
+        screen.contains("bash: command very-long-argument"),
+        "{screen}"
+    );
     assert!(screen.contains("deny"), "the deny key survives: {screen}");
 }
-
 
 #[test]
 fn the_interpreter_warning_outranks_the_rest_of_a_long_command() {
@@ -154,7 +155,6 @@ fn the_interpreter_warning_outranks_the_rest_of_a_long_command() {
     );
 }
 
-
 #[test]
 fn a_long_command_wraps_instead_of_being_clipped() {
     // Asking about a long command is the normal case, and the tail of the
@@ -171,7 +171,6 @@ fn a_long_command_wraps_instead_of_being_clipped() {
         "every segment of the command is drawn: {screen}"
     );
 }
-
 
 #[test]
 fn the_permission_band_leaves_pickers_floating() {

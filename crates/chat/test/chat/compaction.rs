@@ -32,6 +32,7 @@ fn resumed_history_replays_the_compaction_summary() {
         &messages,
         &PromptParts {
             launch_dir: "/tmp",
+            global_instructions: "",
             memory: "",
             handoff: "",
         },
@@ -59,5 +60,3 @@ fn resumed_history_replays_the_compaction_summary() {
     );
     assert_eq!(history[2].content.as_deref(), Some("new question"));
 }
-
-

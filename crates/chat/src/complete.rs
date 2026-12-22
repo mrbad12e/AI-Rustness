@@ -1,10 +1,17 @@
 //! One-shot, tool-less completion used for background work such as compaction.
 //!
-//! Unlike [`crate::run_turn`], this never streams, never calls tools, and never
-//! persists anything: it sends the given messages and returns the assistant
-//! text. Compaction itself goes through [`crate::complete_responses`], which
-//! posts to the Responses API; this stays for callers that already have a
-//! message list (the TUI's agent-system-prompt generation).
+//! Unlike [`crate::run_turn`], this never calls tools and never persists
+//! anything: it sends the given messages and returns the assistant text.
+//! Compaction itself goes through [`crate::complete_responses`], which posts to
+//! the Responses API; this stays for callers that already have a message list
+//! (the TUI's agent-system-prompt generation).
+//!
+//! It **streams and reassembles**. A request that ends in one body would be
+//! cheaper to decode, but a growing number of relays refuse non-streamed
+//! requests outright — one answers `400 {"type":"upstream_error"}` with no
+//! field to blame — and a one-shot has no user to ask for a retry. Streaming is
+//! what the interactive turn already does, so the one-shots present the same
+//! shape to the provider.
 //!
 //! It speaks whatever dialect the session is on. That is not a detail: this path
 //! generates an agent's system prompt and (through `/dream` and `/memorize`'s
@@ -12,7 +19,7 @@
 //! endpoint that could not complete anything here would silently lose those
 //! features.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use chat_protocol::{ChatMessage, ChatObserver, Dialect, ResponseFormat, SessionOptions};
 use reqwest::Client;
 use store::Session;
@@ -57,9 +64,11 @@ pub async fn complete(
     let options = SessionOptions::from_json(&session.options_json).with_retry_overrides_from_env();
     let dialect = Dialect::parse(&session.dialect);
     let wire = dialect::wire_for(dialect);
-    // Tool-less and non-streaming by construction: a system prompt is one string and
-    // a streamed one would only be reassembled. The plan is rebuilt per wire and per
-    // schema, so a retry cannot re-send a body built for another protocol.
+    // Tool-less by construction. Streamed because a relay can refuse a request
+    // that asks for one body, and this one-shot has no user to retry it: the
+    // streamer reassembles the deltas into the same string the caller wants. The
+    // plan is rebuilt per wire and per schema, so a retry cannot re-send a body
+    // built for another protocol.
     let send = |wire: &dyn dialect::Wire, format: Option<&ResponseFormat>| {
         dialect::dialect_plan(
             wire,
@@ -67,7 +76,7 @@ pub async fn complete(
             session.base_url.trim_end_matches('/'),
             messages,
             &SessionOptions {
-                stream: false,
+                stream: true,
                 thinking: false,
                 ..options.clone()
             },
@@ -99,9 +108,10 @@ pub async fn complete(
 
     let mut asked = format;
     let mut active_wire = wire;
-    let mut plan = send(active_wire, asked)
-        .map_err(|failure| anyhow!(failure.message("chat request")))?;
+    let mut plan =
+        send(active_wire, asked).map_err(|failure| anyhow!(failure.message("chat request")))?;
     let mut attempt_stream = send_one(client, &*plan, active_wire, &options, cancel).await;
+
     if let (Err(failure), Some(_)) = (&attempt_stream, asked)
         && dialect::format_rejected(failure)
     {
@@ -169,7 +179,7 @@ async fn send_one(
             request
         },
         wire,
-        false,
+        true,
         false,
         &mut Silent,
         options,

@@ -22,11 +22,18 @@ pub struct TokenUsage {
     /// counts it (OpenAI-compatible APIs do).
     #[serde(default)]
     pub output: u64,
+    /// Optional diagnostic breakdown. Never add it to the billable total.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<u64>,
 }
 
 impl TokenUsage {
     pub fn new(input: u64, output: u64) -> Self {
-        Self { input, output }
+        Self {
+            input,
+            output,
+            reasoning: None,
+        }
     }
 
     pub fn total(&self) -> u64 {
@@ -45,6 +52,9 @@ impl TokenUsage {
     pub fn merge(&mut self, other: TokenUsage) {
         self.input = self.input.saturating_add(other.input);
         self.output = self.output.saturating_add(other.output);
+        if let Some(tokens) = other.reasoning {
+            self.reasoning = Some(self.reasoning.unwrap_or_default().saturating_add(tokens));
+        }
     }
 }
 

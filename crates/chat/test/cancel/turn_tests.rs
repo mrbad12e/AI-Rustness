@@ -70,7 +70,10 @@ async fn a_cancelled_batch_leaves_no_unanswered_tool_call() {
     .await
     .expect("a cancelled turn is not an error");
 
-    assert!(report.cancelled, "the report must say the turn was cancelled");
+    assert!(
+        report.cancelled,
+        "the report must say the turn was cancelled"
+    );
     assert_eq!(observer.seen, 1, "only the first tool call may start");
 
     // The persisted transcript: the assistant row's three calls each answered.
@@ -134,6 +137,80 @@ async fn a_cancelled_batch_leaves_no_unanswered_tool_call() {
     );
 }
 
+/// A provider cannot execute a tool that was not offered to this turn.
+/// Even if the provider returns an invented name, the call is answered and
+/// persisted as an error instead of falling through to tool dispatch.
+#[tokio::test]
+async fn an_unoffered_tool_call_is_rejected_and_persisted() {
+    let calls = r#"[
+        {"id":"unknown-1","type":"function","function":{"name":"not_a_tool","arguments":"{}"}}
+    ]"#;
+    let base_url = serve_one_tool_round(calls);
+    let db = std::env::temp_dir().join(format!(
+        "chat-unoffered-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut store = store::Store::open(&db).unwrap();
+    let _cleanup = ScratchDb(db);
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let mut session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &[],
+            ..store::NewSession::default()
+        })
+        .unwrap();
+    let mut history = vec![ChatMessage::new(Role::USER, "go")];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    let mut observer = CancelOnFirstTool {
+        token: cancel.clone(),
+        seen: 0,
+    };
+    let mut approver = permissions::DenyApprover;
+    run_turn_with(
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &["list_dir".to_string()],
+        &cancel,
+        None,
+    )
+    .await
+    .expect("an unoffered tool is a tool error, not a turn error");
+    assert_eq!(
+        observer.seen, 1,
+        "the attempted call is reported to observers"
+    );
+
+    let loaded = store.load_session(&session.id).unwrap();
+    let results: Vec<_> = loaded
+        .messages
+        .iter()
+        .filter(|message| message.role == "tool")
+        .collect();
+    assert_eq!(results.len(), 1, "one call needs one persisted result");
+    assert_eq!(results[0].tool_call_id.as_deref(), Some("unknown-1"));
+    let content = results[0].content.as_deref().unwrap_or_default();
+    assert!(content.contains("not_a_tool"), "{content}");
+    assert!(content.contains("not offered for this turn"), "{content}");
+}
 
 /// A failed model request must come back as `Ok` *carrying the reason*.
 ///
@@ -209,7 +286,6 @@ async fn a_failed_request_is_an_ok_turn_that_says_why() {
         "the provider's own message must survive: {failure:?}"
     );
 }
-
 
 /// A wide retry budget must not defeat Esc.
 ///
@@ -294,5 +370,3 @@ async fn a_cancel_interrupts_the_wait_between_attempts() {
         "an interrupted wait must say so rather than looking like a provider error: {failure:?}"
     );
 }
-
-

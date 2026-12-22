@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn to_tool_text_appends_run_notes_digest() {
     let report = SubagentReport {
+        diagnostics: String::new(),
         session_id: "s".to_string(),
         agent: "explorer".to_string(),
         model: "m".to_string(),
@@ -26,7 +27,6 @@ fn to_tool_text_appends_run_notes_digest() {
     assert!(answer < digest_at, "the digest follows the answer: {text}");
 }
 
-
 #[test]
 fn compose_subagent_prompt_includes_established_notes_block() {
     let parent = parent_session(vec![]);
@@ -38,13 +38,18 @@ fn compose_subagent_prompt_includes_established_notes_block() {
         dialect: chat_protocol::Dialect::OpenAi,
         agent: "explorer".to_string(),
         system_prompt: "You explore code.".to_string(),
+        global_instructions: String::new(),
         skills: String::new(),
         permissions: vec![],
+        thinking: None,
+        effort: None,
     };
-    let request = SubagentRequest::parse(&json!({"task": "find the parser"})).unwrap();
+    let request =
+        SubagentRequest::parse(&json!({"agent": "explorer", "task": "find the parser"})).unwrap();
     let notes = vec![digest("src/parse.rs", "the tokenizer is hand-written")];
 
-    let with_notes = compose_subagent_prompt(&parent, &target, &["grep"], &request, &notes, notes.len());
+    let block = render_run_notes(&notes, notes.len());
+    let with_notes = compose_subagent_prompt(&parent, &target, &["grep"], &request, &block);
     assert!(
         with_notes.contains("Already established this run:"),
         "a child must be told what the run already knows: {with_notes}"
@@ -53,12 +58,11 @@ fn compose_subagent_prompt_includes_established_notes_block() {
 
     // Nothing recorded: the section is absent rather than empty, so a first
     // child's prompt is not padded with a header for an empty list.
-    let without = compose_subagent_prompt(&parent, &target, &["grep"], &request, &[], 0);
+    let without = compose_subagent_prompt(&parent, &target, &["grep"], &request, "");
     assert!(!without.contains("Already established this run:"));
 }
 
 // ------------------------------------------------------------------ the prompt
-
 
 #[test]
 fn the_child_prompt_frames_the_run_and_names_its_tools() {
@@ -71,11 +75,15 @@ fn the_child_prompt_frames_the_run_and_names_its_tools() {
         dialect: chat_protocol::Dialect::OpenAi,
         agent: "explorer".to_string(),
         system_prompt: "You explore code.".to_string(),
+        global_instructions: String::new(),
         skills: String::new(),
         permissions: vec![],
+        thinking: None,
+        effort: None,
     };
-    let request = SubagentRequest::parse(&json!({"task": "find the parser"})).unwrap();
-    let prompt = compose_subagent_prompt(&parent, &target, &["read_file", "grep"], &request, &[], 0);
+    let request =
+        SubagentRequest::parse(&json!({"agent": "explorer", "task": "find the parser"})).unwrap();
+    let prompt = compose_subagent_prompt(&parent, &target, &["read_file", "grep"], &request, "");
 
     // The persona comes first, as the child's own instructions.
     assert!(prompt.starts_with("You explore code."));
@@ -97,18 +105,23 @@ fn the_child_prompt_frames_the_run_and_names_its_tools() {
     // A child's TODO list is its own; sharing it was the bug that merged an
     // explorer's checklist into the leader's plan.
     assert!(prompt.contains("belongs to this sub-session"), "{prompt}");
-    assert!(!prompt.contains("list is shared with the leader"), "{prompt}");
+    assert!(
+        !prompt.contains("list is shared with the leader"),
+        "{prompt}"
+    );
     // A denial must be presented as final. A child that reads "permission
     // denied" as a transient error re-asks, and each re-ask is a paid request:
     // one delegation spent four requests in three seconds that way and the
     // burst tripped the provider's rate limit, killing the run.
     assert!(prompt.contains("Tool refusals are final"), "{prompt}");
     assert!(prompt.contains("do not call it again"), "{prompt}");
+    assert!(prompt.contains("Group independent tool calls"));
+    assert!(prompt.contains("follow any required ordering"));
+    assert!(prompt.contains("subject to permission checks"));
 }
 
-
 #[test]
-fn a_persona_less_child_gets_a_standalone_prompt() {
+fn an_agent_with_empty_instructions_gets_a_standalone_prompt() {
     let parent = parent_session(vec![]);
     let target = SubagentTarget {
         provider: "test".to_string(),
@@ -116,17 +129,19 @@ fn a_persona_less_child_gets_a_standalone_prompt() {
         api_key: String::new(),
         model: "model-a".to_string(),
         dialect: chat_protocol::Dialect::OpenAi,
-        agent: String::new(),
+        agent: "explorer".to_string(),
         system_prompt: String::new(),
+        global_instructions: String::new(),
         skills: String::new(),
         permissions: vec![],
+        thinking: None,
+        effort: None,
     };
-    let request = SubagentRequest::parse(&json!({"task": "t"})).unwrap();
-    let prompt = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[], 0);
+    let request = SubagentRequest::parse(&json!({"agent": "explorer", "task": "t"})).unwrap();
+    let prompt = compose_subagent_prompt(&parent, &target, &["read_file"], &request, "");
     // Without an agent there is still an identity, not an empty system prompt.
     assert!(prompt.starts_with("You are a sub-agent"));
 }
-
 
 #[test]
 fn the_child_prompt_names_installed_skills_when_the_host_supplies_them() {
@@ -142,23 +157,28 @@ fn the_child_prompt_names_installed_skills_when_the_host_supplies_them() {
         dialect: chat_protocol::Dialect::OpenAi,
         agent: "explorer".to_string(),
         system_prompt: "You explore code.".to_string(),
+        global_instructions: String::new(),
         skills: String::new(),
         permissions: vec![],
+        thinking: None,
+        effort: None,
     };
-    let request = SubagentRequest::parse(&json!({"task": "t"})).unwrap();
+    let request = SubagentRequest::parse(&json!({"agent": "explorer", "task": "t"})).unwrap();
 
     // Nothing installed / not supplied: absent rather than an empty section.
-    let plain = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[], 0);
+    let plain = compose_subagent_prompt(&parent, &target, &["read_file"], &request, "");
     assert!(!plain.contains("Installed skills"), "{plain}");
 
-    target.skills = "Installed skills live in `/home/x/.agents/skills` as `<name>/SKILL.md`."
-        .to_string();
-    let with_skills = compose_subagent_prompt(&parent, &target, &["read_file"], &request, &[], 0);
-    assert!(with_skills.contains("/home/x/.agents/skills"), "{with_skills}");
+    target.skills =
+        "Installed skills live in `/home/x/.agents/skills` as `<name>/SKILL.md`.".to_string();
+    let with_skills = compose_subagent_prompt(&parent, &target, &["read_file"], &request, "");
+    assert!(
+        with_skills.contains("/home/x/.agents/skills"),
+        "{with_skills}"
+    );
 }
 
 // ------------------------------------------------------------------ the host
-
 
 #[test]
 fn a_missing_host_refuses_rather_than_granting_more() {
@@ -166,9 +186,7 @@ fn a_missing_host_refuses_rather_than_granting_more() {
     // back to an unrestricted child would be worse than failing.
     let host = NoSubagentHost;
     let parent = parent_session(vec![]);
-    let request = SubagentRequest::parse(&json!({"task": "t"})).unwrap();
+    let request = SubagentRequest::parse(&json!({"agent": "explorer", "task": "t"})).unwrap();
     let error = host.resolve(&request, &parent).unwrap_err();
     assert!(format!("{error:#}").contains("delegation is not available"));
 }
-
-

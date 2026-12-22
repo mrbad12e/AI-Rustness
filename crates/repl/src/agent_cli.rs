@@ -1,5 +1,49 @@
 use super::*;
 
+/// The rules an activated agent runs under in this session.
+///
+/// The agent's own rules are bounded by the session's current rules, the same
+/// way a delegated child is bounded: activating a persona cannot drop the
+/// session's existing denies, and `bounded_rules` carries the launch-directory
+/// path scope in front of the blanket `/**` deny so relative patterns still
+/// match the resolved absolute paths `chat::run_turn` checks.
+///
+/// Two cases stay outside that composition:
+///
+/// - An empty agent rule list means "no restrictions" (the empty-policy trap),
+///   not "inherit the session's rules".
+/// - A session whose own rules cannot read its launch directory is a snapshot
+///   saved by an older activation (the blanket `/**` deny without the absolute
+///   cwd grant). Bounding against it would propagate that deny to the new
+///   persona and every child it delegates to, so the launch-directory scope
+///   comes from the default profile instead.
+fn activation_rules(agent: &agents::Agent, session: &Session) -> Vec<permissions::Rule> {
+    if agent.permissions.is_empty() {
+        return Vec::new();
+    }
+    if session.permissions.is_empty() {
+        return agent.permissions.clone();
+    }
+    let parent = if workspace_readable(&session.permissions, &session.cwd) {
+        session.permissions.clone()
+    } else {
+        permissions::default_session_rules(&session.cwd)
+    };
+    permissions::bounded_rules(&parent, &agent.permissions, &session.cwd)
+}
+
+fn workspace_readable(rules: &[permissions::Rule], cwd: &str) -> bool {
+    if cwd.is_empty() {
+        return true;
+    }
+    let policy = permissions::Policy::new().with_rules(rules.to_vec());
+    let probe = permissions::Action::read_file(format!("{}/probe", cwd.trim_end_matches('/')));
+    policy
+        .allows(&probe)
+        .map(|verdict| verdict == permissions::Verdict::Allowed)
+        .unwrap_or(false)
+}
+
 /// Applies an activated agent to the current session. Returns `false` when the
 /// agent could not be applied (for example it does not exist).
 ///
@@ -19,9 +63,10 @@ pub fn activate_agent(
     store: &mut Store,
     observer: &mut dyn ChatObserver,
 ) -> Result<bool> {
-    let agent_store = AgentStore::open()?;
-    let agent = match agent_store.get(agent_name)? {
-        Some(agent) => agent,
+    let project_root = std::path::Path::new(&current_session.cwd);
+    let global_store = AgentStore::open()?;
+    let agent = match AgentStore::resolve(project_root, &global_store, agent_name)? {
+        Some((agent, _scope)) => agent,
         None => {
             observer.warning(&format!("Agent '{}' not found.", agent_name));
             return Ok(false);
@@ -38,6 +83,7 @@ pub fn activate_agent(
         .unwrap_or_else(|| current_session.model.clone());
     let provider_changed = target_provider != current_session.provider;
     let model_changed = target_model != current_session.model;
+    let rules = activation_rules(&agent, current_session);
 
     if provider_changed || model_changed {
         // A dialect switch follows the provider: an agent that names a provider
@@ -77,8 +123,8 @@ pub fn activate_agent(
             options_json: &options.to_json(),
             // The old window belongs to a different model/provider.
             context_window: 0,
-            // The agent's rules define the new session's policy.
-            permissions: &agent.permissions,
+            // The agent's rules, bounded by the session's and scoped to cwd.
+            permissions: &rules,
             ..NewSession::default()
         })?;
         if let Some(key) = new_key {
@@ -97,11 +143,12 @@ pub fn activate_agent(
             new_session.provider
         ));
         *current_session = new_session;
-        let (launch_dir, memory, handoff) = crate::prompt_parts(store);
+        let (launch_dir, global_instructions, memory, handoff) = crate::prompt_parts(store);
         *history = initial_history(
             current_session,
             &chat::PromptParts {
                 launch_dir: &launch_dir,
+                global_instructions: &global_instructions,
                 memory: &memory,
                 handoff: &handoff,
             },
@@ -112,16 +159,17 @@ pub fn activate_agent(
 
     store.update_system_prompt(&current_session.id, &agent.system_prompt)?;
     current_session.system_prompt = agent.system_prompt.clone();
-    // The agent also defines the tool policy; an empty rule list means the
-    // agent places no restrictions on the session.
-    store.update_permissions(&current_session.id, &agent.permissions)?;
-    current_session.permissions = agent.permissions.clone();
+    // The agent also defines the tool policy, bounded by the session's rules;
+    // an empty agent list means it places no restrictions on the session.
+    store.update_permissions(&current_session.id, &rules)?;
+    current_session.permissions = rules.clone();
     // Rebuild the system message rather than overwriting it with the bare prompt:
     // the generated launch-directory and memory sections must survive an agent
     // activation.
-    let (launch_dir, memory, handoff) = crate::prompt_parts(store);
+    let (launch_dir, global_instructions, memory, handoff) = crate::prompt_parts(store);
     let parts = chat::PromptParts {
         launch_dir: &launch_dir,
+        global_instructions: &global_instructions,
         memory: &memory,
         handoff: &handoff,
     };
@@ -240,4 +288,3 @@ pub fn window_suffix(window: Option<usize>) -> String {
         None => String::new(),
     }
 }
-

@@ -72,4 +72,3 @@ pub async fn compact_history(
     ));
     Ok(())
 }
-

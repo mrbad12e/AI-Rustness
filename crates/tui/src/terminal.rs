@@ -1,16 +1,19 @@
 //! Terminal lifecycle: raw mode, alternate screen, and drawing.
 
-use std::io::{self, Stdout};
+use std::io::{self, BufWriter, Stdout, Write};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
+#[cfg(not(windows))]
+use crossterm::event::{
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, size,
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, size,
 };
-use crossterm::style::Print;
 use crossterm::{execute, queue};
 
 use crate::app::App;
@@ -19,31 +22,23 @@ use crate::render;
 /// Owns the terminal for the lifetime of the TUI. Dropping it restores the
 /// previous screen and cooked input mode, including on `?`/panic unwinds.
 pub struct Terminal {
-    out: Stdout,
+    out: BufWriter<Stdout>,
 }
 
 impl Terminal {
     pub fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
-        let mut out = io::stdout();
-        if let Err(error) = execute!(
-            out,
-            EnterAlternateScreen,
-            EnableBracketedPaste
-        ) {
+        let mut out = BufWriter::with_capacity(64 * 1024, io::stdout());
+        if let Err(error) = activate_sequence(&mut out) {
             restore_sequence(&mut out);
             let _ = disable_raw_mode();
             return Err(error);
         }
-        // Not crossterm's: its sequence also requests any-motion tracking.
-        mouse_capture_sequence(&mut out, true)?;
         #[cfg(not(windows))]
         {
             let _ = execute!(
                 out,
-                PushKeyboardEnhancementFlags(
-                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                )
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
             );
         }
         Ok(Self { out })
@@ -51,23 +46,17 @@ impl Terminal {
 
     pub fn draw(&mut self, app: &mut App) -> io::Result<()> {
         let (width, height) = size()?;
-        queue!(self.out, Hide)?;
-        let cursor = render::draw(&mut self.out, app, width, height)?;
-        if cursor.visible {
-            queue!(self.out, MoveTo(cursor.x, cursor.y), Show)?;
-        }
-        io::Write::flush(&mut self.out)
+        draw_frame(&mut self.out, app, width, height)
     }
 
-    /// Enables or disables terminal mouse reporting. Disabling it hands drag
-    /// selection back to the emulator, which is how Ctrl-G selects transcript text.
-    pub fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
-        mouse_capture_sequence(&mut self.out, enabled)?;
-        io::Write::flush(&mut self.out)
+    /// Copy selected text to the terminal emulator clipboard using OSC 52.
+    /// This works in common local terminals and over SSH/tmux when clipboard
+    /// forwarding is enabled, and avoids invoking any shell command.
+    pub fn copy_text(&mut self, text: &str) -> io::Result<()> {
+        write_clipboard(&mut self.out, text)?;
+        self.out.flush()
     }
 
-    /// Runs an interactive external command by handing the terminal back to it,
-    /// then restores the TUI.
     pub fn run_external(&mut self, command: &mut std::process::Command) -> io::Result<bool> {
         restore_sequence(&mut self.out);
         io::Write::flush(&mut self.out)?;
@@ -76,15 +65,12 @@ impl Terminal {
         let success = command.status().map(|status| status.success());
 
         enable_raw_mode()?;
-        execute!(self.out, EnterAlternateScreen, EnableBracketedPaste)?;
-        mouse_capture_sequence(&mut self.out, true)?;
+        activate_sequence(&mut self.out)?;
         #[cfg(not(windows))]
         {
             let _ = execute!(
                 self.out,
-                PushKeyboardEnhancementFlags(
-                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                )
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
             );
         }
         success
@@ -98,27 +84,53 @@ impl Drop for Terminal {
     }
 }
 
-/// Mouse reporting modes, deliberately not crossterm's `EnableMouseCapture`:
-/// that also turns on `?1003h` any-motion tracking, and every motion event used
-/// to force a full transcript relayout.
-pub(crate) fn mouse_capture_sequence(
-    out: &mut impl io::Write,
-    enabled: bool,
+pub(crate) fn draw_frame(
+    out: &mut impl Write,
+    app: &mut App,
+    width: u16,
+    height: u16,
 ) -> io::Result<()> {
-    if enabled {
-        execute!(out, Print("\x1b[?1000h\x1b[?1002h\x1b[?1006h"))
-    } else {
-        execute!(out, DisableMouseCapture)
-    }
+    let frame = (|| {
+        queue!(out, BeginSynchronizedUpdate, Hide)?;
+        let cursor = render::draw(out, app, width, height)?;
+        if cursor.visible {
+            queue!(out, MoveTo(cursor.x, cursor.y), Show)?;
+        }
+        Ok(())
+    })();
+    let end = execute!(out, EndSynchronizedUpdate);
+    frame.and(end)
 }
 
-/// Undoes [`Terminal::enter`]. `DisableMouseCapture` matters: left on, the shell
-/// echoes pointer reports as literal `35;x;yM` text once cooked mode is back.
-pub(crate) fn restore_sequence(out: &mut impl io::Write) {
+/// Writes the OSC 52 clipboard escape sequence to `out`.
+pub(crate) fn write_clipboard(out: &mut impl Write, text: &str) -> io::Result<()> {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    queue!(
+        out,
+        crossterm::style::Print(format!("\x1b]52;c;{encoded}\x07"))
+    )
+}
+
+/// Enters the alternate screen and enables input modes for the TUI.
+pub(crate) fn activate_sequence(out: &mut impl Write) -> io::Result<()> {
+    execute!(
+        out,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableMouseCapture
+    )
+}
+
+/// Undoes the terminal setup. Mouse reporting is enabled while the TUI is active
+/// so clicks can toggle transcript sections; terminal emulators conventionally
+/// reserve Shift-drag for text selection while mouse reporting is enabled.
+pub(crate) fn restore_sequence(out: &mut impl Write) {
     #[cfg(not(windows))]
     let _ = execute!(out, PopKeyboardEnhancementFlags);
     let _ = execute!(
         out,
+        EndSynchronizedUpdate,
         DisableMouseCapture,
         DisableBracketedPaste,
         Show,

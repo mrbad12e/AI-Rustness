@@ -34,8 +34,8 @@
 //! [`Approver::admin_interactive`], whose default is `false` for the same reason.
 
 use chat_protocol::ChatObserver;
-use permissions::admin::{AdminContext, AdminMode, AdminOutcome, AdminRequest, AdminSettings};
 use permissions::Approver;
+use permissions::admin::{AdminContext, AdminMode, AdminOutcome, AdminRequest, AdminSettings};
 use store::Store;
 
 use crate::cancel::CancelToken;
@@ -110,7 +110,7 @@ pub(crate) async fn answer(
                     "a privileged request must name a 'command'; the request was refused \
                      before anything ran"
                         .to_string(),
-                )
+                );
             }
         },
     };
@@ -231,9 +231,7 @@ async fn run_managed(
     cancel: &CancelToken,
 ) -> (AdminOutcome, String) {
     if !interactive {
-        observer.warning(
-            "os-managed administration needs an interactive session; nothing was run",
-        );
+        observer.warning("os-managed administration needs an interactive session; nothing was run");
         return (AdminOutcome::Unavailable, String::new());
     }
     if cancel.is_cancelled() {
@@ -257,9 +255,15 @@ async fn run_managed(
     // person's approval of a model-written argv from the host authorizing a fixed
     // one: `reviewed` versus `os_managed`.
     let (completed, failed) = if approved {
-        (AdminOutcome::PrivilegedCompleted, AdminOutcome::PrivilegedFailed)
+        (
+            AdminOutcome::PrivilegedCompleted,
+            AdminOutcome::PrivilegedFailed,
+        )
     } else {
-        (AdminOutcome::OsManagedCompleted, AdminOutcome::OsManagedFailed)
+        (
+            AdminOutcome::OsManagedCompleted,
+            AdminOutcome::OsManagedFailed,
+        )
     };
     match tokio::task::spawn_blocking(move || tools::run_os_plan(&plan, timeout)).await {
         Ok(Ok(run)) => (if run.success { completed } else { failed }, run.output),
@@ -302,7 +306,8 @@ fn respond(
             "The host ran `{}` and it succeeded. You still hold no administrative \
              authority: confirm what is now available by re-running the command that was \
              blocked, and do not assume anything else changed.",
-            plan.map(|plan| plan.summary.as_str()).unwrap_or("the operation")
+            plan.map(|plan| plan.summary.as_str())
+                .unwrap_or("the operation")
         ))),
         // A refusal by the host's policy and a command that failed both end up
         // here. The output is what tells them apart, so it is always included.
@@ -311,7 +316,8 @@ fn respond(
              that the user is not allowed to run this, then your host's policy does not \
              permit it: tell the user the exact {}-word rule their sudoers file needs \
              (NOPASSWD for that one command), and do not retry in this turn.",
-            plan.map(|plan| plan.summary.as_str()).unwrap_or("the operation"),
+            plan.map(|plan| plan.summary.as_str())
+                .unwrap_or("the operation"),
             // Spelled with the manager, because the rule must name the same
             // program the harness runs.
             plan.and_then(|plan| plan.manager)
@@ -325,14 +331,16 @@ fn respond(
              one command line and nothing else: you still hold no administrative authority, so \
              confirm the effect by re-running the command that was blocked, and do not follow \
              up with another privileged command without asking again.",
-            plan.map(|plan| plan.summary.as_str()).unwrap_or("the command")
+            plan.map(|plan| plan.summary.as_str())
+                .unwrap_or("the command")
         ))),
         AdminOutcome::PrivilegedFailed => Err(with_detail(format!(
             "The host did not complete `{}`. The user did approve this exact command line, so \
              the output says why it failed: a missing sudoers rule (NOPASSWD for that one \
              command), a wrong program or argument, or the program's own error. Do not retry \
              it in this turn; report the cause from the output.",
-            plan.map(|plan| plan.summary.as_str()).unwrap_or("the command")
+            plan.map(|plan| plan.summary.as_str())
+                .unwrap_or("the command")
         ))),
         // Defensive: the caller runs the approved plan, so this only reaches the
         // model if the run never started. Nothing was performed.

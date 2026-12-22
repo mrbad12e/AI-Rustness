@@ -3,6 +3,15 @@
 
 use chat_protocol::{ChatMessage, Role, SessionOptions};
 
+/// The one-shot path decodes through the Responses wire now (its streamed and
+/// whole-body replies are assembled by the same code), so these pin the gateway
+/// shapes that wire accepts.
+fn decoded_text(body: &str) -> Result<String, String> {
+    crate::dialect::responses::decode(body)
+        .map(|(message, _)| message.content.unwrap_or_default())
+        .map_err(|failure| failure.message("responses request"))
+}
+
 #[test]
 fn responses_body_text_is_extracted_from_output_items() {
     // Shape documented for `POST /compatible-mode/v1/responses`.
@@ -19,38 +28,35 @@ fn responses_body_text_is_extracted_from_output_items() {
         ]
     }"#;
     assert_eq!(
-        crate::responses::extract_text(body).unwrap(),
+        decoded_text(body).unwrap(),
         "Summary: the user asked four questions."
     );
 }
-
 
 #[test]
 fn responses_body_text_falls_back_to_output_text_and_chat_shape() {
     // Some gateways aggregate the text at the top level.
     let aggregated = r#"{"output_text": "one line"}"#;
-    assert_eq!(crate::responses::extract_text(aggregated).unwrap(), "one line");
+    assert_eq!(decoded_text(aggregated).unwrap(), "one line");
 
     // Others answer with the chat-completions shape.
     let chat = r#"{"choices": [{"message": {"role": "assistant", "content": "chat shape"}}]}"#;
-    assert_eq!(crate::responses::extract_text(chat).unwrap(), "chat shape");
+    assert_eq!(decoded_text(chat).unwrap(), "chat shape");
 }
-
 
 #[test]
 fn responses_body_errors_and_empty_output_are_reported() {
-    let error = crate::responses::extract_text(r#"{"error": {"message": "bad key"}}"#).unwrap_err();
-    assert!(error.to_string().contains("bad key"));
+    let error = decoded_text(r#"{"error": {"message": "bad key"}}"#).unwrap_err();
+    assert!(error.contains("bad key"), "{error}");
 
-    let error = crate::responses::extract_text(r#"{"error": "overloaded"}"#).unwrap_err();
-    assert!(error.to_string().contains("overloaded"));
+    let error = decoded_text(r#"{"error": "overloaded"}"#).unwrap_err();
+    assert!(error.contains("overloaded"), "{error}");
 
     // An empty or unparsable body must not silently summarize to nothing.
-    let error = crate::responses::extract_text(r#"{"output": []}"#).unwrap_err();
-    assert!(error.to_string().contains("empty response"));
-    assert!(crate::responses::extract_text("not json").is_err());
+    let error = decoded_text(r#"{"output": []}"#).unwrap_err();
+    assert!(error.contains("no output"), "{error}");
+    assert!(decoded_text("not json").is_err());
 }
-
 
 #[test]
 fn responses_request_matches_the_documented_body() {
@@ -64,13 +70,15 @@ fn responses_request_matches_the_documented_body() {
         json["input"],
         "Please briefly introduce artificial intelligence."
     );
+    // Streamed: a relay may refuse a non-streamed body outright, and this path
+    // has no user to retry it.
+    assert_eq!(json["stream"], true, "{}", json);
     // No output cap: providers disagree about `max_output_tokens`, and omitting it
     // lets each model stop at its own ceiling. Nothing else is sent either: the
     // endpoint rejects unknown control fields.
     assert!(json.get("max_output_tokens").is_none(), "{}", json);
-    assert_eq!(json.as_object().unwrap().len(), 2);
+    assert_eq!(json.as_object().unwrap().len(), 3);
 }
-
 
 /// A schema-carrying Responses request puts it in `text.format` — the Responses
 /// API's nesting, *not* chat-completions' top-level `response_format`, and not the
@@ -91,10 +99,10 @@ fn a_structured_responses_request_carries_the_schema_under_text_format() {
         json["text"]["format"]["schema"]["type"],
         serde_json::json!("object")
     );
+    assert_eq!(json["stream"], true, "{json}");
     // The chat-completions spelling must not appear here.
     assert!(json.get("response_format").is_none(), "{json}");
 }
-
 
 /// The three spellings of one schema. Each dialect is asked for the same format and
 /// the request bodies are compared, because a field in the wrong place is a `400`
@@ -158,30 +166,60 @@ fn each_dialect_spells_one_schema_its_own_way() {
         "STRING"
     );
     // `additionalProperties` does not exist in this API's vocabulary.
-    assert!(body["generationConfig"]["responseSchema"]
-        .get("additionalProperties")
-        .is_none());
+    assert!(
+        body["generationConfig"]["responseSchema"]
+            .get("additionalProperties")
+            .is_none()
+    );
 }
-
 
 #[test]
 fn effort_is_opt_in_and_translated_per_dialect() {
     use crate::dialect::{Wire, anthropic, dialect_plan, gemini, openai};
     let plan = |wire: &dyn Wire, options: &SessionOptions| {
-        dialect_plan(wire, "m", "http://localhost/v1", &[], options, &[], None, "")
-            .unwrap().body().clone()
+        dialect_plan(
+            wire,
+            "gemini-2.5-pro",
+            "http://localhost/v1",
+            &[],
+            options,
+            &[],
+            None,
+            "",
+        )
+        .unwrap()
+        .body()
+        .clone()
     };
     let mut options = SessionOptions::default();
-    assert!(plan(openai::wire(), &options).get("reasoning_effort").is_none());
-    for (level, budget) in [("low", 1024), ("medium", 8192), ("high", 16384)] {
+    assert!(
+        plan(openai::wire(), &options)
+            .get("reasoning_effort")
+            .is_none()
+    );
+    for (level, anthropic_budget, gemini_budget) in [
+        ("low", 1024, 1024),
+        ("medium", 8192, 8192),
+        ("high", 16384, 16384),
+    ] {
         options.set_effort(level).unwrap();
         let saved = SessionOptions::from_json(&options.to_json());
         assert_eq!(plan(openai::wire(), &saved)["reasoning_effort"], level);
-        assert_eq!(plan(anthropic::wire(), &saved)["thinking"]["budget_tokens"], budget);
-        assert_eq!(plan(gemini::wire(), &saved)["generationConfig"]["thinkingConfig"]["thinkingBudget"], budget);
+        assert_eq!(
+            plan(anthropic::wire(), &saved)["thinking"]["budget_tokens"],
+            anthropic_budget
+        );
+        assert_eq!(
+            plan(gemini::wire(), &saved)["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            gemini_budget
+        );
     }
     options.thinking = false;
-    assert!(plan(openai::wire(), &options).get("reasoning_effort").is_none());
+    assert!(
+        plan(openai::wire(), &options)
+            .get("reasoning_effort")
+            .is_none()
+    );
     assert!(plan(anthropic::wire(), &options).get("thinking").is_none());
 }
 
@@ -222,7 +260,6 @@ fn gemini_keeps_thinking_and_the_response_schema_in_one_config() {
     );
 }
 
-
 /// Anthropic's schema compiler rejects two shapes that plain JSON Schema allows,
 /// both with a `400`: an object with `properties` but no `required`, and an open
 /// object. Both are repaired rather than forwarded, so a caller writes plain JSON
@@ -245,7 +282,10 @@ fn anthropic_schemas_are_made_valid_for_its_compiler() {
         repaired["properties"]["inner"]["required"],
         serde_json::json!([])
     );
-    assert_eq!(repaired["properties"]["inner"]["additionalProperties"], false);
+    assert_eq!(
+        repaired["properties"]["inner"]["additionalProperties"],
+        false
+    );
 
     // A schema that is already complete is left alone.
     let complete = serde_json::json!({
@@ -262,5 +302,3 @@ fn anthropic_schemas_are_made_valid_for_its_compiler() {
         "object"
     );
 }
-
-

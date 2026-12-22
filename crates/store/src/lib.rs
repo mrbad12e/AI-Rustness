@@ -27,49 +27,55 @@ mod assets;
 mod connection;
 mod dream;
 mod embeddings;
-mod messages;
 mod memory;
+mod messages;
 mod migrate;
 mod notes;
 mod recall;
 mod schedule;
 mod sessions;
 mod swarm;
+mod swarm_decision;
+mod swarm_work;
 mod usage;
 pub mod vector;
 
 pub use admin::{ADMIN_HISTORY_LIMIT, AdminRecord};
 pub use assets::{AssetRef, StoredAsset, asset_path, content_id};
 pub use connection::Store;
-pub use embeddings::{
-	EmbeddingKind, EmbeddingRow, EmbeddingSource, EmbeddingTarget, IndexCandidate, StoredEmbedding,
-	VectorHit,
-};
-pub use messages::{NewMessage, RewindPoint, StoredMessage};
 pub use dream::{
-	DREAM_SYSTEM_PROMPT, MAX_CANDIDATES, SETTLE_HOURS, Applied, Candidate, Verdict, apply,
-	build_prompt, parse_json_verdicts, parse_verdicts, select_candidates, settle_cutoff,
-	verdict_format,
+    Applied, Candidate, DREAM_SYSTEM_PROMPT, MAX_CANDIDATES, SETTLE_HOURS, Verdict, apply,
+    build_prompt, parse_json_verdicts, parse_verdicts, select_candidates, settle_cutoff,
+    verdict_format,
+};
+pub use embeddings::{
+    EmbeddingKind, EmbeddingRow, EmbeddingSource, EmbeddingTarget, IndexCandidate, StoredEmbedding,
+    VectorHit,
 };
 pub use memory::{
-	EntryEdit, MEMORY_DIR, MEMORY_INJECT_MAX_CHARS, MEMORY_SUMMARY_CHARS, MEMORY_TRASH_DIR, Memory,
-	index_chars, MemoryFile, MemoryHit, MemoryStore, memory_dir, render_memory_block, short_id,
-	system_memory_dir,
+    EntryEdit, MEMORY_DIR, MEMORY_INJECT_MAX_CHARS, MEMORY_SUMMARY_CHARS, MEMORY_TRASH_DIR, Memory,
+    MemoryFile, MemoryHit, MemoryStore, index_chars, memory_dir, render_memory_block, short_id,
+    system_memory_dir,
 };
+pub use messages::{NewMessage, RewindPoint, StoredMessage};
+pub use migrate::LATEST_SCHEMA_VERSION;
 pub use notes::{NOTE_MAX_CHARS, Note, NoteHit};
 pub use recall::RecallHit;
 pub use schedule::{Kind, Mode, NewSchedule, Run, Schedule, validate_rules};
 pub use sessions::{LoadedSession, NewSession, Session, SessionSummary};
-pub use migrate::LATEST_SCHEMA_VERSION;
-pub use swarm::{SwarmEvent, SwarmMessage, SwarmRun};
+pub use swarm::{SqliteMailbox, SwarmEvent, SwarmMessage, SwarmRun, SwarmStatus};
+pub use swarm_decision::{SwarmDecision, SwarmEvidence};
+pub use swarm_work::{
+    AttemptStatus, NewSwarmTask, SwarmAttempt, SwarmTask, SwarmWorker, TaskStatus, WorkerStatus,
+};
 pub use usage::{RequestKind, UsageEvent, UsageReport};
 
 #[cfg(test)]
-#[path = "../test/store/mod.rs"]
-mod tests;
-#[cfg(test)]
 #[path = "../test/memory/mod.rs"]
 mod memory_tests;
+#[cfg(test)]
+#[path = "../test/store/mod.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "../test/notes.rs"]

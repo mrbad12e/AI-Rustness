@@ -34,10 +34,8 @@ mod transcript;
 pub(crate) mod wrap;
 
 use commands::draw_commands;
-use decision::{
-    decision_modal, draw_decision_prompt, draw_decisions_pane, decisions_status,
-};
-use input::{draw_input, InputLayout};
+use decision::{decision_modal, decisions_status, draw_decision_prompt, draw_decisions_pane};
+use input::{InputLayout, draw_input};
 use shells::draw_shells;
 use subagents::{draw_subagents_pane, subagents_status};
 use todos::{draw_todos_pane, todos_pane_height, todos_status};
@@ -55,8 +53,6 @@ const TRANSCRIPT_MIN_COLS: usize = 40;
 const SECTION_TITLE: usize = 1;
 /// The least a sub-agent section is worth showing: header plus one detail row.
 const SUBAGENT_MIN_ROWS: usize = 3;
-
-const SCROLLBAR_MIN_WIDTH: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
@@ -139,7 +135,6 @@ struct Screen {
     pane_visible: bool,
     pane_width: usize,
     text_width: usize,
-    scrollbar_width: usize,
 }
 
 impl Screen {
@@ -192,8 +187,9 @@ impl Screen {
 
         let prompt_open = app.decision_prompt().is_some();
         let wide_enough = width >= TODO_PANE_MIN_WIDTH;
-        let pane_visible =
-            !prompt_open && wide_enough && (app.todos_panel() || app.subagents_panel() || app.decisions_panel());
+        let pane_visible = !prompt_open
+            && wide_enough
+            && (app.todos_panel() || app.subagents_panel() || app.decisions_panel());
         let pane_width = if pane_visible {
             (width / 3)
                 .clamp(TODO_PANE_MIN_COLS, TODO_PANE_MAX_COLS)
@@ -204,10 +200,12 @@ impl Screen {
         let body_width = width.saturating_sub(pane_width + usize::from(pane_visible));
 
         // Reserved up front, so the wrap cache is keyed by a steady width.
-        let scrollbar_width = usize::from(body_width >= SCROLLBAR_MIN_WIDTH);
-        let text_width = body_width.saturating_sub(scrollbar_width).max(1);
+        let text_width = body_width.max(1);
 
-        let menu_rows = command_rows.max(mention_rows).max(prompt_rows).max(permission_rows);
+        let menu_rows = command_rows
+            .max(mention_rows)
+            .max(prompt_rows)
+            .max(permission_rows);
         let status_y = height.saturating_sub(input_rows + 1 + menu_rows);
         Self {
             width,
@@ -224,7 +222,6 @@ impl Screen {
             pane_visible,
             pane_width,
             text_width,
-            scrollbar_width,
         }
     }
 
@@ -252,8 +249,11 @@ impl Screen {
     /// Wraps the transcript, anchors a scrolled view, and draws the rows that fit.
     fn draw_transcript(&self, out: &mut impl Write, app: &mut App) -> io::Result<()> {
         let show_tool_output = app.shows_tool_output();
-        let (lines, entry_indices) =
-            cached_wrapped_lines(app.transcript_entries_mut(), self.text_width, show_tool_output);
+        let (lines, entry_indices) = cached_wrapped_lines(
+            app.transcript_entries_mut(),
+            self.text_width,
+            show_tool_output,
+        );
         let transcript_rows = self.status_y.saturating_sub(1);
 
         // Growth since the last frame is carried before the offset is clamped, so
@@ -270,27 +270,37 @@ impl Screen {
             0
         };
         app.view.note_growth(growth);
-        let scroll = app.view.settle(lines.len(), transcript_rows, self.text_width);
+        let scroll = app
+            .view
+            .settle(lines.len(), transcript_rows, self.text_width);
 
         let end = lines.len().saturating_sub(scroll);
         let start = end.saturating_sub(transcript_rows);
         debug_assert_eq!(entry_indices.len(), lines.len());
+
+        // While a drag is active, keep painting the exact frame it began on.
+        // New streamed lines must not move the row under the pointer or change
+        // the text that will be copied; the snapshot supplies both the lines
+        // and their screen rows for the duration of the drag.
+        if app.transcript_drag_active() {
+            app.row_to_entry = app.snapshot_row_to_entry.clone();
+            let snapshot = app.transcript_snapshot_lines().to_vec();
+            for (row, line) in snapshot.iter().enumerate() {
+                if let Some((from, to)) = app.transcript_row_selection(1 + row) {
+                    let highlighted = crate::app::highlight_line(line, from, to);
+                    draw_spans(out, 1 + row, self.text_width, &highlighted.spans)?;
+                } else {
+                    draw_spans(out, 1 + row, self.text_width, &line.spans)?;
+                }
+            }
+            return Ok(());
+        }
+
         app.row_to_entry = entry_indices[start..end].to_vec();
+        app.set_transcript_snapshot(1, &lines[start..end]);
+        app.snapshot_row_to_entry = entry_indices[start..end].to_vec();
         for (row, line) in lines[start..end].iter().enumerate() {
             draw_spans(out, 1 + row, self.text_width, &line.spans)?;
-        }
-        if self.scrollbar_width > 0 {
-            draw_scrollbar(
-                out,
-                self.text_width,
-                1,
-                end - start,
-                lines.len(),
-                scroll,
-                // The column stays reserved either way, so releasing the mouse
-                // does not reflow the transcript; it only stops being painted.
-                app.mouse_capture(),
-            )?;
         }
         Ok(())
     }
@@ -419,7 +429,12 @@ impl Screen {
                 },
                 subagent_collapsed,
             ),
-            (todo_wants, minimum(todo_wants, todo_collapsed, 2), todo_natural, todo_collapsed),
+            (
+                todo_wants,
+                minimum(todo_wants, todo_collapsed, 2),
+                todo_natural,
+                todo_collapsed,
+            ),
             (
                 decisions_wants,
                 minimum(decisions_wants, decisions_collapsed, 2),
@@ -436,7 +451,14 @@ impl Screen {
     /// The `├─` rule between two sections.
     fn draw_divider(&self, out: &mut impl Write, row: usize, separator: Style) -> io::Result<()> {
         let rule = format!("├{}", "─".repeat(self.pane_width));
-        draw_text_at(out, self.body_width, row, self.pane_width + 1, separator, &rule)
+        draw_text_at(
+            out,
+            self.body_width,
+            row,
+            self.pane_width + 1,
+            separator,
+            &rule,
+        )
     }
 
     fn draw_status(&self, out: &mut impl Write, app: &App) -> io::Result<()> {
@@ -615,54 +637,6 @@ fn draw_text(
     draw_spans(out, row, width, &[Span::new(text, style)])
 }
 
-/// The thumb's `(start, height)` inside a `rows`-tall track, or `None` when the
-/// content fits. `scroll` is measured from the bottom.
-pub(crate) fn scrollbar_thumb(
-    total: usize,
-    rows: usize,
-    scroll: usize,
-) -> Option<(usize, usize)> {
-    if rows == 0 || total <= rows {
-        return None;
-    }
-    let max_scroll = total - rows;
-    let height = (rows * rows / total).clamp(1, rows);
-    let travel = rows - height;
-    let top = max_scroll.saturating_sub(scroll.min(max_scroll));
-    let start = top * travel / max_scroll;
-    Some((start, height))
-}
-
-/// Draws the transcript's scrollbar thumb in its reserved column.
-///
-/// Only the thumb is painted: a full-height track put a `│` on every row of a
-/// copied command, and a terminal's selection copies every character in the
-/// dragged rectangle. Nothing is painted while mouse capture is released, since
-/// `/mouse off` is the documented copy path.
-fn draw_scrollbar(
-    out: &mut impl Write,
-    x: usize,
-    top: usize,
-    rows: usize,
-    total: usize,
-    scroll: usize,
-    visible: bool,
-) -> io::Result<()> {
-    if !visible {
-        return Ok(());
-    }
-    let Some((thumb_start, thumb_height)) = scrollbar_thumb(total, rows, scroll) else {
-        return Ok(());
-    };
-    let thumb = Style::fg(Color::Cyan);
-    for row in 0..rows {
-        if row >= thumb_start && row < thumb_start + thumb_height {
-            draw_text_at(out, x, top + row, 1, thumb, "┃")?;
-        }
-    }
-    Ok(())
-}
-
 /// Draws text at a column, clipped to `width`, without touching other columns.
 pub(super) fn draw_text_at(
     out: &mut impl Write,
@@ -767,10 +741,22 @@ impl<'a> StatusBar<'a> {
                 PickerKind::Sessions => "Sessions  ·  ↑/↓ move  ·  Enter open  ·  Esc close",
                 PickerKind::Rewind => "Rewind  ·  ↑/↓ move  ·  Enter jump  ·  Esc close",
                 PickerKind::Models => "Models  ·  ↑/↓ move  ·  Enter switch  ·  Esc close",
+                PickerKind::ProviderModels => {
+                    "Choose a model  ·  ↑/↓ move  ·  Enter select  ·  Esc cancel"
+                }
+                PickerKind::Providers => {
+                    "Choose a provider  ·  ↑/↓ move  ·  Enter select  ·  Esc cancel"
+                }
+                PickerKind::SkillScope => {
+                    "Skill scope  ·  ↑/↓ move  ·  Enter select  ·  Esc cancel"
+                }
+                PickerKind::Effort => "Effort  ·  ↑/↓ move  ·  Enter select  ·  Esc close",
             }));
         }
         if self.app.shell_picker().is_some() {
-            return Some(Cow::Borrowed("Shells  ·  ↑/↓ move  ·  Ctrl-D kill  ·  Ctrl-B/Esc close"));
+            return Some(Cow::Borrowed(
+                "Shells  ·  ↑/↓ move  ·  Ctrl-D kill  ·  Ctrl-B/Esc close",
+            ));
         }
         if let Some(menu) = self.app.command_menu() {
             return Some(Cow::Owned(format!(
@@ -820,8 +806,12 @@ impl<'a> StatusBar<'a> {
 
     fn push_modes(&mut self) {
         let mut modes = format!(
-            "thinking:{}  stream:{}  tools:{}",
+            "thinking:{}{}  stream:{}  tools:{}",
             if self.app.thinking() { "ON" } else { "OFF" },
+            self.app
+                .effort_status()
+                .map(|effort| format!(" ({effort})"))
+                .unwrap_or_default(),
             if self.app.stream() { "ON" } else { "OFF" },
             if self.app.shows_tool_output() {
                 "shown"
@@ -829,12 +819,12 @@ impl<'a> StatusBar<'a> {
                 "hidden"
             }
         );
-        if !self.app.mouse_capture() {
-            modes.push_str("  mouse:off");
-        }
         let running = self.app.running_shells();
         if running > 0 {
-            modes.push_str(&format!("  {running} {} running", if running == 1 { "shell" } else { "shells" }));
+            modes.push_str(&format!(
+                "  {running} {} running",
+                if running == 1 { "shell" } else { "shells" }
+            ));
         }
         self.spans.push(self.dim(&modes));
     }
@@ -842,30 +832,26 @@ impl<'a> StatusBar<'a> {
     fn push_context(&mut self) {
         if let Some(usage) = self.app.context_usage() {
             self.spans.push(self.dim("  ctx "));
-            self.spans.push(Span::new(
-                usage.text.clone(),
-                context_style(usage.level),
-            ));
+            self.spans
+                .push(Span::new(usage.text.clone(), context_style(usage.level)));
         }
     }
 
     fn push_hints(&mut self) {
         if self.app.busy() {
-            self.spans.push(self.dim(if self.app.focused_subagent().is_none() {
-                "  Enter steer  Ctrl-B background  Esc interrupt"
-            } else {
-                "  Enter steer"
-            }));
+            self.spans
+                .push(self.dim(if self.app.focused_subagent().is_none() {
+                    "  Enter steer  Ctrl-B background  Esc interrupt"
+                } else {
+                    "  Enter steer"
+                }));
         } else {
-            self.spans.push(self.dim(if self.app.mouse_capture() {
-                "  /mouse select  Ctrl-B shells"
-            } else {
-                "  /mouse on  Shift+drag copy"
-            }));
+            self.spans.push(self.dim("  Ctrl-B shells"));
         }
         if self.app.scroll() > 0 {
             self.spans.push(self.dim("  ↑ scrolled (Ctrl-End bottom)"));
         }
+        self.spans.push(self.dim("  drag selects/copies"));
     }
 
     fn dim(&self, text: &str) -> Span {

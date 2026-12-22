@@ -7,7 +7,10 @@ use crate::{ChatMessage, ContentPart, Role, ToolCall};
 fn a_text_message_keeps_the_original_wire_shape() {
     let message = ChatMessage::new(Role::USER, "hello");
     let json = serde_json::to_value(&message).unwrap();
-    assert_eq!(json, serde_json::json!({"role": "user", "content": "hello"}));
+    assert_eq!(
+        json,
+        serde_json::json!({"role": "user", "content": "hello"})
+    );
 }
 
 #[test]
@@ -52,7 +55,9 @@ fn an_image_message_without_a_caption_is_parts_only() {
     let mut message = ChatMessage::new(Role::USER, "");
     message.parts = vec![ContentPart::image("image/png", &[0])];
     let json = serde_json::to_value(&message).unwrap();
-    let parts = json["content"].as_array().expect("content is a parts array");
+    let parts = json["content"]
+        .as_array()
+        .expect("content is a parts array");
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0]["type"], "image_url");
     // The empty caption must not become a stray text part.

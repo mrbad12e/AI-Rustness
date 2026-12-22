@@ -1,373 +1,32 @@
 //! Slash commands available inside the chat REPL, plus the human-readable
 //! transcript summary shared with `--resume`.
 
+mod catalog;
+pub use catalog::{
+    COMMANDS, COST_SUBCOMMANDS, CommandSpec, MCP_SUBCOMMANDS, SCHEDULE_SUBCOMMANDS, SubcommandSpec,
+    WORKFLOW_SUBCOMMANDS, help_text, subcommands,
+};
+mod history;
+use history::clip_chars;
+pub use history::print_history;
+mod loop_protocol;
+pub use loop_protocol::{
+    DEFAULT_LOOP_ITERATIONS, LOOP_DONE, LoopRequest, MAX_LOOP_ITERATIONS, loop_continuation,
+    loop_is_done, loop_is_stuck,
+};
 mod workflow;
-pub use workflow::{Workflow, WorkflowCommand, WorkflowDraft, WorkflowInfo, WorkflowInvocation, WorkflowReport, WorkflowStep, WorkflowStore, draft_from_history, render_workflow};
+pub use workflow::{
+    Workflow, WorkflowCommand, WorkflowDraft, WorkflowInfo, WorkflowInvocation, WorkflowReport,
+    WorkflowStep, WorkflowStore, draft_from_history, render_workflow,
+};
 
 use std::fs;
 use std::path::PathBuf;
 
 use agents::AgentStore;
 use anyhow::{Context, Result};
-use chat_protocol::{ChatMessage, SessionOptions};
+use chat_protocol::{ChatMessage, Dialect, SessionOptions};
 use store::{Session, Store};
-
-const HISTORY_LIMIT: usize = 20;
-const HISTORY_TEXT_LIMIT: usize = 400;
-
-/// One row in `/help` and the TUI command picker. `arguments` is the inline
-/// usage hint (for example `[on|off]`) and is empty for zero-argument commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CommandSpec {
-    pub name: &'static str,
-    pub arguments: &'static str,
-    pub description: &'static str,
-}
-
-/// Single source of truth for command names, usage hints, help text, and the
-/// TUI picker.
-pub const COMMANDS: &[CommandSpec] = &[
-    CommandSpec {
-        name: "/decide",
-        arguments: "<n>",
-        description: "answer the pending decision by its number (see decision_list)",
-    },
-    CommandSpec {
-        name: "/compact",
-        arguments: "",
-        description: "summarize older messages to free context",
-    },
-    CommandSpec {
-        name: "/memory",
-        arguments: "[list|edit <id> [text]|remove <id>|path]",
-        description: "show, edit, or prune the curated memory files injected into every session",
-    },
-    CommandSpec {
-        name: "/dream",
-        arguments: "",
-        description: "curate old notes into memory (one model request)",
-    },
-    CommandSpec {
-        name: "/memorize",
-        arguments: "<task>",
-        description: "consolidate and prune memory against this session's work (one model request)",
-    },
-    CommandSpec {
-        name: "/clear",
-        arguments: "",
-        description: "write HANDOFF.md for the next session, then start fresh",
-    },
-    CommandSpec {
-        name: "/rewind",
-        arguments: "",
-        description: "jump back to an earlier turn in the TUI",
-    },
-    CommandSpec {
-        name: "/stream",
-        arguments: "[on|off]",
-        description: "toggle response streaming",
-    },
-    CommandSpec {
-        name: "/thinking",
-        arguments: "[on|off|low|medium|high|default]",
-        description: "toggle thinking or set reasoning effort",
-    },
-    CommandSpec {
-        name: "/mouse",
-        arguments: "[on|off]",
-        description: "toggle terminal mouse capture (off = drag to select and copy)",
-    },
-    CommandSpec {
-        name: "/history",
-        arguments: "",
-        description: "show recent turns",
-    },
-    CommandSpec {
-        name: "/sessions",
-        arguments: "",
-        description: "switch sessions in the TUI",
-    },
-    CommandSpec {
-        name: "/init",
-        arguments: "",
-        description: "create AGENTS.md with project instructions",
-    },
-    CommandSpec {
-        name: "/doctor",
-        arguments: "",
-        description: "check the sandbox, providers, database, MCP manifests, and model reachability",
-    },
-    CommandSpec {
-        name: "/embed",
-        arguments: "[notes|memory|transcript|all] [--rebuild]",
-        description: "index the semantic search layer (needs [embedding] in .agents/config.toml)",
-    },
-    CommandSpec {
-        name: "/export",
-        arguments: "[json|markdown] [<path>]",
-        description: "save this transcript to a file (JSON is lossless, Markdown is readable)",
-    },
-    CommandSpec {
-        name: "/import",
-        arguments: "<path>",
-        description: "start a new session from an exported transcript",
-    },
-    CommandSpec {
-        name: "/review",
-        arguments: "[path]",
-        description: "review code in the given path (or the current directory)",
-    },
-    CommandSpec {
-        name: "/loop",
-        arguments: "[<iterations>] <task>",
-        description: "work autonomously until the task reports done or the cap is reached",
-    },
-    CommandSpec {
-        name: "/skill",
-        arguments: "<skill-name> [<task>|show|edit|remove]",
-        description: "run a task under an installed skill; /skill list, /skill:<name> shows one",
-    },
-    CommandSpec {
-        name: "/workflow",
-        arguments: "<name> [<task>|show|edit|remove]",
-        description: "save a reviewed command recipe from this conversation and replay it",
-    },
-    CommandSpec {
-        name: "/agents",
-        arguments: "[<name>|add|remove|show|edit]",
-        description: "manage and switch assistant agents",
-    },
-    CommandSpec {
-        name: "/mcp",
-        arguments: "<search|inspect|add|list|remove> <name>",
-        description: "discover and install MCP servers from the Official MCP Registry",
-    },
-    CommandSpec {
-        name: "/schedule",
-        arguments: "[list|add <name> [mode=.. every=.. task=\"..\" rules=<path>]|remove|enable|disable|run|log <name>]",
-        description: "list, create, run, or inspect scheduled jobs (added by --schedule-add)",
-    },
-    CommandSpec {
-        name: "/cost",
-        arguments: "[total|prices]",
-        description: "show tokens spent this session (or in the database) and their estimated cost",
-    },
-    CommandSpec {
-        name: "/admin",
-        arguments: "[status|history]",
-        description: "show whether administrative requests are enabled, and their audit trail",
-    },
-    CommandSpec {
-        name: "/new",
-        arguments: "",
-        description: "start a fresh conversation session",
-    },
-    CommandSpec {
-        name: "/help",
-        arguments: "",
-        description: "list commands",
-    },
-    CommandSpec {
-        name: "/quit",
-        arguments: "",
-        description: "exit the chat",
-    },
-    CommandSpec {
-        name: "/provider",
-        arguments: "",
-        description: "switch provider and choose a model",
-    },
-    CommandSpec {
-        name: "/models",
-        arguments: "",
-        description: "list models from the current provider",
-    },
-];
-
-/// One word the palette offers after a command name, with the usage hint for
-/// whatever follows it.
-///
-/// Commands whose argument is a fixed set of verbs are unusable from memory
-/// (nobody remembers whether `/mcp` takes `find` or `search`), so the palette
-/// completes the verbs instead of only the command name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SubcommandSpec {
-    pub name: &'static str,
-    /// Inline usage hint for this subcommand, e.g. `<name>`; empty when none.
-    pub arguments: &'static str,
-    pub description: &'static str,
-}
-
-/// The `/mcp` verbs, in the order the command's own usage message names them.
-pub const MCP_SUBCOMMANDS: &[SubcommandSpec] = &[
-    SubcommandSpec {
-        name: "search",
-        arguments: "<term>",
-        description: "find servers in the Official MCP Registry",
-    },
-    SubcommandSpec {
-        name: "inspect",
-        arguments: "<name>",
-        description: "show a server's packages, env vars, and whether it can run here",
-    },
-    SubcommandSpec {
-        name: "add",
-        arguments: "<name> [--global]",
-        description: "install a server into .agents/mcp (or --global for ~/.agents/mcp), then health-check it",
-    },
-    SubcommandSpec {
-        name: "list",
-        arguments: "",
-        description: "show the servers configured in both trees",
-    },
-    SubcommandSpec {
-        name: "remove",
-        arguments: "<name>",
-        description: "delete a server's manifest",
-    },
-];
-
-/// The `/workflow` verbs. `invoke` is the one that runs a turn; the rest
-/// inspect or maintain the stored recipes.
-pub const WORKFLOW_SUBCOMMANDS: &[SubcommandSpec] = &[
-    SubcommandSpec {
-        name: "list",
-        arguments: "",
-        description: "show every saved recipe and its description",
-    },
-    SubcommandSpec {
-        name: "add",
-        arguments: "<name>",
-        description: "draft a recipe from this conversation's bash calls, review it, then save",
-    },
-    SubcommandSpec {
-        name: "show",
-        arguments: "<name>",
-        description: "print a recipe's exact saved steps",
-    },
-    SubcommandSpec {
-        name: "edit",
-        arguments: "<name>",
-        description: "open the recipe's TOML in $EDITOR, then re-validate it",
-    },
-    SubcommandSpec {
-        name: "remove",
-        arguments: "<name>",
-        description: "delete a saved recipe after a confirmation",
-    },
-    SubcommandSpec {
-        name: "invoke",
-        arguments: "<name> [<task>]",
-        description: "run a recipe as reviewed context for one ordinary turn",
-    },
-];
-
-/// The `/schedule` verbs, in the order the command's own usage message names them.
-///
-/// The argument form is `key=value` rather than bare positionals because a job has
-/// four optional settings and only one of them (`task`) is free text: `every=30`
-/// cannot be mistaken for a task, while `add nightly 30` can.
-pub const SCHEDULE_SUBCOMMANDS: &[SubcommandSpec] = &[
-    SubcommandSpec {
-        name: "list",
-        arguments: "",
-        description: "show every job, its next run, and its last three runs",
-    },
-    SubcommandSpec {
-        name: "add",
-        arguments: "<name> [mode=propose|apply] [every=<minutes>] [task=\"...\"] [rules=<path>]",
-        description: "create a job (defaults: the dream pass, propose-only, daily)",
-    },
-    SubcommandSpec {
-        name: "remove",
-        arguments: "<name>",
-        description: "delete a job and its run history",
-    },
-    SubcommandSpec {
-        name: "enable",
-        arguments: "<name>",
-        description: "allow a job to run again",
-    },
-    SubcommandSpec {
-        name: "disable",
-        arguments: "<name>",
-        description: "stop a job from being due; its history is kept",
-    },
-    SubcommandSpec {
-        name: "run",
-        arguments: "<name>",
-        description: "run a job now, whether or not it is due (needs the model)",
-    },
-    SubcommandSpec {
-        name: "log",
-        arguments: "<name> [<runs>]",
-        description: "show every recorded run with its full summary or proposal",
-    },
-];
-
-/// The `/cost` verbs. Three, because they answer three different questions: what
-/// did this conversation cost, what has this database cost, and what rates is the
-/// arithmetic using.
-pub const COST_SUBCOMMANDS: &[SubcommandSpec] = &[
-    SubcommandSpec {
-        name: "total",
-        arguments: "",
-        description: "every request recorded in this database, not just this session",
-    },
-    SubcommandSpec {
-        name: "prices",
-        arguments: "",
-        description: "the price table in effect and which config files supplied it",
-    },
-];
-
-/// The subcommands the input palette offers after `command`.
-///
-/// A command without a fixed verb set returns an empty slice, so the palette
-/// keeps its existing name-only behaviour.
-pub fn subcommands(command: &str) -> &'static [SubcommandSpec] {
-    match command {
-        "/mcp" => MCP_SUBCOMMANDS,
-        "/schedule" => SCHEDULE_SUBCOMMANDS,
-        "/cost" => COST_SUBCOMMANDS,
-        "/workflow" => WORKFLOW_SUBCOMMANDS,
-        _ => &[],
-    }
-}
-
-/// How many turns `/loop` runs when the user does not name a cap.
-pub const DEFAULT_LOOP_ITERATIONS: usize = 5;
-
-/// Hard ceiling for `/loop`, so a typo cannot start an unattended run that
-/// keeps issuing model requests for hours.
-pub const MAX_LOOP_ITERATIONS: usize = 20;
-
-/// The line a model ends its final message with when a `/loop` task is done.
-///
-/// This is a text protocol rather than a tool because `/loop` adds no tool to
-/// the model's palette: a normal turn already answers, and the loop only needs
-/// a way to tell "finished" from "stopped early".
-pub const LOOP_DONE: &str = "LOOP_DONE";
-
-pub fn help_text() -> String {
-    let usages: Vec<String> = COMMANDS
-        .iter()
-        .map(|spec| {
-            if spec.arguments.is_empty() {
-                spec.name.to_string()
-            } else {
-                format!("{} {}", spec.name, spec.arguments)
-            }
-        })
-        .collect();
-    let width = usages.iter().map(String::len).max().unwrap_or(0);
-    let rows: Vec<String> = COMMANDS
-        .iter()
-        .zip(usages)
-        .map(|(spec, usage)| format!("  {usage:<width$}  {}", spec.description))
-        .collect();
-    format!("Commands:\n{}", rows.join("\n"))
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToggleArg {
@@ -631,7 +290,10 @@ pub enum ScheduleAction {
     /// Run a job now, ignoring whether it is due. Carries the job name.
     Run(String),
     /// Show a job's recorded runs; `limit` is how many.
-    Log { name: String, limit: usize },
+    Log {
+        name: String,
+        limit: usize,
+    },
     /// A verb this version does not know, with the text the user typed.
     Unknown(String),
 }
@@ -912,17 +574,13 @@ pub enum McpAction {
     Inspect(String),
     /// Install, into the tree named by `global`: `~/.agents/mcp/` when true and
     /// the project's `.agents/mcp/` when false.
-    Add { name: String, global: bool },
+    Add {
+        name: String,
+        global: bool,
+    },
     List,
     Remove(String),
     Unknown(String),
-}
-
-/// One `/loop` request: the task plus the number of turns it may take.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoopRequest {
-    pub task: String,
-    pub max_iterations: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -952,9 +610,6 @@ pub enum Command {
     Stream(ToggleArg),
     Thinking(ToggleArg),
     Effort(String),
-    /// Release or re-acquire terminal mouse capture. The terminal itself owns
-    /// the state, so `commands` only parses the request.
-    Mouse(ToggleArg),
     History,
     Sessions,
     Skill(SkillSubcommand),
@@ -993,14 +648,14 @@ pub enum Command {
 pub enum SkillSubcommand {
     /// `/skill list` — every installed skill.
     List,
+    /// `/skill add <name>` — create a skill after selecting its scope.
+    Add(String),
     /// `/skill:<name>` (or `show`/`use`/`load`) — read a skill's `SKILL.md`.
     Show(String),
     /// `/skill:<name> edit` — open it in `$EDITOR`.
     Edit(String),
     /// `/skill:<name> remove` — delete it after confirmation.
     Remove(String),
-    /// `/skill:<name> <task>` — run the task with the skill's instructions in
-    /// force. Carries the requested name and the task text verbatim.
     Invoke(String, String),
 }
 
@@ -1023,6 +678,8 @@ pub enum Handled {
     /// Show or prune curated memory; the caller owns the store.
     Memory(MemoryAction),
     New,
+    /// Create a skill after the front end asks for project/global scope.
+    SkillAdd(String),
     /// Activate an agent; the caller applies its system prompt (and possibly
     /// recreates the session if model/provider differ). Carries the agent name.
     AgentActivated(String),
@@ -1142,11 +799,8 @@ impl Command {
             "/review" => Command::Review(parts.next().map(|p| p.to_string())),
             "/loop" => Command::Loop(LoopRequest::parse(input[name.len()..].trim_start())),
             "/stream" => Command::Stream(ToggleArg::parse(parts.next())),
-            "/thinking" => match parts.next() {
-                Some(level @ ("low" | "medium" | "high" | "default")) => Command::Effort(level.into()),
-                arg => Command::Thinking(ToggleArg::parse(arg)),
-            },
-            "/mouse" => Command::Mouse(ToggleArg::parse(parts.next())),
+            "/thinking" => Command::Thinking(ToggleArg::parse(parts.next())),
+            "/effort" => Command::Effort(parts.next().unwrap_or_default().to_string()),
             "/history" => Command::History,
             "/sessions" => Command::Sessions,
             n if n == "/skill" || n.starts_with("/skill:") => {
@@ -1191,6 +845,14 @@ impl SkillSubcommand {
     /// breaks.
     pub fn parse(input: &str, head: &str) -> Self {
         let rest = input[head.len()..].trim_start();
+        if head == "/skill" {
+            if rest.eq_ignore_ascii_case("add") {
+                return SkillSubcommand::Add(String::new());
+            }
+            if let Some(tail) = rest.strip_prefix("add ") {
+                return SkillSubcommand::Add(tail.trim().to_string());
+            }
+        }
         let (name, rest) = match head.strip_prefix("/skill:") {
             Some(attached) if !attached.is_empty() => (attached.to_string(), rest),
             _ => match rest.split_once(char::is_whitespace) {
@@ -1351,16 +1013,97 @@ fn defuse(text: &str, closing_tags: &[&str]) -> String {
 pub enum SkillReport {
     Info(String),
     Error(String),
-    Edit(String),
-    Remove(String),
+    Add(String),
+    Edit(String, SkillScope),
+    Remove(String, SkillScope),
     Invoke(SkillInvocation),
 }
 
 impl SkillSubcommand {
+    pub fn report_scoped(&self, project: &SkillStore, global: &SkillStore) -> SkillReport {
+        match self {
+            SkillSubcommand::Add(name) => SkillReport::Add(name.clone()),
+            SkillSubcommand::Invoke(requested, task) => {
+                SkillStore::resolve_invocation_scoped(project, global, requested, task)
+                    .map(SkillReport::Invoke)
+                    .unwrap_or_else(SkillReport::Error)
+            }
+            SkillSubcommand::List => {
+                let mut list = project.list().unwrap_or_default();
+                let project_names: Vec<_> = list.iter().map(|s| s.name.clone()).collect();
+                list.extend(
+                    global
+                        .list()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|s| !project_names.contains(&s.name)),
+                );
+                list.sort_by(|a, b| a.name.cmp(&b.name));
+                SkillReport::Info(global.list_text(&list))
+            }
+            _ => {
+                let requested = match self {
+                    SkillSubcommand::Show(n)
+                    | SkillSubcommand::Edit(n)
+                    | SkillSubcommand::Remove(n) => n,
+                    _ => unreachable!(),
+                };
+                let found = project.matches(requested).unwrap_or_default();
+                let (store, scope, matches) = if !found.is_empty() {
+                    (project, SkillScope::Project, found)
+                } else {
+                    (
+                        global,
+                        SkillScope::Global,
+                        global.matches(requested).unwrap_or_default(),
+                    )
+                };
+                if matches.len() != 1 {
+                    return SkillReport::Error(if matches.is_empty() {
+                        format!("No skill named '{}'. Run /skill list.", requested)
+                    } else {
+                        format!(
+                            "'{}' matches {} skills: {}",
+                            requested,
+                            matches.len(),
+                            matches.join(", ")
+                        )
+                    });
+                }
+                let name = matches[0].clone();
+                match self {
+                    SkillSubcommand::Show(_) => store
+                        .read(&name)
+                        .map(|body| {
+                            SkillReport::Info(format!(
+                                "\\n=== Skill: {} [{}] ===\\n{}",
+                                name,
+                                if scope == SkillScope::Project {
+                                    "project"
+                                } else {
+                                    "global"
+                                },
+                                body
+                            ))
+                        })
+                        .unwrap_or_else(|e| {
+                            SkillReport::Error(format!("Could not read skill: {e:#}"))
+                        }),
+                    SkillSubcommand::Edit(_) => SkillReport::Edit(name, scope),
+                    SkillSubcommand::Remove(_) => SkillReport::Remove(name, scope),
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
     /// Applies this subcommand against `skills`. Never prints, so the REPL and the
     /// TUI can present the result their own way.
     pub fn report(&self, skills: &SkillStore) -> SkillReport {
         match self {
+            SkillSubcommand::Add(_) => SkillReport::Error(
+                "Skill creation requires choosing a scope in the front end.".to_string(),
+            ),
             SkillSubcommand::List => match skills.list() {
                 Ok(listed) => SkillReport::Info(skills.list_text(&listed)),
                 Err(error) => SkillReport::Error(format!("Could not list skills: {:#}", error)),
@@ -1378,11 +1121,11 @@ impl SkillSubcommand {
             },
             SkillSubcommand::Edit(requested) => match skills.resolve(requested) {
                 Err(message) => SkillReport::Error(message),
-                Ok(name) => SkillReport::Edit(name),
+                Ok(name) => SkillReport::Edit(name, SkillScope::Global),
             },
             SkillSubcommand::Remove(requested) => match skills.resolve(requested) {
                 Err(message) => SkillReport::Error(message),
-                Ok(name) => SkillReport::Remove(name),
+                Ok(name) => SkillReport::Remove(name, SkillScope::Global),
             },
             SkillSubcommand::Invoke(requested, task) => {
                 match skills.resolve_invocation(requested, task) {
@@ -1424,7 +1167,7 @@ impl McpAction {
                             return McpAction::Unknown(format!(
                                 "/mcp add: unexpected '{other}'. Usage: \
                                  /mcp add <name> [--global]"
-                            ))
+                            ));
                         }
                     }
                 }
@@ -1440,8 +1183,13 @@ impl McpAction {
                 Some(name) => McpAction::Remove(name.to_string()),
                 None => McpAction::Unknown("/mcp remove <name>: missing server name".to_string()),
             },
-            Some(other) => McpAction::Unknown(format!("/mcp: unknown subcommand '{other}'. Usage: /mcp <search|inspect|add|list|remove> <name>")),
-            None => McpAction::Unknown("/mcp: missing subcommand. Usage: /mcp <search|inspect|add|list|remove> <name>".to_string()),
+            Some(other) => McpAction::Unknown(format!(
+                "/mcp: unknown subcommand '{other}'. Usage: /mcp <search|inspect|add|list|remove> <name>"
+            )),
+            None => McpAction::Unknown(
+                "/mcp: missing subcommand. Usage: /mcp <search|inspect|add|list|remove> <name>"
+                    .to_string(),
+            ),
         }
     }
 }
@@ -1492,88 +1240,14 @@ impl MemoryAction {
                 // the list, which is the only useful answer to a bare `/memory edit`.
                 None if rest.is_empty() => MemoryAction::List,
                 None => MemoryAction::EditFile(rest.to_string()),
-                Some((id, body)) if id.is_empty() => MemoryAction::EditFile(body.trim().to_string()),
+                Some((id, body)) if id.is_empty() => {
+                    MemoryAction::EditFile(body.trim().to_string())
+                }
                 Some((id, body)) => MemoryAction::Edit(id.to_string(), body.trim().to_string()),
             },
             _ => MemoryAction::List,
         }
     }
-}
-
-impl LoopRequest {
-    /// Parses `/loop`'s arguments. The first word is an iteration cap only when it
-    /// is a bare number, so a task whose first word merely contains digits ("3x
-    /// flaky tests ...") is still a task rather than a truncated prompt.
-    pub fn parse(rest: &str) -> Self {
-        let rest = rest.trim();
-        let (max_iterations, task) = match rest.split_once(char::is_whitespace) {
-            Some((first, tail)) => match first.parse::<usize>() {
-                Ok(value) => (value, tail.trim()),
-                Err(_) => (DEFAULT_LOOP_ITERATIONS, rest),
-            },
-            None => match rest.parse::<usize>() {
-                Ok(value) => (value, ""),
-                Err(_) => (DEFAULT_LOOP_ITERATIONS, rest),
-            },
-        };
-        LoopRequest {
-            task: task.to_string(),
-            max_iterations: max_iterations.clamp(1, MAX_LOOP_ITERATIONS),
-        }
-    }
-}
-
-/// The message for one continuation turn.
-///
-/// The first turn sends the task exactly as typed. This message carries the
-/// whole loop protocol, so a task that finishes in its first turn only costs
-/// one extra request (the model confirms with [`LOOP_DONE`]) and the stored
-/// transcript does not repeat a long instruction block in every session.
-pub fn loop_continuation(iteration: usize, max_iterations: usize) -> String {
-    format!(
-        "[loop {iteration}/{max_iterations}] Continue the task autonomously until it is fully \
-         complete. Do not ask the user questions and do not stop to summarize instead of \
-         acting. If the task is already complete, reply with a line containing only {LOOP_DONE} \
-         and nothing else."
-    )
-}
-
-/// Whether a final assistant message reports the loop complete.
-///
-/// Only the last non-empty line counts. A model that repeats the instruction
-/// ("I will finish with LOOP_DONE") in its plan must not end the loop early,
-/// so a marker anywhere else in the message is deliberately ignored. Light
-/// Markdown decoration around the marker is accepted because models often bold
-/// or backtick it.
-pub fn loop_is_done(answer: &str) -> bool {
-    answer
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .is_some_and(|line| {
-            let trimmed = line.trim().trim_matches(|c: char| {
-                c.is_whitespace() || matches!(c, '*' | '_' | '`' | '#' | '"' | '\'' | '.' | '!' | ':')
-            });
-            trimmed.eq_ignore_ascii_case(LOOP_DONE)
-        })
-}
-
-/// Whether two final answers say the same thing, whitespace and case aside.
-///
-/// The runner only consults this when the turn made no tool calls: two
-/// identical no-op answers mean another turn would just repeat the request.
-pub fn loop_is_stuck(previous: Option<&str>, current: &str) -> bool {
-    let Some(previous) = previous else {
-        return false;
-    };
-    normalize_loop_answer(previous) == normalize_loop_answer(current)
-}
-
-fn normalize_loop_answer(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
 }
 
 impl ToggleArg {
@@ -1595,21 +1269,19 @@ pub fn is_exit(input: &str) -> bool {
     input.eq_ignore_ascii_case("/quit")
 }
 
-fn clip_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut clipped: String = text.chars().take(max.saturating_sub(1)).collect();
-    clipped.push('…');
-    clipped
-}
-
 /// One installed skill: its directory name plus the `description:` from the
 /// `SKILL.md` front matter (empty when absent).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillInfo {
     pub name: String,
     pub description: String,
+}
+
+/// Scope of an installed skill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillScope {
+    Project,
+    Global,
 }
 
 /// The installed skills, rooted at one directory (`~/.agents/skills/` by default).
@@ -1631,8 +1303,104 @@ impl SkillStore {
         Ok(Self::at(home.join(".agents").join("skills")))
     }
 
+    /// Explicit project skills root. The caller chooses the project directory;
+    /// store operations do not depend on process cwd.
+    pub fn for_project(project_root: impl AsRef<std::path::Path>) -> Self {
+        Self::at(project_root.as_ref().join(".agents").join("skills"))
+    }
+
+    /// Resolves a requested name against the effective project/global set.
+    /// Project names shadow global names, including during loose matching.
+    pub fn resolve_invocation_scoped(
+        project: &Self,
+        global: &Self,
+        requested: &str,
+        task: &str,
+    ) -> std::result::Result<SkillInvocation, String> {
+        let project_names: Vec<String> = project
+            .list()
+            .map_err(|e| format!("{e:#}"))?
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        let global_names: Vec<String> = global
+            .list()
+            .map_err(|e| format!("{e:#}"))?
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        let mut names = project_names.clone();
+        names.extend(
+            global_names
+                .into_iter()
+                .filter(|name| !project_names.contains(name)),
+        );
+        let matches = match_skill_names(&names, requested);
+        if matches.is_empty() {
+            return Err(format!(
+                "No skill named '{}'. Run /skill list to see what is installed.",
+                requested
+            ));
+        }
+        if matches.len() != 1 {
+            return Err(format!(
+                "'{}' matches {} skills: {}. Use the full name.",
+                requested,
+                matches.len(),
+                matches.join(", ")
+            ));
+        }
+        let name = matches[0].clone();
+        let store = if project_names.contains(&name) {
+            project
+        } else {
+            global
+        };
+        let path = store.skill_path(&name).map_err(|e| format!("{e:#}"))?;
+        let instructions = store
+            .read(&name)
+            .map_err(|e| format!("Could not read skill '{}': {e:#}", name))?;
+        Ok(SkillInvocation {
+            name,
+            task: task.to_string(),
+            path,
+            instructions,
+        })
+    }
+
+    /// Exact name project-first then global; returned store names the source.
+    /// The returned store identifies the scope that reads/edits/removes must use.
+    pub fn resolve_store(
+        project: &Self,
+        global: &Self,
+        skill: &str,
+    ) -> Result<Option<(Self, SkillScope)>> {
+        agents::validate_name(skill).with_context(|| format!("invalid skill name '{}'", skill))?;
+        if project.skill_path(skill)?.is_file() {
+            return Ok(Some((project.clone(), SkillScope::Project)));
+        }
+        if global.skill_path(skill)?.is_file() {
+            return Ok(Some((global.clone(), SkillScope::Global)));
+        }
+        Ok(None)
+    }
+
     pub fn at(root: PathBuf) -> Self {
         Self { root }
+    }
+
+    /// Creates project-local skills under `<project>/.agents/skills/<name>/`.
+    pub fn create(&self, name: &str, content: &str) -> Result<PathBuf> {
+        let path = self.skill_path(name)?;
+        if path.exists() {
+            anyhow::bail!("skill '{}' already exists at {}", name, path.display());
+        }
+        let dir = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("invalid skill path"))?;
+        fs::create_dir_all(dir)?;
+        fs::write(&path, content)?;
+        Ok(path)
     }
 
     /// Where installed skills live.
@@ -1643,8 +1411,7 @@ impl SkillStore {
     /// The `SKILL.md` path for a skill, rejecting names that could escape the
     /// skills directory (the same rule agent names use).
     pub fn skill_path(&self, skill: &str) -> Result<PathBuf> {
-        agents::validate_name(skill)
-            .with_context(|| format!("invalid skill name '{}'", skill))?;
+        agents::validate_name(skill).with_context(|| format!("invalid skill name '{}'", skill))?;
         Ok(self.root.join(skill).join("SKILL.md"))
     }
 
@@ -1723,25 +1490,9 @@ impl SkillStore {
     /// Resolves a partial skill name (or a case-insensitive match) to installed
     /// skill names: an exact name wins, otherwise a unique prefix/segment match is
     /// accepted. This keeps a long list of long names from forcing exact typing.
-    pub fn matches(&self, skill: &str) -> Result<Vec<String>> {
-        let needle = skill.to_ascii_lowercase();
-        let skills = self.list()?;
-        let names: Vec<String> = skills.into_iter().map(|skill| skill.name).collect();
-        if names.iter().any(|name| name == skill) {
-            return Ok(vec![skill.to_string()]);
-        }
-        let prefix: Vec<String> = names
-            .iter()
-            .filter(|name| name.to_ascii_lowercase().starts_with(&needle))
-            .cloned()
-            .collect();
-        if !prefix.is_empty() {
-            return Ok(prefix);
-        }
-        Ok(names
-            .into_iter()
-            .filter(|name| name.to_ascii_lowercase().contains(&needle))
-            .collect())
+    fn matches(&self, skill: &str) -> Result<Vec<String>> {
+        let names: Vec<String> = self.list()?.into_iter().map(|info| info.name).collect();
+        Ok(match_skill_names(&names, skill))
     }
 
     /// Resolves a typed name to a single installed skill, listing candidates when
@@ -1774,7 +1525,9 @@ impl SkillStore {
         task: &str,
     ) -> std::result::Result<SkillInvocation, String> {
         let name = self.resolve(requested)?;
-        let path = self.skill_path(&name).map_err(|error| format!("{:#}", error))?;
+        let path = self
+            .skill_path(&name)
+            .map_err(|error| format!("{:#}", error))?;
         let instructions = self
             .read(&name)
             .map_err(|error| format!("Could not read skill '{}': {:#}", name, error))?;
@@ -1875,6 +1628,26 @@ impl SkillStore {
     }
 }
 
+fn match_skill_names(names: &[String], skill: &str) -> Vec<String> {
+    let needle = skill.to_ascii_lowercase();
+    if names.iter().any(|name| name == skill) {
+        return vec![skill.to_string()];
+    }
+    let prefix: Vec<String> = names
+        .iter()
+        .filter(|name| name.to_ascii_lowercase().starts_with(&needle))
+        .cloned()
+        .collect();
+    if !prefix.is_empty() {
+        return prefix;
+    }
+    names
+        .iter()
+        .filter(|name| name.to_ascii_lowercase().contains(&needle))
+        .cloned()
+        .collect()
+}
+
 /// Picks the editor for `/skill:<name> edit`: `$VISUAL`, then `$EDITOR`, then
 /// `vi`.
 pub fn editor_command() -> String {
@@ -1887,65 +1660,6 @@ pub fn editor_command() -> String {
         }
     }
     "vi".to_string()
-}
-
-/// Prints prior turns so a resumed session doesn't start blind. The model always
-/// receives the full transcript; this is only the human-visible summary.
-pub fn print_history(history: &[ChatMessage]) {
-    let visible: Vec<&ChatMessage> = history
-        .iter()
-        .filter(|message| !message.is_system())
-        .collect();
-    if visible.is_empty() {
-        return;
-    }
-
-    println!("\n--- previous messages ---");
-    let start = visible.len().saturating_sub(HISTORY_LIMIT);
-    if start > 0 {
-        println!("... {} earlier messages omitted ...", start);
-    }
-
-    for message in &visible[start..] {
-        match message.role.as_str() {
-            "user" => println!(
-                "You: {}",
-                clip_chars(message.content.as_deref().unwrap_or(""), HISTORY_TEXT_LIMIT)
-            ),
-            "assistant" => {
-                if let Some(calls) = &message.tool_calls {
-                    for call in calls {
-                        println!(
-                            "Assistant -> {}({})",
-                            call.function.name,
-                            clip_chars(&call.function.arguments, 120)
-                        );
-                    }
-                }
-                if let Some(content) = message.content.as_deref().filter(|c| !c.trim().is_empty()) {
-                    println!("Assistant: {}", clip_chars(content, HISTORY_TEXT_LIMIT));
-                }
-            }
-            "tool" => {
-                let content = message.content.as_deref().unwrap_or("");
-                let mut lines = content.lines();
-                let header = lines.next().unwrap_or("");
-                let body = lines.find(|line| !line.trim().is_empty()).unwrap_or("");
-                let body = clip_chars(body.trim(), 200);
-                if body.is_empty() {
-                    println!("  {}", header);
-                } else {
-                    println!("  {} {}", header, body);
-                }
-            }
-            other => println!(
-                "{}: {}",
-                other,
-                clip_chars(message.content.as_deref().unwrap_or(""), HISTORY_TEXT_LIMIT)
-            ),
-        }
-    }
-    println!("--- end of history ---\n");
 }
 
 /// Asks a yes/no question on stdout/stdin. Blank or anything but `y`/`yes`
@@ -1973,6 +1687,7 @@ pub struct CommandContext<'a> {
     pub session: &'a Session,
     pub history: &'a [ChatMessage],
     pub skills: SkillStore,
+    pub project_skills: SkillStore,
     pub workflows: WorkflowStore,
 }
 
@@ -1990,6 +1705,7 @@ impl<'a> CommandContext<'a> {
             session,
             history,
             skills: SkillStore::default()?,
+            project_skills: SkillStore::for_project(&session.cwd),
             workflows: WorkflowStore::default()?,
         })
     }
@@ -2005,7 +1721,21 @@ impl<'a> CommandContext<'a> {
         set(self.options);
         self.store
             .update_options(&self.session.id, &self.options.to_json())?;
-        println!("{} mode {}.", label, if desired { "ON" } else { "OFF" });
+        println!(
+            "{}",
+            if label == "Thinking" {
+                match (desired, self.options.effort) {
+                    (true, Some(level)) => format!("Thinking mode ON at {level}."),
+                    (true, None) => "Thinking mode ON (provider default effort).".to_string(),
+                    (false, Some(level)) => format!(
+                        "Thinking mode OFF; saved effort {level} will be restored when turned on."
+                    ),
+                    (false, None) => "Thinking mode OFF.".to_string(),
+                }
+            } else {
+                format!("{} mode {}.", label, if desired { "ON" } else { "OFF" })
+            }
+        );
         Ok(())
     }
 
@@ -2035,16 +1765,32 @@ impl<'a> CommandContext<'a> {
                 let desired = !self.options.thinking;
                 self.set_option(&|options| options.thinking = desired, "Thinking", desired)
             }
-            ToggleArg::On => {
-                self.set_option(&|options| options.thinking = true, "Thinking", true)
-            }
+            ToggleArg::On => self.set_option(&|options| options.thinking = true, "Thinking", true),
+            // The level is kept, not cleared: `/thinking off` is a kill switch, and
+            // `/thinking on` has to restore what it interrupted.
             ToggleArg::Off => {
                 self.set_option(&|options| options.thinking = false, "Thinking", false)
             }
             ToggleArg::Invalid(value) => {
-                println!("Unknown value '{}'. Usage: /thinking [on|off|low|medium|high|default]", value);
+                println!("Unknown value '{}'. Usage: /thinking [on|off]", value);
                 Ok(())
             }
+        }
+    }
+}
+
+pub fn effort_confirmation(requested: &str, thinking: bool, note: Option<&str>) -> String {
+    match requested {
+        "default" => "Thinking effort reset to provider default.".to_string(),
+        _ => {
+            let mut message = format!("Thinking effort set to {requested}.");
+            if !thinking {
+                message.push_str(" Thinking is OFF.");
+            }
+            if let Some(note) = note {
+                message.push_str(&format!(" {note}."));
+            }
+            message
         }
     }
 }
@@ -2076,7 +1822,10 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
         Some(Command::Init) => Ok(Handled::Init),
         Some(Command::Doctor) => Ok(Handled::Doctor),
         Some(Command::Workflow(action)) => match action.report(&cx.workflows, cx.history) {
-            WorkflowReport::Info(text) | WorkflowReport::Error(text) => { println!("{text}"); Ok(Handled::Done) }
+            WorkflowReport::Info(text) | WorkflowReport::Error(text) => {
+                println!("{text}");
+                Ok(Handled::Done)
+            }
             WorkflowReport::Draft { name, draft } => Ok(Handled::WorkflowDraft { name, draft }),
             WorkflowReport::Edit(workflow) => Ok(Handled::WorkflowEdit(workflow)),
             WorkflowReport::Remove(name) => Ok(Handled::WorkflowRemove(name)),
@@ -2099,25 +1848,65 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
             Ok(Handled::Done)
         }
         Some(Command::Effort(level)) => {
+            if level.is_empty() {
+                println!(
+                    "Effort: {} (thinking {}).",
+                    cx.options.effort.map_or_else(
+                        || "provider default".to_string(),
+                        |effort| effort.to_string()
+                    ),
+                    if cx.options.thinking { "ON" } else { "OFF" }
+                );
+                return Ok(Handled::Done);
+            }
             let mut options = cx.options.clone();
             options.set_effort(&level).map_err(anyhow::Error::msg)?;
-            cx.store.update_options(&cx.session.id, &options.to_json())?;
+            let supported = chat::supported_efforts(
+                Dialect::parse(&cx.session.dialect),
+                &cx.session.provider,
+                &cx.session.base_url,
+                &cx.session.model,
+                options.reasoning_adapter,
+            );
+            if let Some(level) = options.effort
+                && options.thinking
+                && !supported.contains(&level)
+            {
+                anyhow::bail!(
+                    "effort '{}' is not configured for provider '{}' model '{}'; choose from {} or use the TUI effort picker",
+                    level,
+                    cx.session.provider,
+                    cx.session.model,
+                    supported
+                        .iter()
+                        .map(|item| item.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            cx.store
+                .update_options(&cx.session.id, &options.to_json())?;
             *cx.options = options;
-            println!("Thinking effort: {level}.");
+            let note = chat::effective_effort_note(
+                Dialect::parse(&cx.session.dialect),
+                &cx.session.provider,
+                &cx.session.base_url,
+                &cx.session.model,
+                cx.options.reasoning_adapter,
+                cx.options,
+            );
+            println!(
+                "{}",
+                effort_confirmation(
+                    &level.to_ascii_lowercase(),
+                    cx.options.thinking,
+                    note.as_deref()
+                )
+            );
             Ok(Handled::Done)
         }
         Some(Command::Thinking(arg)) => {
             cx.toggle_thinking(arg)?;
-            Ok(Handled::Done)
-        }
-        // The REPL owns the mouse for its whole lifetime, so there is nothing to
-        // toggle here; saying so beats silently doing nothing.
-        Some(Command::Mouse(ToggleArg::Invalid(value))) => {
-            println!("Unknown value '{}'. Usage: /mouse [on|off]", value);
-            Ok(Handled::Done)
-        }
-        Some(Command::Mouse(_)) => {
-            println!("Mouse capture is only meaningful in the full-screen UI.");
             Ok(Handled::Done)
         }
         Some(Command::History) => {
@@ -2131,24 +1920,47 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
             Ok(Handled::Done)
         }
         Some(Command::Skill(subcommand)) => {
-            match subcommand.report(&cx.skills) {
+            let project = SkillStore::for_project(&cx.session.cwd);
+            match subcommand.report_scoped(&project, &cx.skills) {
                 SkillReport::Info(text) => println!("{}", text),
                 SkillReport::Error(text) => println!("{}", text),
-                SkillReport::Edit(name) => match cx.skills.edit(&name) {
-                    Ok(path) => println!("Edited {}.", path.display()),
-                    Err(error) => println!("Could not edit skill '{}': {:#}", name, error),
-                },
-                SkillReport::Remove(name) => {
-                    if confirm(&format!("Remove skill '{}'? [y/N]: ", name))? {
-                        match cx.skills.remove(&name) {
+                SkillReport::Add(name) => println!(
+                    "Skill creation is available in the interactive REPL/TUI: /skill add <name> (then choose project or global). Name: {}",
+                    name
+                ),
+                SkillReport::Edit(name, scope) => {
+                    let selected = if scope == SkillScope::Project {
+                        &project
+                    } else {
+                        &cx.skills
+                    };
+                    match selected.edit(&name) {
+                        Ok(path) => println!("Edited {}.", path.display()),
+                        Err(error) => println!("Could not edit skill '{}': {:#}", name, error),
+                    }
+                }
+                SkillReport::Remove(name, scope) => {
+                    let selected = if scope == SkillScope::Project {
+                        &project
+                    } else {
+                        &cx.skills
+                    };
+                    if confirm(&format!(
+                        "Remove skill '{}' ({} scope)? [y/N]: ",
+                        name,
+                        if scope == SkillScope::Project {
+                            "project"
+                        } else {
+                            "global"
+                        }
+                    ))? {
+                        match selected.remove(&name) {
                             Ok(true) => println!("Skill '{}' removed.", name),
                             Ok(false) => println!("Skill '{}' not found.", name),
                             Err(error) => {
                                 println!("Could not remove skill '{}': {:#}", name, error)
                             }
                         }
-                    } else {
-                        println!("Skill '{}' kept.", name);
                     }
                 }
                 // A skill invocation is a turn, and this function has no chat
@@ -2157,7 +1969,7 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
             }
             Ok(Handled::Done)
         }
-        Some(Command::Agent(agent)) => handle_agent(agent),
+        Some(Command::Agent(agent)) => handle_agent(agent, std::path::Path::new(&cx.session.cwd)),
         Some(Command::Mcp(action)) => Ok(Handled::Mcp(action)),
         Some(Command::Schedule(action)) => Ok(Handled::Schedule(action)),
         Some(Command::Cost(action)) => Ok(Handled::Cost(action)),
@@ -2196,7 +2008,7 @@ pub fn handle(input: &str, cx: &mut CommandContext<'_>) -> Result<Handled> {
 
 /// Handles an `/agents` subcommand. Returns `Handled::AgentActivated(name)` when
 /// the caller should apply the agent to the current session.
-fn handle_agent(subcommand: AgentSubcommand) -> Result<Handled> {
+fn handle_agent(subcommand: AgentSubcommand, project_root: &std::path::Path) -> Result<Handled> {
     if let Some(name) = agent_name(&subcommand)
         && let Err(error) = agents::validate_name(name)
     {
@@ -2204,28 +2016,49 @@ fn handle_agent(subcommand: AgentSubcommand) -> Result<Handled> {
         return Ok(Handled::Done);
     }
 
-    let agent_store = AgentStore::open()?;
+    let global_store = AgentStore::open()?;
+    let project_store = AgentStore::for_project(project_root);
+    let resolved_store = |name: &str| -> Result<Option<(AgentStore, agents::Agent)>> {
+        if let Some(agent) = project_store.get(name)? {
+            Ok(Some((project_store.clone(), agent)))
+        } else {
+            Ok(global_store
+                .get(name)?
+                .map(|agent| (global_store.clone(), agent)))
+        }
+    };
     match subcommand {
         AgentSubcommand::List => {
-            let agents = agent_store.list()?;
+            let mut agents = global_store.list()?;
+            let project_agents = project_store.list()?;
+            for project_agent in project_agents {
+                agents.retain(|agent| agent.name != project_agent.name);
+                agents.push(project_agent);
+            }
+            agents.sort_by(|a, b| a.name.cmp(&b.name));
             if agents.is_empty() {
                 println!("No agents found. Create one with /agents add <name>.");
             } else {
-                println!("Agents:");
+                println!("Agents (project definitions shadow global):");
                 for agent in &agents {
                     let model = agent.model.as_deref().unwrap_or("-");
                     let provider = agent.provider.as_deref().unwrap_or("-");
+                    let scope = if project_store.get(&agent.name)?.is_some() {
+                        "project"
+                    } else {
+                        "global"
+                    };
                     println!(
-                        "  {} — {} (model: {}, provider: {})",
-                        agent.name, agent.description, model, provider
+                        "  {} [{}] — {} (model: {}, provider: {})",
+                        agent.name, scope, agent.description, model, provider
                     );
                 }
             }
             Ok(Handled::Done)
         }
         AgentSubcommand::Show(name) => {
-            match agent_store.get(&name) {
-                Ok(Some(agent)) => {
+            match resolved_store(&name)? {
+                Some((_store, agent)) => {
                     println!("\n=== Agent: {} ===", agent.name);
                     println!("Description: {}", agent.description);
                     println!("System prompt:\n{}", agent.system_prompt);
@@ -2240,43 +2073,37 @@ fn handle_agent(subcommand: AgentSubcommand) -> Result<Handled> {
                     println!("Created: {}", agent.created_at);
                     println!("Updated: {}", agent.updated_at);
                 }
-                Ok(None) => {
+                None => {
                     println!("Agent '{}' not found.", name);
-                }
-                Err(error) => {
-                    println!("Could not read agent '{}': {}", name, error);
                 }
             }
             Ok(Handled::Done)
         }
         AgentSubcommand::Add(name) => Ok(Handled::AgentAdd(name)),
         AgentSubcommand::Remove(name) => {
-            match agent_store.delete(&name) {
+            let store = if project_store.get(&name)?.is_some() {
+                &project_store
+            } else {
+                &global_store
+            };
+            match store.delete(&name) {
                 Ok(true) => println!("Agent '{}' deleted.", name),
                 Ok(false) => println!("Agent '{}' not found.", name),
                 Err(error) => println!("Could not delete agent '{}': {}", name, error),
             }
             Ok(Handled::Done)
         }
-        AgentSubcommand::Edit(name) => match agent_store.get(&name) {
-            Ok(Some(_)) => Ok(Handled::AgentEdit(name)),
-            Ok(None) => {
+        AgentSubcommand::Edit(name) => match resolved_store(&name)? {
+            Some(_) => Ok(Handled::AgentEdit(name)),
+            None => {
                 println!("Agent '{}' not found.", name);
-                Ok(Handled::Done)
-            }
-            Err(error) => {
-                println!("Could not read agent '{}': {}", name, error);
                 Ok(Handled::Done)
             }
         },
-        AgentSubcommand::Activate(name) => match agent_store.get(&name) {
-            Ok(Some(_)) => Ok(Handled::AgentActivated(name)),
-            Ok(None) => {
+        AgentSubcommand::Activate(name) => match resolved_store(&name)? {
+            Some(_) => Ok(Handled::AgentActivated(name)),
+            None => {
                 println!("Agent '{}' not found.", name);
-                Ok(Handled::Done)
-            }
-            Err(error) => {
-                println!("Could not read agent '{}': {}", name, error);
                 Ok(Handled::Done)
             }
         },

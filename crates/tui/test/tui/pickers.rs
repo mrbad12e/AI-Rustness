@@ -43,7 +43,6 @@ fn ctrl_b_starts_a_background_shell_and_ctrl_d_kills_it() {
     assert!(app.shell_picker().is_none());
 }
 
-
 #[test]
 fn session_picker_navigates_and_selects() {
     let mut app = App::new("t");
@@ -72,6 +71,78 @@ fn session_picker_navigates_and_selects() {
     assert!(app.picker().is_none());
 }
 
+#[test]
+fn model_picker_stays_compact_and_scrolls_large_catalogs() {
+    let mut app = App::new("t");
+    app.open_models(
+        (0..20)
+            .map(|index| SessionChoice {
+                id: format!("model-{index}"),
+                title: format!("model-{index}"),
+                detail: String::new(),
+            })
+            .collect(),
+    );
+
+    let screen = draw_screen(&mut app, 80, 40);
+    // A large provider catalog must not consume the whole transcript area.
+    for index in 0..8 {
+        assert!(screen.contains(&format!("model-{index}")), "{screen}");
+    }
+    assert!(
+        !screen.contains("model-8"),
+        "the picker should cap visible rows: {screen}"
+    );
+
+    // The cap only affects rendering; keyboard navigation still reaches later
+    // entries and the selected row is brought into the compact viewport.
+    for _ in 0..12 {
+        app.handle_key(key(KeyCode::Down));
+    }
+    let screen = draw_screen(&mut app, 80, 40);
+    assert!(
+        screen.contains("model-12"),
+        "selected model must remain visible: {screen}"
+    );
+    assert!(
+        !screen.contains("model-0"),
+        "off-screen rows should scroll away: {screen}"
+    );
+}
+
+#[test]
+fn effort_picker_selects_and_cancels() {
+    let mut app = App::new("t");
+    app.apply(Update::Effort {
+        items: vec![
+            SessionChoice {
+                id: "default".into(),
+                title: "Provider default".into(),
+                detail: "".into(),
+            },
+            SessionChoice {
+                id: "high".into(),
+                title: "high".into(),
+                detail: "".into(),
+            },
+        ],
+        selected: 1,
+    });
+    assert_eq!(
+        app.picker().map(|picker| picker.kind),
+        Some(PickerKind::Effort)
+    );
+    assert_eq!(app.picker().map(|picker| picker.selected), Some(1));
+    let screen = draw_screen(&mut app, 80, 20);
+    assert!(screen.contains("Thinking effort"));
+    assert!(screen.contains("high"));
+    assert_eq!(
+        app.handle_key(key(KeyCode::Enter)),
+        Some(Action::PickEffort("high".into()))
+    );
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.picker().is_none());
+}
 
 #[test]
 fn rewind_picker_selects_a_message_seq() {
@@ -88,7 +159,10 @@ fn rewind_picker_selects_a_message_seq() {
             detail: "turn 2".to_string(),
         },
     ]));
-    assert_eq!(app.picker().map(|picker| picker.kind), Some(PickerKind::Rewind));
+    assert_eq!(
+        app.picker().map(|picker| picker.kind),
+        Some(PickerKind::Rewind)
+    );
     // The newest turn is selected first.
     assert_eq!(app.picker().map(|picker| picker.selected), Some(1));
 
@@ -105,7 +179,6 @@ fn rewind_picker_selects_a_message_seq() {
     app.handle_key(key(KeyCode::Esc));
     assert!(app.picker().is_none());
 }
-
 
 #[test]
 fn scroll_shortcuts_jump_and_render_the_picker() {
@@ -142,5 +215,3 @@ fn scroll_shortcuts_jump_and_render_the_picker() {
     assert!(rendered.contains("Alpha"));
     assert!(rendered.contains("Sessions  ·"));
 }
-
-

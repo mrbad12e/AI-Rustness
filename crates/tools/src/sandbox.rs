@@ -1,9 +1,9 @@
 use std::io::{self, Read};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
 #[cfg(not(windows))]
 use std::process::Child;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -84,7 +84,10 @@ pub fn add_access_grant(grant: AccessGrant) -> Vec<AccessGrant> {
         }
         return current.clone();
     }
-    match current.iter_mut().find(|existing| existing.path == grant.path) {
+    match current
+        .iter_mut()
+        .find(|existing| existing.path == grant.path)
+    {
         Some(existing) => existing.write |= grant.write,
         None => current.push(grant),
     }
@@ -165,9 +168,9 @@ pub const MAX_COMMAND_TIMEOUT: Duration = Duration::from_secs(3_600);
 /// meant "run quickly", and the command loop treats zero as an immediate
 /// timeout.
 pub fn command_timeout(requested: Option<usize>) -> Duration {
-	let default = COMMAND_TIMEOUT.as_secs() as usize;
-	let ceiling = MAX_COMMAND_TIMEOUT.as_secs() as usize;
-	Duration::from_secs(requested.map_or(default, |secs| secs.clamp(1, ceiling)) as u64)
+    let default = COMMAND_TIMEOUT.as_secs() as usize;
+    let ceiling = MAX_COMMAND_TIMEOUT.as_secs() as usize;
+    Duration::from_secs(requested.map_or(default, |secs| secs.clamp(1, ceiling)) as u64)
 }
 
 /// How long to keep reading after the command itself exits. A background child
@@ -253,16 +256,16 @@ const MAX_STREAM_BUFFER_BYTES: usize = 10 * 1024 * 1024;
 /// the kernel inherits them across `exec` into everything the command starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceLimits {
-	/// `RLIMIT_AS`, in bytes. Generous on purpose: the JVM, Go's runtime and some
-	/// allocators reserve far more address space than they touch.
-	pub address_space_bytes: u64,
-	/// `RLIMIT_CPU`: CPU *seconds summed across every thread*, not wall time. Off
-	/// by default — a 16-core build burns it 16x faster than a single-threaded one.
-	pub cpu_seconds: u64,
-	/// `RLIMIT_NPROC`: processes, counted **per uid**, so the user's other
-	/// processes count against it too. Off by default: a value low enough to stop
-	/// a fork bomb can also stop the desktop session from starting the next app.
-	pub processes: u64,
+    /// `RLIMIT_AS`, in bytes. Generous on purpose: the JVM, Go's runtime and some
+    /// allocators reserve far more address space than they touch.
+    pub address_space_bytes: u64,
+    /// `RLIMIT_CPU`: CPU *seconds summed across every thread*, not wall time. Off
+    /// by default — a 16-core build burns it 16x faster than a single-threaded one.
+    pub cpu_seconds: u64,
+    /// `RLIMIT_NPROC`: processes, counted **per uid**, so the user's other
+    /// processes count against it too. Off by default: a value low enough to stop
+    /// a fork bomb can also stop the desktop session from starting the next app.
+    pub processes: u64,
 }
 
 /// Default `RLIMIT_AS` in MiB: 8 GiB. Generous on purpose — see
@@ -270,97 +273,97 @@ pub struct ResourceLimits {
 pub const DEFAULT_MEMORY_MB: u64 = 8 * 1024;
 
 impl Default for ResourceLimits {
-	fn default() -> Self {
-		Self::from_values(None, None, None)
-	}
+    fn default() -> Self {
+        Self::from_values(None, None, None)
+    }
 }
 
 impl ResourceLimits {
-	/// Reads `HARNESS_SANDBOX_MEMORY_MB`, `HARNESS_SANDBOX_CPU_SECS` and
-	/// `HARNESS_SANDBOX_MAX_PROCS`. `0` disables that dimension.
-	pub fn from_env() -> Self {
-		Self::from_values(
-			std::env::var("HARNESS_SANDBOX_MEMORY_MB").ok().as_deref(),
-			std::env::var("HARNESS_SANDBOX_CPU_SECS").ok().as_deref(),
-			std::env::var("HARNESS_SANDBOX_MAX_PROCS").ok().as_deref(),
-		)
-	}
+    /// Reads `HARNESS_SANDBOX_MEMORY_MB`, `HARNESS_SANDBOX_CPU_SECS` and
+    /// `HARNESS_SANDBOX_MAX_PROCS`. `0` disables that dimension.
+    pub fn from_env() -> Self {
+        Self::from_values(
+            std::env::var("HARNESS_SANDBOX_MEMORY_MB").ok().as_deref(),
+            std::env::var("HARNESS_SANDBOX_CPU_SECS").ok().as_deref(),
+            std::env::var("HARNESS_SANDBOX_MAX_PROCS").ok().as_deref(),
+        )
+    }
 
-	/// The pure form of [`from_env`](Self::from_env), so the parsing is testable
-	/// without mutating process-wide state that other tests run alongside.
-	///
-	/// `None` keeps the default and an unparseable value also keeps it: a typo
-	/// must not silently *remove* a ceiling. Only an explicit `0` disables one.
-	pub(crate) fn from_values(
-		memory_mb: Option<&str>,
-		cpu_seconds: Option<&str>,
-		processes: Option<&str>,
-	) -> Self {
-		let memory_mb = parse_u64(memory_mb).unwrap_or(DEFAULT_MEMORY_MB);
-		Self {
-			address_space_bytes: memory_mb.saturating_mul(1024 * 1024),
-			cpu_seconds: parse_u64(cpu_seconds).unwrap_or(0),
-			processes: parse_u64(processes).unwrap_or(0),
-		}
-	}
+    /// The pure form of [`from_env`](Self::from_env), so the parsing is testable
+    /// without mutating process-wide state that other tests run alongside.
+    ///
+    /// `None` keeps the default and an unparseable value also keeps it: a typo
+    /// must not silently *remove* a ceiling. Only an explicit `0` disables one.
+    pub(crate) fn from_values(
+        memory_mb: Option<&str>,
+        cpu_seconds: Option<&str>,
+        processes: Option<&str>,
+    ) -> Self {
+        let memory_mb = parse_u64(memory_mb).unwrap_or(DEFAULT_MEMORY_MB);
+        Self {
+            address_space_bytes: memory_mb.saturating_mul(1024 * 1024),
+            cpu_seconds: parse_u64(cpu_seconds).unwrap_or(0),
+            processes: parse_u64(processes).unwrap_or(0),
+        }
+    }
 
-	/// Every dimension disabled. Used where the newer backend cannot enforce the
-	/// ceilings, so nothing reports a limit that is not applied.
-	pub fn none() -> Self {
-		Self {
-			address_space_bytes: 0,
-			cpu_seconds: 0,
-			processes: 0,
-		}
-	}
+    /// Every dimension disabled. Used where the newer backend cannot enforce the
+    /// ceilings, so nothing reports a limit that is not applied.
+    pub fn none() -> Self {
+        Self {
+            address_space_bytes: 0,
+            cpu_seconds: 0,
+            processes: 0,
+        }
+    }
 
-	pub fn is_empty(&self) -> bool {
-		self.address_space_bytes == 0 && self.cpu_seconds == 0 && self.processes == 0
-	}
+    pub fn is_empty(&self) -> bool {
+        self.address_space_bytes == 0 && self.cpu_seconds == 0 && self.processes == 0
+    }
 
-	/// The `prlimit` flags, one per enabled dimension.
-	#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-	fn prlimit_args(&self) -> Vec<String> {
-		let mut args = Vec::new();
-		if self.address_space_bytes > 0 {
-			args.push(format!("--as={}", self.address_space_bytes));
-		}
-		if self.cpu_seconds > 0 {
-			args.push(format!("--cpu={}", self.cpu_seconds));
-		}
-		if self.processes > 0 {
-			args.push(format!("--nproc={}", self.processes));
-		}
-		args
-	}
+    /// The `prlimit` flags, one per enabled dimension.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn prlimit_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.address_space_bytes > 0 {
+            args.push(format!("--as={}", self.address_space_bytes));
+        }
+        if self.cpu_seconds > 0 {
+            args.push(format!("--cpu={}", self.cpu_seconds));
+        }
+        if self.processes > 0 {
+            args.push(format!("--nproc={}", self.processes));
+        }
+        args
+    }
 
-	/// One line for `/doctor`, so the effective ceiling is visible instead of
-	/// being something only the kernel knows.
-	pub fn describe(&self) -> String {
-		let memory = if self.address_space_bytes == 0 {
-			"no memory limit".to_string()
-		} else {
-			format!(
-				"{} MiB address space",
-				self.address_space_bytes / (1024 * 1024)
-			)
-		};
-		let cpu = if self.cpu_seconds == 0 {
-			"no CPU limit".to_string()
-		} else {
-			format!("{} CPU seconds", self.cpu_seconds)
-		};
-		let processes = if self.processes == 0 {
-			"no process limit".to_string()
-		} else {
-			format!("{} processes", self.processes)
-		};
-		format!("{memory}, {cpu}, {processes}")
-	}
+    /// One line for `/doctor`, so the effective ceiling is visible instead of
+    /// being something only the kernel knows.
+    pub fn describe(&self) -> String {
+        let memory = if self.address_space_bytes == 0 {
+            "no memory limit".to_string()
+        } else {
+            format!(
+                "{} MiB address space",
+                self.address_space_bytes / (1024 * 1024)
+            )
+        };
+        let cpu = if self.cpu_seconds == 0 {
+            "no CPU limit".to_string()
+        } else {
+            format!("{} CPU seconds", self.cpu_seconds)
+        };
+        let processes = if self.processes == 0 {
+            "no process limit".to_string()
+        } else {
+            format!("{} processes", self.processes)
+        };
+        format!("{memory}, {cpu}, {processes}")
+    }
 }
 
 fn parse_u64(value: Option<&str>) -> Option<u64> {
-	value?.trim().parse().ok()
+    value?.trim().parse().ok()
 }
 
 /// A command configured for sandboxed execution.
@@ -369,19 +372,19 @@ fn parse_u64(value: Option<&str>) -> Option<u64> {
 /// error when no backend can confine the command, so a value of this type always
 /// represents a command a real sandbox built.
 pub struct SandboxedCommand {
-	command: Command,
-	timeout: Duration,
-	/// The ceilings this command was built with; empty when none are enforced.
-	limits: ResourceLimits,
-	/// Home entries this command cannot see because `mask_home` removed them.
-	///
-	/// Kept so the trade-off stays visible at the call site instead of being an
-	/// undocumented side effect: a command run this way can read the repository
-	/// and `/tmp`, but not its own cache in `$HOME`.
-	masked_home: Vec<String>,
-	/// Runtime and socket paths hidden because they live outside `$HOME`, and
-	/// the home mask cannot reach them (`/run/user/<uid>`, `/tmp/.X11-unix`).
-	masked_runtime: Vec<String>,
+    command: Command,
+    timeout: Duration,
+    /// The ceilings this command was built with; empty when none are enforced.
+    limits: ResourceLimits,
+    /// Home entries this command cannot see because `mask_home` removed them.
+    ///
+    /// Kept so the trade-off stays visible at the call site instead of being an
+    /// undocumented side effect: a command run this way can read the repository
+    /// and `/tmp`, but not its own cache in `$HOME`.
+    masked_home: Vec<String>,
+    /// Runtime and socket paths hidden because they live outside `$HOME`, and
+    /// the home mask cannot reach them (`/run/user/<uid>`, `/tmp/.X11-unix`).
+    masked_runtime: Vec<String>,
 }
 
 /// Whether this host can actually run a sandboxed command, and with what.
@@ -441,7 +444,7 @@ pub fn availability() -> Result<String, String> {
 const PLATFORM_UNSUPPORTED: &str = "sandbox unavailable: this platform has no sandbox backend, so the command was not run; use Linux (bubblewrap), macOS (sandbox-exec) or Windows (AppContainer)";
 
 impl SandboxedCommand {
-	/// Builds a command with the current working directory as the writable project root.
+    /// Builds a command with the current working directory as the writable project root.
     pub fn new(command: impl AsRef<str>, args: &[impl AsRef<str>]) -> io::Result<Self> {
         Self::new_with_limits(command, args, ResourceLimits::from_env())
     }
@@ -871,6 +874,21 @@ impl SandboxedCommand {
         &self.masked_runtime
     }
 
+    pub fn set_workdir(&mut self, path: &Path) {
+        self.command.current_dir(path);
+        #[cfg(target_os = "linux")]
+        if self
+            .command
+            .get_program()
+            .to_str()
+            .is_some_and(|p| p.contains("bwrap"))
+        {
+            let path = path.to_string_lossy().to_string();
+            self.command
+                .args(["--bind", &path, &path, "--chdir", &path]);
+        }
+    }
+
     pub fn command_mut(&mut self) -> &mut Command {
         &mut self.command
     }
@@ -1091,7 +1109,9 @@ fn seatbelt_profile(project: &Path, grants: &[AccessGrant]) -> String {
 
 #[cfg(target_os = "macos")]
 fn escape_seatbelt(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\\\"")
+    path.to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\\\"")
 }
 
 /// Finds a program on `PATH`, then in the usual bin directories.
@@ -1156,11 +1176,11 @@ fn resolve_prlimit(limits: &ResourceLimits) -> io::Result<Option<PathBuf>> {
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Backend {
-	/// `bwrap`: namespaces, a whitelist mount root and a PID namespace.
-	Bwrap(PathBuf),
-	/// Landlock: unprivileged, self-imposed rules with no namespace. `abi` is the
-	/// kernel's Landlock level, used only for the report and the network gate.
-	Landlock { abi: i32 },
+    /// `bwrap`: namespaces, a whitelist mount root and a PID namespace.
+    Bwrap(PathBuf),
+    /// Landlock: unprivileged, self-imposed rules with no namespace. `abi` is the
+    /// kernel's Landlock level, used only for the report and the network gate.
+    Landlock { abi: i32 },
 }
 
 /// The switch that opts into Landlock. `auto` (the default) never selects it:
@@ -1177,77 +1197,77 @@ const BACKEND_ENV: &str = "HARNESS_SANDBOX_BACKEND";
 /// same failure as a silent fallback.
 #[cfg(target_os = "linux")]
 fn choose_backend() -> io::Result<Backend> {
-	let requested = std::env::var(BACKEND_ENV).ok();
-	let requested = requested
-		.as_deref()
-		.map(str::trim)
-		.filter(|value| !value.is_empty());
-	resolve_backend(requested, find_bwrap(), landlock_abi())
+    let requested = std::env::var(BACKEND_ENV).ok();
+    let requested = requested
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    resolve_backend(requested, find_bwrap(), landlock_abi())
 }
 
 /// The pure form of [`choose_backend`], so every rule below is testable without
 /// mutating process-wide state or uninstalling a program.
 #[cfg(target_os = "linux")]
 pub(crate) fn resolve_backend(
-	requested: Option<&str>,
-	bwrap: Option<PathBuf>,
-	landlock: Option<i32>,
+    requested: Option<&str>,
+    bwrap: Option<PathBuf>,
+    landlock: Option<i32>,
 ) -> io::Result<Backend> {
-	match requested.unwrap_or("auto") {
-		"auto" => bwrap.map(Backend::Bwrap).ok_or_else(bwrap_missing),
-		"bwrap" => bwrap.map(Backend::Bwrap).ok_or_else(bwrap_missing),
-		"landlock" => match landlock {
-			Some(abi) if abi >= 4 => Ok(Backend::Landlock { abi }),
-			Some(abi) => Err(io::Error::new(
-				io::ErrorKind::Unsupported,
-				format!(
-					"sandbox unavailable: {BACKEND_ENV}=landlock was requested, but this kernel's Landlock \
+    match requested.unwrap_or("auto") {
+        "auto" => bwrap.map(Backend::Bwrap).ok_or_else(bwrap_missing),
+        "bwrap" => bwrap.map(Backend::Bwrap).ok_or_else(bwrap_missing),
+        "landlock" => match landlock {
+            Some(abi) if abi >= 4 => Ok(Backend::Landlock { abi }),
+            Some(abi) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "sandbox unavailable: {BACKEND_ENV}=landlock was requested, but this kernel's Landlock \
 					 ABI {abi} cannot confine the network (ABI 4, Linux 6.7, is the minimum), so the \
 					 command was not run; install bubblewrap or update the kernel"
-				),
-			)),
-			None => Err(io::Error::new(
-				io::ErrorKind::Unsupported,
-				format!(
-					"sandbox unavailable: {BACKEND_ENV}=landlock was requested, but this kernel does not \
+                ),
+            )),
+            None => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "sandbox unavailable: {BACKEND_ENV}=landlock was requested, but this kernel does not \
 					 provide Landlock, so the command was not run; install bubblewrap, boot a kernel with \
 					 Landlock, or unset {BACKEND_ENV}"
-				),
-			)),
-		},
-		other => Err(io::Error::new(
-			io::ErrorKind::InvalidInput,
-			format!("unknown {BACKEND_ENV} '{other}'; use 'auto', 'bwrap' or 'landlock'"),
-		)),
-	}
+                ),
+            )),
+        },
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unknown {BACKEND_ENV} '{other}'; use 'auto', 'bwrap' or 'landlock'"),
+        )),
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn bwrap_missing() -> io::Error {
-	io::Error::new(
-		io::ErrorKind::NotFound,
-		"sandbox unavailable: bubblewrap (bwrap) is not installed, so the command was not run; \
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "sandbox unavailable: bubblewrap (bwrap) is not installed, so the command was not run; \
 		 install bubblewrap, or set HARNESS_SANDBOX_BACKEND=landlock on a kernel with Landlock ABI 4 \
 		 or newer",
-	)
+    )
 }
 
 /// `HARNESS_SANDBOX_BACKEND` names a Linux backend only. On macOS an explicit
 /// request for one is an error rather than a silently ignored setting.
 #[cfg(target_os = "macos")]
 fn check_macos_backend_override() -> Result<(), String> {
-	let requested = std::env::var("HARNESS_SANDBOX_BACKEND").ok();
-	match requested
-		.as_deref()
-		.map(str::trim)
-		.filter(|value| !value.is_empty())
-	{
-		None | Some("auto" | "sandbox-exec") => Ok(()),
-		Some(other) => Err(format!(
-			"HARNESS_SANDBOX_BACKEND='{other}' is not supported on macOS; this host uses \
+    let requested = std::env::var("HARNESS_SANDBOX_BACKEND").ok();
+    match requested
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None | Some("auto" | "sandbox-exec") => Ok(()),
+        Some(other) => Err(format!(
+            "HARNESS_SANDBOX_BACKEND='{other}' is not supported on macOS; this host uses \
 			 sandbox-exec, and 'bwrap'/'landlock' are Linux-only"
-		)),
-	}
+        )),
+    }
 }
 
 /// The Landlock ABI the running kernel reports, or `None` when Landlock is not
@@ -1262,18 +1282,18 @@ fn check_macos_backend_override() -> Result<(), String> {
 /// crate.
 #[cfg(target_os = "linux")]
 fn landlock_abi() -> Option<i32> {
-	const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
-	// `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` returns
-	// the ABI level, or `-1` with EOPNOTSUPP/ENOSYS when Landlock is unavailable.
-	let abi = unsafe {
-		libc::syscall(
-			libc::SYS_landlock_create_ruleset,
-			std::ptr::null::<libc::c_void>(),
-			0usize,
-			LANDLOCK_CREATE_RULESET_VERSION,
-		)
-	};
-	(abi > 0).then_some(abi as i32)
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+    // `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` returns
+    // the ABI level, or `-1` with EOPNOTSUPP/ENOSYS when Landlock is unavailable.
+    let abi = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    (abi > 0).then_some(abi as i32)
 }
 
 /// Builds the ruleset the child will impose on itself.
@@ -1284,104 +1304,104 @@ fn landlock_abi() -> Option<i32> {
 /// kernel fails the command instead of quietly sandboxing less.
 #[cfg(target_os = "linux")]
 fn landlock_ruleset(
-	project: &Path,
-	grants: &[AccessGrant],
-	network_allowed: bool,
-	abi: i32,
+    project: &Path,
+    grants: &[AccessGrant],
+    network_allowed: bool,
+    abi: i32,
 ) -> io::Result<landlock::RulesetCreated> {
-	use landlock::{
-		Access, AccessFs, AccessNet, ABI, CompatLevel, Compatible, Ruleset, RulesetAttr,
-	};
+    use landlock::{
+        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr,
+    };
 
-	let abi = ABI::from(abi);
-	let read = AccessFs::from_read(abi);
-	let all = AccessFs::from_all(abi);
+    let abi = ABI::from(abi);
+    let read = AccessFs::from_read(abi);
+    let all = AccessFs::from_all(abi);
 
-	let mut ruleset = Ruleset::default()
-		.set_compatibility(CompatLevel::HardRequirement)
-		// Handle every right this ABI defines, so nothing is left outside the
-		// ruleset and therefore unconfined.
-		.handle_access(all)
-		.map_err(landlock_error)?;
-	if !network_allowed {
-		// A handled right with no rule is a denial. Network rights start at ABI 4,
-		// which `choose_backend` has already required.
-		ruleset = ruleset
-			.handle_access(AccessNet::from_all(ABI::V4))
-			.map_err(landlock_error)?;
-	}
-	let mut ruleset = ruleset.create().map_err(landlock_error)?;
+    let mut ruleset = Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        // Handle every right this ABI defines, so nothing is left outside the
+        // ruleset and therefore unconfined.
+        .handle_access(all)
+        .map_err(landlock_error)?;
+    if !network_allowed {
+        // A handled right with no rule is a denial. Network rights start at ABI 4,
+        // which `choose_backend` has already required.
+        ruleset = ruleset
+            .handle_access(AccessNet::from_all(ABI::V4))
+            .map_err(landlock_error)?;
+    }
+    let mut ruleset = ruleset.create().map_err(landlock_error)?;
 
-	// The system tree, read and execute only — the same skeleton bwrap mounts
-	// read-only. `/proc` is deliberately absent: a path outside every rule is
-	// inaccessible, and granting `/proc` would hand back
-	// `/proc/<harness-pid>/environ`, the leak `--unshare-pid` closes. Tools that
-	// need procfs therefore fail here, which is the narrower boundary rather than
-	// an oversight; see `docs/sandbox.md`.
-	for dir in ["/usr", "/etc", "/opt", "/sys"] {
-		let path = Path::new(dir);
-		if path.is_dir() {
-			ruleset = add_landlock_rule(ruleset, path, read)?;
-		}
-	}
-	// `/dev/null`, `/dev/urandom`, ... live here, and output redirection needs to
-	// open them for writing. `/dev/shm` is writable for the same reason bwrap's
-	// `/dev` is: a build that cannot use shared memory fails in confusing ways.
-	let dev = Path::new("/dev");
-	if dev.is_dir() {
-		ruleset = add_landlock_rule(ruleset, dev, read | AccessFs::WriteFile)?;
-	}
-	let shm = Path::new("/dev/shm");
-	if shm.is_dir() {
-		ruleset = add_landlock_rule(ruleset, shm, all)?;
-	}
+    // The system tree, read and execute only — the same skeleton bwrap mounts
+    // read-only. `/proc` is deliberately absent: a path outside every rule is
+    // inaccessible, and granting `/proc` would hand back
+    // `/proc/<harness-pid>/environ`, the leak `--unshare-pid` closes. Tools that
+    // need procfs therefore fail here, which is the narrower boundary rather than
+    // an oversight; see `docs/sandbox.md`.
+    for dir in ["/usr", "/etc", "/opt", "/sys"] {
+        let path = Path::new(dir);
+        if path.is_dir() {
+            ruleset = add_landlock_rule(ruleset, path, read)?;
+        }
+    }
+    // `/dev/null`, `/dev/urandom`, ... live here, and output redirection needs to
+    // open them for writing. `/dev/shm` is writable for the same reason bwrap's
+    // `/dev` is: a build that cannot use shared memory fails in confusing ways.
+    let dev = Path::new("/dev");
+    if dev.is_dir() {
+        ruleset = add_landlock_rule(ruleset, dev, read | AccessFs::WriteFile)?;
+    }
+    let shm = Path::new("/dev/shm");
+    if shm.is_dir() {
+        ruleset = add_landlock_rule(ruleset, shm, all)?;
+    }
 
-	// The launch project and `/tmp` are read-write, like the bwrap binds.
-	ruleset = add_landlock_rule(ruleset, project, all)?;
-	ruleset = add_landlock_rule(ruleset, Path::new("/tmp"), all)?;
+    // The launch project and `/tmp` are read-write, like the bwrap binds.
+    ruleset = add_landlock_rule(ruleset, project, all)?;
+    ruleset = add_landlock_rule(ruleset, Path::new("/tmp"), all)?;
 
-	// The read-only re-binds bwrap performs after masking the home directory.
-	if let Some(home) = std::env::home_dir() {
-		let cargo_home = std::env::var_os("CARGO_HOME")
-			.map(PathBuf::from)
-			.unwrap_or_else(|| home.join(".cargo"));
-		let rustup_home = std::env::var_os("RUSTUP_HOME")
-			.map(PathBuf::from)
-			.unwrap_or_else(|| home.join(".rustup"));
-		for path in [home.join(".agents/skills"), cargo_home, rustup_home] {
-			if path.is_dir() {
-				ruleset = add_landlock_rule(ruleset, &path, read)?;
-			}
-		}
-	}
+    // The read-only re-binds bwrap performs after masking the home directory.
+    if let Some(home) = std::env::home_dir() {
+        let cargo_home = std::env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".cargo"));
+        let rustup_home = std::env::var_os("RUSTUP_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".rustup"));
+        for path in [home.join(".agents/skills"), cargo_home, rustup_home] {
+            if path.is_dir() {
+                ruleset = add_landlock_rule(ruleset, &path, read)?;
+            }
+        }
+    }
 
-	// Session grants last. Landlock rules are a union, not a stack, so a read-only
-	// grant *inside* the writable project cannot narrow it — a semantic difference
-	// from bwrap's deepest-last mounts, and why a read grant here is a grant and
-	// never a revoke.
-	for grant in ordered_grants(grants) {
-		let access = if grant.write { all } else { read };
-		ruleset = add_landlock_rule(ruleset, Path::new(&grant.path), access)?;
-	}
-	Ok(ruleset)
+    // Session grants last. Landlock rules are a union, not a stack, so a read-only
+    // grant *inside* the writable project cannot narrow it — a semantic difference
+    // from bwrap's deepest-last mounts, and why a read grant here is a grant and
+    // never a revoke.
+    for grant in ordered_grants(grants) {
+        let access = if grant.write { all } else { read };
+        ruleset = add_landlock_rule(ruleset, Path::new(&grant.path), access)?;
+    }
+    Ok(ruleset)
 }
 
 #[cfg(target_os = "linux")]
 fn add_landlock_rule(
-	ruleset: landlock::RulesetCreated,
-	path: &Path,
-	access: landlock::BitFlags<landlock::AccessFs>,
+    ruleset: landlock::RulesetCreated,
+    path: &Path,
+    access: landlock::BitFlags<landlock::AccessFs>,
 ) -> io::Result<landlock::RulesetCreated> {
-	use landlock::{PathBeneath, PathFd, RulesetCreatedAttr};
-	let fd = PathFd::new(path).map_err(landlock_error)?;
-	ruleset
-		.add_rule(PathBeneath::new(fd, access))
-		.map_err(landlock_error)
+    use landlock::{PathBeneath, PathFd, RulesetCreatedAttr};
+    let fd = PathFd::new(path).map_err(landlock_error)?;
+    ruleset
+        .add_rule(PathBeneath::new(fd, access))
+        .map_err(landlock_error)
 }
 
 #[cfg(target_os = "linux")]
 fn landlock_error(error: impl std::fmt::Display) -> io::Error {
-	io::Error::new(io::ErrorKind::Other, format!("landlock: {error}"))
+    io::Error::new(io::ErrorKind::Other, format!("landlock: {error}"))
 }
 
 /// Applies the ruleset in the child, between `fork` and `exec`.
@@ -1393,27 +1413,27 @@ fn landlock_error(error: impl std::fmt::Display) -> io::Error {
 /// is a silent unconfined child.
 #[cfg(target_os = "linux")]
 fn attach_landlock(cmd: &mut Command, ruleset: landlock::RulesetCreated) {
-	use landlock::RulesetStatus;
-	use std::os::unix::process::CommandExt;
-	let mut slot = Some(ruleset);
-	unsafe {
-		cmd.pre_exec(move || {
-			let Some(ruleset) = slot.take() else {
-				return Err(io::Error::new(
-					io::ErrorKind::Other,
-					"landlock: the ruleset was already applied",
-				));
-			};
-			let status = ruleset.restrict_self().map_err(landlock_error)?;
-			if status.ruleset != RulesetStatus::FullyEnforced {
-				return Err(landlock_error(format!(
-					"the ruleset was not fully enforced ({:?})",
-					status.ruleset
-				)));
-			}
-			Ok(())
-		});
-	}
+    use landlock::RulesetStatus;
+    use std::os::unix::process::CommandExt;
+    let mut slot = Some(ruleset);
+    unsafe {
+        cmd.pre_exec(move || {
+            let Some(ruleset) = slot.take() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "landlock: the ruleset was already applied",
+                ));
+            };
+            let status = ruleset.restrict_self().map_err(landlock_error)?;
+            if status.ruleset != RulesetStatus::FullyEnforced {
+                return Err(landlock_error(format!(
+                    "the ruleset was not fully enforced ({:?})",
+                    status.ruleset
+                )));
+            }
+            Ok(())
+        });
+    }
 }
 
 /// The home directory is denied rather than removed under Landlock, but it is
@@ -1421,10 +1441,10 @@ fn attach_landlock(cmd: &mut Command, ruleset: landlock::RulesetCreated) {
 /// bwrap mask has — "this command cannot see it".
 #[cfg(target_os = "linux")]
 fn landlock_masked_home() -> Vec<String> {
-	std::env::home_dir()
-		.filter(|home| home.is_dir())
-		.map(|home| vec![home.display().to_string()])
-		.unwrap_or_default()
+    std::env::home_dir()
+        .filter(|home| home.is_dir())
+        .map(|home| vec![home.display().to_string()])
+        .unwrap_or_default()
 }
 
 /// `/run` is not granted, so the ssh-agent and session bus are unreachable.
@@ -1434,11 +1454,11 @@ fn landlock_masked_home() -> Vec<String> {
 /// it, which is one reason the backend is opt-in; see `docs/sandbox.md`.
 #[cfg(target_os = "linux")]
 fn landlock_masked_runtime() -> Vec<String> {
-	if Path::new("/run").is_dir() {
-		vec!["/run".to_string()]
-	} else {
-		Vec::new()
-	}
+    if Path::new("/run").is_dir() {
+        vec!["/run".to_string()]
+    } else {
+        Vec::new()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1487,8 +1507,8 @@ const SYSTEM_LINKS: &[&str] = &["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/l
 /// supported Linux installations, so they require no custom-prefix mount.
 #[cfg(target_os = "linux")]
 const ALLOWED_PROGRAMS: &[&str] = &[
-    "git", "pwd", "echo", "printf", "test", "true", "false", "head", "tail", "wc", "sort",
-    "uniq", "cut", "tr", "uname", "df",
+    "git", "pwd", "echo", "printf", "test", "true", "false", "head", "tail", "wc", "sort", "uniq",
+    "cut", "tr", "uname", "df",
 ];
 
 /// Builds the read-only skeleton of the sandbox root.
@@ -1561,9 +1581,11 @@ fn bind_allowed_programs(cmd: &mut Command) {
 /// Whether `path` is already inside a mounted system tree.
 #[cfg(target_os = "linux")]
 fn is_system_path(path: &Path) -> bool {
-    ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt", "/sys"]
-        .iter()
-        .any(|root| path.starts_with(root))
+    [
+        "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt", "/sys",
+    ]
+    .iter()
+    .any(|root| path.starts_with(root))
 }
 
 /// Variables a sandboxed command may inherit.

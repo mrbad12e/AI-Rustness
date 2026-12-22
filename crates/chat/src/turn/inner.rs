@@ -20,8 +20,14 @@ pub(super) async fn run_turn_inner<'a>(
     cancel: &'a CancelToken,
     tool_names: &'a [String],
     counter: Option<StepCounter>,
+    init: bool,
 ) -> Result<TurnReport> {
+    let mut explore = init;
+    let mut init_written = false;
     let mut counter = counter;
+    let mut metrics = counter
+        .as_ref()
+        .map(|_| crate::subagent::RequestMetrics::default());
     // The active API key: starts as the caller's key and is reassigned when a
     // fallback switch changes the provider. A local `String` rather than a
     // reborrow of the parameter, because the parameter is `&str` and the
@@ -41,6 +47,16 @@ pub(super) async fn run_turn_inner<'a>(
         session.id.clone()
     } else {
         session.parent_id.clone()
+    };
+
+    // The swarm run channel resolves its run from this session, so the session is
+    // what travels — never a run id. `spawn` and `mailbox_send` look the run up
+    // through it (`store::Store::run_for_orchestrator`), which is why a model cannot
+    // address a foreign run and an ordinary session resolves to none.
+    let swarm_session = tools::SwarmSession {
+        session_id: session.id.clone(),
+        parent_id: session.parent_id.clone(),
+        agent: session.agent.clone(),
     };
 
     // TODO items belong to the session whose turn created them, not to the whole
@@ -84,6 +100,7 @@ pub(super) async fn run_turn_inner<'a>(
     let mut offered: Vec<tools::ToolSpec> = tools()
         .iter()
         .filter(|spec| tool_names.iter().any(|n| n == spec.name.as_ref()))
+        .filter(|spec| !init || spec.name == "write_file")
         .cloned()
         .collect();
     // MCP tools are discovered at runtime, so they cannot come from the static
@@ -144,67 +161,96 @@ pub(super) async fn run_turn_inner<'a>(
             observer.steering(&text);
         }
 
-        // Recomputed each iteration, because a fallback switch changes
-        // `session.base_url`, `session.model` *and* `session.dialect` — a fallback
-        // may be a different vendor, not merely a different host, so the request has
-        // to be rebuilt in the other protocol rather than re-pointed.
-        let wire = dialect::wire_for(Dialect::parse(&session.dialect));
-        let clean_base = session.base_url.trim_end_matches('/');
-
-        // The request is rebuilt per attempt by `send_request`, which owns the
-        // retry (`Failure::is_retryable` decides: a `429`/`5xx`, a timeout, or a
-        // connection failure is retried; a failed stream is not, because its
-        // deltas were already reported). The wait is interruptible by `cancel`, so
-        // a wide retry budget cannot outlast Esc.
-        //
-        // `plan` is called inside the closure, not before it, so a retry cannot
-        // re-send a body built for an endpoint the previous attempt already left.
-        let mut plan_failure: Option<Failure> = None;
-        let planned = crate::tool_guidance::with_prompt(history, &extra, |messages| {
-            dialect::dialect_plan(
-                wire, session.model.as_str(), clean_base, messages, options, &offered,
-                None, // Structured output belongs to the tool-less one-shots.
-                active_api_key.as_str(),
+        let exploring = std::mem::take(&mut explore);
+        let (msg, streamed) = if exploring {
+            let args = serde_json::json!({
+                "agent": "explorer",
+                "scope": "repo",
+                "task": "Inspect this repository read-only to prepare a short root AGENTS.md. Look at the README, manifests, CI and nearby docs for verified setup, build, test and lint commands, key directories, and important local conventions or gotchas. Report concrete findings with source paths. Omit guesses and generic AI advice. Do not create or edit files."
+            });
+            (
+                crate::stream::ChatResponseMessage {
+                    content: None,
+                    tool_calls: vec![chat_protocol::ToolCall::function(
+                        format!("init_explorer_{next_seq}"),
+                        SUBAGENT_TOOL,
+                        args.to_string(),
+                    )],
+                    role: "assistant".to_string(),
+                    reasoning_content: None,
+                },
+                crate::stream::StreamedOutput::default(),
             )
-        });
-        let plan = match planned {
-            Ok(plan) => Some(plan),
-            Err(failure) => {
-                // A body that will not serialize is not a provider failure and
-                // retrying cannot fix it, so it ends the turn with the reason.
-                plan_failure = Some(failure);
-                None
-            }
-        };
-        let Some(plan) = plan else {
-            let error = plan_failure.expect("a missing plan always carries its failure");
-            let message = error.message("chat request");
-            failure = Some(message.clone());
-            observer.error(&message);
-            break 'tool_round;
-        };
+        } else {
+            // Recomputed each iteration, because a fallback switch changes
+            // `session.base_url`, `session.model` *and* `session.dialect` — a fallback
+            // may be a different vendor, not merely a different host, so the request has
+            // to be rebuilt in the other protocol rather than re-pointed.
+            let wire = dialect::wire_for(Dialect::parse(&session.dialect));
+            let clean_base = session.base_url.trim_end_matches('/');
 
-        let (msg, streamed) = match Box::pin(send_request(
-            || {
-                let mut request = client
-                    .post(plan.url())
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .json(plan.body());
-                // The endpoint already says which dialect it speaks, so the reply is
-                // read by the *same* wire — a retry cannot change one without the
-                // other.
-                request = plan.auth().apply(request);
-                request
-            },
-            wire,
-            options.stream,
-            options.thinking,
-            observer,
-            options,
-            cancel,
-        ))
-        .await
-        {
+            // The request is rebuilt per attempt by `send_request`, which owns the
+            // retry (`Failure::is_retryable` decides: a `429`/`5xx`, a timeout, or a
+            // connection failure is retried; a failed stream is not, because its
+            // deltas were already reported). The wait is interruptible by `cancel`, so
+            // a wide retry budget cannot outlast Esc.
+            //
+            // `plan` is called inside the closure, not before it, so a retry cannot
+            // re-send a body built for an endpoint the previous attempt already left.
+            let mut plan_failure: Option<Failure> = None;
+            let request_options =
+                crate::effort_registry::request_options(&session.provider, &session.model, options);
+            let planned = crate::tool_guidance::with_prompt(history, &extra, |messages| {
+                dialect::dialect_plan_with_cap(
+                    wire,
+                    session.model.as_str(),
+                    clean_base,
+                    messages,
+                    &request_options,
+                    &offered,
+                    None, // Structured output belongs to the tool-less one-shots.
+                    active_api_key.as_str(),
+                    options.max_output_tokens,
+                )
+            });
+            let plan = match planned {
+                Ok(plan) => Some(plan),
+                Err(failure) => {
+                    // A body that will not serialize is not a provider failure and
+                    // retrying cannot fix it, so it ends the turn with the reason.
+                    plan_failure = Some(failure);
+                    None
+                }
+            };
+            let Some(plan) = plan else {
+                let error = plan_failure.expect("a missing plan always carries its failure");
+                let message = error.message("chat request");
+                failure = Some(message.clone());
+                observer.error(&message);
+                break 'tool_round;
+            };
+
+            let (msg, streamed) = match Box::pin(send_request(
+                || {
+                    let mut request = client
+                        .post(plan.url())
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                        .json(plan.body());
+                    // The endpoint already says which dialect it speaks, so the reply is
+                    // read by the *same* wire — a retry cannot change one without the
+                    // other.
+                    request = plan.auth().apply(request);
+                    request
+                },
+                wire,
+                options.stream,
+                options.thinking,
+                observer,
+                options,
+                cancel,
+            ))
+            .await
+            {
                 Ok(result) => result,
                 Err(error) => {
                     // A gateway that retired `/chat/completions` says so with a
@@ -226,6 +272,7 @@ pub(super) async fn run_turn_inner<'a>(
                             &session.base_url,
                             &session.model,
                             &session.dialect,
+                            session.context_window,
                         ) {
                             observer.warning(&format!(
                                 "could not persist the switch to {}: {err:#}",
@@ -259,6 +306,7 @@ pub(super) async fn run_turn_inner<'a>(
                         session.provider = next.provider.clone();
                         session.base_url = next.base_url.clone();
                         session.model = next.model.clone();
+                        session.context_window = 0; // Fallback targets don't advertise a window.
                         // A fallback may be a different vendor, so the protocol
                         // switches with the endpoint. Persisted together, because a
                         // resumed session that kept the old dialect would send an
@@ -271,10 +319,10 @@ pub(super) async fn run_turn_inner<'a>(
                             &session.base_url,
                             &session.model,
                             &session.dialect,
+                            session.context_window,
                         ) {
-                            observer.warning(&format!(
-                                "could not persist fallback switch: {err:#}"
-                            ));
+                            observer
+                                .warning(&format!("could not persist fallback switch: {err:#}"));
                         }
                         // Retry the request with the new provider. The next
                         // iteration of the loop rebuilds the payload (which
@@ -298,6 +346,24 @@ pub(super) async fn run_turn_inner<'a>(
                     break 'tool_round;
                 }
             };
+
+            if let (Some(metrics), Some(counter)) = (&mut metrics, &counter) {
+                let prompt = crate::subagent::PromptSample::measure(
+                    history,
+                    &extra,
+                    plan.body(),
+                    counter.note_chars,
+                );
+                metrics.record(
+                    session,
+                    msg.reasoning_content.as_deref(),
+                    streamed.usage,
+                    prompt,
+                    msg.tool_calls.len(),
+                );
+            }
+            (msg, streamed)
+        };
 
         // The provider's own numbers for this request, recorded before anything
         // else is done with the reply. Every tool round is another request, and a
@@ -367,6 +433,12 @@ pub(super) async fn run_turn_inner<'a>(
         }
 
         if msg.tool_calls.is_empty() {
+            if init {
+                let message = "/init finished without creating AGENTS.md".to_string();
+                observer.warning(&message);
+                failure = Some(message);
+                break 'tool_round;
+            }
             // The model finished its answer. If the user steered while it was
             // generating, answering with a fresh request is better than
             // dropping their message until after the current answer, so go
@@ -403,6 +475,32 @@ pub(super) async fn run_turn_inner<'a>(
             observer.tool_call(&call.function.name, &call.function.arguments);
             let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
             let tool_name = call.function.name.clone();
+            let unavailable = !exploring && !tool_names.contains(&tool_name);
+            let wrong_init_call = init
+                && !exploring
+                && (tool_name != "write_file"
+                    || args.get("path").and_then(Value::as_str) != Some("AGENTS.md")
+                    || args
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .is_none_or(|text| text.trim().is_empty()));
+            if unavailable || wrong_init_call {
+                let reason = if wrong_init_call {
+                    "/init only permits creating AGENTS.md in the working directory"
+                } else {
+                    "this tool was not offered for this turn"
+                };
+                let result = format!("[tool error: {tool_name}]\n{reason}");
+                observer.tool_result(&tool_name, &result, true);
+                store.append_message(
+                    &session.id,
+                    *next_seq,
+                    &NewMessage::tool(&call.id, &tool_name, &result, true),
+                )?;
+                *next_seq += 1;
+                history.push(ChatMessage::tool_result(call.id, result));
+                continue;
+            }
 
             // Permission check: a session with no stored rules stays
             // unrestricted (the historical behavior). Otherwise the policy is
@@ -485,15 +583,23 @@ pub(super) async fn run_turn_inner<'a>(
             // both arrive as a command-target denial otherwise. `combine` makes
             // either denial final, so testing `tool_verdict` alone is enough.
             let mut verdict = tool_verdict.combine(target_verdict);
+            let path_target = target_action.as_ref().is_some_and(|action| {
+                matches!(
+                    action.kind,
+                    permissions::ActionKind::ReadFile | permissions::ActionKind::WriteFile
+                ) && !action.target.starts_with("todo:")
+            });
             let cause = if verdict != Verdict::Denied {
                 DenialCause::Target
             } else if tool_verdict == Verdict::Denied {
                 DenialCause::Tool
-            } else if denied_programs.is_empty() {
-                // A target that is not a program: a path, a URL, a todo.
-                DenialCause::Target
-            } else {
+            } else if !denied_programs.is_empty() {
                 DenialCause::Programs(&denied_programs)
+            } else if path_target {
+                DenialCause::Path
+            } else {
+                // A target that is not a path or a program: a URL, a todo.
+                DenialCause::Target
             };
             // What the approver is shown, and what a session approval grants.
             // A network grant has no path, so it is shown as the network target
@@ -539,15 +645,25 @@ pub(super) async fn run_turn_inner<'a>(
             // Answered "allow for this project" on a directory request. The
             // grant goes to the user's approvals file, not the session row.
             let mut project_grant = false;
+            // A user allowance inserts a rule (or, for request_access, a
+            // directory grant) that can turn an earlier denial into an allow in
+            // this same turn. Refusals remembered before it are stale.
+            let mut rules_widened = false;
             let denial = match verdict {
                 Verdict::Allowed => None,
-                Verdict::Denied => Some(match &target_action {
-                    Some(action) => format!(
+                Verdict::Denied => Some(match (&target_action, &raw_target_action) {
+                    (Some(action), Some(raw)) if raw.target != action.target => format!(
+                        "permission denied: {} {} (resolved to {})",
+                        action.kind_label(),
+                        raw.target,
+                        action.target
+                    ),
+                    (Some(action), _) => format!(
                         "permission denied: {} {}",
                         action.kind_label(),
                         action.target
                     ),
-                    None => format!("permission denied: tool {}", tool_name),
+                    (None, _) => format!("permission denied: tool {}", tool_name),
                 }),
                 Verdict::Ask => {
                     let request = ApprovalRequest {
@@ -558,10 +674,7 @@ pub(super) async fn run_turn_inner<'a>(
                     // Say which call is waiting before polling. A UI that fails
                     // to raise a panel otherwise leaves the turn silent for
                     // APPROVAL_TIMEOUT, with nothing on screen to explain it.
-                    observer.warning(&format!(
-                        "waiting for permission: {}",
-                        request.summary()
-                    ));
+                    observer.warning(&format!("waiting for permission: {}", request.summary()));
                     // `poll` lets the UI answer on its own event loop instead of
                     // blocking the turn thread; the sleep only paces the retry.
                     let deadline = tokio::time::Instant::now() + APPROVAL_TIMEOUT;
@@ -575,8 +688,12 @@ pub(super) async fn run_turn_inner<'a>(
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     };
                     match answer {
-                        Some(Approval::Once) => None,
+                        Some(Approval::Once) => {
+                            rules_widened = true;
+                            None
+                        }
                         Some(Approval::Session) => {
+                            rules_widened = true;
                             if access_request {
                                 // The grant itself becomes the session's
                                 // permission (see `policy_for_session`), so no
@@ -604,6 +721,7 @@ pub(super) async fn run_turn_inner<'a>(
                             request.summary()
                         )),
                         Some(Approval::Project) => {
+                            rules_widened = true;
                             // Both halves: the live rule lets this turn continue
                             // without re-asking, and the file makes the next
                             // session start already approved.
@@ -641,20 +759,26 @@ pub(super) async fn run_turn_inner<'a>(
                                 "permission request not answered within {seconds}s; denying {}",
                                 request.summary()
                             ));
-                            Some(format!(
-                                "permission denied: no answer within {seconds}s"
-                            ))
+                            Some(format!("permission denied: no answer within {seconds}s"))
                         }
                     }
                 }
             };
-            // A denial is a policy decision and cannot flip inside a turn: the
-            // rules only grow (an approval inserts one), and the tool axis is
-            // never relaxed here. So a second identical call is already known to
-            // fail, and letting the model ask again costs a full request for
-            // nothing. Measured: one delegation burned four requests in three
-            // seconds re-issuing a denied `ls`, and the burst tripped the
-            // provider's rate limit and killed the run.
+            if rules_widened {
+                denied_tools.clear();
+            }
+            // A denial is a policy decision and normally cannot flip inside a
+            // turn: the rules only grow on approval, and the tool axis is never
+            // relaxed here. So a second identical call against an unchanged
+            // policy is already known to fail, and letting the model ask again
+            // costs a full request for nothing. Measured: one delegation burned
+            // four requests in three seconds re-issuing a denied `ls`, and the
+            // burst tripped the provider's rate limit and killed the run.
+            //
+            // "Only grow" is why the cache is cleared whenever the user allows
+            // something above: approval inserts rules at the front (or a
+            // request_access grant adds a binding), so a path refused before
+            // that can legitimately become allowed afterwards.
             //
             // The refusal is still *recorded* per call, because every tool call
             // needs a result row. It is also still pushed to history: the
@@ -696,7 +820,10 @@ pub(super) async fn run_turn_inner<'a>(
             if let Some((_, _, reason)) = denial_key {
                 guidance.reset_streak();
                 let result_str = if repeat {
-                    refused_result(&call.function.name, "already refused this turn")
+                    refused_result(
+                        &call.function.name,
+                        &format!("already refused this turn: {reason}"),
+                    )
                 } else {
                     denied_result(&call.function.name, &reason, cause)
                 };
@@ -710,12 +837,18 @@ pub(super) async fn run_turn_inner<'a>(
                 *next_seq += 1;
                 if repeat {
                     observer.warning(&format!(
-                        "{} was already refused this turn; telling the model not to \
+                        "{} was already refused this turn ({}); telling the model not to \
                          ask again",
-                        call.function.name
+                        call.function.name, reason
                     ));
                 }
                 history.push(ChatMessage::tool_result(call.id, result_str));
+                if exploring {
+                    let message = format!("/init stopped: {reason}");
+                    observer.error(&message);
+                    failure = Some(message);
+                    break 'tool_round;
+                }
                 continue;
             }
 
@@ -767,16 +900,8 @@ pub(super) async fn run_turn_inner<'a>(
             let (result, image) = if delegated {
                 (
                     Box::pin(delegate(
-                        client,
-                        options,
-                        session,
-                        api_key,
-                        store,
-                        observer,
-                        &args,
-                        tool_names,
-                        cancel,
-                        approval,
+                        client, options, session, api_key, store, observer, &args, tool_names,
+                        cancel, approval, exploring,
                     ))
                     .await,
                     None,
@@ -793,9 +918,7 @@ pub(super) async fn run_turn_inner<'a>(
                 // that never answers would otherwise ignore Esc entirely.
                 (
                     match mcp::hub() {
-                        None => Err(
-                            "mcp: no MCP client is installed in this process".to_string()
-                        ),
+                        None => Err("mcp: no MCP client is installed in this process".to_string()),
                         Some(hub) => {
                             match tokio::time::timeout(
                                 mcp::MCP_CALL_TIMEOUT,
@@ -824,15 +947,28 @@ pub(super) async fn run_turn_inner<'a>(
                 // The tool gets the same resolved path the policy just approved,
                 // so the file checked and the file opened cannot differ. Only a
                 // path argument is rewritten (see `with_resolved_paths`).
-                let args = with_resolved_paths(&tool_name, &args);
+                let args = if init {
+                    // Keep the literal destination: create_new refuses even a
+                    // dangling symlink instead of following it to a missing target.
+                    let mut args = args.clone();
+                    args["create_new"] = Value::Bool(true);
+                    args
+                } else {
+                    with_resolved_paths(&tool_name, &args)
+                };
                 let run = note_run.clone();
                 let owner = todo_owner.clone();
                 let label = todo_label.clone();
+                let swarm = swarm_session.clone();
                 match tokio::task::spawn_blocking(move || {
                     let result = tools::with_background_owner(Some(&owner), || {
                         tools::with_decision_owner(Some(&owner), Some(&label), || {
                             tools::with_todo_owner(Some(&owner), Some(&label), || {
-                                tools::with_note_scope(Some(&run), || execute_tool(&name, &args))
+                                tools::with_swarm_scope(Some(&swarm), || {
+                                    tools::with_note_scope(Some(&run), || {
+                                        execute_tool(&name, &args)
+                                    })
+                                })
                             })
                         })
                     });
@@ -875,6 +1011,10 @@ pub(super) async fn run_turn_inner<'a>(
                 );
             }
             observer.tool_result(&call.function.name, &result_str, is_error);
+            if tool_name == REQUEST_ACCESS_TOOL && !is_error {
+                // The grant is installed now; a path refused before it is stale.
+                denied_tools.clear();
+            }
 
             // The tool has validated the directory and installed the grant in the
             // process-wide sandbox registry. Only a session approval makes it
@@ -885,7 +1025,11 @@ pub(super) async fn run_turn_inner<'a>(
                 && let Some(grant) = &access_grant
             {
                 if grant.network {
-                    if !session.sandbox_grants.iter().any(|existing| existing.network) {
+                    if !session
+                        .sandbox_grants
+                        .iter()
+                        .any(|existing| existing.network)
+                    {
                         session.sandbox_grants.push(grant.clone());
                     }
                 } else {
@@ -915,13 +1059,10 @@ pub(super) async fn run_turn_inner<'a>(
                 && !is_error
                 && let Some(grant) = &access_grant
             {
-                if let Err(error) = permissions::record_access_grant(
-                    std::path::Path::new(&session.cwd),
-                    grant,
-                ) {
-                    observer.warning(&format!(
-                        "could not save the project access grant: {error}"
-                    ));
+                if let Err(error) =
+                    permissions::record_access_grant(std::path::Path::new(&session.cwd), grant)
+                {
+                    observer.warning(&format!("could not save the project access grant: {error}"));
                 }
                 forget_project_settings(&session.cwd);
             }
@@ -933,7 +1074,18 @@ pub(super) async fn run_turn_inner<'a>(
             )?;
             *next_seq += 1;
 
+            let init_error =
+                (exploring && is_error).then(|| format!("/init stopped: {result_str}"));
             history.push(ChatMessage::tool_result(call.id, result_str));
+            if let Some(message) = init_error {
+                observer.error(&message);
+                failure = Some(message);
+                break 'tool_round;
+            }
+            if init && !exploring && !is_error {
+                init_written = true;
+                observer.info("Created AGENTS.md from the explorer's findings.");
+            }
 
             // The image a `read_image` call just validated. It travels as a user
             // message rather than a tool part: that is the shape every supported
@@ -949,8 +1101,8 @@ pub(super) async fn run_turn_inner<'a>(
                         Ok(asset) => vec![asset],
                         Err(error) => {
                             observer.warning(&format!(
-                                "could not keep the image, so it will not survive a resume: {error:#}"
-                            ));
+                            "could not keep the image, so it will not survive a resume: {error:#}"
+                        ));
                             Vec::new()
                         }
                     };
@@ -974,14 +1126,15 @@ pub(super) async fn run_turn_inner<'a>(
                 *next_seq += 1;
             }
         }
+        if init_written {
+            break 'tool_round;
+        }
         // Loop again so the model sees the tool results.
     }
 
-    let steps = counter
-        .as_ref()
-        .map(|counter| counter.steps())
-        .unwrap_or(0);
+    let steps = counter.as_ref().map(|counter| counter.steps()).unwrap_or(0);
     Ok(TurnReport {
+        metrics,
         steps,
         cancelled: cancel.is_cancelled(),
         failure,
@@ -1006,6 +1159,7 @@ pub(super) async fn delegate(
     tool_names: &[String],
     cancel: &CancelToken,
     approval: ApprovalFlow<'_>,
+    require_findings: bool,
 ) -> Result<String, String> {
     let request =
         crate::subagent::SubagentRequest::parse(args).map_err(|error| format!("{:#}", error))?;
@@ -1022,31 +1176,43 @@ pub(super) async fn delegate(
             format!(": {}", request.task)
         }
     ));
+    // `/init` grants the explorer only repository inspection tools, even if
+    // the installed persona would normally be allowed to write.
+    let read_only;
+    let tool_names = if require_findings {
+        read_only = tool_names
+            .iter()
+            .filter(|name| name.as_str() != "write_file")
+            .cloned()
+            .collect::<Vec<_>>();
+        &read_only
+    } else {
+        tool_names
+    };
     let report = crate::subagent::run_subagent(
-        client,
-        options,
-        store,
-        session,
-        api_key,
-        tool_names,
-        &request,
-        observer,
-        approval,
-        cancel,
+        client, options, store, session, api_key, tool_names, &request, observer, approval, cancel,
     )
     .await
     .map_err(|error| format!("{:#}", error))?;
+    if require_findings {
+        if let Some(reason) = report.stopped.as_deref() {
+            return Err(format!("explorer stopped: {reason}"));
+        }
+        if report.cancelled || report.answer.trim().is_empty() || report.steps == 0 {
+            return Err("explorer did not return repository findings".to_string());
+        }
+    }
     let text = report.to_tool_text();
     observer.info(&format!(
-        "sub-agent {} finished ({} tool call(s), session {}).",
+        "sub-agent {} finished ({} tool call(s), session {}). {}",
         if report.agent.is_empty() {
             "run".to_string()
         } else {
             format!("'{}'", report.agent)
         },
         report.steps,
-        report.session_id
+        report.session_id,
+        report.diagnostics.lines().next().unwrap_or_default(),
     ));
     Ok(text)
 }
-

@@ -31,7 +31,6 @@ fn attribution_stamps_entries_in_a_streamed_block() {
     assert!(rendered.contains("parent resumes"));
 }
 
-
 #[test]
 fn attribution_applies_to_thinking_and_tool_entries() {
     let mut app = App::new("t");
@@ -54,7 +53,6 @@ fn attribution_applies_to_thinking_and_tool_entries() {
         "one header for the whole owned run: {rendered}"
     );
 }
-
 
 #[test]
 fn two_owners_produce_two_headers_and_end_clears() {
@@ -84,9 +82,11 @@ fn two_owners_produce_two_headers_and_end_clears() {
     assert!(explorer_pos < scout_pos, "blocks in order: {rendered}");
     // The header row comes immediately before its block's first entry.
     let header_pos = rendered.find("┆ [subagent:scout]").unwrap();
-    assert!(header_pos < scout_pos, "header precedes its block: {rendered}");
+    assert!(
+        header_pos < scout_pos,
+        "header precedes its block: {rendered}"
+    );
 }
-
 
 #[test]
 fn same_owner_contiguous_run_shares_one_header() {
@@ -109,7 +109,6 @@ fn same_owner_contiguous_run_shares_one_header() {
         "contiguous same-owner run shares one header: {rendered}"
     );
 }
-
 
 #[test]
 fn cached_layout_matches_uncached_with_owners() {
@@ -134,7 +133,6 @@ fn cached_layout_matches_uncached_with_owners() {
     assert_eq!(cached, uncached, "cached layout drifted with owner headers");
 }
 
-
 #[test]
 fn reset_clears_current_owner() {
     let mut app = App::new("t");
@@ -147,9 +145,11 @@ fn reset_clears_current_owner() {
     app.apply(Update::Assistant("parent output".to_string()));
 
     assert_eq!(app.entries().last().unwrap().owner, None);
-    assert_eq!(app.entries().iter().filter(|e| e.owner.is_some()).count(), 0);
+    assert_eq!(
+        app.entries().iter().filter(|e| e.owner.is_some()).count(),
+        0
+    );
 }
-
 
 #[test]
 fn owner_headers_keep_the_click_map_aligned() {
@@ -172,7 +172,10 @@ fn owner_headers_keep_the_click_map_aligned() {
         "every rendered line needs an entry index"
     );
     for index in &entry_indices {
-        assert!(*index < app.entries().len(), "index {index} is out of range");
+        assert!(
+            *index < app.entries().len(),
+            "index {index} is out of range"
+        );
     }
     let header_row = lines
         .iter()
@@ -188,5 +191,3 @@ fn owner_headers_keep_the_click_map_aligned() {
         Some("[subagent:scout]")
     );
 }
-
-

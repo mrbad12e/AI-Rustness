@@ -203,8 +203,8 @@ This is the honest list, and the reason for the opt-in:
 
 `masked_home()` still reports the home directory, with the "no rule covers it"
 meaning rather than "removed from the namespace". `/tmp/.X11-unix` is
-deliberately *not* reported (see [`PLATFORM.md`](../PLATFORM.md) Task 2 for why
-this needs user namespaces before it can match bwrap).
+deliberately *not* reported: matching bwrap's namespace isolation here would
+require user namespaces.
 
 ## Resource limits
 
@@ -304,7 +304,11 @@ absence of `.agents` is now only a reason to skip the skills bind, never to skip
 the mask.
 
 `SandboxedCommand::masked_home()` and `masked_runtime()` report what was hidden,
-so the trade-off is visible at the call site.
+so the trade-off is visible at the call site. A failed `bash` command whose
+stderr says "No such file or directory" or "command not found" gets a hint
+naming the masked home and pointing at `request_access`: without it a path that
+exists on the host (for example `~/myenv/bin/python`) looks simply missing, and
+the model reports that instead of asking for the directory.
 
 ## What the policy still controls
 

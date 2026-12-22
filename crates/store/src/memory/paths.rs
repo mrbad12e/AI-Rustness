@@ -14,9 +14,9 @@ pub fn memory_dir(scope: &str, project: &str) -> Result<PathBuf> {
             }
             Ok(Path::new(project).join(MEMORY_DIR))
         }
-        other => anyhow::bail!(
-            "unknown memory scope '{other}'; use 'system', 'global' or 'project'"
-        ),
+        other => {
+            anyhow::bail!("unknown memory scope '{other}'; use 'system', 'global' or 'project'")
+        }
     }
 }
 
@@ -89,4 +89,3 @@ pub(super) fn memory_files(dir: &Path) -> Result<Vec<PathBuf>> {
     paths.sort();
     Ok(paths)
 }
-

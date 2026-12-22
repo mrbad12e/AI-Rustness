@@ -28,8 +28,7 @@ use store::Session;
 
 pub use mentions::{
     AgentInfo, Expanded, ImageRef, MAX_IMAGE_BYTES, McpInfo, MentionEntry, SkillInfo, ToolInfo,
-    WorkflowInfo, collect_entries, expand_mentions_all, expand_mentions_full,
-    expand_mentions_with,
+    WorkflowInfo, collect_entries, expand_mentions_all, expand_mentions_full, expand_mentions_with,
 };
 
 /// Expands mentions relative to `base`, resolving `@<name>` against the
@@ -38,13 +37,51 @@ pub use mentions::{
 /// A missing or unreadable agent directory only disables `@<agent>`; file and
 /// directory mentions keep working, so this never fails the turn.
 pub fn expand_with_installed_agents(text: &str, base: &Path) -> Expanded {
-    expand_mentions_with(text, base, &installed_agents())
+    expand_mentions_with(text, base, &installed_agents_for(base))
+}
+
+/// The installed orchestrator persona addressed by the reserved `@swarm-god`
+/// mention.
+pub const SWARM_GOD_AGENT: &str = "swarm-god";
+
+/// If `text` starts with a leading `@swarm-god` mention, returns the goal text
+/// after it (trimmed). Returns `None` when the text does not start with
+/// `@swarm-god`. A reserved mention without a goal returns `Some("")`.
+///
+/// Called before generic `@`-expansion so `@swarm-god` never lands in the
+/// agent-attachment path: it is its own entry point, and the installed
+/// `swarm-god` persona is activated as the session's main agent rather than
+/// delegated to as a child (a child could not delegate further).
+pub fn swarm_god_goal(text: &str) -> Option<String> {
+    let rest = text.trim_start();
+    let rest = rest.strip_prefix("@swarm-god")?;
+    // A bare `@swarm-god-other` is a different agent name, not this entry point:
+    // after `@swarm-god` there must be whitespace (the goal separator) or end.
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    // Reserve the bare mention too; callers can report a missing goal locally.
+    Some(rest.trim().to_string())
 }
 
 /// Loads the agents a mention may point at. Ordering is the store's (most
 /// recently updated first), which is also the order the TUI palette shows.
 pub fn installed_agents() -> Vec<AgentInfo> {
-    match AgentStore::open().and_then(|store| store.list()) {
+    installed_agents_for(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+pub fn installed_agents_for(base: &Path) -> Vec<AgentInfo> {
+    let global = AgentStore::open();
+    let project = AgentStore::for_project(base);
+    match global.and_then(|store| {
+        let mut agents = store.list()?;
+        let mut project_agents = project.list().unwrap_or_default();
+        for agent in &project_agents {
+            agents.retain(|a| a.name != agent.name);
+        }
+        agents.append(&mut project_agents);
+        Ok(agents)
+    }) {
         Ok(agents) => agents.iter().map(AgentInfo::from_agent).collect(),
         Err(_) => Vec::new(),
     }
@@ -56,25 +93,41 @@ pub fn installed_agents() -> Vec<AgentInfo> {
 /// validation) rather than through a path here, so an invalid or unreadable
 /// `SKILL.md` is skipped in exactly one place for both front ends.
 pub fn installed_skills() -> Vec<SkillInfo> {
-    let Ok(store) = commands::SkillStore::default() else {
+    installed_skills_for(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+pub fn installed_skills_for(base: &Path) -> Vec<SkillInfo> {
+    let Ok(global) = commands::SkillStore::default() else {
         return Vec::new();
     };
-    match store.list() {
-        Ok(skills) => skills
+    let project = commands::SkillStore::for_project(base);
+    let mut skills = project.list().unwrap_or_default();
+    let project_names: Vec<_> = skills.iter().map(|s| s.name.clone()).collect();
+    skills.extend(
+        global
+            .list()
+            .unwrap_or_default()
             .into_iter()
-            .filter_map(|skill| {
-                let instructions = store.read(&skill.name).ok()?;
-                let path = store.skill_path(&skill.name).ok()?;
-                Some(SkillInfo::new(
-                    skill.name,
-                    skill.description,
-                    instructions,
-                    path.display().to_string(),
-                ))
-            })
-            .collect(),
-        Err(_) => Vec::new(),
-    }
+            .filter(|s| !project_names.contains(&s.name)),
+    );
+    skills
+        .into_iter()
+        .filter_map(|skill| {
+            let store = if project_names.contains(&skill.name) {
+                &project
+            } else {
+                &global
+            };
+            let instructions = store.read(&skill.name).ok()?;
+            let path = store.skill_path(&skill.name).ok()?;
+            Some(SkillInfo::new(
+                skill.name,
+                skill.description,
+                instructions,
+                path.display().to_string(),
+            ))
+        })
+        .collect()
 }
 
 /// The installed workflows a mention may point at, as `@workflow:<name>` palette
@@ -111,9 +164,7 @@ pub fn configured_servers() -> Vec<MentionEntry> {
             .map(|name| {
                 let detail = hub
                     .server_config(&name)
-                    .map(|config| {
-                        format!("{} · {}", config.origin.label(), config.command_line())
-                    })
+                    .map(|config| format!("{} · {}", config.origin.label(), config.command_line()))
                     .unwrap_or_default();
                 MentionEntry::mcp(name, detail)
             })
@@ -127,8 +178,8 @@ pub fn configured_servers() -> Vec<MentionEntry> {
 pub fn palette_entries(base: &Path) -> Vec<MentionEntry> {
     let mut entries = collect_entries(
         base,
-        &installed_agents(),
-        &installed_skills(),
+        &installed_agents_for(base),
+        &installed_skills_for(base),
         &installed_workflows(),
         mentions::DEFAULT_WALK_LIMIT,
     );
@@ -166,7 +217,7 @@ pub async fn expand_and_activate(
     session: &mut Session,
     store: &mut store::Store,
 ) -> Expanded {
-    let agents = installed_agents();
+    let agents = installed_agents_for(base);
     let mut messages: Vec<String> = Vec::new();
 
     // The servers this message names, in order, without connecting anything yet.
@@ -210,18 +261,12 @@ pub async fn expand_and_activate(
                 session
                     .permissions
                     .splice(0..0, activation.rules.iter().cloned());
-                if let Err(error) =
-                    store.update_permissions(&session.id, &session.permissions)
-                {
+                if let Err(error) = store.update_permissions(&session.id, &session.permissions) {
                     messages.push(format!(
                         "mcp: could not save the '{name}' activation: {error:#}"
                     ));
                 }
-                messages.push(mcp::activation_summary(
-                    name,
-                    &activation,
-                    origin.label(),
-                ));
+                messages.push(mcp::activation_summary(name, &activation, origin.label()));
                 servers.push(info);
             }
             Err(error) => messages.push(error),
@@ -233,7 +278,7 @@ pub async fn expand_and_activate(
         base,
         &agents,
         &servers,
-        &installed_skills(),
+        &installed_skills_for(base),
         &installed_workflows(),
     );
     // The activation lines travel with the expansion so the caller has one thing

@@ -1,8 +1,20 @@
 # `/skill` — installed skills
 
+`/skill add <name>` creates a skill after choosing a scope. Project
+skills live at `<project>/.agents/skills/<name>/SKILL.md`; global skills remain
+at `~/.agents/skills/<name>/SKILL.md`. Invocation and mention resolution use
+project-first precedence: a project skill shadows a same-named global skill.
+`/skill list`, show, edit, remove, palettes and child-agent hints use the
+ effective visible set.
+
+`/skill add <name>` creates the chosen scope's skill directory and starter
+`SKILL.md`, then opens it in the editor. The TUI uses a two-row picker like
+`/provider`; the line REPL asks for `p` or `g`. Existing names in either scope
+are not overwritten.
+
 `/skill` runs a task under an installed skill, and lists, reads, edits, or
-removes one. A skill is a directory at `~/.agents/skills/<name>/` containing
-`SKILL.md`, and the point of the command is `/skill:<name> <task>`: it puts that
+removes one. A skill is a directory at `~/.agents/skills/<name>/` (or the
+project-local path above) containing `SKILL.md`, and the point of the command is `/skill:<name> <task>`: it puts that
 file in front of the model and runs one ordinary turn, so the model follows the
 procedure while it does the work.
 
@@ -19,6 +31,7 @@ the last word on the line**.
 | Form | Meaning |
 | --- | --- |
 | `/skill` or `/skill list` | List installed skills (name + `description:` front matter). |
+| `/skill add <name>` | Choose Project or Global in the TUI picker (or enter `p`/`g` in the REPL), create `SKILL.md`, and open it in the editor. |
 | `/skill:<name>` or `/skill <name>` | Read `SKILL.md` into the transcript. |
 | `/skill:<name> <task>` | **Run one turn under the skill** with `task`. |
 | `/skill:<name> show\|use\|load` | Aliases of reading the skill. |

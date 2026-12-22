@@ -73,4 +73,3 @@ pub(super) fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
         of_day % 60,
     )
 }
-

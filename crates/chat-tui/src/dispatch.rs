@@ -8,6 +8,12 @@
 
 use super::*;
 
+mod confirmation;
+use confirmation::{
+    apply_memorize_confirmation, confirm_skill_remove, confirm_workflow_draft,
+    confirm_workflow_remove,
+};
+
 /// Whether a submission ended the app or the loop should keep going.
 pub(super) enum SubmissionResult {
     Continue,
@@ -32,8 +38,8 @@ pub(super) async fn run_submission(
     if let Some((plan, memory)) = state.pending_memorize.take() {
         return Ok(apply_memorize_confirmation(chat, &plan, &memory, &text));
     }
-    if let Some(name) = state.pending_skill_remove.take() {
-        return Ok(confirm_skill_remove(chat, &name, &text));
+    if let Some((name, scope)) = state.pending_skill_remove.take() {
+        return Ok(confirm_skill_remove(chat, &name, scope, &text));
     }
     if let Some((name, draft)) = state.pending_workflow_draft.take() {
         return Ok(confirm_workflow_draft(chat, &name, &draft, &text));
@@ -46,13 +52,10 @@ pub(super) async fn run_submission(
         return Ok(SubmissionResult::Continue);
     }
     if let Some(flow) = state.provider_flow.take() {
-        let previous = chat.row().id.clone();
+        let previous_window = chat.row().context_window;
         state.provider_flow = chat.advance_provider_flow(flow, &text, client).await?;
-        if chat.row().id != previous {
-            // The chosen model may report a different context window, and the new
-            // session gets its own TODO list and jobs.
+        if chat.row().context_window != previous_window {
             *context_alert = context::ContextAlert::default();
-            chat.reset_session_scoped_state();
         }
         return Ok(SubmissionResult::Continue);
     }
@@ -75,19 +78,50 @@ pub(super) async fn run_submission(
         .await;
     }
 
+    // A leading `@swarm-god` addresses the orchestrator persona itself: activate
+    // it as this session's main agent so it has `subagent`, then send only the
+    // goal as the turn. Generic `@agent` expansion would instead run it as a
+    // child, where it has no `subagent` tool and ends up doing the exploration
+    // itself.
+    let text = if let Some(goal) = app::mentions::swarm_god_goal(&text) {
+        if goal.is_empty() {
+            chat.error("Usage: @swarm-god <goal>".to_string());
+            return Ok(SubmissionResult::Continue);
+        }
+        if !run_agent_activation(chat, cfg, app::mentions::SWARM_GOD_AGENT, updates_tx).await {
+            return Ok(SubmissionResult::Continue);
+        }
+        goal
+    } else {
+        text
+    };
+
     // Text queued after this submission was collected (for example by a steer
     // whose turn had already ended) still belongs to this turn.
     let mut parts = vec![text];
     parts.append(&mut state.steer_queue);
     let prompt = parts.join("\n\n");
-    run_turn(chat, state, prompt, client, updates_tx, events, updates, context_alert).await
+    run_turn(
+        chat,
+        state,
+        Submission::Typed {
+            text: &prompt,
+            display: None,
+        },
+        client,
+        updates_tx,
+        events,
+        updates,
+        context_alert,
+    )
+    .await
 }
 
 /// A fresh turn, with the gauge refreshed and the thresholds checked afterwards.
 async fn run_turn(
     chat: &mut ChatSession<'_>,
     state: &mut LoopState,
-    prompt: String,
+    submission: Submission<'_>,
     client: &Client,
     updates_tx: &Sender<Update>,
     events: &Receiver<Event>,
@@ -97,13 +131,11 @@ async fn run_turn(
     // A fresh turn starts with a clear token: Esc only cancels the turn it is
     // pressed during.
     state.cancel.reset();
+    let init = matches!(submission, Submission::Init);
     let quit = chat
         .run_turn(
             client,
-            Submission::Typed {
-                text: &prompt,
-                display: None,
-            },
+            submission,
             &state.steering,
             &state.cancel,
             updates_tx,
@@ -114,8 +146,10 @@ async fn run_turn(
     if matches!(quit, TurnOutcome::Quit) {
         return Ok(SubmissionResult::Quit);
     }
-    if chat.auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
-        .await?
+    if !init
+        && chat
+            .auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
+            .await?
     {
         return Ok(SubmissionResult::Quit);
     }
@@ -137,6 +171,19 @@ async fn run_command(
 ) -> Result<SubmissionResult> {
     match chat.handle_command(input)? {
         CommandOutcome::None => Ok(SubmissionResult::Continue),
+        CommandOutcome::Init => {
+            run_turn(
+                chat,
+                state,
+                Submission::Init,
+                client,
+                updates_tx,
+                events,
+                updates,
+                context_alert,
+            )
+            .await
+        }
         CommandOutcome::Compact => {
             let quit = chat
                 .run_compact(client, updates_tx, events, updates)
@@ -185,19 +232,19 @@ async fn run_command(
             run_memory_command(chat, action);
             Ok(SubmissionResult::Continue)
         }
-        CommandOutcome::Dream => {
-            Ok(run_dream_command(chat, client, updates_tx).await)
+        CommandOutcome::Dream => Ok(run_dream_command(chat, client, updates_tx).await),
+        CommandOutcome::Clear => {
+            run_clear_command(
+                chat,
+                state,
+                client,
+                updates_tx,
+                events,
+                updates,
+                context_alert,
+            )
+            .await
         }
-        CommandOutcome::Clear => run_clear_command(
-            chat,
-            state,
-            client,
-            updates_tx,
-            events,
-            updates,
-            context_alert,
-        )
-        .await,
         CommandOutcome::New => {
             chat.start_new()?;
             state.steer_queue.clear();
@@ -210,7 +257,7 @@ async fn run_command(
             Ok(SubmissionResult::Continue)
         }
         CommandOutcome::AgentActivated(name) => {
-            run_agent_activation(chat, cfg, &name, updates_tx).await;
+            let _ = run_agent_activation(chat, cfg, &name, updates_tx).await;
             Ok(SubmissionResult::Continue)
         }
         CommandOutcome::Doctor => {
@@ -224,8 +271,9 @@ async fn run_command(
             chat.app().apply(Update::Busy(false));
             // One replacing block: a second `/doctor` should replace the previous
             // report instead of stacking another five rows.
-            chat.app()
-                .apply(Update::InfoBlock(app::doctor::report_lines(&checks).join("\n")));
+            chat.app().apply(Update::InfoBlock(
+                app::doctor::report_lines(&checks).join("\n"),
+            ));
             Ok(SubmissionResult::Continue)
         }
         CommandOutcome::Embed(action) => {
@@ -245,7 +293,13 @@ async fn run_command(
         }
         CommandOutcome::Export(request) => {
             let dir = PathBuf::from(chat::launch_dir());
-            match app::transcript::export(chat.row(), chat.history(), request.format, request.path.as_deref(), &dir) {
+            match app::transcript::export(
+                chat.row(),
+                chat.history(),
+                request.format,
+                request.path.as_deref(),
+                &dir,
+            ) {
                 Ok(outcome) => chat.info(format!(
                     "Exported {} message(s) as {} to {} ({} chars).",
                     outcome.messages,
@@ -258,7 +312,16 @@ async fn run_command(
             Ok(SubmissionResult::Continue)
         }
         CommandOutcome::Import(path) => {
-            run_import(chat, &path, client, updates_tx, events, updates, context_alert).await
+            run_import(
+                chat,
+                &path,
+                client,
+                updates_tx,
+                events,
+                updates,
+                context_alert,
+            )
+            .await
         }
         CommandOutcome::Review(path) => {
             let quit = chat
@@ -273,12 +336,21 @@ async fn run_command(
         CommandOutcome::Loop(request) => {
             state.cancel.reset();
             let quit = chat
-                .run_loop(client, request, &state.steering, &state.cancel, updates_tx, events, updates)
+                .run_loop(
+                    client,
+                    request,
+                    &state.steering,
+                    &state.cancel,
+                    updates_tx,
+                    events,
+                    updates,
+                )
                 .await?;
             if matches!(quit, TurnOutcome::Quit) {
                 return Ok(SubmissionResult::Quit);
             }
-            if chat.auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
+            if chat
+                .auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
                 .await?
             {
                 return Ok(SubmissionResult::Quit);
@@ -320,12 +392,17 @@ async fn run_command(
             )
             .await
         }
-        CommandOutcome::SkillRemove(name) => {
-            state.pending_skill_remove = Some(name);
+        CommandOutcome::SkillAdd(name) => {
+            state.pending_skill_add = Some(name);
+            chat.app().open_skill_scopes();
             Ok(SubmissionResult::Continue)
         }
-        CommandOutcome::SkillEdit(name) => {
-            state.pending_skill_edit = Some(name);
+        CommandOutcome::SkillRemove(name, scope) => {
+            state.pending_skill_remove = Some((name, scope));
+            Ok(SubmissionResult::Continue)
+        }
+        CommandOutcome::SkillEdit(name, scope) => {
+            state.pending_skill_edit = Some((name, scope));
             Ok(SubmissionResult::Continue)
         }
         CommandOutcome::SkillInvoke(invocation) => {
@@ -379,93 +456,6 @@ async fn run_command(
         }
     }
 }
-/// Applies a `/memorize` confirmation typed as `y`.
-fn apply_memorize_confirmation(
-    chat: &mut ChatSession<'_>,
-    plan: &app::memorize::Plan,
-    memory: &store::MemoryStore,
-    text: &str,
-) -> SubmissionResult {
-    if text.trim().eq_ignore_ascii_case("y") {
-        match apply_memorize(chat.store(), memory, plan) {
-            Ok(applied) => {
-                for line in app::memorize::report_lines(&applied) {
-                    chat.info(line);
-                }
-            }
-            Err(error) => chat.error(format!("Could not apply the memory plan: {:#}", error)),
-        }
-    } else {
-        chat.info("Memory plan discarded; nothing was changed.");
-    }
-    SubmissionResult::Continue
-}
-
-fn confirm_skill_remove(chat: &mut ChatSession<'_>, name: &str, text: &str) -> SubmissionResult {
-    if text.trim().eq_ignore_ascii_case("y") {
-        match commands::SkillStore::default().and_then(|store| store.remove(name)) {
-            Ok(true) => chat.info(format!("Skill '{}' removed.", name)),
-            Ok(false) => chat.warning(format!("Skill '{}' not found.", name)),
-            Err(error) => chat.error(format!("Could not remove skill '{}': {:#}", name, error)),
-        }
-    } else {
-        chat.info(format!("Skill '{}' kept.", name));
-    }
-    SubmissionResult::Continue
-}
-
-/// `/workflow add` confirmation: saves the draft through `store.save`, which
-/// rejects an empty step list and duplicate names.
-fn confirm_workflow_draft(
-    chat: &mut ChatSession<'_>,
-    name: &str,
-    draft: &commands::WorkflowDraft,
-    text: &str,
-) -> SubmissionResult {
-    if text.trim().eq_ignore_ascii_case("y") {
-        let store = match commands::WorkflowStore::default() {
-            Ok(store) => store,
-            Err(error) => {
-                chat.error(format!("Could not open workflow store: {error:#}"));
-                return SubmissionResult::Continue;
-            }
-        };
-        if draft.included.is_empty() {
-            chat.error(format!("Workflow '{name}' has no steps; nothing saved."));
-        } else {
-            let workflow = commands::Workflow::new(name, "", draft.included.clone());
-            match store.save(&workflow) {
-                Ok(()) => chat.info(format!("Saved workflow '{name}'.")),
-                Err(error) => chat.error(format!("Could not save workflow '{name}': {error:#}")),
-            }
-        }
-    } else {
-        chat.info(format!("Workflow '{name}' not saved."));
-    }
-    SubmissionResult::Continue
-}
-
-/// `/workflow remove` confirmation.
-fn confirm_workflow_remove(chat: &mut ChatSession<'_>, name: &str, text: &str) -> SubmissionResult {
-    if text.trim().eq_ignore_ascii_case("y") {
-        let store = match commands::WorkflowStore::default() {
-            Ok(store) => store,
-            Err(error) => {
-                chat.error(format!("Could not open workflow store: {error:#}"));
-                return SubmissionResult::Continue;
-            }
-        };
-        match store.remove(name) {
-            Ok(true) => chat.info(format!("Removed workflow '{name}'.")),
-            Ok(false) => chat.warning(format!("Workflow '{name}' not found.")),
-            Err(error) => chat.error(format!("Could not remove workflow '{name}': {error:#}")),
-        }
-    } else {
-        chat.info(format!("Workflow '{name}' kept."));
-    }
-    SubmissionResult::Continue
-}
-
 /// `/memory` list / path / edit / edit-file / remove.
 fn run_memory_command(chat: &mut ChatSession<'_>, action: commands::MemoryAction) {
     let memory = store::MemoryStore::new(chat::launch_dir());
@@ -486,13 +476,15 @@ fn run_memory_command(chat: &mut ChatSession<'_>, action: commands::MemoryAction
                 }
             }
         }
-        commands::MemoryAction::Edit(id, body) => match edit_memory_by_prefix(&memory, &id, &body) {
-            Ok(edited) => chat.info(format!(
-                "Edited memory {}. It applies on the next history build.",
-                short_id(&edited)
-            )),
-            Err(error) => chat.error(format!("Could not edit memory: {:#}", error)),
-        },
+        commands::MemoryAction::Edit(id, body) => {
+            match edit_memory_by_prefix(&memory, &id, &body) {
+                Ok(edited) => chat.info(format!(
+                    "Edited memory {}. It applies on the next history build.",
+                    short_id(&edited)
+                )),
+                Err(error) => chat.error(format!("Could not edit memory: {:#}", error)),
+            }
+        }
         commands::MemoryAction::EditFile(id) => {
             // The TUI has no editor integration, so it names the file path the
             // same way the REPL does.
@@ -528,11 +520,15 @@ async fn run_dream_command(
     updates_tx: &Sender<Update>,
 ) -> SubmissionResult {
     let mut observer = TuiObserver {
-            tx: updates_tx.clone(),
-            current_child: None,
-        };
+        tx: updates_tx.clone(),
+        current_child: None,
+    };
     let mut usage = None;
-    let (row, key, launch_dir) = (chat.row().clone(), chat.key().to_string(), chat::launch_dir());
+    let (row, key, launch_dir) = (
+        chat.row().clone(),
+        chat.key().to_string(),
+        chat::launch_dir(),
+    );
     let dreamed = crate::dream::run_dream(
         client,
         &row,
@@ -638,9 +634,7 @@ async fn run_clear_command(
                     "Removed the unwritten HANDOFF.md so it is not injected into the next session.",
                 ),
                 Ok(false) => {}
-                Err(error) => {
-                    chat.warning(format!("Could not remove HANDOFF.md: {:#}", error))
-                }
+                Err(error) => chat.warning(format!("Could not remove HANDOFF.md: {:#}", error)),
             }
             chat.error(format!(
                 "The handoff is not usable yet, so this session was kept: {:#}",
@@ -652,12 +646,15 @@ async fn run_clear_command(
 }
 
 /// Applies an activated agent to the current session and reseeds the screen.
+///
+/// Returns whether the agent was applied, so an entry point such as `@swarm-god`
+/// can stop locally instead of running the goal under the previous prompt.
 async fn run_agent_activation(
     chat: &mut ChatSession<'_>,
     cfg: &AgentsConfig,
     name: &str,
     updates_tx: &Sender<Update>,
-) {
+) -> bool {
     let previous = chat.row().id.clone();
     let mut observer = TuiObserver::new(updates_tx.clone());
     // Destructured for one call: `activate_agent` needs six mutable pieces at
@@ -699,9 +696,13 @@ async fn run_agent_activation(
             }
             // A new session may have a different window; reseed without warning.
             chat.update_context_gauge();
+            true
         }
-        Ok(false) => {}
-        Err(error) => chat.error(format!("Could not activate agent '{}': {:#}", name, error)),
+        Ok(false) => false,
+        Err(error) => {
+            chat.error(format!("Could not activate agent '{}': {:#}", name, error));
+            false
+        }
     }
 }
 
@@ -737,7 +738,13 @@ async fn run_import(
                         crate::short_session_id(&chat.row().id)
                     ));
                     if chat
-                        .auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
+                        .auto_compact_on_threshold(
+                            client,
+                            updates_tx,
+                            events,
+                            updates,
+                            context_alert,
+                        )
                         .await?
                     {
                         return Ok(SubmissionResult::Quit);
@@ -773,7 +780,8 @@ async fn run_skill_invocation(
     context_alert: &mut context::ContextAlert,
 ) -> Result<SubmissionResult> {
     let cwd = std::env::current_dir().unwrap_or_default();
-    let expanded = { let (session, store) = chat.row_and_store();
+    let expanded = {
+        let (session, store) = chat.row_and_store();
         crate::mentions::expand_and_activate(&invocation.task, &cwd, session, store).await
     };
     for warning in &expanded.warnings {
@@ -813,7 +821,8 @@ async fn run_skill_invocation(
     if matches!(quit, TurnOutcome::Quit) {
         return Ok(SubmissionResult::Quit);
     }
-    if chat.auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
+    if chat
+        .auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
         .await?
     {
         return Ok(SubmissionResult::Quit);
@@ -835,7 +844,8 @@ async fn run_workflow_invocation(
     context_alert: &mut context::ContextAlert,
 ) -> Result<SubmissionResult> {
     let cwd = std::env::current_dir().unwrap_or_default();
-    let expanded = { let (session, store) = chat.row_and_store();
+    let expanded = {
+        let (session, store) = chat.row_and_store();
         crate::mentions::expand_and_activate(&invocation.task, &cwd, session, store).await
     };
     for warning in &expanded.warnings {
@@ -872,7 +882,8 @@ async fn run_workflow_invocation(
     if matches!(quit, TurnOutcome::Quit) {
         return Ok(SubmissionResult::Quit);
     }
-    if chat.auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
+    if chat
+        .auto_compact_on_threshold(client, updates_tx, events, updates, context_alert)
         .await?
     {
         return Ok(SubmissionResult::Quit);
@@ -903,7 +914,9 @@ async fn run_mcp_command(
             // a few times used to stack an equally tall report each time and push
             // the conversation off screen.
             match result {
-                Ok(text) => chat.app().apply(Update::InfoBlock(text.trim_end().to_string())),
+                Ok(text) => chat
+                    .app()
+                    .apply(Update::InfoBlock(text.trim_end().to_string())),
                 Err(error) => chat.error(format!("mcp error: {error}")),
             }
         }

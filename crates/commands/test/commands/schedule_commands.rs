@@ -12,11 +12,15 @@ fn schedule_subcommands_parse_to_the_right_actions() {
     );
     assert_eq!(
         Command::parse("/schedule remove nightly"),
-        Some(Command::Schedule(ScheduleAction::Remove("nightly".to_string())))
+        Some(Command::Schedule(ScheduleAction::Remove(
+            "nightly".to_string()
+        )))
     );
     assert_eq!(
         Command::parse("/schedule enable nightly"),
-        Some(Command::Schedule(ScheduleAction::Enable("nightly".to_string())))
+        Some(Command::Schedule(ScheduleAction::Enable(
+            "nightly".to_string()
+        )))
     );
     assert_eq!(
         Command::parse("/schedule disable nightly"),
@@ -26,10 +30,11 @@ fn schedule_subcommands_parse_to_the_right_actions() {
     );
     assert_eq!(
         Command::parse("/schedule run nightly"),
-        Some(Command::Schedule(ScheduleAction::Run("nightly".to_string())))
+        Some(Command::Schedule(ScheduleAction::Run(
+            "nightly".to_string()
+        )))
     );
 }
-
 
 #[test]
 fn a_bare_schedule_add_takes_the_safe_defaults() {
@@ -47,7 +52,6 @@ fn a_bare_schedule_add_takes_the_safe_defaults() {
         }))
     );
 }
-
 
 #[test]
 fn schedule_add_reads_key_value_settings_in_any_order() {
@@ -78,7 +82,6 @@ fn schedule_add_reads_key_value_settings_in_any_order() {
     );
 }
 
-
 #[test]
 fn a_mistyped_schedule_setting_is_an_error_not_a_quiet_default() {
     // `every=30m` is the mistake a user makes, and silently creating a *daily* job
@@ -106,14 +109,12 @@ fn a_mistyped_schedule_setting_is_an_error_not_a_quiet_default() {
     assert!(message.contains("minutes"), "{message}");
 
     // A missing name has to say how to write one.
-    let Some(Command::Schedule(ScheduleAction::Unknown(message))) =
-        Command::parse("/schedule add")
+    let Some(Command::Schedule(ScheduleAction::Unknown(message))) = Command::parse("/schedule add")
     else {
         panic!("bare `/schedule add` should be a usage error");
     };
     assert!(message.contains("mode=propose"), "{message}");
 }
-
 
 #[test]
 fn a_nameless_schedule_verb_is_a_usage_error() {
@@ -134,7 +135,6 @@ fn a_nameless_schedule_verb_is_a_usage_error() {
         Some(Command::Schedule(ScheduleAction::Unknown(_)))
     ));
 }
-
 
 #[test]
 fn schedule_log_counts_runs_and_defaults_to_ten() {
@@ -169,10 +169,12 @@ fn schedule_log_counts_runs_and_defaults_to_ten() {
     );
 }
 
-
 #[test]
 fn the_schedule_palette_offers_exactly_the_verbs_the_parser_accepts() {
-    let names: Vec<&str> = subcommands("/schedule").iter().map(|verb| verb.name).collect();
+    let names: Vec<&str> = subcommands("/schedule")
+        .iter()
+        .map(|verb| verb.name)
+        .collect();
     assert_eq!(
         names,
         vec!["list", "add", "remove", "enable", "disable", "run", "log"]
@@ -195,7 +197,6 @@ fn the_schedule_palette_offers_exactly_the_verbs_the_parser_accepts() {
     }
 }
 
-
 #[test]
 fn schedule_appears_in_commands_and_help() {
     assert!(
@@ -203,7 +204,10 @@ fn schedule_appears_in_commands_and_help() {
         "/schedule is missing from COMMANDS"
     );
     let help = help_text();
-    assert!(help.contains("/schedule"), "/schedule missing from /help: {help}");
+    assert!(
+        help.contains("/schedule"),
+        "/schedule missing from /help: {help}"
+    );
     // The verbs have to be discoverable: nobody guesses `log` from `list`.
     for verb in ["list", "add", "remove", "enable", "disable", "run", "log"] {
         assert!(
@@ -212,4 +216,3 @@ fn schedule_appears_in_commands_and_help() {
         );
     }
 }
-

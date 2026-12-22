@@ -1,7 +1,4 @@
-//! Shells panel: background shells started with `Ctrl-B`.
-//!
-//! One row per shell: id, state, command, and the latest output line, which is
-//! what makes a long build legible without expanding the transcript.
+//! Combined panel for Ctrl-B user shells and model-managed background jobs.
 
 use std::io::{self, Write};
 
@@ -17,7 +14,20 @@ pub(super) fn draw_shells(
     bottom_row: usize,
 ) -> io::Result<()> {
     let shells = app.shells().shells();
-    let rows: Vec<String> = shells.iter().map(shell_row).collect();
+    let total = shells.len() + app.managed_jobs().len();
+    let rows: Vec<String> = (0..total)
+        .map(|index| {
+            if index < shells.len() {
+                shell_row(&shells[index])
+            } else {
+                let job = &app.managed_jobs()[index - shells.len()];
+                format!(
+                    "model-{}  {:<12}  {}  ·  {}",
+                    job.id, job.status, job.command, job.log
+                )
+            }
+        })
+        .collect();
 
     let selected = app
         .shell_picker()
@@ -25,11 +35,10 @@ pub(super) fn draw_shells(
         .unwrap_or(0)
         .min(rows.len().saturating_sub(1));
     let title = if rows.is_empty() {
-        " Shells ".to_string()
+        " Background jobs ".to_string()
     } else {
-        format!(" Shells {}/{} ", selected + 1, rows.len())
+        format!(" Background jobs {}/{} ", selected + 1, rows.len())
     };
-
     Panel::new(
         &title,
         &rows,
@@ -43,13 +52,16 @@ pub(super) fn draw_shells(
 
 fn shell_row(shell: &Shell) -> String {
     let mut row = format!(
-        "{:>2}  {:<7}  {}",
+        "user-{}  {:<12}  {}",
         shell.id(),
         shell.state().label(),
         shell.command()
     );
-    if let Some(line) = shell.last_line().as_deref().map(str::trim)
-        && !line.is_empty()
+    if let Some(line) = shell
+        .last_line()
+        .as_deref()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
     {
         row.push_str("  ·  ");
         row.push_str(line);

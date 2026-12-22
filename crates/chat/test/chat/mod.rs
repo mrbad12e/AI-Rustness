@@ -89,18 +89,19 @@ impl Drop for TempDir {
     }
 }
 
-
-mod options;
-mod prompt;
-mod history_build;
-mod policy;
-mod compaction;
-mod launch_dir;
-mod stream_tests;
-mod steering;
-mod responses_tests;
-mod usage_tests;
 mod admin;
+mod compaction;
+mod global_instructions;
 mod grants;
-mod settings;
 mod handoff;
+mod history_build;
+mod launch_dir;
+mod options;
+mod policy;
+mod prompt;
+mod reasoning;
+mod responses_tests;
+mod settings;
+mod steering;
+mod stream_tests;
+mod usage_tests;

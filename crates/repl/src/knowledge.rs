@@ -67,7 +67,10 @@ pub fn clear_document(session: &Session, history: &[ChatMessage]) -> String {
     if summary.trim().is_empty() {
         transcript
     } else {
-        format!("Session summary so far:\n{}\n\n{transcript}", summary.trim())
+        format!(
+            "Session summary so far:\n{}\n\n{transcript}",
+            summary.trim()
+        )
     }
 }
 

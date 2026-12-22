@@ -226,7 +226,10 @@ fn a_settings_file_cannot_grant_a_directory() {
     )
     .unwrap();
     let loaded = load_settings(&dir);
-    assert!(loaded.is_empty(), "an access entry must not produce a grant");
+    assert!(
+        loaded.is_empty(),
+        "an access entry must not produce a grant"
+    );
     assert!(loaded.access.is_empty());
     assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
     assert!(
@@ -261,7 +264,10 @@ fn record_access_grant_round_trips_and_widens_by_path() {
     let loaded = load_user_approvals(&dir);
     assert_eq!(loaded.access.len(), 1);
     assert_eq!(loaded.access[0].path, "/tmp/shared");
-    assert!(loaded.access[0].write, "the write answer must widen the read grant");
+    assert!(
+        loaded.access[0].write,
+        "the write answer must widen the read grant"
+    );
 
     assert!(
         !path_for(&dir).exists(),

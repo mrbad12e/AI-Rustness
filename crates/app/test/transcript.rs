@@ -89,8 +89,7 @@ fn call() -> ToolCall {
 fn history() -> Vec<ChatMessage> {
     let system = message("system", Some("You are a test."));
     let user = message("user", Some("read a.txt"));
-    let assistant_call =
-        ChatMessage::from_response(Role::ASSISTANT, None, vec![call()]);
+    let assistant_call = ChatMessage::from_response(Role::ASSISTANT, None, vec![call()]);
     let mut tool = message("tool", Some("[tool result: read_file]\ncontents of a.txt"));
     tool.tool_call_id = Some("call-1".to_string());
     let assistant = message("assistant", Some("It contains `contents`."));
@@ -117,8 +116,7 @@ fn a_json_export_imports_back_into_a_new_session_unchanged() {
     assert!(text.contains(transcript::FORMAT), "{text}");
     assert!(text.contains("\"tool_calls\""), "{text}");
 
-    let imported =
-        transcript::import(&mut scratch.store, &base, "{}", &target).unwrap();
+    let imported = transcript::import(&mut scratch.store, &base, "{}", &target).unwrap();
     assert_eq!(imported.messages, 4);
     assert_ne!(imported.session.id, base.id);
     assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
@@ -142,10 +140,7 @@ fn a_json_export_imports_back_into_a_new_session_unchanged() {
     assert_eq!(rows[2].tool_name.as_deref(), Some("read_file"));
     assert!(!rows[2].is_error);
     assert_eq!(rows[3].role, "assistant");
-    assert_eq!(
-        rows[3].content.as_deref(),
-        Some("It contains `contents`.")
-    );
+    assert_eq!(rows[3].content.as_deref(), Some("It contains `contents`."));
 }
 
 #[test]
@@ -173,8 +168,7 @@ fn a_markdown_export_is_readable_and_imports_the_prose_only() {
         "{text}"
     );
 
-    let imported =
-        transcript::import(&mut scratch.store, &base, "{}", &target).unwrap();
+    let imported = transcript::import(&mut scratch.store, &base, "{}", &target).unwrap();
     // Only the user turn and the final assistant turn are prose; the tool round
     // is a section the importer skips by design.
     assert_eq!(imported.messages, 2);
@@ -208,7 +202,12 @@ fn a_bare_export_names_the_file_after_the_session() {
         scratch.path(),
     )
     .unwrap();
-    let name = outcome.path.file_name().unwrap().to_string_lossy().to_string();
+    let name = outcome
+        .path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
     assert!(name.starts_with("session-"), "{name}");
     assert!(name.ends_with(".md"), "{name}");
     assert!(outcome.path.is_file());
@@ -284,11 +283,18 @@ fn a_missing_or_foreign_file_is_an_error_not_an_empty_session() {
     // Valid JSON that is not a transcript must be named as such rather than
     // parsed into an empty conversation.
     let foreign = scratch.path().join("foreign.json");
-    std::fs::write(&foreign, r#"{"format":"something-else","version":1,"messages":[]}"#).unwrap();
+    std::fs::write(
+        &foreign,
+        r#"{"format":"something-else","version":1,"messages":[]}"#,
+    )
+    .unwrap();
     let error = transcript::import(&mut scratch.store, &base, "{}", &foreign)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("not 'my-rust-harness.transcript'"), "{error}");
+    assert!(
+        error.contains("not 'my-rust-harness.transcript'"),
+        "{error}"
+    );
 
     let markdown = scratch.path().join("notes.md");
     std::fs::write(&markdown, "# my notes\n\nnothing to do with a transcript\n").unwrap();
@@ -308,8 +314,14 @@ fn a_fenced_tool_output_cannot_close_its_own_markdown_fence() {
     history.push(tool);
 
     let target = scratch.path().join("fences.md");
-    transcript::export(&base, &history, Format::Markdown, Some(&target), scratch.path())
-        .unwrap();
+    transcript::export(
+        &base,
+        &history,
+        Format::Markdown,
+        Some(&target),
+        scratch.path(),
+    )
+    .unwrap();
     let text = std::fs::read_to_string(&target).unwrap();
     // A body with a 3-backtick run must be wrapped in at least 4.
     assert!(text.contains("````text"), "{text}");
@@ -355,8 +367,14 @@ fn a_markdown_export_names_an_image_instead_of_dropping_it_silently() {
         &[1],
     ));
 
-    transcript::export(&base, &history, Format::Markdown, Some(&target), scratch.path())
-        .unwrap();
+    transcript::export(
+        &base,
+        &history,
+        Format::Markdown,
+        Some(&target),
+        scratch.path(),
+    )
+    .unwrap();
     let text = std::fs::read_to_string(&target).unwrap();
     assert!(text.contains("1 image(s) attached"), "{text}");
     assert!(text.contains("use JSON to keep them"), "{text}");

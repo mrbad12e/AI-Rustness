@@ -59,10 +59,7 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     .to_string();
     let base_url = serve_one_tool_round(&calls);
 
-    let db = std::env::temp_dir().join(format!(
-        "chat-projectdb-{}.db",
-        std::process::id()
-    ));
+    let db = std::env::temp_dir().join(format!("chat-projectdb-{}.db", std::process::id()));
     let _db_cleanup = ScratchDb(db.clone());
     let mut store = store::Store::open(&db).unwrap();
 
@@ -112,9 +109,12 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     // `git checkout .` must not be able to revoke it, and a colleague must not
     // inherit it.
     let approval = permissions::user_approval_path(&project);
-    let written = std::fs::read_to_string(&approval)
-        .expect("answering `project` must record the approval");
-    assert!(written.contains("bun"), "the approval names the program: {written}");
+    let written =
+        std::fs::read_to_string(&approval).expect("answering `project` must record the approval");
+    assert!(
+        written.contains("bun"),
+        "the approval names the program: {written}"
+    );
     assert!(
         written.contains("\"access\"") && written.contains(&external_text),
         "the directory grant must be in the same user file: {written}"
@@ -145,6 +145,9 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
             ..store::NewSession::default()
         })
         .unwrap();
+    let mut worker = next.clone();
+    worker.agent = "swarm-worker:review".into();
+    assert!(crate::turn::turn_grants(&worker).is_empty());
     let grants = crate::turn::turn_grants(&next);
     assert!(
         grants
@@ -164,7 +167,9 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     );
     assert_eq!(
         policy
-            .allows(&permissions::Action::write_file(external.join("note.txt").to_string_lossy()))
+            .allows(&permissions::Action::write_file(
+                external.join("note.txt").to_string_lossy()
+            ))
             .unwrap(),
         permissions::Verdict::Allowed,
         "the recorded directory grant must apply to the file tools too"
@@ -179,4 +184,3 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     tools::sandbox::set_access_grants(Vec::new());
     crate::turn::forget_project_settings(project.to_str().unwrap());
 }
-

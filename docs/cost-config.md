@@ -107,26 +107,24 @@ safe to share.
 
 ### Thinking effort
 
-Use `cargo run -- --effort low` for faster replies, or set `effort = "low"`
-in `.agents/config.toml` for new sessions. Levels are `low`, `medium` and
-`high`. `thinking = false` disables the configured level. An explicit CLI level
-enables thinking and overrides config or saved session settings, including on
-`--resume`. `--effort default` restores the original thinking-on request;
-`--effort off` clears the level and disables extended thinking. Settings persist.
+Levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`; provider/model support comes from `$HOME/.agents/api.json` (or the other documented metadata files). If no matching entry exists, the picker offers no named levels and thinking uses the provider's default. `thinking = false`
+If a saved or CLI effort is not present in the metadata, it is ignored for the request and the provider default is used. An explicit CLI level enables thinking and overrides config or saved session settings, including on `--resume`.
+`--effort default` restores the original thinking-on request; `--effort off`
+disables thinking while retaining the selected level for `/thinking on`.
+Settings persist.
 
-In the REPL or TUI use `/thinking low`, `/thinking medium`, `/thinking high`
-or `/thinking default`. `/thinking off` pauses thinking; `/thinking on` restores
-the selected level.
+`/effort` reports the requested selection and the endpoint's effective capability when known. A switch-only adapter (including the currently supported Qwen3 templates) reports that effort control is unavailable and thinking is only on/off; mapped levels report what the adapter actually sends. This describes the request shape, not whether a provider or gateway honors it. Thinking is off, so no active effort mapping is shown. `none` asks for no reasoning where supported; `/thinking off` is the independent kill switch.
 
 Sub-agents inherit the current thinking switch and level, even when changing
 models. The `subagent` tool can override both for one delegation, for example
 `{"task":"Summarize the tests", "effort":"low"}`.
 
-OpenAI-compatible chat requests send `reasoning_effort` only for an explicit
-level. Anthropic and Gemini use thinking budgets of 1,024, 8,192 and 16,384
-tokens respectively for low, medium and high. These are not time limits.
-Models may ignore or reject a level or require reasoning even when off. Use
-`default` if the endpoint does not accept the extra setting.
+OpenAI-compatible chat requests use [model-specific reasoning adapters](providers.md#chat-completions-reasoning-adapters).
+Some templates support only an on/off switch. Unknown models keep the legacy
+request format. Anthropic and Gemini 2.5 use provider-specific thinking budgets;
+Gemini 3+ uses discrete thinking levels. These are not time limits. Models may
+ignore, clamp, or reject a level or require reasoning even when off. Use `default`
+if the endpoint does not accept the extra setting.
 
 ### Everything is optional, and absence means "no opinion"
 
@@ -187,37 +185,9 @@ and `--choose` clears everything because it is an explicit request to be asked.
 
 ### Request/response caching
 
-The `cache_ttl_secs` setting enables a process-wide in-memory cache for
-non-streaming, tool-less completions. When enabled, identical requests — such as
-`/compact` on unchanged history, `/dream` with the same notes, or agent
-system-prompt generation with the same input — return the cached response
-instantly without hitting the API.
-
-The cache is content-addressed: the key is a hash of the model and the full
-request payload (messages, tools, options), so a different request always gets a
-different key. Entries expire after the configured TTL. The cache is in-memory
-and does not survive restarts.
-
-**Scope:** Only `complete` and `complete_responses` use the cache. The main turn
-loop (`run_turn`) is not cached: each tool round changes the history, so exact
-matches are essentially impossible, and a cached tool-calling response would
-replay stale tool calls.
-
-**Configuration:**
-- `cache_ttl_secs = 3600` in `.agents/config.toml` enables caching with a 1-hour TTL
-- `HARNESS_CACHE_TTL_SECS=3600` environment variable overrides the config
-- Zero (the default) disables caching entirely
-
-**Example:**
-```toml
-# Cache identical /compact, /dream, and agent prompt requests for 1 hour
-cache_ttl_secs = 3600
-```
-
-A startup message confirms when caching is enabled:
-```
-config: response caching enabled (TTL 3600s)
-```
+Set `cache_ttl_secs` to a positive number to reuse one-shot responses in this
+process. The default is off. See [Response cache](cache.md) for environment
+precedence, key fields and limitations. Interactive tool turns are never cached.
 
 ### The project's rules are prepended
 

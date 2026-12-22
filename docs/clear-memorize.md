@@ -60,12 +60,33 @@ same project does not leave two of each behind.
 ```markdown
 # HANDOFF
 
-## Goal
-## Where things stand
-## Next steps
-## Decisions and why
-## Gotchas
-## Open questions
+## Objective
+- (fill in)
+
+## Requirements
+- (fill in)
+
+## Decisions
+- (fill in)
+
+## Work State
+### Completed
+- (fill in)
+
+### Active
+- (fill in)
+
+### Blocked
+- (fill in)
+
+## Next Move
+- (fill in)
+
+## Relevant Files
+- (fill in)
+
+## Important Context
+- (fill in)
 
 ## Files touched      ← appended from tool calls
 ## Commands that work ← appended from tool calls

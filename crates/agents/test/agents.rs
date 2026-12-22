@@ -1,6 +1,7 @@
 //! Unit tests for `agents`.
 
 use super::*;
+use anyhow::Result;
 use std::fs;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -10,19 +11,14 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "my-rust-harness-agents-{}-{}",
-            tag,
-            Uuid::now_v7()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("my-rust-harness-agents-{}-{}", tag, Uuid::now_v7()));
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
 
     fn store(&self) -> AgentStore {
-        AgentStore {
-            dir: self.0.clone(),
-        }
+        AgentStore::at(self.0.clone())
     }
 }
 
@@ -30,6 +26,30 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn project_agent_shadows_global_agent_without_mutating_global_store() -> Result<()> {
+    let global = TempDir::new("global");
+    let project = TempDir::new("project");
+    let global_store = global.store();
+    let project_store = AgentStore::for_project(&project.0);
+    global_store.save(&Agent::new("reviewer", "global", "global")?)?;
+    project_store.save(&Agent::new("reviewer", "project", "project")?)?;
+
+    let resolved = AgentStore::resolve(&project.0, &global_store, "reviewer")?.unwrap();
+    assert_eq!(resolved.0.system_prompt, "project");
+    assert_eq!(resolved.1, AgentScope::Project);
+    assert_eq!(
+        global_store.get("reviewer")?.unwrap().system_prompt,
+        "global"
+    );
+    assert!(project_store.delete("reviewer")?);
+    assert_eq!(
+        global_store.get("reviewer")?.unwrap().system_prompt,
+        "global"
+    );
+    Ok(())
 }
 
 #[test]
@@ -47,7 +67,11 @@ fn validate_name_rejects_bad_names() {
 fn store_roundtrips_agents() -> Result<()> {
     let temp = TempDir::new("roundtrip");
     let store = temp.store();
-    let agent = Agent::new("reviewer", "Review code carefully.", "Code review assistant")?;
+    let agent = Agent::new(
+        "reviewer",
+        "Review code carefully.",
+        "Code review assistant",
+    )?;
     store.save(&agent)?;
 
     let loaded = store.get("reviewer")?;
@@ -151,6 +175,8 @@ fn save_rejects_invalid_names() -> Result<()> {
         provider: None,
         description: String::new(),
         permissions: Vec::new(),
+        thinking: None,
+        effort: None,
         created_at: "0".to_string(),
         updated_at: "0".to_string(),
     };

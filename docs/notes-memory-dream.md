@@ -177,6 +177,17 @@ model can tell an administrator's fact from one the user recorded.
 - `/memorize` leaves system entries out of the set it proposes changes to, but
   counts their size against the prompt budget.
 
+### Machine-wide instructions
+
+`/etc/my-harness/AGENTS.md` is injected into every session's system prompt by
+`app::prompt_parts_for`, the same way memory is rebuilt on each history build.
+Sub-agents, swarm workers, and unattended schedules receive it too; project
+memory and `HANDOFF.md` remain scoped to their directory. It is instructions,
+unlike memory (which is framed as data), so use it for administrator policy such
+as "use the memory tools before searching files". Missing or unreadable files
+degrade to no instructions. `HARNESS_SYSTEM_INSTRUCTIONS` overrides the path
+for installers and tests.
+
 ### Why it is short
 
 Memory is injected into the system prompt of *every* session, competing with

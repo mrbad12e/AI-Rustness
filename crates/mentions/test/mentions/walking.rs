@@ -18,10 +18,12 @@ fn walk_lists_files_and_directories_and_skips_noise() {
     assert!(targets.contains(&"src/nested/mod.rs"), "{targets:?}");
     assert!(targets.contains(&"README.md"), "{targets:?}");
     // Build output is noise and must not be suggested.
-    assert!(!targets.iter().any(|target| target.starts_with("target/")), "{targets:?}");
+    assert!(
+        !targets.iter().any(|target| target.starts_with("target/")),
+        "{targets:?}"
+    );
     cleanup(&dir);
 }
-
 
 #[test]
 fn walk_respects_the_entry_limit() {
@@ -33,7 +35,6 @@ fn walk_respects_the_entry_limit() {
     assert_eq!(walk(&dir, 5).len(), 5);
     cleanup(&dir);
 }
-
 
 #[test]
 fn collect_entries_puts_agents_first() {
@@ -49,13 +50,17 @@ fn collect_entries_puts_agents_first() {
     cleanup(&dir);
 }
 
-
 #[test]
 fn collect_entries_puts_skills_after_agents_and_before_paths() {
     let dir = scratch_dir("collect-skills");
     fs::write(dir.join("a.rs"), "").unwrap();
     let agents = [reviewer()];
-    let skills = [SkillInfo::new("swarm", "fan out", "# Swarm", "/skills/swarm/SKILL.md")];
+    let skills = [SkillInfo::new(
+        "swarm",
+        "fan out",
+        "# Swarm",
+        "/skills/swarm/SKILL.md",
+    )];
 
     let entries = collect_entries(&dir, &agents, &skills, &[], 100);
 
@@ -68,5 +73,3 @@ fn collect_entries_puts_skills_after_agents_and_before_paths() {
     assert_eq!(entries[2].kind, MentionKind::File);
     cleanup(&dir);
 }
-
-

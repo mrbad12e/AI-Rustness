@@ -21,24 +21,42 @@ fn parses_known_commands_and_toggle_values() {
         Some(Command::Skill(SkillSubcommand::List))
     );
     assert_eq!(
+        Command::parse("/skill add review"),
+        Some(Command::Skill(SkillSubcommand::Add("review".to_string())))
+    );
+    assert_eq!(
+        Command::parse("/skill add"),
+        Some(Command::Skill(SkillSubcommand::Add(String::new())))
+    );
+    assert_eq!(
         Command::parse("/skill find-skills"),
-        Some(Command::Skill(SkillSubcommand::Show("find-skills".to_string())))
+        Some(Command::Skill(SkillSubcommand::Show(
+            "find-skills".to_string()
+        )))
     );
     assert_eq!(
         Command::parse("/skill:find-skills"),
-        Some(Command::Skill(SkillSubcommand::Show("find-skills".to_string())))
+        Some(Command::Skill(SkillSubcommand::Show(
+            "find-skills".to_string()
+        )))
     );
     assert_eq!(
         Command::parse("/skill:find-skills edit"),
-        Some(Command::Skill(SkillSubcommand::Edit("find-skills".to_string())))
+        Some(Command::Skill(SkillSubcommand::Edit(
+            "find-skills".to_string()
+        )))
     );
     assert_eq!(
         Command::parse("/skill:find-skills remove"),
-        Some(Command::Skill(SkillSubcommand::Remove("find-skills".to_string())))
+        Some(Command::Skill(SkillSubcommand::Remove(
+            "find-skills".to_string()
+        )))
     );
     assert_eq!(
         Command::parse("/skill find-skills edit"),
-        Some(Command::Skill(SkillSubcommand::Edit("find-skills".to_string())))
+        Some(Command::Skill(SkillSubcommand::Edit(
+            "find-skills".to_string()
+        )))
     );
     assert_eq!(
         Command::parse("/skill:find-skills bogus"),
@@ -198,7 +216,10 @@ fn parses_known_commands_and_toggle_values() {
     );
     // A bare `/import` still parses, so `handle` prints the usage instead of the
     // line looking like a prompt.
-    assert_eq!(Command::parse("/import"), Some(Command::Import(PathBuf::new())));
+    assert_eq!(
+        Command::parse("/import"),
+        Some(Command::Import(PathBuf::new()))
+    );
     assert_eq!(Command::parse("/new"), Some(Command::New));
     assert_eq!(Command::parse("/help"), Some(Command::Help));
     assert_eq!(Command::parse("/provider"), Some(Command::Provider));
@@ -240,7 +261,19 @@ fn parses_known_commands_and_toggle_values() {
     );
     assert_eq!(
         Command::parse("/thinking low"),
+        Some(Command::Thinking(ToggleArg::Invalid("low".into())))
+    );
+    assert_eq!(
+        Command::parse("/effort low"),
         Some(Command::Effort("low".into()))
+    );
+    assert_eq!(
+        Command::parse("/effort"),
+        Some(Command::Effort(String::new()))
+    );
+    assert_eq!(
+        Command::parse("/effort default"),
+        Some(Command::Effort("default".into()))
     );
     assert_eq!(
         Command::parse("/thinking"),
@@ -249,6 +282,10 @@ fn parses_known_commands_and_toggle_values() {
     assert_eq!(
         Command::parse("/thinking on"),
         Some(Command::Thinking(ToggleArg::On))
+    );
+    assert_eq!(
+        Command::parse("/thinking off"),
+        Some(Command::Thinking(ToggleArg::Off))
     );
     for value in ["on", "true", "1"] {
         assert_eq!(
@@ -266,33 +303,9 @@ fn parses_known_commands_and_toggle_values() {
         Command::parse("/thinking maybe"),
         Some(Command::Thinking(ToggleArg::Invalid("maybe".to_string())))
     );
-    // `/mouse` mirrors `/stream`: it shares `parse_toggle`, so every accepted
-    // spelling is the same for both.
-    assert_eq!(
-        Command::parse("/mouse"),
-        Some(Command::Mouse(ToggleArg::Toggle))
-    );
-    for value in ["on", "true", "1"] {
-        assert_eq!(
-            Command::parse(&format!("/mouse {}", value)),
-            Some(Command::Mouse(ToggleArg::On))
-        );
-    }
-    for value in ["off", "false", "0"] {
-        assert_eq!(
-            Command::parse(&format!("/mouse {}", value)),
-            Some(Command::Mouse(ToggleArg::Off))
-        );
-    }
-    assert_eq!(
-        Command::parse("/mouse maybe"),
-        Some(Command::Mouse(ToggleArg::Invalid("maybe".to_string())))
-    );
     assert_eq!(
         Command::parse("/nope"),
         Some(Command::Unknown("/nope".to_string()))
     );
     assert_eq!(Command::parse("hello"), None);
 }
-
-

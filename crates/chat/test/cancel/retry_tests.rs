@@ -90,7 +90,6 @@ async fn a_throttled_request_is_retried_and_the_turn_recovers() {
     assert_eq!(assistant, vec!["recovered"]);
 }
 
-
 /// A `Retry-After` longer than the session will honour stops the turn instead of
 /// being clamped and hammered.
 ///
@@ -172,7 +171,6 @@ async fn a_wait_longer_than_the_budget_stops_instead_of_hammering() {
     );
 }
 
-
 /// A non-retryable status is reported at once instead of being retried.
 ///
 /// Retrying a bad key or an unknown model would only delay the message the user
@@ -181,8 +179,8 @@ async fn a_wait_longer_than_the_budget_stops_instead_of_hammering() {
 async fn a_client_error_is_not_retried() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -263,12 +261,156 @@ async fn a_client_error_is_not_retried() {
     .expect("a failed request is not a turn-level error");
 
     let failure = report.failure.as_deref().expect("the reason must survive");
-    assert!(failure.contains("401"), "status must be reported: {failure:?}");
-    assert_eq!(
-        hits.load(Ordering::SeqCst),
-        1,
-        "a 401 must not be retried"
+    assert!(
+        failure.contains("401"),
+        "status must be reported: {failure:?}"
     );
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "a 401 must not be retried");
 }
 
+/// Serves a `200` whose body is reset before a single delta is written to the
+/// first `fails` connections, then one good reply.
+///
+/// The measured failure this pins: an upstream proxy answered `200`, forwarded
+/// nothing, and the socket died with `Connection reset by peer` while reqwest was
+/// reading the body. That is a `Failure::StreamInterrupted` with
+/// `received_output: false`, and it used to be reported at once — while the very
+/// same reset one moment earlier, during `send()`, was a `Failure::Connection` and
+/// was retried. Which side of the response headers the reset fell on decided
+/// whether the turn recovered, which is a timing accident, not a policy.
+///
+/// The first reply is `200` with a `Content-Length` it never fulfils: the
+/// connection is dropped mid-body, so reqwest fails while reading the body exactly
+/// as it does in the field.
+fn serve_reset_before_any_delta(
+    fails: usize,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let ok = r#"{"choices":[{"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}]}"#;
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buffer = [0u8; 8192];
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    let _ = String::from_utf8_lossy(&buffer[..read]);
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    if n < fails {
+                        // Headers that promise a body, then a dropped connection
+                        // instead of it: the failure lands in the body read, exactly
+                        // as in the field. Nothing was ever sent to the observer, so
+                        // the retry cannot duplicate output.
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                              Content-Length: 4096\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = stream.flush();
+                    } else {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
+                            ok.len()
+                        );
+                        return;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    (format!("http://{address}"), hits)
+}
+
+/// A connection reset while reading the body — before any delta — is retried.
+///
+/// This is the other half of [`a_throttled_request_is_retried_and_the_turn_recovers`]:
+/// the failure is a transport error rather than a status, so nothing about the
+/// retry policy's status rules applies to it, and the `started()` flag is the only
+/// thing that decides whether re-issuing is safe.
+#[tokio::test]
+async fn a_reset_before_any_output_is_retried_and_the_turn_recovers() {
+    use std::sync::atomic::Ordering;
+
+    let (base_url, hits) = serve_reset_before_any_delta(1);
+
+    let db = std::env::temp_dir().join(format!(
+        "chat-retry-reset-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut store = store::Store::open(&db).unwrap();
+    let _cleanup = ScratchDb(db);
+
+    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let mut session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &[],
+            ..store::NewSession::default()
+        })
+        .unwrap();
+
+    let mut history = vec![ChatMessage::new(Role::USER, "go")];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    let mut observer = RecordingObserver::default();
+    let mut approver = permissions::DenyApprover;
+    let report = run_turn(
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await
+    .expect("a retried turn is not an error");
+
+    assert!(
+        report.failure.is_none(),
+        "an empty stream lost nothing and must be re-issued: {:?}",
+        report.failure
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "the request must have been sent twice: once reset, once recovered"
+    );
+
+    let loaded = store.load_session(&session.id).unwrap();
+    let assistant: Vec<&str> = loaded
+        .messages
+        .iter()
+        .filter(|message| message.role == "assistant")
+        .filter_map(|message| message.content.as_deref())
+        .collect();
+    assert_eq!(assistant, vec!["recovered"]);
+}

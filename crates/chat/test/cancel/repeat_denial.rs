@@ -64,6 +64,9 @@ async fn a_denied_call_that_repeats_still_leaves_the_transcript_valid() {
     let second = tool_rows[1].content.as_deref().unwrap();
     assert!(first.contains("not a transient failure"), "{first}");
     assert!(second.contains("already refused this turn"), "{second}");
+    // A repeat still names what was refused; the bare shortcut left the model
+    // (and the terminal) with no idea which target the cache matched.
+    assert!(second.contains("permission denied"), "{second}");
 
     // History must be balanced: every assistant tool call has a tool reply.
     for (index, message) in history.iter().enumerate() {
@@ -81,7 +84,6 @@ async fn a_denied_call_that_repeats_still_leaves_the_transcript_valid() {
         }
     }
 }
-
 
 /// A denial the *user* made is not the same as one the policy made.
 ///
@@ -102,8 +104,7 @@ async fn a_user_denial_is_not_remembered_as_a_policy_refusal() {
         permissions::Rule::ask_tool("bash"),
         permissions::Rule::ask_command("ls"),
     ];
-    let (mut store, mut session, _cleanup) =
-        denial_fixture(&base_url, &rules, "userdeny");
+    let (mut store, mut session, _cleanup) = denial_fixture(&base_url, &rules, "userdeny");
 
     let options = SessionOptions::from_json(r#"{"stream":false}"#);
     let mut history = vec![ChatMessage::new(Role::USER, "go")];
@@ -152,5 +153,3 @@ async fn a_user_denial_is_not_remembered_as_a_policy_refusal() {
         );
     }
 }
-
-

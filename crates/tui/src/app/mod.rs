@@ -6,26 +6,29 @@
 
 use std::collections::HashMap;
 
+use crate::markdown::{self, Block};
+use crate::render::RenderedLine;
 use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use permissions::{Approval, Decision, Rule};
 use shells::{Shells, State};
-use crate::markdown::{self, Block};
-use crate::render::RenderedLine;
 
 mod access;
+mod agent_form_state;
 mod input;
 mod keys;
 mod panels;
+mod selection;
 mod stream;
 mod transcript_view;
 mod types;
 mod util;
 
-pub use types::*;
+pub use agent_form_state::{AgentForm, AgentFormStep};
+pub(crate) use selection::highlight_line;
 use transcript_view::TranscriptView;
+pub use types::*;
 use util::*;
 
 pub struct App {
@@ -42,15 +45,29 @@ pub struct App {
     /// Whether the current turn has started writing its answer.
     answer_started: bool,
     thinking: bool,
+    /// Selected effort label, including endpoint mapping when it differs.
+    effort_status: Option<String>,
     stream: bool,
-    /// Whether the terminal reports mouse events; Ctrl-G releases it for copy.
+    /// User's thinking-section preference for the current turn. New reasoning
+    /// blocks created after a steer should preserve the choice made on an earlier
+    /// streamed block instead of unexpectedly reopening.
+    collapse_thinking: bool,
+    /// Whether the TUI listens for mouse events.
     mouse_capture: bool,
+    /// Last drawn transcript, used for hit testing and frozen during a drag.
+    pub(crate) transcript_snapshot: selection::TranscriptSnapshot,
+    pub(crate) transcript_drag: Option<selection::TranscriptDrag>,
+    /// The entry index of each snapshot row, kept so a drag can preserve click
+    /// accounting while the screen is frozen.
+    pub(crate) snapshot_row_to_entry: Vec<usize>,
     /// `None` until the first usage update; the status line then omits the gauge.
     context_usage: Option<ContextUsage>,
     /// Whether successful tool output is drawn under its request row.
     show_tool_output: bool,
-    /// Background shells started with `Ctrl-B`; they outlive chat turns.
+    /// User background shells; model-managed jobs live alongside them below.
     shells: Shells,
+    /// Model-managed background jobs refreshed from tools.
+    managed_jobs: Vec<ManagedJobRow>,
     /// Set while the shells panel is open.
     shells_panel: Option<ShellPicker>,
     /// The model's TODO list, pushed by the binary after every change.
@@ -126,11 +143,17 @@ impl App {
             pending_new: false,
             answer_started: false,
             thinking: true,
+            effort_status: None,
             stream: true,
+            collapse_thinking: false,
             mouse_capture: true,
+            transcript_snapshot: selection::TranscriptSnapshot::default(),
+            transcript_drag: None,
+            snapshot_row_to_entry: Vec::new(),
             context_usage: None,
             show_tool_output: false,
             shells: Shells::new(),
+            managed_jobs: Vec::new(),
             shells_panel: None,
             agent_form: None,
             permission: None,
@@ -164,5 +187,4 @@ impl App {
             last_info_block: None,
         }
     }
-
 }

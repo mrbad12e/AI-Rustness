@@ -162,11 +162,14 @@ impl chat_protocol::ChatObserver for RecordingObserver {
 ///
 /// Returns the base URL and a counter of requests actually received, so a test
 /// can assert the retry happened rather than inferring it from the timing.
-fn serve_then_succeed(fails: usize, retry_after: Option<&str>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+fn serve_then_succeed(
+    fails: usize,
+    retry_after: Option<&str>,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -232,8 +235,8 @@ fn serve_denied_twice_then_ok(
 ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -266,7 +269,8 @@ fn serve_denied_twice_then_ok(
         })
         .to_string()
     };
-    let ok = r#"{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}"#;
+    let ok =
+        r#"{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}"#;
     std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
@@ -339,17 +343,20 @@ struct ProjectApprover {
 }
 
 impl permissions::Approver for ProjectApprover {
-    fn poll(&mut self, _request: &permissions::ApprovalRequest<'_>) -> Option<permissions::Approval> {
+    fn poll(
+        &mut self,
+        _request: &permissions::ApprovalRequest<'_>,
+    ) -> Option<permissions::Approval> {
         self.asked += 1;
         Some(permissions::Approval::Project)
     }
 }
 
-
-mod token;
 mod denial;
-mod turn_tests;
-mod retry_tests;
-mod repeat_denial;
-mod project_allow;
 mod dialects;
+mod init;
+mod project_allow;
+mod repeat_denial;
+mod retry_tests;
+mod token;
+mod turn_tests;

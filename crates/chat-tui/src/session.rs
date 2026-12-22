@@ -19,7 +19,9 @@ use store::{LoadedSession, Session, Store};
 use tui::{App, CommandEntry, Event, SessionChoice, Terminal, Todos, Update};
 
 use crate::provider::show_models_picker;
-use crate::turn::{Submission, TurnOutcome, run_ui_compact, run_ui_loop, run_ui_review, run_ui_turn};
+use crate::turn::{
+    Submission, TurnOutcome, run_ui_compact, run_ui_loop, run_ui_review, run_ui_turn,
+};
 
 /// The conversation a front end owns: the row it is talking to, everything that
 /// changes with it, and the screen that shows it.
@@ -60,7 +62,6 @@ impl<'a> ChatSession<'a> {
             terminal,
         }
     }
-
 }
 
 impl ChatSession<'_> {
@@ -141,9 +142,10 @@ impl ChatSession<'_> {
 
         // Memory is re-read for the session being loaded: a switch re-applies the
         // process's current memory instead of dropping the generated block.
-        let (launch_dir, memory, handoff) = crate::prompt_parts(self.store);
+        let (launch_dir, global_instructions, memory, handoff) = crate::prompt_parts(self.store);
         let parts = chat::PromptParts {
             launch_dir: &launch_dir,
+            global_instructions: &global_instructions,
             memory: &memory,
             handoff: &handoff,
         };
@@ -190,8 +192,7 @@ impl ChatSession<'_> {
         Ok(())
     }
 
-    /// Start a session on the provider and model the user picked, keeping this
-    /// session's prompt and tool policy.
+    /// Change the request target without resetting the transcript or session state.
     pub(super) fn adopt_provider_model(
         &mut self,
         provider: &str,
@@ -201,37 +202,26 @@ impl ChatSession<'_> {
         context_window: Option<usize>,
         api_key: String,
     ) -> Result<()> {
-        let (cwd, system_prompt, permissions) = (
-            self.session.cwd.clone(),
-            self.session.system_prompt.clone(),
-            self.session.permissions.clone(),
-        );
-        let options_json = self.options.to_json();
-        self.session = self.store.create_session(store::NewSession {
+        self.store.switch_model(
+            &mut self.session,
             provider,
             base_url,
             model,
-            // The row is the authority on the protocol: switching provider in the
-            // TUI has to switch the wire with it.
-            dialect: dialect.as_str(),
-            cwd: &cwd,
-            system_prompt: &system_prompt,
-            options_json: &options_json,
-            context_window: context_window.map_or(0, |window| window as i64),
-            // Keep the current tool policy across the switch.
-            permissions: &permissions,
-            ..store::NewSession::default()
-        })?;
+            dialect.as_str(),
+            context_window,
+        )?;
         self.api_key = api_key;
-        self.next_seq = 1;
         self.remember_active();
-        self.adopt_screen();
-        self.rebuild_history();
+        self.app.set_title(crate::effort_ui::effort_session_title(
+            &self.session,
+            &self.options,
+        ));
+        self.sync_effort_status();
+        self.update_context_gauge();
         Ok(())
     }
 
-    /// Switches this session's model while staying on its provider. Follows the
-    /// same new-session-row rule [`Self::adopt_provider_model`] does.
+    /// Switches this session's model while staying on its provider.
     pub(super) fn switch_model(
         &mut self,
         model: &str,
@@ -264,9 +254,10 @@ impl ChatSession<'_> {
     /// Reload the session row, history and sequence from the database.
     pub(super) fn reload_from_store(&mut self) -> Result<()> {
         let loaded = self.store.load_session(&self.session.id)?;
-        let (launch_dir, memory, handoff) = crate::prompt_parts(self.store);
+        let (launch_dir, global_instructions, memory, handoff) = crate::prompt_parts(self.store);
         let parts = chat::PromptParts {
             launch_dir: &launch_dir,
+            global_instructions: &global_instructions,
             memory: &memory,
             handoff: &handoff,
         };
@@ -285,6 +276,47 @@ impl ChatSession<'_> {
             SessionOptions::from_json(&self.session.options_json).with_retry_overrides_from_env();
         self.app.set_thinking(self.options.thinking);
         self.app.set_stream(self.options.stream);
+        self.sync_effort_status();
+    }
+
+    pub(super) fn open_effort_picker(&mut self) {
+        crate::effort_ui::open_effort_picker(self)
+    }
+
+    pub(super) fn set_effort(&mut self, level: &str) -> Result<()> {
+        crate::effort_ui::set_effort(self, level)
+    }
+
+    /// Refreshes the compact status label for the saved level and this endpoint.
+    pub(super) fn sync_effort_status(&mut self) {
+        let label = self.options.effort.map(|level| {
+            if !self.options.thinking {
+                return format!("saved {level}");
+            }
+            let note = chat::effective_effort_note(
+                chat::Dialect::parse(&self.session.dialect),
+                &self.session.provider,
+                &self.session.base_url,
+                &self.session.model,
+                self.options.reasoning_adapter,
+                &self.options,
+            );
+            match note {
+                Some(note) if note.contains("unavailable") => {
+                    format!("{level} (switch only)")
+                }
+                Some(note) if note.starts_with("sent as ") => {
+                    let effective = note
+                        .strip_prefix("sent as ")
+                        .and_then(|rest| rest.split(':').next())
+                        .unwrap_or(&note);
+                    format!("{level}→{effective}")
+                }
+                Some(_) => level.to_string(),
+                None => level.to_string(),
+            }
+        });
+        self.app.set_effort_status(label);
     }
 
     /// Rebuild the screen for whichever session this now is.
@@ -293,9 +325,13 @@ impl ChatSession<'_> {
     /// transition must not leave the previous session's plan, or its jobs
     /// answering polls, in this one.
     fn adopt_screen(&mut self) {
-        self.app.reset(session_title(&self.session));
+        self.app.reset(crate::effort_ui::effort_session_title(
+            &self.session,
+            &self.options,
+        ));
         self.app.set_thinking(self.options.thinking);
         self.app.set_stream(self.options.stream);
+        self.sync_effort_status();
         reset_todos_for(&self.session, &mut self.app);
         reset_background_jobs_for(&self.session);
         // The working directory may differ between sessions, so the `@` palette's
@@ -306,11 +342,12 @@ impl ChatSession<'_> {
     }
 
     fn rebuild_history(&mut self) {
-        let (launch_dir, memory, handoff) = crate::prompt_parts(self.store);
+        let (launch_dir, global_instructions, memory, handoff) = crate::prompt_parts(self.store);
         self.history = initial_history(
             &self.session,
             &chat::PromptParts {
                 launch_dir: &launch_dir,
+                global_instructions: &global_instructions,
                 memory: &memory,
                 handoff: &handoff,
             },
@@ -364,7 +401,7 @@ impl ChatSession<'_> {
     /// Re-derives the screen from the current row and history after something
     /// outside this type changed the session (an activated agent, a `/new`).
     pub(super) fn reseed_screen(&mut self) {
-        let title = session_title(&self.session);
+        let title = crate::effort_ui::effort_session_title(&self.session, &self.options);
         self.app.reset(title);
         self.app.set_thinking(self.options.thinking);
         self.app.set_stream(self.options.stream);
@@ -603,21 +640,19 @@ impl ChatSession<'_> {
     }
 }
 
-
 /// Registers the installed skill names with the input palette so `/skill:<name>`
 /// can be completed instead of typed from a long list of long names.
 pub(super) fn set_skill_entries(app: &mut App) {
-    let entries = match commands::SkillStore::default().and_then(|store| store.list()) {
-        Ok(skills) => skills
-            .into_iter()
-            .map(|skill| CommandEntry {
-                name: skill.name,
-                arguments: String::new(),
-                description: skill.description,
-            })
-            .collect(),
-        Err(_) => Vec::new(),
-    };
+    let entries = app::mentions::installed_skills_for(
+        &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+    )
+    .into_iter()
+    .map(|skill| CommandEntry {
+        name: skill.name,
+        arguments: String::new(),
+        description: skill.description,
+    })
+    .collect();
     app.set_skills(entries);
 }
 
@@ -628,24 +663,26 @@ pub(super) fn set_mention_entries(app: &mut App) {
     app.set_mentions(crate::mentions::palette_entries_here());
 }
 
-pub(super) fn session_title(session: &Session) -> String {
-    format!(
-        "my-rust-harness  ·  {}  ·  session {}",
-        session.model,
-        crate::short_session_id(&session.id)
-    )
+/// Load the TODO plan belonging to `session` (or start empty for a new session).
+pub(super) fn reset_todos_for(session: &Session, app: &mut App) {
+    todo::todo_api().set_ui_owner(Some(session.id.clone()));
+    if let Some(path) = todo_path(&session.id) {
+        if let Err(error) = todo::todo_api().load_persisted(path) {
+            eprintln!(
+                "warning: could not load TODO list for session {}: {error}",
+                session.id
+            );
+            todo::todo_api().clear();
+        }
+    } else {
+        todo::todo_api().clear();
+    }
+    app.set_todos(Todos::from_json(&todo::todo_api().snapshot_json()).unwrap_or_default());
 }
 
-/// Give the TODO pane a fresh owner for `session` and drop the previous
-/// session's plan.
-///
-/// TODO items are in-memory process state, so a `/new`, a session switch, or a
-/// provider switch would otherwise keep showing the old session's groups. The
-/// tools are already scoped by session id; this is the display half.
-pub(super) fn reset_todos_for(session: &Session, app: &mut App) {
-    todo::todo_api().clear();
-    todo::todo_api().set_ui_owner(Some(session.id.clone()));
-    app.set_todos(Todos::default());
+/// Point the TODO pane at `session` and restore its saved list at startup.
+pub(super) fn adopt_todos_for(session: &Session, app: &mut App) {
+    reset_todos_for(session, app);
 }
 
 /// Drop the previous session's background jobs, scoped the same way as the TODO
@@ -655,14 +692,18 @@ pub(super) fn reset_background_jobs_for(session: &Session) {
     tools::clear_background_session(&session.id);
 }
 
-/// Point the TODO pane at `session` without clearing (startup, or an agent that
-/// updated the current session instead of creating a new one).
-pub(super) fn adopt_todos_for(session: &Session, app: &mut App) {
-    todo::todo_api().set_ui_owner(Some(session.id.clone()));
-    app.set_todos(
-        Todos::from_json(&todo::todo_api().snapshot_json()).unwrap_or_default(),
-    );
+/// TODO state is session data, kept independently of the SQLite transcript so
+/// existing databases need no schema migration.
+fn todo_path(session_id: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        std::path::PathBuf::from(home)
+            .join(".agents/todos")
+            .join(format!("{session_id}.json")),
+    )
 }
+
+/// Point the TODO pane at `session` and refresh its saved list.
 
 pub(super) fn seed_history(app: &mut App, history: &[ChatMessage]) {
     for message in history {
@@ -695,17 +736,6 @@ pub(super) fn seed_history(app: &mut App, history: &[ChatMessage]) {
             _ => {}
         }
     }
-}
-
-/// First line of a folded message, clipped, for the expanded view.
-fn stub(text: &str, max: usize) -> String {
-    let flattened = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flattened.chars().count() <= max {
-        return flattened;
-    }
-    let mut clipped: String = flattened.chars().take(max).collect();
-    clipped.push('…');
-    clipped
 }
 
 /// Inserts a compacted-context boundary row for the span the session's summary
@@ -744,38 +774,10 @@ pub(crate) fn push_compacted_boundary(store: &Store, session: &Session, app: &mu
             return;
         }
     };
-    // The expanded row is the *summary*, which is what the model was given and
-    // therefore what the reader needs to check. The raw folded rows follow as
-    // stubs: replaying the tool output here is what made the row unusable as a
-    // summary, and the full text is still in the DB if it is ever needed.
-    let mut body = format!("What the model was given instead of these turns:\n{summary}\n");
-    let mut chars = body.chars().count();
-    const MAX_CHARS: usize = 20_000;
-    const STUB_CHARS: usize = 160;
-    for message in &folded {
-        let content = message.content.clone().unwrap_or_default();
-        let line = match message.role.as_str() {
-            "user" => format!("USER: {}\n", stub(&content, STUB_CHARS)),
-            "assistant" => {
-                if content.trim().is_empty() {
-                    "ASSISTANT: [tool call only]\n".to_string()
-                } else {
-                    format!("ASSISTANT: {}\n", stub(&content, STUB_CHARS))
-                }
-            }
-            "tool" => {
-                let name = message.tool_name.as_deref().unwrap_or("tool");
-                format!("TOOL ({name}): {}…\n", stub(&content, STUB_CHARS / 2))
-            }
-            other => format!("{other}: {}\n", stub(&content, STUB_CHARS)),
-        };
-        if chars + line.chars().count() > MAX_CHARS {
-            body.push_str("… (truncated)\n");
-            break;
-        }
-        body.push_str(&line);
-        chars += line.chars().count();
-    }
+    // Show only the replacement context, not a second transcript of the folded
+    // turns. This path is shared by live compaction and resumed sessions.
+    // The original rows remain in the store.
+    let body = format!("What the model was given instead of these turns:\n{summary}\n");
     let replace_index = app
         .entries_mut()
         .iter()

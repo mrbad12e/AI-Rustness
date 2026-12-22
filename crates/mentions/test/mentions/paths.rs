@@ -10,12 +10,13 @@ fn attaches_file_content_after_the_prompt() {
 
     assert!(expanded.warnings.is_empty());
     assert!(expanded.text.starts_with("explain @src/main.rs please"));
-    assert!(expanded
-        .text
-        .contains("<file path=\"src/main.rs\">\nfn main() {}\n</file>"));
+    assert!(
+        expanded
+            .text
+            .contains("<file path=\"src/main.rs\">\nfn main() {}\n</file>")
+    );
     cleanup(&dir);
 }
-
 
 #[test]
 fn supports_quoted_paths_and_trailing_punctuation() {
@@ -24,16 +25,17 @@ fn supports_quoted_paths_and_trailing_punctuation() {
     fs::write(dir.join("notes.md"), "hi").unwrap();
 
     let quoted = expand_mentions_in("read @\"notes file.md\"", &dir);
-    assert!(quoted
-        .text
-        .contains("<file path=\"notes file.md\">\nhello\n</file>"));
+    assert!(
+        quoted
+            .text
+            .contains("<file path=\"notes file.md\">\nhello\n</file>")
+    );
 
     let punctuated = expand_mentions_in("summarize @notes.md.", &dir);
     assert!(punctuated.text.contains("<file path=\"notes.md\">"));
 
     cleanup(&dir);
 }
-
 
 #[test]
 fn missing_targets_warn_and_leave_the_prompt_unchanged() {
@@ -47,7 +49,6 @@ fn missing_targets_warn_and_leave_the_prompt_unchanged() {
 
     cleanup(&dir);
 }
-
 
 #[test]
 fn emails_and_stray_at_signs_are_not_mentions() {
@@ -64,7 +65,6 @@ fn emails_and_stray_at_signs_are_not_mentions() {
     cleanup(&dir);
 }
 
-
 #[test]
 fn mention_can_follow_an_opening_bracket() {
     let dir = scratch_dir("bracket");
@@ -72,10 +72,13 @@ fn mention_can_follow_an_opening_bracket() {
 
     let expanded = expand_mentions_in("see (@a.txt)", &dir);
 
-    assert!(expanded.text.contains("<file path=\"a.txt\">\nalpha\n</file>"));
+    assert!(
+        expanded
+            .text
+            .contains("<file path=\"a.txt\">\nalpha\n</file>")
+    );
     cleanup(&dir);
 }
-
 
 #[test]
 fn directories_attach_a_sorted_listing() {
@@ -86,12 +89,13 @@ fn directories_attach_a_sorted_listing() {
 
     let expanded = expand_mentions_in("@src", &dir);
 
-    assert!(expanded
-        .text
-        .contains("<directory path=\"src\">\na.txt\nb.txt\nsub/\n</directory>"));
+    assert!(
+        expanded
+            .text
+            .contains("<directory path=\"src\">\na.txt\nb.txt\nsub/\n</directory>")
+    );
     cleanup(&dir);
 }
-
 
 #[test]
 fn duplicate_mentions_attach_once() {
@@ -103,7 +107,6 @@ fn duplicate_mentions_attach_once() {
     assert_eq!(expanded.text.matches("<file path=\"a.txt\">").count(), 1);
     cleanup(&dir);
 }
-
 
 #[test]
 fn binary_files_are_skipped() {
@@ -120,5 +123,3 @@ fn binary_files_are_skipped() {
 }
 
 // ------------------------------------------------------------------- agents
-
-

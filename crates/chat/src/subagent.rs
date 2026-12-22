@@ -41,10 +41,6 @@ use crate::turn::{ApprovalFlow, run_turn_with};
 /// nested turn runs on the same thread, so depth is stack depth too.
 pub const MAX_SUBAGENT_DEPTH: u8 = 1;
 
-/// The built-in agent name that means "no persona": run the same tools the parent
-/// has, with no instructions beyond the delegation framing.
-pub const GENERAL_AGENT: &str = "general";
-
 thread_local! {
     /// Delegation depth of the turn running on this thread.
     ///
@@ -94,10 +90,12 @@ pub struct SubagentTarget {
     /// host resolves it from the credentials file, so this crate still knows nothing
     /// about `~/.agents`.
     pub dialect: chat_protocol::Dialect,
-    /// The persona to record on the session row, empty for none.
+    /// The installed agent to record on the session row.
     pub agent: String,
     /// The instructions the sub-agent runs under.
     pub system_prompt: String,
+    /// Machine-wide instructions from the host's administrator file.
+    pub global_instructions: String,
     /// Where the installed skills are, and which ones exist, as one line for the
     /// child's prompt; empty to omit it.
     ///
@@ -109,6 +107,11 @@ pub struct SubagentTarget {
     pub skills: String,
     /// The rules that bound what it may do, already combined with the parent's.
     pub permissions: Vec<Rule>,
+    /// Thinking override from the installed agent; `None` keeps the parent's.
+    pub thinking: Option<bool>,
+    /// Effort override from the installed agent; a per-call `effort` argument
+    /// wins over this.
+    pub effort: Option<chat_protocol::ThinkingEffort>,
 }
 
 /// What the binary answers when a model delegates.
@@ -147,7 +150,16 @@ pub fn set_subagent_host(host: impl SubagentHost + 'static) -> bool {
     HOST.set(Box::new(host)).is_ok()
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_HOST: &'static dyn SubagentHost;
+}
+
 fn subagent_host() -> &'static dyn SubagentHost {
+    #[cfg(test)]
+    if let Ok(host) = TEST_HOST.try_with(|host| *host) {
+        return host;
+    }
     HOST.get().map_or(&NoSubagentHost, |host| &**host)
 }
 
@@ -156,22 +168,27 @@ fn subagent_host() -> &'static dyn SubagentHost {
 pub struct SubagentRequest {
     /// The self-contained prompt the child receives.
     pub task: String,
-    /// The agent to run as; empty for none.
+    /// The installed agent to run as, verified by the host.
     pub agent: String,
     /// Which lane the child may work in. Narrower than the parent's tool list.
     pub scope: tools::SubagentScope,
     pub model: Option<String>,
     pub provider: Option<String>,
+    /// A per-call override; `default` and `off` explicitly clear the inherited
+    /// level, so keep the parsed spelling rather than collapsing it to an enum.
     pub effort: Option<String>,
 }
 
 impl SubagentRequest {
+    /// The child's options: the parent's whole set, overridden only where the
+    /// request names something.
+    ///
+    /// Cloned rather than rebuilt from `thinking` and `effort`: a child on the
+    /// same provider inherits everything the parent's row carries (the reasoning
+    /// adapter, the output cap, the retry budget), and a field added to
+    /// [`SessionOptions`] later must not silently stop at the delegation.
     pub(crate) fn child_options(&self, parent: &SessionOptions) -> Result<SessionOptions> {
-        let mut options = SessionOptions {
-            thinking: parent.thinking,
-            effort: parent.effort,
-            ..Default::default()
-        };
+        let mut options = parent.clone();
         if let Some(level) = &self.effort {
             options.set_effort(level).map_err(anyhow::Error::msg)?;
         }
@@ -193,20 +210,12 @@ impl SubagentRequest {
         let task = field("task").ok_or_else(|| {
             anyhow::anyhow!("subagent: 'task' is required and must describe the whole job")
         })?;
-        let agent = field("agent").unwrap_or_default();
-        // `general` is spelled out in the description as "no persona"; treating it
-        // as a name would fail with "no agent called general" for a model that
-        // took that literally.
-        let agent = if agent.eq_ignore_ascii_case(GENERAL_AGENT) {
-            String::new()
-        } else {
-            agent
-        };
+        let agent = field("agent").ok_or_else(|| {
+            anyhow::anyhow!("subagent: 'agent' is required; choose a name from list_subagents")
+        })?;
         let scope = match args.get("scope").and_then(Value::as_str) {
             Some(raw) => tools::SubagentScope::parse(raw).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "subagent: 'scope' must be one of all, repo, web (got '{raw}')"
-                )
+                anyhow::anyhow!("subagent: 'scope' must be one of all, repo, web (got '{raw}')")
             })?,
             None => tools::SubagentScope::All,
         };
@@ -216,18 +225,174 @@ impl SubagentRequest {
             scope,
             model: field("model"),
             provider: field("provider"),
-            effort: args.get("effort").map(|value| {
-                let level = value.as_str().ok_or_else(|| anyhow::anyhow!("subagent: effort must be a string"))?;
-                SessionOptions::default().set_effort(level).map_err(anyhow::Error::msg)?;
-                Ok::<_, anyhow::Error>(level.to_owned())
-            }).transpose()?,
+            effort: args
+                .get("effort")
+                .map(|value| {
+                    let level = value
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("subagent: effort must be a string"))?;
+                    SessionOptions::default()
+                        .set_effort(level)
+                        .map_err(anyhow::Error::msg)?;
+                    Ok::<_, anyhow::Error>(level.to_owned())
+                })
+                .transpose()?,
         })
+    }
+}
+
+/// Numeric snapshot before appending the reply. Use the context gauge for
+/// messages and the same four-character heuristic for serialized schemas.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PromptSample {
+    system: usize,
+    notes: usize,
+    schemas: usize,
+    history: usize,
+}
+
+impl PromptSample {
+    pub(crate) fn measure(
+        messages: &[ChatMessage],
+        guidance: &str,
+        body: &Value,
+        note_chars: usize,
+    ) -> Self {
+        // with_prompt has already restored the original system message.
+        let (system, notes, history) = match messages.split_first() {
+            Some((first, rest)) if first.is_system() => {
+                let base = context::estimate_tokens(&messages[..1]);
+                let notes = (note_chars / 4).min(base);
+                (base - notes + guidance.chars().count() / 4, notes, rest)
+            }
+            _ => (0, 0, messages),
+        };
+        Self {
+            system,
+            notes,
+            schemas: body
+                .get("tools")
+                .map_or(0, |tools| tools.to_string().chars().count() / 4),
+            history: context::estimate_tokens(history),
+        }
+    }
+}
+
+/// Observed replies, not UI events: hidden reasoning still counts. No text is retained.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequestMetrics {
+    requests: u64,
+    chars: usize,
+    totals: chat_protocol::UsageTotals,
+    reasoning_reports: u64,
+    reasoning_tokens: u64,
+    adapters: Vec<String>,
+    prompt_total: PromptSample,
+    history_first: usize,
+    history_last: usize,
+    calls_per_reply: Vec<usize>,
+}
+
+impl RequestMetrics {
+    pub(crate) fn record(
+        &mut self,
+        session: &Session,
+        text: Option<&str>,
+        usage: Option<chat_protocol::TokenUsage>,
+        prompt: PromptSample,
+        calls: usize,
+    ) {
+        if self.requests == 0 {
+            self.history_first = prompt.history;
+        }
+        self.history_last = prompt.history;
+        self.prompt_total.system += prompt.system;
+        self.prompt_total.notes += prompt.notes;
+        self.prompt_total.schemas += prompt.schemas;
+        self.prompt_total.history += prompt.history;
+        self.calls_per_reply.push(calls);
+        let dialect = crate::Dialect::parse(&session.dialect);
+        let adapter = if dialect == crate::Dialect::OpenAi {
+            crate::dialect::openai::adapter_name(
+                &session.base_url,
+                &session.model,
+                SessionOptions::from_json(&session.options_json).reasoning_adapter,
+            )
+        } else {
+            dialect.as_str().to_owned()
+        };
+        if !self.adapters.contains(&adapter) {
+            self.adapters.push(adapter);
+        }
+        self.requests += 1;
+        self.chars += text.unwrap_or_default().chars().count();
+        if let Some(usage) = usage {
+            if usage.is_reported() {
+                self.totals.add(usage);
+            }
+            if let Some(tokens) = usage.reasoning {
+                self.reasoning_reports += 1;
+                self.reasoning_tokens = self.reasoning_tokens.saturating_add(tokens);
+            }
+        }
+    }
+
+    pub(crate) fn summary(&self, options: &SessionOptions, elapsed: std::time::Duration) -> String {
+        let effort = match (options.thinking, options.effort) {
+            (false, _) => "off".to_owned(),
+            (true, None) => "default".to_owned(),
+            (true, Some(level)) => format!("{level:?}").to_ascii_lowercase(),
+        };
+        let covered = |count, value: String| match count {
+            0 => "N/A".to_owned(),
+            n if n == self.requests => value,
+            n => format!("{value} ({n}/{} replies)", self.requests),
+        };
+        let adapter = if self.adapters.is_empty() {
+            "N/A".to_owned()
+        } else {
+            self.adapters.join(",")
+        };
+        let detail = if self.requests == 0 {
+            "prompt token estimates: N/A; tool calls per reply: N/A".to_owned()
+        } else {
+            let prompt = &self.prompt_total;
+            format!(
+                "prompt token estimates (sum): instructions {}; notes {}; tool schemas {}; \
+                 history {} (first {} → last {}); tool calls per reply: {:?}",
+                prompt.system,
+                prompt.notes,
+                prompt.schemas,
+                prompt.history,
+                self.history_first,
+                self.history_last,
+                self.calls_per_reply,
+            )
+        };
+        format!(
+            "adapter: {adapter}; effort: {effort}; duration: {:.2}s; completed requests: {}; \
+             reasoning chars: {}; tokens in/out: {}; reasoning tokens: {}\n{detail}",
+            elapsed.as_secs_f64(),
+            self.requests,
+            self.chars,
+            covered(
+                self.totals.requests,
+                format!("{}/{}", self.totals.input, self.totals.output)
+            ),
+            covered(self.reasoning_reports, self.reasoning_tokens.to_string()),
+        )
+    }
+
+    pub(crate) fn unexpected_reasoning(&self, options: &SessionOptions) -> bool {
+        !options.thinking && (self.chars > 0 || self.reasoning_tokens > 0)
     }
 }
 
 /// The result of one delegation, for the parent's `[tool result: …]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentReport {
+    /// Per-run counts and adapter information, never the reasoning itself.
+    pub diagnostics: String,
     pub session_id: String,
     pub agent: String,
     pub model: String,
@@ -266,6 +431,10 @@ impl SubagentReport {
             "{who} finished after {} tool call(s) using {}/{} (session {}).",
             self.steps, self.provider, self.model, self.session_id
         );
+        if !self.diagnostics.is_empty() {
+            out.push('\n');
+            out.push_str(&self.diagnostics);
+        }
         if self.cancelled {
             out.push_str(
                 "\n\n[stopped: cancelled by the user at the next tool boundary; every tool call \
@@ -279,10 +448,11 @@ impl SubagentReport {
             // permanent failure and the work is silently dropped.
             if crate::retry::is_retryable_failure(stopped) {
                 out.push_str(
-                    "\n\n[retryable: this failure is temporary (a rate limit, a server error, or \
-                     a dropped connection). Re-issue the same `subagent` call — with the same task \
-                     — if you still need this result; another attempt will usually get through. \
-                     Do not re-issue it if the answer above is already enough.]",
+                    "\n\n[retryable: this failure is temporary (a rate limit, a server error, a \
+                     dropped connection, or a stream that died before it answered). Re-issue the \
+                     same `subagent` call — with the same task — if you still need this result; \
+                     another attempt will usually get through. Do not re-issue it if the answer \
+                     above is already enough.]",
                 );
             }
         }
@@ -381,15 +551,20 @@ pub async fn run_subagent(
     let established_total = established_hits.len();
     let established: Vec<NoteDigest> = digests(&established_hits);
 
-    let prompt = compose_subagent_prompt(
-        parent,
-        &target,
-        &tool_names,
-        request,
-        &established,
-        established_total,
-    );
-    let options = request.child_options(parent_options)?;
+    let note_block = render_run_notes(&established, established_total);
+    let prompt = compose_subagent_prompt(parent, &target, &tool_names, request, &note_block);
+    let mut options = request.child_options(parent_options)?;
+    // The agent definition may set thinking and effort. An explicit effort in
+    // the request wins; otherwise the agent's profile applies.
+    if let Some(thinking) = target.thinking {
+        options.thinking = thinking;
+    }
+    if request.effort.is_none()
+        && let Some(level) = target.effort
+    {
+        options.effort = Some(level);
+        options.thinking = true;
+    }
     let cwd = if parent.cwd.trim().is_empty() {
         crate::launch_dir()
     } else {
@@ -420,6 +595,8 @@ pub async fn run_subagent(
         &session,
         &crate::PromptParts {
             launch_dir: &cwd,
+            // Machine-wide instructions apply to every session, including children.
+            global_instructions: &target.global_instructions,
             // The child of a different project would otherwise carry this one's
             // curated memory into its prompt. Memory belongs to a directory.
             memory: "",
@@ -464,8 +641,16 @@ pub async fn run_subagent(
     // the directories the user approved.
     let parent_grants = tools::sandbox::access_grants();
     let mut deny = permissions::DenyApprover;
-    let counter = StepCounter::default();
+    let counter = StepCounter {
+        note_chars: if note_block.is_empty() {
+            0
+        } else {
+            2 + note_block.chars().count()
+        },
+        ..StepCounter::default()
+    };
     let child_names: Vec<String> = tool_names.iter().map(|s| s.to_string()).collect();
+    let started = std::time::Instant::now();
     let outcome = deeper(|depth| {
         // A nested run has no user to ask, so a run that somehow starts at the cap
         // fails closed rather than inheriting the parent's approver.
@@ -495,6 +680,26 @@ pub async fn run_subagent(
     })
     .await;
     tools::sandbox::set_access_grants(parent_grants);
+    let elapsed = started.elapsed();
+    let diagnostics = match outcome
+        .as_ref()
+        .ok()
+        .and_then(|report| report.metrics.as_ref())
+    {
+        Some(metrics) => {
+            let mut summary = metrics.summary(&options, elapsed);
+            if metrics.unexpected_reasoning(&options) {
+                let warning = "provider returned reasoning despite effort off";
+                child_observer.warning(&format!("{warning}: {summary}"));
+                summary.push_str(&format!("\n[warning: {warning}]"));
+            }
+            summary
+        }
+        None => format!(
+            "duration: {:.2}s; request metrics unavailable",
+            elapsed.as_secs_f64()
+        ),
+    };
 
     // `run_turn_with` returns `Ok` for a failed model request — the reason is in
     // `TurnReport::failure` — so the report is built from whatever the child
@@ -530,6 +735,7 @@ pub async fn run_subagent(
     let run_note_total = run_note_hits.len();
     let run_notes: Vec<NoteDigest> = digests(&run_note_hits);
     let report = SubagentReport {
+        diagnostics,
         session_id: session.id.clone(),
         agent: target.agent,
         model: session.model.clone(),
@@ -546,6 +752,7 @@ pub async fn run_subagent(
 
 /// What one run of the tool loop produced.
 pub struct TurnReport {
+    pub(crate) metrics: Option<RequestMetrics>,
     pub steps: usize,
     /// `true` when the run stopped because the user cancelled it. The turn
     /// wrote a `[tool error: …] cancelled before this tool ran` result for
@@ -575,6 +782,7 @@ pub struct TurnReport {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StepCounter {
     steps: usize,
+    pub(crate) note_chars: usize,
 }
 
 impl StepCounter {
@@ -699,8 +907,7 @@ pub(crate) fn compose_subagent_prompt(
     target: &SubagentTarget,
     tool_names: &[&str],
     request: &SubagentRequest,
-    run_notes: &[NoteDigest],
-    run_note_total: usize,
+    note_block: &str,
 ) -> String {
     let mut prompt = target.system_prompt.trim().to_string();
     if prompt.is_empty() {
@@ -738,24 +945,32 @@ pub(crate) fn compose_subagent_prompt(
     }
     // What an earlier sub-agent (or the leader) already established for this run,
     // placed after the task restatement and before the tool list.
-    if !run_notes.is_empty() {
-        prompt.push_str(&format!(
-            "\n\n{}",
-            render_run_notes(run_notes, run_note_total)
-        ));
+    if !note_block.is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(note_block);
     }
+    prompt.push_str(
+        "\n\nGroup independent tool calls in the same reply when possible. Wait for results \
+         before issuing dependent calls, and follow any required ordering. If you must read \
+         project instructions first, wait for that result before choosing other calls. \
+         Each call is still subject to permission checks.",
+    );
     prompt.push_str(&format!(
         "\n\nYour lane: {}. {}",
         request.scope.description(),
         match request.scope {
-            tools::SubagentScope::Web => "Use the web tools; local files and the shell are unavailable.",
-            tools::SubagentScope::Repo => "Use the local file and shell tools; the web is unavailable.",
+            tools::SubagentScope::Web =>
+                "Use the web tools; local files and the shell are unavailable.",
+            tools::SubagentScope::Repo =>
+                "Use the local file and shell tools; the web is unavailable.",
             tools::SubagentScope::All => "Both local and web tools are available.",
         }
     ));
     // Per-tool triggers are added at request time from the filtered list.
-    prompt.push_str("\n\nKnowledge handoff: notes are shared with the leader and siblings. \
-        Your TODO list belongs to this sub-session. Leave memory promotion to the leader.\n");
+    prompt.push_str(
+        "\n\nKnowledge handoff: notes are shared with the leader and siblings. \
+        Your TODO list belongs to this sub-session. Leave memory promotion to the leader.\n",
+    );
     // A skill lives at an absolute path outside the launch directory, so a child
     // told to follow one by name cannot find it by guessing. The permission rule
     // that lets it read the file is only half the feature; the host supplies this
@@ -949,7 +1164,10 @@ fn tool_call_detail(name: &str, arguments: &str) -> String {
             .to_string(),
         _ => arguments.to_string(),
     };
-    let collapsed: String = detail.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+    let collapsed: String = detail
+        .chars()
+        .filter(|c| *c != '\n' && *c != '\r')
+        .collect();
     let mut out: String = collapsed.chars().take(120).collect();
     if out.len() < collapsed.len() {
         out.push_str("…");

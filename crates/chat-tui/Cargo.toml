@@ -8,6 +8,7 @@ agents = { path = "../agents" }
 anyhow.workspace = true
 app = { path = "../app" }
 chat = { path = "../chat" }
+chat-protocol = { path = "../chat-protocol" }
 commands = { path = "../commands" }
 context = { path = "../context" }
 permissions = { path = "../permissions" }
