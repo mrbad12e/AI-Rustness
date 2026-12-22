@@ -117,10 +117,8 @@ pub fn system_prompt() -> String {
         repo-root-relative path such as crates/todo/src/lib.rs to the tools and to \
         `cargo` alike.\n\n\
         The command sandbox can only write inside the launch directory and /tmp. When a \
-        task needs another directory (copying a build result to a sibling project, for \
-        example), call request_access with that directory and the access it needs instead \
-        of reporting the task impossible; the user approves it, and the file tools then \
-        accept the same directory.\n\n\
+        task needs another directory, use list_dir on it to ask the user for read access; \
+        the user can approve listing access inline.\n\n\
         Do not over-think. When the fix looks obvious, write the code first and refine \
         it afterwards instead of planning at length up front.\n\n\
         For multi-step tasks, keep a plan with the todo_add and todo_list tools, and mark \

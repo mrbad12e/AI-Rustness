@@ -23,7 +23,8 @@ fn check_file_size(path: &str, tool: &str) -> Result<(), String> {
 pub(super) fn read_file(path: &str, start: usize, end: Option<usize>) -> Result<String, String> {
     check_file_size(path, "read_file")?;
     let content = fs::read_to_string(path).map_err(|e| format!("read_file({}): {}", path, e))?;
-    let total = content.lines().count();
+    let total = content.split_inclusive('\n').count();
+    let total = if total == 0 && !content.is_empty() { 1 } else { total };
     if total == 0 {
         return Ok(format!("{}: (empty)", path));
     }
@@ -142,7 +143,7 @@ impl Rendered {
                 ));
             } else if clipped {
                 footer.push_str(
-					"; this line alone exceeds the read budget, so use grep to find offsets or bash to inspect it",
+					"; this line alone exceeds the read budget; search for a distinctive substring with grep",
 				);
             }
             footer.push(']');
@@ -196,7 +197,7 @@ impl Rendered {
                 format!("\n[read_lines: showing lines {start}-{last} of {total} lines");
             if clipped {
                 footer.push_str(&format!(
-					"; line {last} is longer than the read budget, so use grep to find offsets or bash to inspect it"
+					"; line {last} is longer than the read budget; search for a distinctive substring with grep"
 				));
             } else {
                 footer.push_str(&format!(

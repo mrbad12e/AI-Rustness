@@ -67,34 +67,16 @@ fn turn_grants_merge_session_and_project_access_by_path() {
 }
 
 #[test]
-fn an_unrestricted_session_still_asks_for_directory_access() {
-    // A session with no rules uses `Policy::allow_all`, which must not turn the
-    // consent request into an automatic grant. The turn forces the ask; this
-    // pins the policy half of that, and `request_access` is not in the path
-    // map, so only the tool axis sees it.
+fn an_unrestricted_list_dir_can_request_read_access_inline() {
     use permissions::{Action, Verdict};
 
     let session = session_at("/var/tmp/project", "You are a test.");
     assert!(session.permissions.is_empty());
     let policy = crate::turn::policy_for_session(&session);
+    assert_eq!(policy.allows(&Action::tool("list_dir")).unwrap(), Verdict::Allowed);
     assert_eq!(
-        policy.allows(&Action::tool("request_access")).unwrap(),
-        Verdict::Allowed
-    );
-    assert!(
-        crate::turn::action_for_tool("request_access", &serde_json::json!({}), false).is_none()
-    );
-    // Malformed and ungrantable requests must reach the tool (and its error)
-    // without consuming a permission prompt first.
-    assert!(
-        crate::turn::access_grant_for_args(&serde_json::json!({"path": "/", "access": "write"}))
-            .is_none()
-    );
-    assert!(
-        crate::turn::access_grant_for_args(
-            &serde_json::json!({"path": "/var/tmp", "access": "execute"})
-        )
-        .is_none()
+        crate::turn::access_grant_for_list_dir(&serde_json::json!({"path": "/"})),
+        None
     );
 }
 

@@ -27,13 +27,14 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     // A directory outside the launch directory, requested through the same
     // "allow for this project" answer. The grant has no `Rule` representation,
     // so it exercises the `access` half of the approvals file.
-    let external = project.join("external");
+    let external = std::path::PathBuf::from("/var/tmp").join(format!("chat-external-{}", std::process::id()));
+    let _external_cleanup = ScratchDir(external.clone());
     std::fs::create_dir_all(&external).unwrap();
     let external_text = external.to_string_lossy().to_string();
     tools::sandbox::set_access_grants(Vec::new());
 
-    // `bun` is not in the default profile, so it only "asks"; so does a
-    // `request_access` even though the tool axis allows it.
+    // `bun` is not in the default profile, so it only "asks"; list_dir also
+    // asks for read-only access to an external directory.
     let calls = serde_json::json!([
         {
             "id": "c1",
@@ -47,11 +48,8 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
             "id": "c2",
             "type": "function",
             "function": {
-                "name": "request_access",
-                "arguments": serde_json::json!({
-                    "path": external_text,
-                    "access": "write"
-                })
+                "name": "list_dir",
+                "arguments": serde_json::json!({"path": external_text})
                 .to_string()
             }
         }
@@ -102,7 +100,7 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     .await;
     assert_eq!(
         approver.asked, 2,
-        "both the program and the directory should have asked"
+        "both the program and list_dir should have asked"
     );
 
     // The approval was recorded in the *user's* file, not in the repository's:
@@ -152,7 +150,7 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     assert!(
         grants
             .iter()
-            .any(|grant| grant.path == external_text && grant.write),
+            .any(|grant| grant.path == external_text && !grant.write),
         "the project directory grant must survive a restart: {grants:?}"
     );
     // A production turn installs this set before building the policy.
@@ -167,12 +165,12 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     );
     assert_eq!(
         policy
-            .allows(&permissions::Action::write_file(
+            .allows(&permissions::Action::read_file(
                 external.join("note.txt").to_string_lossy()
             ))
             .unwrap(),
         permissions::Verdict::Allowed,
-        "the recorded directory grant must apply to the file tools too"
+        "the recorded read grant must apply to the file tools too"
     );
     // The profile is still in force behind the project block.
     assert_eq!(

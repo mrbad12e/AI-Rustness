@@ -3,9 +3,6 @@ use super::*;
 /// Synthetic permission target for the model's `todo_*` tools.
 pub(crate) const TODO_TARGET: &str = "todo:todos";
 
-/// The tool the model uses to ask for a directory the sandbox does not expose.
-pub(crate) const REQUEST_ACCESS_TOOL: &str = "request_access";
-
 /// The tool that delegates work to a sub-agent.
 pub(crate) const SUBAGENT_TOOL: &str = "subagent";
 

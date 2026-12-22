@@ -271,6 +271,7 @@ mod decision_tools;
 mod descriptions;
 mod file_tools;
 mod image_tools;
+mod list_dir_tools;
 mod knowledge_tools;
 mod sandbox_tools;
 mod semantic_tools;

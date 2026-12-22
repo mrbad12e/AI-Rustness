@@ -349,45 +349,8 @@ fn the_sandbox_keeps_the_allowlisted_toolchain_usable() {
 }
 
 #[test]
-fn request_access_grants_a_directory_for_the_session() {
-    let _guard = grant_guard();
-    let dir = temp_dir("access");
-    let canonical = dir.canonicalize().expect("canonical path");
-    let result = execute_tool(
-        "request_access",
-        &serde_json::json!({"path": canonical, "access": "write"}),
-    )
-    .expect("grant write access");
-    assert!(result.contains("read+write access"), "{result}");
-    assert!(
-        sandbox::access_grants()
-            .iter()
-            .any(|grant| grant.path == canonical.to_string_lossy() && grant.write),
-        "{:?}",
-        sandbox::access_grants()
-    );
-    sandbox::set_access_grants(Vec::new());
-}
-
-#[test]
-fn request_access_grants_the_network_without_a_path() {
-    let _guard = grant_guard();
-    let result = execute_tool("request_access", &serde_json::json!({"network": true}))
-        .expect("grant network access");
-    assert!(result.contains("network access is granted"), "{result}");
-    assert!(sandbox::access_grants().iter().any(|grant| grant.network));
-
-    // A second request is a no-op, not a duplicate entry in the session row.
-    execute_tool("request_access", &serde_json::json!({"network": true}))
-        .expect("grant network access again");
-    assert_eq!(
-        sandbox::access_grants()
-            .iter()
-            .filter(|grant| grant.network)
-            .count(),
-        1
-    );
-    sandbox::set_access_grants(Vec::new());
+fn request_access_is_no_longer_a_model_tool() {
+    assert!(execute_tool("request_access", &serde_json::json!({})).is_err());
 }
 
 /// The network is removed only while no grant opens it. This pins the pairing:
@@ -423,67 +386,6 @@ fn a_network_grant_removes_the_network_namespace_flag() {
         "a network grant must keep the network namespace"
     );
     sandbox::set_access_grants(Vec::new());
-}
-
-#[test]
-fn request_access_rejects_missing_paths_the_root_and_unknown_modes() {
-    let _guard = grant_guard();
-    let missing = execute_tool(
-        "request_access",
-        &serde_json::json!({"path": "/definitely/not/here"}),
-    )
-    .expect_err("missing path must be refused");
-    assert!(missing.contains("cannot be granted"), "{missing}");
-
-    let root = execute_tool("request_access", &serde_json::json!({"path": "/"}))
-        .expect_err("the root must be refused");
-    assert!(root.contains("whole filesystem"), "{root}");
-
-    let dir = temp_dir("access-mode");
-    let mode = execute_tool(
-        "request_access",
-        &serde_json::json!({"path": &*dir, "access": "execute"}),
-    )
-    .expect_err("unknown mode must be refused");
-    assert!(mode.contains("'read' or 'write'"), "{mode}");
-    assert!(sandbox::access_grants().is_empty());
-}
-
-#[test]
-fn request_access_tells_an_unreadable_directory_apart_from_a_missing_one() {
-    // Regression: every `canonicalize` failure ended in "Name an existing
-    // directory.", so a live session was told `/root/.agents/skills` did not
-    // exist when it did and merely was not readable — an invitation to retry.
-    let _guard = grant_guard();
-    let base = temp_dir("access-kinds");
-    let secret = base.join("secret");
-    fs::create_dir_all(&secret).expect("secret dir");
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).expect("chmod 000");
-        // Root ignores the mode bits, so EACCES is unreachable there and the
-        // branch below would be dead: skip rather than assert a false negative.
-        let unreadable = secret.canonicalize().is_err();
-        if unreadable {
-            let error = execute_tool("request_access", &serde_json::json!({"path": secret}))
-                .expect_err("an unreadable directory must be refused");
-            assert!(error.contains("cannot read it"), "{error}");
-            assert!(
-                !error.contains("Name an existing directory"),
-                "EACCES must not be reported as a missing directory: {error}"
-            );
-        }
-        fs::set_permissions(&secret, fs::Permissions::from_mode(0o755)).expect("restore mode");
-    }
-
-    let missing = execute_tool(
-        "request_access",
-        &serde_json::json!({"path": "/definitely/not/here"}),
-    )
-    .expect_err("a missing directory must be refused");
-    assert!(missing.contains("Name an existing directory"), "{missing}");
 }
 
 #[test]

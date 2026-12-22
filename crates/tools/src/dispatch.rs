@@ -177,7 +177,6 @@ fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
         }
         "background_poll" => background::poll(args.text_or("id", ""))?,
         "background_kill" => background::kill(args.text("id")?)?,
-        "request_access" => request_access(args)?,
         // Answered by the session's turn loop, which owns the approver and the audit
         // log. Refused here as well as intercepted there: the dispatcher is public, and
         // "the caller never does that" is not a boundary.
@@ -273,43 +272,6 @@ fn parse_note_scope(args: &Args) -> Result<NoteSearchScope, ToolOutput> {
             "note_search: 'scope' must be 'all' or 'run', got '{other}'"
         ))),
     }
-}
-
-/// `request_access` asks for either a directory or the network namespace, and
-/// the network check comes first: a model that asked for the network must never
-/// be told its `path` is missing.
-fn request_access(args: &Args) -> Result<String, ToolOutput> {
-    if args.flag("network") {
-        sandbox::add_access_grant(permissions::AccessGrant::network());
-        return Ok(
-            "network access is granted; commands run from this session can reach the network now. \
-			 A one-turn approval ends with this turn, a session approval is kept on resume, and a \
-			 project approval is kept for every session in this directory."
-                .to_string(),
-        );
-    }
-    let path = args.text("path").map_err(|missing| {
-        ToolOutput::err(format!(
-            "{missing} (pass network: true to ask for network access instead)"
-        ))
-    })?;
-    let write = match args.text_or("access", "read") {
-        "read" => false,
-        "write" => true,
-        other => {
-            return Err(ToolOutput::err(format!(
-                "request_access: 'access' must be 'read' or 'write', got '{other}'"
-            )));
-        }
-    };
-    let grant = sandbox::grant_directory(path, write).map_err(ToolOutput::err)?;
-    let message = format!(
-        "{} access to {} is granted; bash can use it now. A one-turn approval ends with this turn, a session approval is kept on resume, and a project approval is kept for every session in this directory.",
-        grant.mode_label(),
-        grant.path
-    );
-    sandbox::add_access_grant(grant);
-    Ok(message)
 }
 
 fn list_subagents() -> Result<String, String> {

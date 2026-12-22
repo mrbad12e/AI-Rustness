@@ -506,7 +506,12 @@ pub(super) async fn run_turn_inner<'a>(
             // unrestricted (the historical behavior). Otherwise the policy is
             // evaluated on two axes: whether this tool may run, and what the
             // call touches (a path, a command line, or a URL).
-            let access_request = tool_name == REQUEST_ACCESS_TOOL;
+            let list_dir_access_request = tool_name == "list_dir"
+                && access_grant_for_list_dir(&args).is_some_and(|grant| {
+                    !already_granted(&grant)
+                        && !grant.path.starts_with("/tmp/")
+                        && grant.path != "/tmp"
+                });
             let delegated = tool_name == SUBAGENT_TOOL;
             // MCP tools are the only names in the `mcp__` namespace: built-ins
             // are all bare snake_case. The alias is local only — `hub.call`
@@ -515,8 +520,8 @@ pub(super) async fn run_turn_inner<'a>(
             // command, or URL the harness can attribute, so `Action::tool`
             // above is the whole gate and `ask_tool("*")` makes it ask.
             let is_mcp = tool_name.starts_with(MCP_TOOL_PREFIX);
-            let access_grant = if access_request {
-                access_grant_for_args(&args)
+            let access_grant = if list_dir_access_request {
+                access_grant_for_list_dir(&args)
             } else {
                 None
             };
@@ -524,7 +529,7 @@ pub(super) async fn run_turn_inner<'a>(
             // A directory request is decided by the user, not by the folder
             // policy: the targets it names are exactly what the policy has not
             // seen yet. The tool axis can still deny the tool outright.
-            let target_action = if access_request || delegated {
+            let target_action = if delegated {
                 None
             } else {
                 action_for_tool(&tool_name, &args, true)
@@ -533,7 +538,7 @@ pub(super) async fn run_turn_inner<'a>(
             // narrow a permission: `/tmp/link` is allowed where it points and
             // denied as an absolute path, and honouring the resolved allow alone
             // would let a symlink be used to reach anything outside the roots.
-            let raw_target_action = if access_request || delegated {
+            let raw_target_action = if delegated {
                 None
             } else {
                 action_for_tool(&tool_name, &args, false)
@@ -601,45 +606,17 @@ pub(super) async fn run_turn_inner<'a>(
                 // A target that is not a path or a program: a URL, a todo.
                 DenialCause::Target
             };
-            // What the approver is shown, and what a session approval grants.
-            // A network grant has no path, so it is shown as the network target
-            // it is; `read_file ""` would name no directory at all.
-            let display_action = access_grant.as_ref().map(|grant| {
-                if grant.network {
-                    Action::network("access")
-                } else if grant.write {
-                    Action::write_file(&grant.path)
-                } else {
-                    Action::read_file(&grant.path)
-                }
-            });
-            if access_request {
-                // Consent is the point of the tool, so a permissive policy
-                // (including an unrestricted session) must not skip the prompt.
-                // A path that is already covered needs no second answer, and
-                // malformed arguments fall through to the tool's own error.
-                verdict = if verdict == Verdict::Denied {
-                    Verdict::Denied
-                } else if access_grant
-                    .as_ref()
-                    .is_none_or(|grant| already_granted(grant))
-                {
-                    Verdict::Allowed
-                } else {
-                    Verdict::Ask
-                };
-                // The tool axis asks about `request_access`, but the user needs
-                // to see the directory and mode.
+            // When list_dir's target needs a grant, show and approve precisely the
+            // read-only directory capability rather than an allow rule for the tool.
+            let display_action = access_grant.as_ref().map(|grant| Action::read_file(&grant.path));
+            if list_dir_access_request && tool_verdict != Verdict::Denied {
+                verdict = Verdict::Ask;
                 asked.clear();
                 if let Some(action) = &display_action {
                     asked.push(action.clone());
                 }
             }
-            let approval_target = if access_request {
-                display_action.as_ref()
-            } else {
-                target_action.as_ref()
-            };
+            let approval_target = display_action.as_ref().or(target_action.as_ref());
 
             let mut session_grant = false;
             // Answered "allow for this project" on a directory request. The
@@ -690,16 +667,24 @@ pub(super) async fn run_turn_inner<'a>(
                     match answer {
                         Some(Approval::Once) => {
                             rules_widened = true;
+                            if list_dir_access_request {
+                                if let Some(grant) = &access_grant {
+                                    tools::sandbox::add_access_grant(grant.clone());
+                                }
+                            }
                             None
                         }
                         Some(Approval::Session) => {
                             rules_widened = true;
-                            if access_request {
+                            if list_dir_access_request {
                                 // The grant itself becomes the session's
                                 // permission (see `policy_for_session`), so no
                                 // rule is inserted here. Persisting happens after
                                 // the tool has validated the directory.
                                 session_grant = true;
+                                if let Some(grant) = &access_grant {
+                                    tools::sandbox::add_access_grant(grant.clone());
+                                }
                             } else {
                                 // Rules are first-match-wins, so a session grant has
                                 // to precede the ask that produced it.
@@ -730,7 +715,7 @@ pub(super) async fn run_turn_inner<'a>(
                             // but the user's approval file has an `access` array,
                             // so it can be project-scoped too. The grant is
                             // written after the tool validates the directory.
-                            if access_request {
+                            if list_dir_access_request {
                                 project_grant = true;
                             } else {
                                 let rules: Vec<Rule> =
@@ -1011,7 +996,7 @@ pub(super) async fn run_turn_inner<'a>(
                 );
             }
             observer.tool_result(&call.function.name, &result_str, is_error);
-            if tool_name == REQUEST_ACCESS_TOOL && !is_error {
+            if list_dir_access_request && !is_error {
                 // The grant is installed now; a path refused before it is stale.
                 denied_tools.clear();
             }

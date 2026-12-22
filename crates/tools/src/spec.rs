@@ -93,7 +93,7 @@ pub fn tools() -> &'static [ToolSpec] {
 			),
 			ToolSpec::new(
 				"list_dir",
-				"List the entries of a directory, optionally recursing into subdirectories.",
+				"List directory entries, optionally recursively. If the directory is outside the current read permissions, this call can ask the user to approve read-only listing access before it runs.",
 				json!({"type":"object","properties":{"path":{"type":"string","description":"Directory to list. Defaults to \".\"."},"recursive":{"type":"boolean","description":"Recurse into subdirectories. Defaults to false."},"max_depth":{"type":"integer","description":"Maximum recursion depth when recursive. Defaults to 8."},"include_hidden":{"type":"boolean","description":"Include entries whose name starts with a dot. Defaults to false."},"max_results":{"type":"integer","description":"Maximum entries to return. Defaults to 500."}},"required":[],"additionalProperties":false}),
 			),
 			ToolSpec::new(
@@ -103,7 +103,7 @@ pub fn tools() -> &'static [ToolSpec] {
 			),
 			ToolSpec::new(
 				"grep",
-				"Search file contents with ripgrep (rg), falling back to grep. Returns matching lines with file and line number. Each match line is clipped to 400 characters, and max_results caps the number of matches; the footer names the total when it truncated.",
+				"Search file contents with ripgrep (rg), falling back to grep. Returns matching lines with file and line number. Each match line is clipped to 400 characters, and max_results caps the number returned; a footer says when more matches exist.",
 				json!({"type":"object","properties":{"pattern":{"type":"string","description":"Regex to search for (literal text when fixed_strings is true)."},"path":{"type":"string","description":"File or directory to search. Defaults to \".\"."},"glob":{"type":"string","description":"Only search files matching this glob, e.g. \"*.rs\"."},"ignore_case":{"type":"boolean","description":"Case-insensitive search. Defaults to false."},"fixed_strings":{"type":"boolean","description":"Treat pattern as literal text instead of a regex. Defaults to false."},"max_results":{"type":"integer","description":"Maximum matching lines to return. Defaults to 100."}},"required":["pattern"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
@@ -125,11 +125,6 @@ pub fn tools() -> &'static [ToolSpec] {
 				"background_kill",
 				"Stop a background job by id, killing its whole process group, and report the output it had produced. Use it when the job is no longer wanted or cannot finish inside the 45 minute limit.",
 				json!({"type":"object","properties":{"id":{"type":"string","description":"Job id from background_exec."}},"required":["id"],"additionalProperties":false}),
-			),
-			ToolSpec::new(
-				"request_access",
-				"Ask the user to make an existing directory outside the launch directory and /tmp available to bash, or to let sandboxed commands reach the network, which is otherwise disabled. A write grant also allows reading. The user chooses whether the grant lasts one turn or the rest of the session, so ask once when a copy, move, build output or dependency download needs it instead of reporting the task impossible.",
-				json!({"type":"object","properties":{"path":{"type":"string","description":"Existing directory to grant. Omit when asking for network access."},"access":{"type":"string","enum":["read","write"],"description":"'read' (default) or 'write' (read and write)."},"network":{"type":"boolean","description":"Set true to grant network access instead of a directory. Defaults to false."}},"required":[],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"request_admin",
@@ -253,7 +248,7 @@ pub fn tools() -> &'static [ToolSpec] {
 /// The tools a sub-agent run never gets, and why each is gone.
 ///
 /// `subagent` so delegation cannot recurse (`chat::MAX_SUBAGENT_DEPTH == 1` is
-/// the second lock); `request_access`, `decision_ask` and `multiple_ask`
+/// the second lock); `decision_ask` and `multiple_ask`
 /// because nobody is watching this run to answer them; `request_admin` because a
 /// delegated child must not be able to ask a human for root operations — a
 /// capability the turn loop also refuses structurally; `list_subagents` because
@@ -261,7 +256,6 @@ pub fn tools() -> &'static [ToolSpec] {
 /// child left running would outlive its turn and hold the leader's grants.
 pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
     "subagent",
-    "request_access",
     "request_admin",
     "decision_ask",
     "multiple_ask",

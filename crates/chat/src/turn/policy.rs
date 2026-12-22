@@ -58,7 +58,6 @@ pub(crate) fn action_for_tool(tool_name: &str, args: &Value, resolve: bool) -> O
         "web_search" => Some(Action::network(arg("query"))),
         // A directory request is answered by the user, not by the path policy;
         // `run_turn` supplies the display action from the grant instead.
-        "request_access" => None,
         // An administrative request names a package or service, not a path or a
         // command, and the turn loop intercepts it before this is consulted. It
         // deliberately has no rule representation: a policy cannot grant, and
@@ -314,35 +313,16 @@ fn settings_cache() -> &'static Mutex<HashMap<String, Arc<CachedSettings>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The grant a `request_access` call asks for, or `None` when its arguments are
-/// malformed or the path does not exist. The tool reports those cases itself,
-/// so they must not produce a permission prompt.
-pub(crate) fn access_grant_for_args(args: &Value) -> Option<AccessGrant> {
-    if args
-        .get("network")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Some(AccessGrant::network());
-    }
-    let path = args.get("path").and_then(Value::as_str)?;
-    let write = match args.get("access").and_then(Value::as_str).unwrap_or("read") {
-        "read" => false,
-        "write" => true,
-        _ => return None,
-    };
+/// The read-only directory grant implied by a `list_dir` call, or `None` when
+/// its path is not an existing grantable directory. Invalid targets are left to
+/// `list_dir` to report rather than prompting the user for impossible access.
+pub(crate) fn access_grant_for_list_dir(args: &Value) -> Option<AccessGrant> {
+    let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
     let canonical = std::fs::canonicalize(path).ok()?;
-    let canonical = canonical.to_string_lossy().to_string();
-    // The tool rejects these too; returning `None` here means the user is not
-    // asked to approve a directory that cannot be granted.
-    if canonical == "/" || !std::path::Path::new(&canonical).is_dir() {
+    if canonical == std::path::Path::new("/") || !canonical.is_dir() {
         return None;
     }
-    Some(if write {
-        AccessGrant::write(canonical)
-    } else {
-        AccessGrant::read(canonical)
-    })
+    Some(AccessGrant::read(canonical.to_string_lossy().to_string()))
 }
 
 /// True when an existing grant already covers `wanted`, so asking again would
@@ -411,15 +391,11 @@ pub(crate) fn denied_result(tool_name: &str, reason: &str, cause: DenialCause<'_
     if tool_name != "bash" {
         if cause == DenialCause::Path {
             // The default profile denies absolute paths outside the launch
-            // directory and /tmp with no way to know the model could ask. Only
-            // say this for ordinary paths: credentials stay denied even after a
-            // grant, so sending the model to request_access for them would just
-            // burn a prompt that cannot succeed.
-            if !reason.contains("/.agents/credential") {
+            // directory and /tmp. list_dir itself can request a read-only grant;
+            // other denied paths remain denied.
+            if tool_name == "list_dir" && !reason.contains("/.agents/credential") {
                 text.push_str(
-                    "\nIf this path is outside the launch directory and /tmp, call \
-                     request_access with the directory (and `read` or `write` access) so the \
-                     user can grant it; the built-in tools and bash both need that grant.",
+                    "\nRetry this list_dir call: it can ask the user for read access to this directory.",
                 );
             }
         }
