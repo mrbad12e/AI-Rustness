@@ -2,6 +2,40 @@ use super::*;
 
 use agents;
 
+#[cfg(test)]
+#[path = "../test/tools/bash_query.rs"]
+mod bash_query_tests;
+
+/// Filters completed bash output by case-insensitive substring, preserving report lines
+/// that carry tool status or error information.
+fn filter_bash_output(report: &str, query: &str) -> String {
+    if query.is_empty() {
+        return report.to_string();
+    }
+    let mut matched = Vec::new();
+    let mut metadata = Vec::new();
+    for line in report.lines() {
+        if line.starts_with("[tool ") {
+            metadata.push(line);
+        } else if line.to_lowercase().contains(&query.to_lowercase()) {
+            matched.push(line);
+        }
+    }
+    if matched.is_empty() {
+        let notice = "[query: no matching output lines]";
+        return if metadata.is_empty() {
+            notice.to_string()
+        } else {
+            format!("{}\n{notice}", metadata.join("\n"))
+        };
+    }
+    if metadata.is_empty() {
+        matched.join("\n")
+    } else {
+        format!("{}\n{}", metadata.join("\n"), matched.join("\n"))
+    }
+}
+
 /// The arguments of one tool call, read field by field.
 ///
 /// One reader gives the whole dispatch table the same shape and the same
@@ -138,6 +172,7 @@ fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
         }
         "bash" => {
             let command = args.text("command")?;
+            let query = args.text_or("query", "");
             // OpenCode-style explicit background execution; the legacy Ctrl-B and
             // long-timeout hand-off paths still apply when this is omitted.
             let workdir = args.text_or("workdir", "");
@@ -159,12 +194,13 @@ fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
                 // command becomes a job. A default call is expected to finish and is
                 // waited for, with Ctrl-B as the explicit way out.
                 let escalate = background::escalation(args.positive("timeout_secs"));
-                background::run_bash_in(
+                let report = background::run_bash_in(
                     command,
                     std::time::Instant::now() + timeout,
                     escalate,
                     workdir,
-                )
+                );
+                filter_bash_output(&report, query)
             }
         }
         "background_exec" => {
