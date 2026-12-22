@@ -3,23 +3,16 @@
 //! Five differences from the OpenAI shape drive this module:
 //!
 //! 1. **The model is in the path**: `{base}/models/{model}:generateContent`, or
-//!    `:streamGenerateContent?alt=sse` for a stream. A model name that begins with
-//!    `models/` is accepted (that is how the models list spells it) and not doubled.
-//! 2. **There are two roles, `user` and `model`.** A system prompt is hoisted into
-//!    `systemInstruction`. There is no tool role: a result is a `functionResponse`
-//!    part inside a `user` turn.
-//! 3. **Tool calls have no id in the API** (`functionCall` is a name plus `args`).
-//!    Newer models do send one, and passing it back in `functionResponse` is the
-//!    only way to keep parallel calls to the same function apart — so the harness's
-//!    own ids are sent, and a reply without one gets a positional id.
-//! 4. **Tool schemas use a restricted vocabulary** with capitalised type names
-//!    (`OBJECT`, `STRING`, …), which is *not* JSON Schema; see [`to_schema`].
-//! 5. **Streaming is whole chunks**: every SSE frame is a complete
-//!    `GenerateContentResponse` whose `parts` are the *next* piece, so text
+//!    `:streamGenerateContent?alt=sse`.
+//! 2. **Two roles, `user` and `model`**: the system prompt is hoisted into
+//!    `systemInstruction`, and a tool result is a `functionResponse` part in a `user`
+//!    turn.
+//! 3. **Tool calls have no id** (`functionCall` is a name plus `args`), though newer
+//!    models send one and it is the only way to tell parallel calls apart.
+//! 4. **Tool schemas use a restricted vocabulary** with capitalised type names, not JSON
+//!    Schema; see [`to_schema`].
+//! 5. **Streaming is whole chunks**: each frame's `parts` are the next piece, so text
 //!    concatenates and a `functionCall` part is already complete.
-//!
-//! The reference followed here is the `GenerateContentResponse`/`UsageMetadata`
-//! REST reference plus the function-calling guide.
 
 use chat_protocol::{ChatMessage, ChatObserver, ContentPart, TokenUsage, ToolCall};
 use serde_json::{Map, Value, json};
@@ -37,14 +30,13 @@ const UNTYPED: &str = "STRING";
 
 /// The thinking budget, in tokens, for one level.
 ///
-/// `thinkingBudget` is a soft limit on reasoning tokens. The numbers are the
-/// harness's long-standing 1024/8192/16384 for low/medium/high so a saved session
-/// keeps its behavior; the levels above `high` saturate because this is already the
-/// top of the useful range for a single reply.
+/// `thinkingBudget` is a soft limit on reasoning tokens; the numbers are the
+/// harness's long-standing 1024/8192/16384 for low/medium/high, and the levels above
+/// `high` saturate.
 ///
-/// Only the 2.5-era models take a budget at all. Gemini 3 and later replaced it
-/// with `thinking_level`, which they reject a budget alongside, so this is used
-/// behind a model check (see [`uses_thinking_level`]) and not for every model.
+/// Only the 2.5-era models take a budget. Gemini 3 and later replaced it with
+/// `thinking_level` and reject a budget alongside it, so this is used behind
+/// [`uses_thinking_level`].
 pub(crate) fn budget_for(level: chat_protocol::ThinkingEffort) -> u64 {
     use chat_protocol::ThinkingEffort;
     match level {
@@ -58,11 +50,9 @@ pub(crate) fn budget_for(level: chat_protocol::ThinkingEffort) -> u64 {
 
 /// Whether this model takes a `thinking_level` instead of a token budget.
 ///
-/// Gemini 3 introduced the level and deprecated the budget; Gemini 4 rejects a
-/// budget outright, and a request that carries both is an error on either. The
-/// split is therefore by generation, read from the model name, and the default
-/// for an unrecognised name is the budget: it is the shape every older model
-/// accepts, and a wrong guess there is a soft limit rather than a 400.
+/// Gemini 3 deprecated the budget and Gemini 4 rejects it, and a request carrying both
+/// is an error on either. An unrecognised name keeps the budget: it is the shape every
+/// older model accepts, and a wrong guess there is a soft limit rather than a 400.
 pub(crate) fn uses_thinking_level(model: &str) -> bool {
     let model = model
         .strip_prefix("models/")
@@ -78,10 +68,9 @@ pub(crate) fn uses_thinking_level(model: &str) -> bool {
 
 /// This API's spelling of one level, for the models that take `thinking_level`.
 ///
-/// The names are the API's own (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`, `XHIGH`) and
-/// they are the same scale as [`chat_protocol::ThinkingEffort`], so the mapping is
-/// one-to-one except at the bottom: `none` has no level of its own, and the
-/// cheapest level is how a model that cannot stop thinking expresses it.
+/// The names are the API's own and the same scale as
+/// [`chat_protocol::ThinkingEffort`], so the mapping is one-to-one except at the
+/// bottom: `none` has no level of its own.
 pub(crate) fn thinking_level(level: chat_protocol::ThinkingEffort) -> Option<&'static str> {
     use chat_protocol::ThinkingEffort;
     Some(match level {
@@ -95,13 +84,10 @@ pub(crate) fn thinking_level(level: chat_protocol::ThinkingEffort) -> Option<&'s
 
 /// The endpoint, with the model in the path and the SSE selector in the query.
 ///
-/// Two details that are easy to get wrong and produce a confusing 404 instead of an
-/// error message:
-///
-/// - A model name from `/models` is spelled `models/gemini-…`; pasting it into a path
-///   that already ends in `/models/` would produce `/models/models/gemini-…`.
-/// - `:streamGenerateContent` returns a *JSON array* of responses unless `alt=sse`
-///   is set, and an array cannot be decoded incrementally.
+/// Two details that produce a confusing 404 rather than an error message: a name from
+/// `/models` is spelled `models/gemini-…`, which would double the segment; and
+/// `:streamGenerateContent` returns a *JSON array* unless `alt=sse` is set, which
+/// cannot be decoded incrementally.
 pub(crate) fn endpoint(base_url: &str, model: &str, stream: bool) -> String {
     let base = base_url.trim_end_matches('/');
     let model = model.strip_prefix("models/").unwrap_or(model);
@@ -164,17 +150,15 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
             json!({"functionCallingConfig": {"mode": mode}}),
         );
     }
-    // Extended thinking is `thinkingConfig`; this API takes a *token budget*, so
-    // the harness's boolean becomes a budget rather than being dropped. The value
-    // matches the Anthropic dialect's so the two do not feel different to use.
+    // Extended thinking is `thinkingConfig`; a token budget stands in for the
+    // harness's boolean, matching the Anthropic dialect's value.
     //
-    // Structured output shares `generationConfig` with it, which is why this is
-    // built as one object rather than inserted twice — a second `insert` for
-    // `generationConfig` would silently clobber the thinking budget.
+    // Structured output shares `generationConfig` with it, so both are built as one
+    // object: a second `insert` would silently clobber the thinking budget.
     let mut generation = Map::new();
     if request.thinking && request.effort != Some(chat_protocol::ThinkingEffort::None) {
-        // `None` means "the provider's own default": `thinking_level` is then
-        // omitted rather than filled with a level the user never asked for.
+        // `None` means "the provider's own default", so `thinkingLevel` is omitted
+        // rather than filled with a level the user never asked for.
         let thinking_config = if uses_thinking_level(request.model) {
             let mut config = Map::new();
             config.insert("includeThoughts".into(), json!(true));
@@ -198,11 +182,9 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
         generation.insert("maxOutputTokens".into(), json!(cap));
     }
     if let Some(format) = request.format {
-        // Two fields, both required: `responseMimeType` is what makes the reply
-        // JSON rather than prose, and `responseSchema` is what makes it *this*
-        // JSON. This is the same translated vocabulary the tool declarations use
-        // — capitalised type names, no `additionalProperties` — because it is
-        // literally the same `Schema` type on this API.
+        // Two fields, both required: `responseMimeType` makes the reply JSON rather
+        // than prose, and `responseSchema` makes it *this* JSON. Same translated
+        // vocabulary as the tool declarations, since it is the same `Schema` type.
         generation.insert("responseMimeType".into(), json!("application/json"));
         generation.insert("responseSchema".into(), to_schema(format.schema()));
     }
@@ -221,13 +203,10 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
 
 /// The `contents` array.
 ///
-/// The structural rule is that this API has exactly two roles, so everything that is
-/// not the model's own turn becomes `user` — including a run of `functionResponse`
-/// parts, which must be followed by the model's continuation rather than by a
-/// separate turn. Consecutive same-role turns are merged for the same reason the
-/// Anthropic module merges them: the attached `read_image` image arrives as its own
-/// user message right after the tool rows, and splitting it out would put the image
-/// before the text it belongs with.
+/// This API has exactly two roles, so everything that is not the model's own turn
+/// becomes `user` — including a run of `functionResponse` parts. Consecutive same-role
+/// turns are merged for the same reason the Anthropic module merges them: the attached
+/// `read_image` image arrives as its own user message right after the tool rows.
 fn body_contents(conversation: &Conversation<'_>) -> Vec<Value> {
     let mut contents: Vec<Value> = Vec::with_capacity(conversation.turns.len());
     for turn in &conversation.turns {
@@ -241,9 +220,8 @@ fn body_contents(conversation: &Conversation<'_>) -> Vec<Value> {
                 vec![json!({
                     "functionResponse": {
                         // The *name* is what answers a call in this API; the id is a
-                        // newer field some models correlate on. Both are sent: the
-                        // name is required, and the id is what keeps two parallel
-                        // calls to the same function apart.
+                        // newer field some models correlate on, and the only way to
+                        // keep two parallel calls to the same function apart.
                         "name": name,
                         "response": {"result": content},
                     }
@@ -289,8 +267,8 @@ fn user_parts(message: &ChatMessage) -> Vec<Value> {
 ///
 /// Thinking parts are **not** replayed: `thought: true` parts carry a
 /// `thoughtSignature` this harness does not persist, and sending the text without it
-/// makes the model treat its own reasoning as a new answer. The reasoning is kept for
-/// display only, exactly as the Anthropic module does with its `thinking` block.
+/// makes the model treat its own reasoning as a new answer. Kept for display only,
+/// exactly as the Anthropic module does with its `thinking` block.
 fn assistant_parts(message: &ChatMessage) -> Vec<Value> {
     let mut parts = Vec::new();
     if let Some(text) = message.content.as_ref().filter(|text| !text.is_empty()) {
@@ -315,9 +293,8 @@ fn function_declarations(tools: &[ToolSpec]) -> Vec<Value> {
             let mut declaration = Map::new();
             declaration.insert("name".into(), json!(tool.name));
             declaration.insert("description".into(), json!(tool.description));
-            // An empty parameter schema is rejected; a tool with no arguments gets
-            // the object type with no properties, which is this API's spelling for
-            // "nothing to pass".
+            // An empty parameter schema is rejected; a tool with no arguments gets the
+            // object type with no properties.
             let parameters = to_schema(&tool.parameters);
             declaration.insert("parameters".into(), parameters);
             Value::Object(declaration)
@@ -329,17 +306,15 @@ fn function_declarations(tools: &[ToolSpec]) -> Vec<Value> {
 ///
 /// The two are close but not equal, and the differences fail loudly:
 ///
-/// - `type` is an **enum of capitalised names** (`OBJECT`, `STRING`, `INTEGER`,
-///   `NUMBER`, `BOOLEAN`, `ARRAY`). A lowercase `string` is a 400.
+/// - `type` is an **enum of capitalised names**; a lowercase `string` is a 400.
 /// - `additionalProperties` does not exist here and must be dropped. Every tool spec
 ///   in `crates/tools` sets it, so forwarding the schema verbatim fails on all of
 ///   them.
-/// - A property's `description`, `enum` and `required` do carry over unchanged.
+/// - A property's `description`, `enum` and `required` carry over unchanged.
 ///
-/// An unrecognised type becomes [`UNTYPED`] rather than being dropped, because a
-/// parameter the model is told nothing about is worse than one described loosely: the
-/// declaration would still be *callable*, and the tool validates its own arguments
-/// anyway.
+/// An unrecognised type becomes [`UNTYPED`] rather than being dropped: a parameter the
+/// model is told nothing about is worse than one described loosely, and the tool
+/// validates its own arguments anyway.
 pub(crate) fn to_schema(schema: &Value) -> Value {
     let Some(object) = schema.as_object() else {
         return json!({"type": "OBJECT", "properties": {}});
@@ -513,10 +488,9 @@ fn blocked_or_empty(parsed: &Value) -> Failure {
 
 /// `usageMetadata.promptTokenCount` / `candidatesTokenCount`.
 ///
-/// The thought count is deliberately **not** added to the reply count: it is billed
-/// as output on some tiers and not others, and `/cost` must stay self-consistent
-/// rather than disagreeing with itself depending on the tier. `totalTokenCount` is
-/// ignored for the same reason every other dialect ignores it.
+/// The thought count is deliberately **not** added to the reply count: it is billed as
+/// output on some tiers and not others, and `/cost` must stay self-consistent.
+/// `totalTokenCount` is ignored, as in every other dialect.
 fn usage_of(parsed: &Value) -> Option<TokenUsage> {
     let usage = parsed.get("usageMetadata")?;
     let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
@@ -538,10 +512,10 @@ fn error_message(error: &Value) -> Option<String> {
 
 /// The Gemini stream decoder.
 ///
-/// Every frame is a complete response whose parts are the next piece, so the state
-/// needed is only the running call count — a `functionCall` part is never fragmented,
-/// which makes this the simplest of the three decoders. Usage is *replaced* per frame
-/// rather than summed, because later frames report a running total.
+/// Every frame is a complete response whose parts are the next piece, so the only state
+/// is the running call count — a `functionCall` part is never fragmented, which makes
+/// this the simplest of the three decoders. Usage is *replaced* per frame rather than
+/// summed, because later frames report a running total.
 pub(crate) struct GeminiStream<'a> {
     pub(crate) assembled: Assembled,
     pub(crate) thinking: bool,

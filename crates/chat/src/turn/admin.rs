@@ -1,37 +1,22 @@
 //! `request_admin`: the model asks for an OS operation it cannot perform itself.
 //!
-//! Intercepted in the turn loop rather than run by `execute_tool`, for the same
-//! reason `subagent` is: it needs the approver, it may await a person, and it must
-//! never become a privileged shell. Two modes exist, and the model holds no
-//! authority in either:
+//! Intercepted in the turn loop for the same reason `subagent` is: it needs the
+//! approver, it may await a person, and it must never become a privileged shell. Three
+//! modes exist, and the model holds no authority in any of them:
 //!
-//! - **manual** asks a human, who performs the operation in their own terminal
-//!   and says what happened. The result is what a witness can say, nothing more.
-//! - **os-managed** has the harness run the exact operation built by
-//!   [`tools::os_plan`] — `sudo -n` and a fixed argv, never a shell — so the
-//!   host's own policy decides whether it may happen. `-n` means the password is
-//!   never read from anywhere: a policy that would ask fails instantly, and the
-//!   authentication boundary stays between the user and the operating system.
-//! - **privileged** lets the model name a program and its argv words, but the
-//!   harness runs them only after a person approved that exact command line. So
-//!   both controls apply: the user's `privileged_programs` list narrows what may
-//!   be named, the band shows the whole argv, and the `sudoers` file still
-//!   decides whether root will run it. `-n` and the cleared environment are
-//!   unchanged, so this is not a password prompt wearing a different hat.
+//! - **manual**: asks a human, who performs the operation themselves and reports back.
+//! - **os-managed**: the harness runs the exact operation built by [`tools::os_plan`] —
+//!   `sudo -n` and a fixed argv, never a shell — so the host's sudoers policy decides.
+//! - **privileged**: the model names a program and argv, run only after a person
+//!   approved that exact command line, so `privileged_programs`, the approval band and
+//!   `sudoers` all still apply.
 //!
-//! Four things are refused before anybody or anything is asked, in this order:
-//!
-//! 1. a disabled feature, which only `~/.agents/config.toml` can enable;
-//! 2. a delegated child, which must not be able to obtain administration;
-//! 3. a malformed or unsupported operation, so nothing is ever approved that
-//!    already looked wrong;
-//! 4. an operation the user's `allowed_operations` does not list.
-//!
-//! Interactivity is not checked against a flag for the manual path: an approver
-//! that cannot ask a human keeps the trait's default answer,
-//! [`AdminOutcome::Unavailable`], which is how `--prompt`, a schedule and a
-//! sub-agent fail closed without a second code path. The `os-managed` path uses
-//! [`Approver::admin_interactive`], whose default is `false` for the same reason.
+//! Refusals happen before anybody is asked: a disabled feature (only
+//! `~/.agents/config.toml` enables it), a delegated child, a malformed operation, then
+//! one the user's `allowed_operations` omits. Interactivity is not checked against a
+//! flag on the manual path: an approver that cannot ask keeps the trait's default
+//! [`AdminOutcome::Unavailable`], so `--prompt`, a schedule and a sub-agent fail closed
+//! without a second code path.
 
 use chat_protocol::ChatObserver;
 use permissions::Approver;
@@ -45,13 +30,12 @@ pub(crate) const ADMIN_TOOL: &str = "request_admin";
 
 /// Runs one administrative request end to end and returns the tool result body.
 ///
-/// `Ok` means the request was answered (by a person, or by the host), `Err` means
-/// it was refused, cancelled, timed out, not eligible, or the privileged run
-/// failed — every one of which the model must read as a decision rather than a
-/// transient failure.
-/// `settings` is passed rather than read from `tools::admin_settings()` here, so a
-/// test can exercise both the enabled and the disabled path in one process (the
-/// real value is a `OnceLock`, which takes the first call only).
+/// `Ok` means the request was answered (by a person, or by the host); `Err` means
+/// it was refused, cancelled, timed out, not eligible, or the run failed — each of
+/// which the model must read as a decision rather than a transient failure.
+///
+/// `settings` is passed rather than read from `tools::admin_settings()`, so a test
+/// can exercise the enabled and disabled paths in one process.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn answer(
     session: &store::Session,
@@ -76,9 +60,9 @@ pub(crate) async fn answer(
         AdminMode::Privileged => AdminRequest::from_command_args(args)?,
         AdminMode::Manual | AdminMode::OsManaged => AdminRequest::from_args(args)?,
     };
-    // `allowed_operations` gates the two named operations. A privileged request
-    // has no operation to gate: its allowlist is `privileged_programs`, checked
-    // when the argv is built, so an empty `allowed_operations` cannot widen it.
+    // `allowed_operations` gates the two named operations. A privileged request has
+    // no operation to gate: its allowlist is `privileged_programs`, checked when
+    // the argv is built, so an empty `allowed_operations` cannot widen it.
     if request.command.is_none() && !settings.allows(request.operation) {
         let allowed = settings
             .operations()
@@ -93,8 +77,8 @@ pub(crate) async fn answer(
         ));
     }
 
-    // The plan is built before anybody is told anything: an unknown package
-    // manager is a mistake the model can fix, not a refusal worth auditing.
+    // The plan is built before anybody is told anything: an unknown package manager
+    // is a mistake the model can fix, not a refusal worth auditing.
     let plan = match settings.mode() {
         AdminMode::Manual => None,
         AdminMode::OsManaged => Some(tools::os_plan_for(
@@ -120,10 +104,9 @@ pub(crate) async fn answer(
             ask_manually(settings, &request, approver, observer, cancel).await,
             String::new(),
         ),
-        // A command the harness would run needs a person's approval of *this*
-        // argv first. The sudoers rule narrows what root will do; it does not
-        // replace the human check this mode exists for, so both are required and
-        // neither is inferred from the other.
+        // A command the harness would run needs a person's approval of *this* argv
+        // first. The sudoers rule narrows what root will do; it does not replace the
+        // human check, so both are required and neither is inferred from the other.
         Some(plan) if request.runs() => {
             if !approver.admin_interactive() {
                 observer.warning(
@@ -152,9 +135,8 @@ pub(crate) async fn answer(
         }
     };
 
-    // The audit row is written here, after the outcome, so the record is never a
-    // guess. A failed write is a warning: the turn's job is the answer, and the
-    // transcript already carries it.
+    // The audit row is written after the outcome, so the record is never a guess. A
+    // failed write is only a warning: the transcript already carries the answer.
     if let Err(error) = store.record_admin_request(
         &session.id,
         tool_call_id,
@@ -201,8 +183,7 @@ async fn ask_manually(
             return outcome;
         }
         // Esc while a person is being asked means "stop asking", which is a
-        // refusal, not a completion: the model must not go on as if the package
-        // were installed.
+        // refusal: the model must not go on as if the package were installed.
         if cancel.is_cancelled() {
             return AdminOutcome::Cancelled;
         }
@@ -218,10 +199,10 @@ async fn ask_manually(
 
 /// Runs the fixed plan through the host's privilege wrapper.
 ///
-/// No question is asked here: the host's policy is the authorization, which is
-/// what makes this mode a different capability rather than a shortcut. What
-/// remains is eligibility — a run with nobody attached never starts one, because
-/// there is no session to attribute a system change to.
+/// No question is asked here: the host's policy is the authorization, which makes
+/// this a different capability rather than a shortcut. What remains is eligibility
+/// — a run with nobody attached never starts, since there is no session to
+/// attribute a system change to.
 async fn run_managed(
     plan: &tools::OsPlan,
     settings: &AdminSettings,
@@ -239,7 +220,7 @@ async fn run_managed(
     }
 
     // Named before it starts, because this is the one tool that can change the
-    // host, and the transcript should say what was run even when it fails.
+    // host, and the transcript should say what ran even when it fails.
     observer.warning(&format!(
         "{}: running `{}` — only a rule in your sudo policy can allow it",
         if approved {
@@ -251,9 +232,8 @@ async fn run_managed(
     ));
     let plan = plan.clone();
     let timeout = settings.timeout_secs();
-    // Which pair of outcomes the run reports, because the audit must tell a
-    // person's approval of a model-written argv from the host authorizing a fixed
-    // one: `reviewed` versus `os_managed`.
+    // Which pair of outcomes the run reports: the audit must tell a person's
+    // approval of a model-written argv from the host authorizing a fixed one.
     let (completed, failed) = if approved {
         (
             AdminOutcome::PrivilegedCompleted,
@@ -267,9 +247,8 @@ async fn run_managed(
     };
     match tokio::task::spawn_blocking(move || tools::run_os_plan(&plan, timeout)).await {
         Ok(Ok(run)) => (if run.success { completed } else { failed }, run.output),
-        // A spawn failure is not a refusal by the host's policy and not a
-        // success: report it as a failed operation that the model must not retry
-        // in this turn.
+        // A spawn failure is neither a refusal by the host's policy nor a success:
+        // report it as a failed operation the model must not retry this turn.
         Ok(Err(error)) => (failed, error),
         Err(error) => (
             failed,
@@ -309,8 +288,8 @@ fn respond(
             plan.map(|plan| plan.summary.as_str())
                 .unwrap_or("the operation")
         ))),
-        // A refusal by the host's policy and a command that failed both end up
-        // here. The output is what tells them apart, so it is always included.
+        // A refusal by the host's policy and a command that failed both end up here.
+        // The output is what tells them apart, so it is always included.
         AdminOutcome::OsManagedFailed => Err(with_detail(format!(
             "The host did not complete `{}`. If the output says a password is required, or \
              that the user is not allowed to run this, then your host's policy does not \
@@ -343,7 +322,7 @@ fn respond(
                 .unwrap_or("the command")
         ))),
         // Defensive: the caller runs the approved plan, so this only reaches the
-        // model if the run never started. Nothing was performed.
+        // model when the run never started.
         AdminOutcome::UserApprovedRun => Err(format!(
             "{line}\n\nThe command was approved but never started, so nothing was performed. Do \
              not repeat the request in this turn; say what is still blocked."

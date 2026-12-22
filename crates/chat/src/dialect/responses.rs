@@ -1,22 +1,18 @@
-//! OpenAI's Responses API: `POST {base}/responses`, a flat `input` item list, and
-//! named SSE events.
+//! OpenAI's Responses API: `POST {base}/responses`, a flat `input` item list, and named
+//! SSE events.
 //!
 //! This is a *second* OpenAI shape, not a rename of `/chat/completions`. Three
 //! differences are load-bearing:
 //!
-//! 1. **The URL and the item list.** `input` is a list of *items* — `message`,
-//!    `function_call`, `function_call_output` — rather than roles with a nested
-//!    tool-call array. A tool call and its result are two sibling items, correlated
-//!    by `call_id`, and they must stay in order.
-//! 2. **Tools are flat.** `{"type":"function","name":…,"parameters":…}`, not
-//!    `{"type":"function","function":{…}}`.
-//! 3. **The reply is `output[]`**, not `choices[]`, and streaming uses named
-//!    events (`response.output_text.delta`, `response.function_call_arguments.delta`,
-//!    `response.output_item.done`, …) whose payload `type` is what is read here.
+//! 1. **The item list**: `input` holds `message`/`function_call`/`function_call_output`
+//!    items rather than roles with a nested tool-call array, correlated by `call_id` and
+//!    kept in order.
+//! 2. **Tools are flat**: `{"type":"function","name":…,"parameters":…}`.
+//! 3. **The reply is `output[]`**, not `choices[]`, and streaming uses named events.
 //!
-//! It exists because a growing number of OpenAI-compatible gateways (and OpenAI
-//! itself) answer `/chat/completions` with `400 chat_completions_disabled` and
-//! point at `/responses`. See `Dialect::after_chat_completions_disabled`.
+//! It exists because a growing number of OpenAI-compatible gateways answer
+//! `/chat/completions` with `400 chat_completions_disabled`. See
+//! `Dialect::after_chat_completions_disabled`.
 
 use chat_protocol::{ChatMessage, ChatObserver, ContentPart, TokenUsage, ToolCall};
 use serde_json::{Map, Value, json};
@@ -54,9 +50,8 @@ impl Plan for ResponsesPlan {
 }
 
 pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
-    // The system prompt is hoisted into `instructions`, which is this API's
-    // spelling for it; a `system` role in `input` is accepted by some gateways and
-    // rejected by others, so it is not sent.
+    // The system prompt is hoisted into `instructions`; a `system` role in `input` is
+    // accepted by some gateways and rejected by others, so it is not sent.
     let conversation = Conversation::new(request.messages, true);
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
@@ -74,17 +69,16 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
         // Anthropic and Gemini modules the harness vocabulary carries over as-is.
         body.insert("tool_choice".into(), json!(request.tool_choice));
     }
-    // Reasoning is a separate object here, and only `effort` is meaningful. It is
-    // sent only when the session named one: a provider that implements a subset of
-    // the field rejects an empty `reasoning` object.
+    // Only `effort` is meaningful, and only when the session named one: a provider
+    // that implements a subset of the field rejects an empty `reasoning` object.
     if request.thinking
         && let Some(effort) = request.effort
     {
         body.insert("reasoning".into(), json!({ "effort": effort }));
     }
-    // Sent only when a caller asked for a ceiling (a swarm attempt). Absent
-    // otherwise: providers disagree about whether this field is supported, and a
-    // default here would be a behaviour change for every turn.
+    // Sent only when a caller asked for a ceiling (a swarm attempt), because providers
+    // disagree about whether this field is supported and a default here would change
+    // every turn's behaviour.
     if let Some(cap) = request.max_output_tokens {
         body.insert("max_output_tokens".into(), json!(cap));
     }
@@ -112,11 +106,11 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
 }
 
 /// The `input` item list.
+/// The `input` item list.
 ///
-/// A `message` item carries its text (and any images); a tool call and its result
-/// are `function_call`/`function_call_output` items correlated by `call_id`. The
-/// order is the conversation's, because this API pairs the two positionally as
-/// well as by id.
+/// A `message` item carries its text (and images); a tool call and its result are
+/// `function_call`/`function_call_output` items correlated by `call_id`. The order is
+/// the conversation's, because this API pairs the two positionally as well as by id.
 fn input_items(conversation: &Conversation<'_>) -> Vec<Value> {
     let mut items: Vec<Value> = Vec::with_capacity(conversation.turns.len());
     for turn in &conversation.turns {
@@ -345,15 +339,13 @@ fn error_message(error: &Value) -> Option<String> {
 
 /// The Responses stream decoder.
 ///
-/// Events are named (`response.output_text.delta`, …), but the name is ignored by
-/// the shared framing: every payload carries its own `type`, so this switches on
-/// that and a gateway that omits `event:` lines still decodes.
+/// Events are named, but the name is ignored by the shared framing: every payload
+/// carries its own `type`, so a gateway that omits `event:` lines still decodes.
 ///
-/// A tool call is announced by `response.output_item.added` (which carries its
-/// `call_id` and `name`), streamed as `response.function_call_arguments.delta`
-/// fragments keyed by `item_id`, and closed by `response.output_item.done` (which
-/// carries the complete `arguments`). The last of those is authoritative: a gateway
-/// that sends no deltas at all still produces a usable call.
+/// A tool call is announced by `response.output_item.added` (carrying `call_id` and
+/// `name`), streamed as argument deltas keyed by `item_id`, and closed by
+/// `response.output_item.done` (carrying the complete `arguments`). The last is
+/// authoritative: a gateway that sends no deltas still produces a usable call.
 pub(crate) struct ResponsesStream<'a> {
     pub(crate) assembled: Assembled,
     pub(crate) thinking: bool,
@@ -373,8 +365,8 @@ impl Streamer for ResponsesStream<'_> {
             .and_then(Value::as_str)
             .unwrap_or_default();
 
-        // Three shapes carry an error: a bare `error` payload, `response.failed`
-        // with a nested error, and an `error` object on any payload.
+        // Three shapes carry an error: a bare `error` payload, `response.failed` with
+        // a nested error, and an `error` object on any payload.
         if event == "error" || event == "response.failed" {
             let message = parsed
                 .get("error")
@@ -399,8 +391,8 @@ impl Streamer for ResponsesStream<'_> {
                     self.assembled.push_text(&delta, self.observer);
                 }
             }
-            // Newer models stream reasoning as summary deltas; both spellings are
-            // read so a provider that uses either still reports it.
+            // Newer models stream reasoning as summary deltas; both spellings are read
+            // so a provider that uses either still reports it.
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 if let Some(delta) = parsed.get("delta").and_then(Value::as_str) {
                     let thinking = self.thinking;
@@ -427,8 +419,8 @@ impl Streamer for ResponsesStream<'_> {
             }
             "response.output_item.done" => {
                 if let Some(item) = parsed.get("item") {
-                    // The done item carries the complete call, so it wins over
-                    // anything the deltas accumulated.
+                    // The done item carries the complete call, so it wins over anything
+                    // the deltas accumulated.
                     if item.get("type").and_then(Value::as_str) == Some("function_call") {
                         let call = self.start_item(item);
                         if let Some(arguments) = item.get("arguments").and_then(Value::as_str) {

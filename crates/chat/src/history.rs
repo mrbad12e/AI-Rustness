@@ -1,10 +1,9 @@
 //! Converts between persisted message rows and API-shaped history.
 //!
-//! This module also owns the *generated* parts of the system prompt. They are
-//! appended here, at history-build time, rather than stored in `sessions`, because
-//! they describe the process that is running now: the working directory it resolves
-//! paths against and the memory that is currently applicable. Storing them would
-//! freeze one run's state into every later resume.
+//! The generated parts of the system prompt are appended here, at history-build
+//! time, rather than stored in `sessions`: they describe the process running now
+//! (launch directory, applicable memory), and storing them would freeze one run's
+//! state into every later resume.
 
 use std::collections::HashSet;
 
@@ -13,30 +12,24 @@ use chat_protocol::{ChatMessage, ContentPart, Role, ToolCall};
 use store::{Session, StoredMessage};
 
 /// Marks the generated launch-directory note inside the system message. An HTML
-/// comment is invisible when the prompt is rendered as Markdown, and is far less
-/// likely to appear in a hand-written agent prompt than a bare heading.
+/// comment is invisible in rendered Markdown.
 const CWD_NOTE_MARKER: &str = "\n\n<!-- harness:launch-dir -->\n";
 
 /// Marks the machine-wide instructions loaded from `/etc/my-harness/AGENTS.md`.
 const GLOBAL_INSTRUCTIONS_MARKER: &str = "\n\n<!-- harness:global-instructions -->";
 
-/// Marks the generated memory block. Rendered by `store::render_memory_block`,
-/// which owns the budget and the data-not-instructions framing.
+/// Marks the generated memory block. `store::render_memory_block` owns the budget
+/// and the framing and emits the body only.
 const MEMORY_MARKER: &str = "\n\n<!-- harness:memory -->";
 
 /// Marks the injected `HANDOFF.md` from an earlier session in this directory.
 ///
-/// `/clear` writes that file and then starts a fresh session, so the handoff is
-/// how the new session starts oriented without carrying the old transcript. It
-/// lives here, next to the other generated sections, because it is rebuilt from
-/// disk on every history build: a handoff committed to the project must never be
-/// frozen into a stored session prompt.
+/// It sits with the other generated sections because it is rebuilt from disk on
+/// every history build: a committed handoff must never be frozen into a stored
+/// session prompt.
 const HANDOFF_MARKER: &str = "\n\n<!-- harness:handoff -->";
 
 /// Everything appended to a stored system prompt at history-build time.
-///
-/// One struct rather than positional arguments: the number of injections will
-/// grow, and callers (the binary's REPL and TUI) build them the same way.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PromptParts<'a> {
     /// The directory the tools resolve relative paths against.
@@ -50,11 +43,7 @@ pub struct PromptParts<'a> {
 }
 
 /// Compose the final system message from the stored prompt plus the generated
-/// parts.
-///
-/// Any previously generated part is stripped first, so this is idempotent and a
-/// stale block from another directory or an older memory set is replaced rather
-/// than accumulated.
+/// parts. Any previously generated part is stripped first, so this is idempotent.
 pub fn compose_system_prompt(base: &str, parts: &PromptParts<'_>) -> String {
     let mut prompt = strip_generated(base).to_string();
     if !parts.launch_dir.is_empty() {
@@ -82,10 +71,10 @@ pub fn compose_system_prompt(base: &str, parts: &PromptParts<'_>) -> String {
     }
     let handoff = parts.handoff.trim();
     if !handoff.is_empty() {
-        // Framed as a *previous* session's report, not as instructions: it is a
-        // model's summary of work, so it is a claim like any other and the file is
-        // the authority. The timestamp caveat is not decoration — a handoff left in
-        // a repository for weeks would otherwise steer every new session.
+        // Framed as a *previous* session's report, not instructions: it is a
+        // model's summary, so it is a claim like any other and the file is the
+        // authority. The timestamp caveat matters — a handoff left in a repository
+        // for weeks would otherwise steer every new session.
         prompt.push_str(&format!(
             "{HANDOFF_MARKER}\nThe file `HANDOFF.md` in the launch directory was written by an \
              earlier session before it reset its context. It is a report of work in progress, not \
@@ -97,10 +86,8 @@ pub fn compose_system_prompt(base: &str, parts: &PromptParts<'_>) -> String {
     prompt
 }
 
-/// Drop every generated section, leaving only the stored prompt.
-///
-/// Every marker is searched and the earliest wins, so the result does not depend
-/// on the order the sections were appended in.
+/// Drop every generated section, leaving only the stored prompt. The earliest
+/// marker wins, so the append order does not matter.
 fn strip_generated(prompt: &str) -> &str {
     let cut = [
         CWD_NOTE_MARKER,
@@ -115,9 +102,8 @@ fn strip_generated(prompt: &str) -> &str {
     prompt[..cut].trim_end()
 }
 
-/// The directory the tools resolve relative paths against: the process working
-/// directory. Callers pass it in explicitly so the chat crate carries no ambient
-/// state and the behaviour stays testable.
+/// The directory the tools resolve relative paths against. Passed in explicitly so
+/// the chat crate carries no ambient state.
 pub fn launch_dir() -> String {
     std::env::current_dir()
         .map(|dir| dir.to_string_lossy().to_string())
@@ -137,10 +123,8 @@ pub fn with_launch_dir(prompt: &str, cwd: &str) -> String {
     )
 }
 
-/// Builds the initial history for a brand-new session. The matching system
-/// message is already persisted by `Store::create_session` at `seq = 0`, without
-/// the generated parts: those are composed here so they always describe this run,
-/// and are never frozen into stored history.
+/// Builds the initial history for a brand-new session. `Store::create_session`
+/// already persisted the system message without the generated parts.
 pub fn initial_history(session: &Session, parts: &PromptParts<'_>) -> Vec<ChatMessage> {
     vec![ChatMessage::new(
         Role::SYSTEM,
@@ -149,8 +133,7 @@ pub fn initial_history(session: &Session, parts: &PromptParts<'_>) -> Vec<ChatMe
 }
 
 /// Like [`history_from_stored`], but also re-inserts the session's compaction
-/// summary, so a resumed session stays compacted instead of reloading every
-/// message the summary replaced.
+/// summary, so a resumed session stays compacted.
 pub fn history_from_session(
     session: &Session,
     messages: &[StoredMessage],
@@ -171,18 +154,14 @@ pub fn history_from_session(
 }
 
 /// Converts persisted rows back into the wire-shaped history and returns the
-/// next free `seq`. `reasoning_content` is intentionally dropped: it is
-/// display-only and some providers reject it when sent back. A stored tool call
-/// with no name — and the `tool` row that answered it — is dropped too, because a
-/// provider rejects the whole history over the empty `function.name`.
+/// next free `seq`.
 pub fn history_from_stored(messages: &[StoredMessage]) -> Result<(Vec<ChatMessage>, i64)> {
     let mut history = Vec::with_capacity(messages.len());
-    // Calls an earlier build stored for a slot the provider never filled, so their
-    // `function.name` is empty. They are dropped here rather than sent back: an
-    // OpenAI-compatible endpoint answers such a history with a 400 naming
-    // `tool_calls.N.function.name`, which made an affected session permanently
-    // unresumable. Each dropped id is remembered so the `tool` row that answered it
-    // goes too — a result whose call is absent is rejected from the other side.
+    // `reasoning_content` is dropped: display-only, and some providers reject it.
+    // Calls an earlier build stored for a slot the provider never filled are
+    // dropped too: their empty `function.name` makes an OpenAI-compatible endpoint
+    // reject the whole history with a 400, leaving the session unresumable. Each
+    // dropped id is remembered so the `tool` row that answered it goes as well.
     let mut dropped_calls: HashSet<String> = HashSet::new();
     for message in messages {
         let role = Role::from(message.role.as_str());
@@ -208,9 +187,7 @@ pub fn history_from_stored(messages: &[StoredMessage]) -> Result<(Vec<ChatMessag
             }
             None => None,
         };
-        // An attachment whose file is gone costs the picture, not the session: the
-        // model is told the image existed rather than silently receiving a text
-        // message that no longer matches what the user saw.
+        // An attachment whose file is gone costs the picture, not the session.
         let parts: Vec<ContentPart> = message
             .assets
             .iter()

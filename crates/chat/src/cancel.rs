@@ -1,45 +1,34 @@
 //! A cancellation token shared between a UI event loop and a running turn.
 //!
-//! The turn checks it at **tool boundaries** — before each model request and
-//! before each tool call — instead of being dropped mid-flight. That keeps the
-//! store consistent: a cancelled turn writes a normal `[tool error: …]`
-//! result for the call it did not run, so the transcript stays replayable and
-//! the model can react if the session is resumed.
-//!
-//! `Arc<AtomicBool>`, cheap to clone, `Send + Sync`, no async runtime
-//! dependency. It does not interrupt anything in flight: a tool that has
-//! already started runs to completion (a `bash` command is already bounded by
-//! its own timeout).
+//! It is only checked at tool boundaries, so a cancelled turn writes a normal
+//! `[tool error: …]` result for the call it did not run and the transcript stays
+//! replayable. A tool already in flight runs to completion.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A cancellation request shared between a UI event loop and a running turn.
 ///
-/// Clone freely: the UI holds one copy and requests cancellation, while each
-/// nested turn (including a sub-agent's) holds a copy and observes it.
+/// The UI holds one copy and each nested turn (including a sub-agent's) observes it.
 #[derive(Clone, Default)]
 pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
 }
 
 impl CancelToken {
-    /// Requests cancellation. The running turn notices at its next tool
+    /// Requests cancellation; the running turn notices at its next tool
     /// boundary and stops instead of starting another tool call.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
     }
 
-    /// Returns `true` once [`cancel`] has been called.
+    /// Returns `true` once [`cancel`](Self::cancel) has been called.
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
     }
 
-    /// Clears the cancellation request so a new turn starts fresh.
-    ///
-    /// A token is meant to outlive a single turn: the UI holds one copy for
-    /// the whole app loop, `reset`s it before each turn, and requests
-    /// cancellation on Esc.
+    /// Clears the request so a new turn starts fresh. The token outlives one
+    /// turn: the UI resets it before each turn and cancels on Esc.
     pub fn reset(&self) {
         self.cancelled.store(false, Ordering::SeqCst);
     }
