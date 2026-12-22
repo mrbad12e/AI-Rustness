@@ -349,7 +349,6 @@ fn a_broken_handoff_degrades_to_no_handoff_rather_than_failing_the_session() {
     assert!(handoff.is_empty(), "{handoff:?}");
 }
 
-
 #[test]
 fn prompt_parts_include_machine_wide_instructions() {
     let dir = project();

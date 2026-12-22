@@ -108,10 +108,10 @@ fn strip_generated(prompt: &str) -> &str {
         MEMORY_MARKER,
         HANDOFF_MARKER,
     ]
-        .iter()
-        .filter_map(|marker| prompt.find(marker))
-        .min()
-        .unwrap_or(prompt.len());
+    .iter()
+    .filter_map(|marker| prompt.find(marker))
+    .min()
+    .unwrap_or(prompt.len());
     prompt[..cut].trim_end()
 }
 
