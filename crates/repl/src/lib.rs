@@ -21,7 +21,6 @@ use app::mentions::{self, expand_with_installed_agents};
 use app::models::{fetch_models_timeout, models_page};
 use app::prompt::{prompt, prompt_or_eof};
 use app::{prompt_parts, remember_active, short_session_id};
-use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,6 +37,8 @@ pub mod schedule;
 mod session;
 mod skill;
 mod turn;
+mod turn_decision;
+mod turn_images;
 mod usage;
 mod workflow;
 
@@ -50,7 +51,9 @@ use provider::*;
 use review::*;
 pub use session::*;
 use skill::*;
-use turn::{StdinApprover, StdinDecisionResponder};
+use turn::StdinApprover;
+use turn_decision::StdinDecisionResponder;
+pub use turn_images::{PendingImage, load_pending_images, read_pending_images};
 pub use usage::record_usage;
 
 #[cfg(test)]
@@ -291,55 +294,6 @@ pub async fn run_once_report(
         approver, steering, cancel,
     )
     .await
-}
-
-/// One image read from disk, waiting to be attached to the user message.
-///
-/// The bytes are here rather than in `mentions` because reading a file is the
-/// caller's job: that crate stays unable to touch a session or a database.
-pub struct PendingImage {
-    pub mime: String,
-    pub name: String,
-    pub data: Vec<u8>,
-}
-
-/// Reads the bytes behind mention images, naming any that cannot be read.
-///
-/// One reader for every path that can attach an image — a typed turn, a `/skill`
-/// invocation, a composed prompt — so the caps, the warnings and the caption
-/// cannot drift between them.
-pub fn load_pending_images(
-    images: &[app::mentions::ImageRef],
-    observer: &mut dyn ChatObserver,
-) -> Vec<PendingImage> {
-    let (pending, warnings) = read_pending_images(images);
-    for warning in warnings {
-        observer.warning(&warning);
-    }
-    pending
-}
-
-/// The same read, with its warnings returned instead of reported.
-///
-/// The TUI has no `ChatObserver` at this point in a skill invocation — it reports
-/// through `Update` — so the split lets both front ends share one reader.
-pub fn read_pending_images(images: &[app::mentions::ImageRef]) -> (Vec<PendingImage>, Vec<String>) {
-    let mut pending = Vec::with_capacity(images.len());
-    let mut warnings = Vec::new();
-    for image in images {
-        match fs::read(&image.path) {
-            Ok(data) => pending.push(PendingImage {
-                mime: image.mime.clone(),
-                name: image.display.clone(),
-                data,
-            }),
-            Err(error) => warnings.push(format!(
-                "could not read image '{}': {}",
-                image.display, error
-            )),
-        }
-    }
-    (pending, warnings)
 }
 
 /// Appends an already-composed user message and runs the turn over it.
