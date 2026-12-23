@@ -515,8 +515,10 @@ impl std::fmt::Display for PayloadError {
 ///
 /// `started` is the whole safety argument for retrying: an error event that arrives
 /// **before any delta** lost nothing, so a `429`/`5xx` is the same transient failure
-/// the status line would have produced; once output has been forwarded a second
-/// attempt would duplicate it, so the identical event is reported as malformed.
+/// the status line would have produced, and a status-less gateway error (for example
+/// `{"type":"upstream_error","message":"Upstream request failed"}`) is treated the
+/// same way. Once output has been forwarded a second attempt would duplicate it, so
+/// the identical event is reported as malformed.
 pub(crate) fn payload_failure(error: PayloadError, started: bool) -> Failure {
     match error {
         PayloadError::Malformed(detail) => Failure::malformed(detail),
@@ -529,6 +531,14 @@ pub(crate) fn payload_failure(error: PayloadError, started: bool) -> Failure {
                 Err(_) => Failure::malformed(format!("Stream returned an error ({code}): {body}")),
             }
         }
+        // Gateways often emit an error event with no numeric status and no accepted
+        // vocabulary. Before any delta it is safe to re-issue, and these "Upstream
+        // request failed" frames are overwhelmingly transient. Once output started,
+        // keep it malformed so the partial reply is never duplicated.
+        PayloadError::Provider {
+            status: None,
+            body,
+        } if !started => Failure::interrupted(format!("Stream returned an error: {body}"), false),
         PayloadError::Provider { status, body } => Failure::malformed(match status {
             Some(code) => format!("Stream returned an error ({code}): {body}"),
             None => format!("Stream returned an error: {body}"),

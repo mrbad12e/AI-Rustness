@@ -72,6 +72,51 @@ fn a_client_error_event_is_permanent() {
     assert!(!failure.is_retryable());
 }
 
+
+#[test]
+fn a_status_less_streamed_error_before_any_delta_is_retryable() {
+    let failure = payload_failure(
+        PayloadError::Provider {
+            status: None,
+            body: "Upstream request failed".to_string(),
+        },
+        false,
+    );
+    assert!(
+        matches!(
+            failure,
+            Failure::StreamInterrupted {
+                received_output: false,
+                ..
+            }
+        ),
+        "{failure:?}"
+    );
+    assert!(
+        failure.is_retryable(),
+        "an upstream stream error before its first token must be retried"
+    );
+    let message = failure.message("chat request");
+    assert!(message.contains("Upstream request failed"), "{message}");
+    assert!(
+        crate::retry::is_retryable_failure(&message),
+        "a delegation must also see the flattened message as retryable: {message}"
+    );
+}
+
+#[test]
+fn a_status_less_streamed_error_after_output_is_never_retried() {
+    let failure = payload_failure(
+        PayloadError::Provider {
+            status: None,
+            body: "Upstream request failed".to_string(),
+        },
+        true,
+    );
+    assert!(!failure.is_retryable());
+    assert!(matches!(failure, Failure::Malformed { .. }), "{failure:?}");
+}
+
 #[test]
 fn a_status_is_read_from_where_the_providers_actually_put_it() {
     // Gemini / proxies: a numeric `code` inside the error object.

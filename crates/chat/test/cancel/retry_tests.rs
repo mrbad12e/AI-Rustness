@@ -335,6 +335,138 @@ fn serve_reset_before_any_delta(
     (format!("http://{address}"), hits)
 }
 
+
+/// Serves an OpenAI SSE stream whose first `fails` replies are a status-less
+/// provider error event, then one good streamed reply.
+///
+/// This is the shape xingchi and similar relays send: HTTP `200`,
+/// `text/event-stream`, no deltas, then
+/// `data: {"error":{"message":"Upstream request failed","type":"upstream_error"}}`.
+/// The gateway supplies no numeric status, so the failure used to land in
+/// `Failure::Malformed` and the turn stopped immediately with "Unreadable chat
+/// request". Before any delta nothing was shown, so the retry policy must treat it
+/// like any other transient pre-output stream failure.
+fn serve_stream_error_then_succeed(
+    fails: usize,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let upstream_error =
+        "data: {\"error\":{\"message\":\"Upstream request failed\",\"type\":\"upstream_error\"}}\n\n";
+    let recovered = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buffer = [0u8; 8192];
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    let _ = String::from_utf8_lossy(&buffer[..read]);
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    let body = if n < fails { upstream_error } else { recovered };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    (format!("http://{address}"), hits)
+}
+
+/// A status-less provider error frame before any delta is retried and recovered.
+#[tokio::test]
+async fn a_stream_error_before_any_output_is_retried_and_the_turn_recovers() {
+    use std::sync::atomic::Ordering;
+
+    let (base_url, hits) = serve_stream_error_then_succeed(1);
+
+    let db = std::env::temp_dir().join(format!(
+        "chat-retry-stream-error-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut store = store::Store::open(&db).unwrap();
+    let _cleanup = ScratchDb(db);
+
+    let options = SessionOptions::from_json(r#"{"stream":true}"#);
+    let mut session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &[],
+            ..store::NewSession::default()
+        })
+        .unwrap();
+
+    let mut history = vec![ChatMessage::new(Role::USER, "go")];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    let mut observer = RecordingObserver::default();
+    let mut approver = permissions::DenyApprover;
+    let report = run_turn(
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await
+    .expect("a retried turn is not an error");
+
+    assert!(
+        report.failure.is_none(),
+        "the upstream error before output must be retried: {:?}",
+        report.failure
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "the request must have been sent twice: once errored, once recovered"
+    );
+
+    let loaded = store.load_session(&session.id).unwrap();
+    let assistant: Vec<&str> = loaded
+        .messages
+        .iter()
+        .filter(|message| message.role == "assistant")
+        .filter_map(|message| message.content.as_deref())
+        .collect();
+    assert_eq!(assistant, vec!["recovered"]);
+}
+
 /// A connection reset while reading the body — before any delta — is retried.
 ///
 /// This is the other half of [`a_throttled_request_is_retried_and_the_turn_recovers`]:
