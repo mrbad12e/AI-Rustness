@@ -34,6 +34,11 @@
 
 ## Shared runtime operations
 
+The TUI colors bash requests and output yellow while running, green on success,
+and red on failure. Preview expansion/collapse notes keep the surrounding tool
+background. Bash failure reports (nonzero exit status or signal termination) are
+shown in red even when the tool result's error flag is unset, including on replay.
+
 The main execution paths already converge on `chat::run_turn` rather than owning
 separate tool loops. Keep the frontend adapters thin and preserve these intentional
 differences when changing the use-case seams:
