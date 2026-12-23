@@ -11,10 +11,10 @@ pub struct PathRules {
 ///
 /// Built-in tools come first: reads and the TODO list are allowed, whole-file writes and
 /// edits ask, and the shell is gated per program — the replacements for the built-ins
-/// (`sed`, `cat`, `grep`, `find`, `ls`, ...) are denied while `git` and the basic shell
-/// commands stay usable. Builds and language runtimes (`cargo`, `rustc`, `python3`) are
-/// deliberately not allowlisted and so ask. `web_fetch`/`web_search` get network access;
-/// the shell stays network-isolated.
+/// (`sed`, `cat`, `grep`, `find`, `ls`, ...) are denied while the basic shell commands
+/// stay usable. Builds, language runtimes (`cargo`, `rustc`, `python3`) and version
+/// control (`git`) are deliberately not allowlisted and so ask. `web_fetch`/`web_search`
+/// get network access; the shell stays network-isolated.
 ///
 /// The launch directory and `/tmp` are part of the read/write grant, because the sandbox
 /// already makes both writable — a leading `deny_read("/**")` denied `write_file` to
@@ -133,11 +133,12 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
 
 /// The shell command list the default profile and a swarm worker share.
 ///
-/// The replacement programs are denied, the basic shell and version-control commands are
-/// allowed, and everything else asks. A worker has no approver, so an `ask` is a refusal
-/// there; the same list therefore says "these commands are available unattended" while
-/// leaving a language runtime out of the read-only surface. One function rather than two
-/// lists so `default_session_rules` and `scope::Compiled::rules` cannot drift.
+/// The replacement programs are denied, the basic shell commands are allowed, and
+/// everything else asks. A worker has no approver, so an `ask` is a refusal there; the
+/// same list therefore says "these commands are available unattended" while leaving a
+/// language runtime and version control out of the read-only surface. One function
+/// rather than two lists so `default_session_rules` and `scope::Compiled::rules` cannot
+/// drift.
 ///
 /// Order is the policy, first match wins: the denies precede the allows, and
 /// `ask_command("*")` is last.
@@ -165,8 +166,8 @@ pub fn basic_command_rules() -> Vec<Rule> {
         Rule::allow_command("uniq"),
         Rule::allow_command("cut"),
         Rule::allow_command("tr"),
-        // Version control stays usable; builds and language runtimes do not.
-        Rule::allow_command("git"),
+        // Version control is not part of the basic profile either: `git` can write to
+        // the working tree and to history, so it asks like a language runtime.
         Rule::allow_command("cd"),
         Rule::allow_command("pwd"),
         Rule::allow_command("echo"),

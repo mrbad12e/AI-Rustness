@@ -53,7 +53,6 @@ pub(super) fn default_permissions() -> Vec<Rule> {
         Rule::allow_read("*.md"),
         Rule::allow_read("*.toml"),
         Rule::allow_write("src/**"),
-        Rule::allow_command("git"),
         Rule::ask_command("*"),
         Rule::allow_read("todo:todos"),
         Rule::allow_write("todo:todos"),

@@ -1468,14 +1468,16 @@ const SYSTEM_LINKS: &[&str] = &["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/l
 /// Programs the default profile allows without asking.
 ///
 /// Their resolved directories are mounted read-only when they live outside the
-/// system tree. `git` is the reason this exists: a source install can sit in a
-/// commands in the default profile, including the `system-cmd` inspection
-/// utilities. `uname` and `df` live under the mounted `/usr` system root on
-/// supported Linux installations, so they require no custom-prefix mount.
+/// system tree, because a source install can sit in a custom prefix — the case this
+/// exists for. The list is the default profile's basic commands, including the
+/// `system-cmd` inspection utilities. `uname` and `df` live under the mounted `/usr`
+/// system root on supported Linux installations, so they require no custom-prefix
+/// mount. `git` is deliberately absent: it is no longer allowlisted, and an approved
+/// `git` from a custom prefix needs `request_access` like any other granted program.
 #[cfg(target_os = "linux")]
 const ALLOWED_PROGRAMS: &[&str] = &[
-    "git", "pwd", "echo", "printf", "test", "true", "false", "head", "tail", "wc", "sort", "uniq",
-    "cut", "tr", "uname", "df",
+    "pwd", "echo", "printf", "test", "true", "false", "head", "tail", "wc", "sort", "uniq", "cut",
+    "tr", "uname", "df",
 ];
 
 /// Builds the read-only skeleton of the sandbox root.
@@ -1508,12 +1510,11 @@ fn bind_system_roots(cmd: &mut Command) {
 }
 
 /// Mounts the directories of allow-listed programs that live outside the system
-/// tree (a custom `git` prefix is the common case).
+/// tree (a toolchain install in a custom prefix is the common case).
 ///
-/// A `bin`/`sbin` directory is represented by its parent prefix, because a git
-/// installed at `<prefix>/bin/git` reads `<prefix>/libexec/git-core` and
-/// `<prefix>/share`; binding only the binary would make `git --version` work and
-/// a subcommand fail.
+/// A `bin`/`sbin` directory is represented by its parent prefix, because a program
+/// installed at `<prefix>/bin/x` may read `<prefix>/libexec` and `<prefix>/share`;
+/// binding only the binary would make `x --version` work and a subcommand fail.
 #[cfg(target_os = "linux")]
 fn bind_allowed_programs(cmd: &mut Command) {
     let Some(path) = std::env::var_os("PATH") else {

@@ -185,9 +185,9 @@ impl Compiled {
     /// relative twin is what lets a model name `src/main.rs`, since glob matching
     /// is textual. Putting the twin *behind* the deny is what keeps it from also
     /// matching `/etc/passwd`. The shell surface is the shared
-    /// [`basic_command_rules`], so a worker without a named agent can run
-    /// `git diff` and the basic shell commands instead of having every command
-    /// refused by the default-deny command axis.
+    /// [`basic_command_rules`], so a worker without a named agent can run the
+    /// basic shell commands instead of having every command refused by the
+    /// default-deny command axis.
     pub fn rules(&self) -> Vec<Rule> {
         let root = self.root.display().to_string();
         let mut rules = match self.capability {

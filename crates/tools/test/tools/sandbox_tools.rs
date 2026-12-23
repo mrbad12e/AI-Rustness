@@ -320,8 +320,8 @@ fn the_sandbox_cannot_read_the_harness_process_environment() {
 }
 
 /// The whitelist root must not break the toolchain: `cargo`/`rustc` live in
-/// `CARGO_HOME`/`RUSTUP_HOME` (often outside `$HOME`), and `git` may be a
-/// custom prefix. Losing them would make the default profile unusable.
+/// `CARGO_HOME`/`RUSTUP_HOME` (often outside `$HOME`). Losing them would make the
+/// default profile unusable.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_sandbox_keeps_the_allowlisted_toolchain_usable() {
@@ -332,20 +332,6 @@ fn the_sandbox_keeps_the_allowlisted_toolchain_usable() {
     let cargo = sandbox::run_command("sh", &["-c", "cargo --version"])
         .expect("cargo must remain usable inside the confined sandbox");
     assert!(cargo.contains("cargo"), "{cargo}");
-
-    // `git` is allow-listed without a prompt; only check when the host has it.
-    let has_git = std::env::var_os("PATH")
-        .map(|path| {
-            std::env::split_paths(&path)
-                .map(|dir| dir.join("git"))
-                .any(|candidate| candidate.is_file())
-        })
-        .unwrap_or(false);
-    if has_git {
-        let git = sandbox::run_command("sh", &["-c", "git --version"])
-            .expect("git must remain usable inside the confined sandbox");
-        assert!(git.contains("git version"), "{git}");
-    }
 }
 
 #[test]

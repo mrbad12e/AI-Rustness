@@ -173,7 +173,7 @@ ask beats allow**. The `BashVerdict` it returns also carries `denied`: the
 programs inside the line that were refused outright. The refusal message needs
 that, because a denied `ls` and a session with no `bash` tool at all both look
 like "permission denied: command ls" otherwise — and the model was told "shell
-commands are denied in this session" while `cd`, `echo` and `git` worked.
+commands are denied in this session" while `cd`, `echo` and `pwd` worked.
 
 This is what makes the profile usable. A single rule `deny_command("sed")`
 catches all of these:
@@ -200,8 +200,8 @@ exactly what `a` will store.
 
 ### Pipelines: a downstream filter does not veto the line
 
-Combining verdicts naively made `git diff 2>&1 | tail -5` a denial, because
-`tail` was denied even though `git` was allowed and the model only wanted to
+Combining verdicts naively made `echo diff 2>&1 | tail -5` a denial, because
+`tail` was denied even though `echo` was allowed and the model only wanted to
 trim the output. A filter at the end of a pipe is not a file read, so its
 read-replacement rule is skipped when:
 
@@ -391,12 +391,13 @@ Denied, because a built-in does it better and safer:
 
 Allowed as basic shell tooling, including the `basic-cmd` pack conveniences:
 
-`git`, `cd`, `pwd`, `echo`, `printf`, `test`, `true`, `false`, `[`, `head`,
+`cd`, `pwd`, `echo`, `printf`, `test`, `true`, `false`, `[`, `head`,
 `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`.
 
 The reviewed `system-cmd` pack adds `uname` and `df` for read-only system
 inspection. These program-level allows are convenience defaults, not a shell-level
-security boundary. Other commands—including mixed-purpose programs such as `ip`—
+security boundary. Other commands—including mixed-purpose programs such as `ip`,
+and version control (`git`), which can write to the working tree and to history—
 continue to ask. See [`tool-packs.md`](tool-packs.md) for the rationale and
 catalog policy.
 
@@ -484,7 +485,6 @@ each rule toggleable between allow and deny:
 | read `*.md` | allow |
 | read `*.toml` | allow |
 | write `src/**` | allow |
-| command `git` | allow |
 | command `*` | ask |
 | read `todo:todos` | allow |
 | write `todo:todos` | allow |

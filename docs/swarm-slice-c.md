@@ -42,8 +42,8 @@ A worker is **a session plus a row**, per (run, role):
   write scope. The compile also carries the default profile's read shape (bare root,
   absolute subtree, relative `**` behind a `/**` deny) and its
   `permissions::basic_command_rules`, so a task with no named agent is not left unable
-  to list the project or run `git diff`. When the task names an installed agent, that
-  agent file's `permissions` are composed with the orchestrator's denies by
+  to list the project or run the basic shell commands. When the task names an installed
+  agent, that agent file's `permissions` are composed with the orchestrator's denies by
   `permissions::bounded_rules` and become the read/command surface; the capability
   still bounds the offered tools.
 - One worker holds at most one task at a time. Two parallel tasks for one role means two

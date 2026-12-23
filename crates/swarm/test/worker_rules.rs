@@ -91,8 +91,14 @@ fn without_an_agent_the_capability_rules_read_and_run_basic_commands() {
         policy.allows(&Action::read_file(root())).unwrap(),
         Verdict::Allowed
     );
+    // The compiled shell list is the default profile's, and version control is no
+    // longer on it — so an unattended worker cannot run `git` at all.
     assert_eq!(
         policy.allows_bash("git status").unwrap().verdict,
+        Verdict::Ask
+    );
+    assert_eq!(
+        policy.allows_bash("echo hi").unwrap().verdict,
         Verdict::Allowed
     );
     // The relative twin sits behind the blanket deny, so it cannot reach outside
@@ -125,7 +131,7 @@ fn without_an_agent_the_capability_rules_read_and_run_basic_commands() {
 }
 
 #[test]
-fn a_named_agent_can_read_relatively_list_the_root_and_run_git() {
+fn a_named_agent_can_read_relatively_list_the_root_and_allow_git_itself() {
     let parent = parent();
     let (rules, offered) = attempt_policy(
         Capability::RepoReadonly,
@@ -145,6 +151,8 @@ fn a_named_agent_can_read_relatively_list_the_root_and_run_git() {
         policy.allows(&Action::read_file(root())).unwrap(),
         Verdict::Allowed
     );
+    // `git` is no longer in the default profile, so it works here only because the
+    // named profile allowlists it — the case a persona file exists for.
     assert_eq!(
         policy.allows_bash("git diff -- src").unwrap().verdict,
         Verdict::Allowed
