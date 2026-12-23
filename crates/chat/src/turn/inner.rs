@@ -471,11 +471,7 @@ pub(super) async fn run_turn_inner<'a>(
             // historical behavior). Otherwise the policy is evaluated on two axes:
             // whether this tool may run, and what the call touches.
             let list_dir_access_request = tool_name == "list_dir"
-                && access_grant_for_list_dir(&args).is_some_and(|grant| {
-                    !already_granted(&grant)
-                        && !grant.path.starts_with("/tmp/")
-                        && grant.path != "/tmp"
-                });
+                && list_dir_needs_access(session, &args);
             let delegated = tool_name == SUBAGENT_TOOL;
             // MCP tools are the only names in the `mcp__` namespace; built-ins are all
             // bare snake_case. The alias is local only — `hub.call` looks it up and

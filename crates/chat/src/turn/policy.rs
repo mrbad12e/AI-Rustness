@@ -298,12 +298,36 @@ pub(crate) fn access_grant_for_list_dir(args: &Value) -> Option<AccessGrant> {
     Some(AccessGrant::read(canonical.to_string_lossy().to_string()))
 }
 
-/// True when an existing grant already covers `wanted`, so asking again would
-/// only cost the user another prompt.
-pub(crate) fn already_granted(wanted: &AccessGrant) -> bool {
-    tools::sandbox::access_grants()
+/// True when a `list_dir` call is a request for read access to a directory the session
+/// does not already have.
+///
+/// A `list_dir` on something outside the launch directory is how a model asks for a read
+/// grant: the default profile denies those paths, and this turns that denial into a
+/// question the user can answer. What it must *not* do is ask about a directory the
+/// session's rules already allow — the launch directory, the user's project grants, `/tmp`
+/// — because that put an approval pane in front of the first `list_dir` of nearly every
+/// session, asking the user to approve reading the project they had just launched the
+/// harness in.
+pub(crate) fn list_dir_needs_access(session: &Session, args: &Value) -> bool {
+    let Some(grant) = access_grant_for_list_dir(args) else {
+        // Not a directory that could be granted (a file, `/`, a missing path): the tool
+        // reports that itself, and a prompt would ask for access that cannot help.
+        return false;
+    };
+    // `/tmp` is part of the default profile, so a grant for it would only be noise.
+    if grant.path == "/tmp" || grant.path.starts_with("/tmp/") {
+        return false;
+    }
+    if tools::sandbox::access_grants()
         .iter()
-        .any(|grant| grant.covers(wanted))
+        .any(|existing| existing.covers(&grant))
+    {
+        return false;
+    }
+    policy_for_session(session)
+        .allows(&Action::read_file(&grant.path))
+        .unwrap_or(Verdict::Denied)
+        != Verdict::Allowed
 }
 
 /// The result written for a tool call that a cancelled turn does not run.

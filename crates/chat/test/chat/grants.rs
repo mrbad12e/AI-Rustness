@@ -81,6 +81,67 @@ fn an_unrestricted_list_dir_can_request_read_access_inline() {
 }
 
 #[test]
+fn listing_the_launch_directory_does_not_prompt() {
+    use crate::turn::list_dir_needs_access;
+    use permissions::AccessGrant;
+
+    // Regression: every `list_dir` was treated as a directory request, so the first
+    // call in a fresh session asked the user to approve reading the very project
+    // they launched the harness in — a prompt nobody could answer usefully, since
+    // that read is already part of the session's rules.
+    let launch = std::env::current_dir().expect("a launch directory");
+    let launch = launch.canonicalize().unwrap_or(launch);
+    let launch = launch.to_string_lossy().to_string();
+    let cwd = launch.clone();
+    let mut session = session_at(&cwd, "You are a test.");
+    session.permissions = permissions::default_session_rules(&cwd);
+    tools::sandbox::set_access_grants(Vec::new());
+
+    let args = serde_json::json!({ "path": launch });
+    assert!(
+        !list_dir_needs_access(&session, &args),
+        "the launch directory is part of the session's own rules"
+    );
+    // The pathless and relative spellings name the same directory.
+    assert!(!list_dir_needs_access(&session, &serde_json::json!({})));
+    assert!(!list_dir_needs_access(
+        &session,
+        &serde_json::json!({ "path": "crates" })
+    ));
+    // `/tmp` is granted by the default profile.
+    assert!(!list_dir_needs_access(
+        &session,
+        &serde_json::json!({ "path": "/tmp" })
+    ));
+    // A file, or `/`, is the tool's own error to report, not a permission question.
+    assert!(!list_dir_needs_access(
+        &session,
+        &serde_json::json!({ "path": format!("{launch}/Cargo.toml") })
+    ));
+    assert!(!list_dir_needs_access(
+        &session,
+        &serde_json::json!({ "path": "/" })
+    ));
+
+    // A directory outside every root is a request.
+    let outside =
+        std::path::PathBuf::from("/var/tmp").join(format!("chat-outside-{}", std::process::id()));
+    std::fs::create_dir_all(&outside).unwrap();
+    let _cleanup = TempDir(outside.clone());
+    let outside_args = serde_json::json!({ "path": outside.to_string_lossy() });
+    assert!(
+        list_dir_needs_access(&session, &outside_args),
+        "a directory the session may not read is what the question is for"
+    );
+    // ... unless a grant already covers it.
+    tools::sandbox::set_access_grants(vec![AccessGrant::read(
+        outside.to_string_lossy().to_string(),
+    )]);
+    assert!(!list_dir_needs_access(&session, &outside_args));
+    tools::sandbox::set_access_grants(Vec::new());
+}
+
+#[test]
 fn a_tilde_path_is_judged_as_the_home_directory_it_names() {
     use crate::turn::{action_for_tool, with_resolved_paths};
     use permissions::{Policy, Rule, Verdict};

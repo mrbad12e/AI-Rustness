@@ -620,10 +620,16 @@ user approved. The two `canonicalize` failures are reported differently on
 purpose: `EACCES` means the directory may well exist, so telling the model to
 "name an existing directory" would send it retrying the same path forever.
 
-`request_access` is the one tool that **forces an approval even on an
-unrestricted session** — the request *is* the consent question. A path already
-covered by an existing grant is not asked again; malformed arguments fall
-through to the tool's own error instead of prompting.
+`list_dir` on a directory the session's rules do **not** allow is how a model asks
+for a read grant: the turn loop shows the resolved directory and, on `a`/`p`,
+records a read-only [`AccessGrant`](#directory-grants) for it. The question is
+only asked when the answer could change something — a directory the rules
+already allow (the launch directory, `/tmp`, an existing grant) is listed
+without a pane, because otherwise the first `list_dir` of a fresh session asked
+the user to approve reading the project they had just launched the harness in.
+
+A path already covered by an existing grant is not asked again; malformed
+arguments fall through to the tool's own error instead of prompting.
 
 ### Where grants live
 

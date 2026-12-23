@@ -92,7 +92,7 @@ pub fn tools() -> &'static [ToolSpec] {
 			),
 			ToolSpec::new(
 				"list_dir",
-				"List directory entries, optionally recursively. If the directory is outside the current read permissions, this call can ask the user to approve read-only listing access before it runs.",
+				"List directory entries, optionally recursively. A directory outside the current read permissions asks the user to approve read-only listing access before it runs; the launch directory, `/tmp` and directories already granted are listed without asking.",
 				json!({"type":"object","properties":{"path":{"type":"string","description":"Directory to list. Defaults to \".\"."},"recursive":{"type":"boolean","description":"Recurse into subdirectories. Defaults to false."},"max_depth":{"type":"integer","description":"Maximum recursion depth when recursive. Defaults to 8."},"include_hidden":{"type":"boolean","description":"Include entries whose name starts with a dot. Defaults to false."},"max_results":{"type":"integer","description":"Maximum entries to return. Defaults to 500."}},"required":[],"additionalProperties":false}),
 			),
 			ToolSpec::new(
