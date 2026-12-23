@@ -150,17 +150,14 @@ pub(crate) fn policy_for_session(session: &Session) -> Policy {
             rules.push(Rule::allow_write(format!("{path}/**")));
         }
     }
-    // 2. The project's file may only narrow, so its rules go here: ahead of the
-    //    profile so they can beat its catch-all, behind the vault so they cannot grant
-    //    anything back.
+    // 2. Project rules and approvals go after the vault, but before the profile's
+    //    catch-all rules. This lets project denies narrow policy without allowing
+    //    grants to reopen the protected credential directory.
     rules.extend(project_settings(session).rules());
-    // 3. The user's approvals, which *do* grant. They sit behind the vault for the same
-    //    reason, and ahead of the profile so an approved program stops asking.
     // A worker's attempt is its entire allowance: project approvals must not precede
     // its tool deny or restore grants from a different session.
     if !session.agent.starts_with("swarm-worker:") {
         rules.extend(project_approvals(session));
-        rules.extend(user_approvals(session).allow.iter().cloned());
     }
     // 4. The profile itself.
     rules.extend(session.permissions.iter().cloned());
@@ -201,10 +198,7 @@ fn project_approval_cache() -> &'static Mutex<HashMap<String, Vec<Rule>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Both settings files for one working directory, read once.
-///
-/// The project file is a repository's opinion and the approvals file is the user's;
-/// they are cached together because every policy build needs both.
+/// The project settings file for one working directory, read once.
 #[derive(Default)]
 struct CachedSettings {
     project: permissions::Settings,
@@ -219,8 +213,8 @@ pub(crate) fn user_approvals(session: &Session) -> permissions::Settings {
     settings_for(&session.cwd).1
 }
 
-/// The directory grants that apply to one turn: the session's own, plus the user's
-/// project-level grants from `~/.agents/projects/<key>.json`.
+/// The directory grants that apply to one turn: the session's own, plus project-level
+/// grants from `<cwd>/.agents/settings.json`.
 ///
 /// `run_turn_inner` installs this in the sandbox registry at the start of every turn,
 /// which is what makes `policy_for_session` add the matching path rules. Merging here
@@ -251,7 +245,7 @@ pub(crate) fn project_settings(session: &Session) -> permissions::Settings {
     settings_for(&session.cwd).0
 }
 
-/// The project settings and the user's approvals, in that order.
+/// Loads the project settings file once per working directory.
 fn settings_for(cwd: &str) -> (permissions::Settings, permissions::Settings) {
     let cache = settings_cache();
     if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(cwd) {
@@ -261,7 +255,7 @@ fn settings_for(cwd: &str) -> (permissions::Settings, permissions::Settings) {
     // held across I/O.
     let files = permissions::ProjectSettings::new(std::path::Path::new(cwd));
     let project = files.load_project();
-    let user = files.load_user();
+    let user = project.clone();
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     let entry = guard.entry(cwd.to_string()).or_insert_with(|| {
         Arc::new(CachedSettings {

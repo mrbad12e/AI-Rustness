@@ -357,7 +357,7 @@ For anything outside the project and `/tmp`, the intended path is the model's
 3. Answers:
    - `y` — this turn only (in memory),
    - `a` — this session (stored on the session row),
-   - `p` — this project (`~/.agents/projects/<hash>.json`, every session in
+   - `p` — this project (`<cwd>/.agents/settings.json`, every session in
      that working directory),
    - `n` / Esc — deny.
 4. After approval both work: `bash` gets `--bind`/`--ro-bind`; the built-in file

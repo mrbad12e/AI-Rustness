@@ -32,7 +32,7 @@ pub use rules::{
     ProjectSettings, Rule, Settings, VAULT_DIR_SUFFIX, basic_command_rules, bounded_rules,
     default_session_rules, expand_tilde, home_dir, load_settings, load_user_approvals,
     parse_programs, path_for, record_access_grant, record_allowance, resolve_path,
-    scoped_path_rules, skill_read_rules, user_approval_path, user_approval_root, vault_rules,
+    scoped_path_rules, skill_read_rules, user_approval_path, vault_rules,
 };
 
 /// Result of a permission check.

@@ -15,18 +15,9 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     ));
     let _dir_cleanup = ScratchDir(project.clone());
     std::fs::create_dir_all(&project).unwrap();
-    // The approvals file lives under `$HOME` by design, so point it inside this
-    // test's scratch directory: writing to the real home is both a side effect
-    // and, under the harness's own sandbox, read-only.
-    let approvals = project.join("approvals");
-    std::fs::create_dir_all(&approvals).unwrap();
-    // SAFETY: `set_var` is unsafe only because it races with concurrent readers.
-    // Nothing else in this process reads this variable, and the test owns it.
-    unsafe { std::env::set_var("MY_RUST_HARNESS_APPROVALS", &approvals) };
-
     // A directory outside the launch directory, requested through the same
     // "allow for this project" answer. The grant has no `Rule` representation,
-    // so it exercises the `access` half of the approvals file.
+    // so it exercises the `access` field in project settings.
     let external = std::path::PathBuf::from("/var/tmp").join(format!("chat-external-{}", std::process::id()));
     let _external_cleanup = ScratchDir(external.clone());
     std::fs::create_dir_all(&external).unwrap();
@@ -103,9 +94,7 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
         "both the program and list_dir should have asked"
     );
 
-    // The approval was recorded in the *user's* file, not in the repository's:
-    // `git checkout .` must not be able to revoke it, and a colleague must not
-    // inherit it.
+    // The approval was recorded in the project's local settings file.
     let approval = permissions::user_approval_path(&project);
     let written =
         std::fs::read_to_string(&approval).expect("answering `project` must record the approval");
@@ -123,10 +112,7 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
         "a project grant must not be written to the session row: {:?}",
         session.sandbox_grants
     );
-    assert!(
-        !project.join(".agents/settings.json").exists(),
-        "nothing may be written into the repository on the user's behalf"
-    );
+    assert!(approval.starts_with(project.join(".agents")));
 
     // Next session: no prompt for `bun` any more.
     crate::turn::forget_project_settings(project.to_str().unwrap());

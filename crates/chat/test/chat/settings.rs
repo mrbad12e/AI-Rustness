@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn a_project_settings_file_can_deny_and_ask_but_never_grant() {
+fn project_settings_deny_ask_and_allow_are_applied_in_order() {
     use crate::turn::policy_for_session;
     use permissions::{Action, Verdict};
 
