@@ -1,29 +1,27 @@
-//! Slice C's durable work: workers, tasks and attempts, plus the per-provider
-//! in-flight cap.
+//! Durable swarm work: workers, tasks and attempts, plus the per-provider in-flight cap.
 //!
-//! The statuses are typed for the same reason [`crate::SwarmStatus`] is: the run is a
-//! state machine, and a state the code cannot name is one the scheduler would have to
-//! guess about. The columns stay `TEXT` with no `CHECK`, because every writer takes the
-//! enum and rebuilding a cascading table for a constraint the API already holds is the
-//! worse trade.
+//! The statuses are typed for the same reason [`crate::SwarmStatus`] is: the run is a state
+//! machine, and a state the code cannot name is one the scheduler would have to guess about.
+//! The columns stay `TEXT` with no `CHECK`, because every writer takes the enum and rebuilding
+//! a cascading table for a constraint the API already holds is the worse trade.
 //!
 //! Two facts shape the API:
 //!
 //! - **A worker is a session plus a row.** [`Store::ensure_worker`] creates the row and
-//!   [`Store::set_worker_session`] binds the session the scheduler materialised, which
-//!   is why a row may be `queued` with an empty `session_id` — that is the window
-//!   between `spawn` and the scheduler's next pass.
-//! - **The slot count is recomputed, never trusted.** `swarm_provider_slots` exists so a
-//!   queued worker can be reasoned about without a scan; [`Store::recompute_provider_slots`]
-//!   rewrites it from `swarm_attempts` on every scheduler pass, so a crash cannot leave
-//!   a phantom in-flight count behind.
+//!   [`Store::set_worker_session`] binds the session the scheduler materialised, which is why
+//!   a row may be `queued` with an empty `session_id` — that is the window between `spawn` and
+//!   the scheduler's next pass.
+//! - **The slot count is recomputed, never trusted.** `swarm_provider_slots` exists so a queued
+//!   worker can be reasoned about without a scan;
+//!   [`Store::recompute_provider_slots`] rewrites it from `swarm_attempts` on every scheduler
+//!   pass, so a crash cannot leave a phantom in-flight count behind.
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::connection::Store;
 
-/// A worker's lifecycle, as `docs/swarm-slice-c.md` §4 draws it.
+/// A worker's lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerStatus {
     /// Waiting for a provider slot; `queued_for` names the provider.
@@ -54,8 +52,8 @@ impl WorkerStatus {
         matches!(self, Self::Done | Self::Failed)
     }
 
-    /// The transitions §4 permits. `idle -> queued` is the provider queue: a worker
-    /// that cannot start because its account is at the cap is visibly queued, naming
+    /// The transitions the state machine permits. `idle -> queued` is the provider queue: a
+    /// worker that cannot start because its account is at the cap is visibly queued, naming
     /// the provider, rather than looking idle while nothing happens.
     pub fn can_transition_to(self, next: Self) -> bool {
         match self {
@@ -96,8 +94,8 @@ impl std::fmt::Display for WorkerStatus {
     }
 }
 
-/// A task's lifecycle. `ready` exists so "the plan allows it" and "the runtime started
-/// it" stay different facts: a task blocked on the exclusive marker is visibly ready.
+/// A task's lifecycle. `ready` exists so "the plan allows it" and "the runtime started it" stay
+/// different facts: a task blocked on the exclusive marker is visibly ready.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
     Pending,
@@ -171,8 +169,8 @@ impl std::fmt::Display for TaskStatus {
     }
 }
 
-/// One attempt's lifecycle. `sleeping` is a finished turn waiting on a wake condition;
-/// the same row returns to `running` when the scheduler wakes it.
+/// One attempt's lifecycle. `sleeping` is a finished turn waiting on a wake condition; the same
+/// row returns to `running` when the scheduler wakes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttemptStatus {
     Running,
@@ -199,9 +197,9 @@ impl AttemptStatus {
 
     pub fn can_transition_to(self, next: Self) -> bool {
         match self {
-            // A completed turn that is woken is the same attempt row: the session is
-            // resumed from stored history, so "a second attempt" would lose which
-            // worker context produced the result.
+            // A completed turn that is woken is the same attempt row: the session is resumed
+            // from stored history, so "a second attempt" would lose which worker context
+            // produced the result.
             Self::Running => matches!(
                 next,
                 Self::Sleeping | Self::Completed | Self::Failed | Self::Cancelled
@@ -262,16 +260,16 @@ pub struct SwarmTask {
     pub brief: String,
     pub acceptance: Vec<String>,
     pub role: String,
-    /// The installed agent the plan named, or empty. The worker's policy comes from
-    /// this profile, so losing it at the task level would silently fall back to the
-    /// bare capability rules.
+    /// The installed agent the plan named, or empty. The worker's policy comes from this
+    /// profile, so losing it at the task level would silently fall back to the bare capability
+    /// rules.
     pub agent: String,
-    /// The saved provider the plan named for this task, or empty when it named none.
-    /// The scheduler prefers it when it creates the role's worker, so a plan's choice
-    /// of endpoint survives into the attempt.
+    /// The saved provider the plan named for this task, or empty when it named none. The
+    /// scheduler prefers it when it creates the role's worker, so a plan's choice of endpoint
+    /// survives into the attempt.
     pub provider: String,
-    /// The model the plan named for this task, or empty. Meaningful only beside
-    /// `provider`; the validator refuses a model with no provider.
+    /// The model the plan named for this task, or empty. Meaningful only beside `provider`;
+    /// the validator refuses a model with no provider.
     pub model: String,
     /// The `capability_profile` spelling.
     pub capability: String,
@@ -423,11 +421,11 @@ const ATTEMPT_COLUMNS: &str = "id, run_id, task_id, worker_id, session_id, statu
 impl Store {
     /// The worker for `role` in this run, creating a `queued` row when none exists.
     ///
-    /// This is the one entry point `spawn` and the scheduler share, and it is why a
-    /// model's tool call cannot become a second scheduler: it may ask for a role, not
-    /// assign a task or change a status. The row is created with no `session_id` —
-    /// the scheduler materialises the session on its next pass, because credentials
-    /// and prompts are the host's business, not a tool's.
+    /// This is the one entry point `spawn` and the scheduler share, and it is why a model's
+    /// tool call cannot become a second scheduler: it may ask for a role, not assign a task or
+    /// change a status. The row is created with no `session_id` — the scheduler materialises
+    /// the session on its next pass, because credentials and prompts are the host's business,
+    /// not a tool's.
     pub fn ensure_worker(
         &mut self,
         run_id: &str,
@@ -517,8 +515,8 @@ impl Store {
             .map_err(Into::into)
     }
 
-    /// Binds the session the scheduler materialised. Only a `queued` worker can be
-    /// bound, and binding it is what moves it to `idle`.
+    /// Binds the session the scheduler materialised. Only a `queued` worker can be bound, and
+    /// binding it is what moves it to `idle`.
     pub fn set_worker_session(&mut self, worker_id: &str, session_id: &str) -> Result<()> {
         ensure!(
             !session_id.trim().is_empty(),
@@ -538,11 +536,11 @@ impl Store {
         Ok(())
     }
 
-    /// Moves a worker, refusing an edge §4 does not draw.
+    /// Moves a worker, refusing an edge the state machine does not draw.
     ///
-    /// `queued_for` is written with the status rather than as a separate call: a
-    /// `queued` row whose provider is empty is a queue with no name, which is the
-    /// hidden queue this slice exists to prevent.
+    /// `queued_for` is written with the status rather than as a separate call: a `queued` row
+    /// whose provider is empty is a queue with no name, which is the hidden queue this feature
+    /// exists to prevent.
     pub fn set_worker_status(
         &mut self,
         worker_id: &str,
@@ -591,8 +589,8 @@ impl Store {
         Ok(())
     }
 
-    /// Stores one accepted task. Ids are the coordinator's (`t1`, `t2`), never a
-    /// model's, and a duplicate is refused rather than overwritten.
+    /// Stores one accepted task. Ids are the coordinator's (`t1`, `t2`), never a model's, and a
+    /// duplicate is refused rather than overwritten.
     pub fn create_task(&mut self, task: NewSwarmTask<'_>) -> Result<SwarmTask> {
         let acceptance = serde_json::to_string(task.acceptance)?;
         let scopes = serde_json::to_string(task.write_scopes)?;
@@ -739,9 +737,9 @@ impl Store {
 
     /// Binds an attempt to the session it actually ran in.
     ///
-    /// The scheduler starts an attempt before the host has created the worker's
-    /// session, so the row's `session_id` is empty for that first attempt. Recording it
-    /// here is what makes "which transcript produced this report" answerable later.
+    /// The scheduler starts an attempt before the host has created the worker's session, so the
+    /// row's `session_id` is empty for that first attempt. Recording it here is what makes
+    /// "which transcript produced this report" answerable later.
     pub fn set_attempt_session(&mut self, attempt_id: &str, session_id: &str) -> Result<()> {
         ensure!(!session_id.trim().is_empty(), "a session id is empty");
         self.conn.execute(
@@ -778,8 +776,8 @@ impl Store {
             .collect())
     }
 
-    /// Moves an attempt and records what it produced. `ended_at` is written when the
-    /// attempt leaves `running`, so a sleeping attempt still reports how long it ran.
+    /// Moves an attempt and records what it produced. `ended_at` is written when the attempt
+    /// leaves `running`, so a sleeping attempt still reports how long it ran.
     pub fn finish_attempt(
         &mut self,
         attempt_id: &str,
@@ -841,9 +839,9 @@ impl Store {
 
     /// The number of attempts running per provider, recomputed from the ledger.
     ///
-    /// The queue is per provider because a provider account is shared by the whole run;
-    /// a hidden queue is indistinguishable from a hang, which is why the caller stores
-    /// this in `swarm_provider_slots` instead of keeping it in memory.
+    /// The queue is per provider because a provider account is shared by the whole run; a
+    /// hidden queue is indistinguishable from a hang, which is why the caller stores this in
+    /// `swarm_provider_slots` instead of keeping it in memory.
     pub fn recompute_provider_slots(&mut self, run_id: &str) -> Result<Vec<(String, i64)>> {
         let mut stmt = self.conn.prepare(
             "SELECT w.provider, COUNT(*) FROM swarm_attempts a
@@ -879,8 +877,8 @@ impl Store {
         Ok(counts)
     }
 
-    /// The in-flight count for one provider, recomputed rather than read from the
-    /// column, so a stale slot row can never admit one attempt too many.
+    /// The in-flight count for one provider, recomputed rather than read from the column, so a
+    /// stale slot row can never admit one attempt too many.
     pub fn provider_in_flight(&self, run_id: &str, provider: &str) -> Result<i64> {
         self.conn
             .query_row(
@@ -893,8 +891,8 @@ impl Store {
             .map_err(Into::into)
     }
 
-    /// Whether any attempt in the run is currently running. The exclusive marker
-    /// needs this on every pass, and it is the same predicate for both directions.
+    /// Whether any attempt in the run is currently running. The exclusive marker needs this on
+    /// every pass, and it is the same predicate for both directions.
     pub fn has_running_attempt(&self, run_id: &str) -> Result<bool> {
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM swarm_attempts WHERE run_id = ?1 AND status = 'running'",

@@ -1,20 +1,19 @@
 //! Image tools: reading a picture for the model to look at, and generating one.
 //!
-//! Reading is the unusual half. A tool returns a `String`, and no provider in this
-//! harness's supported set reliably accepts an image inside `role: "tool"`, so
-//! `read_image` validates the file and says it was attached; the *turn runner*
-//! (`chat::turn`) appends the bytes as a user part after the tool result. That
-//! keeps `execute_tool`'s contract, the 40k clip, and every provider that accepts
-//! images on a user message.
+//! Reading is the unusual half. A tool returns a `String`, and no supported provider
+//! reliably accepts an image inside `role: "tool"`, so `read_image` validates the file
+//! and says it was attached; the *turn runner* (`chat::turn`) appends the bytes as a
+//! user part after the tool result. That keeps `execute_tool`'s contract, the 40k clip,
+//! and every provider that accepts images on a user message.
 //!
 //! Generating writes a file and returns its path. The base64 never becomes a tool
-//! result: the clip would corrupt it, and the model should look at the artifact
-//! with `read_image` rather than pay to have it in the transcript twice.
+//! result: the clip would corrupt it, and the model should look at the artifact with
+//! `read_image` rather than pay to have it in the transcript twice.
 //!
 //! The three request/response shapes live in [`adapter`]: an OpenAI-compatible
 //! endpoint, a serverless runner (Replicate's predictions API) and NVIDIA NIM's native
-//! `genai` route. This module owns everything that is the same for all three — the
-//! prompt checks, naming the file, checking that the bytes are a picture.
+//! `genai` route. This module owns what they share — prompt checks, naming the file,
+//! and checking that the bytes are a picture.
 
 pub(crate) mod adapter;
 
@@ -28,8 +27,8 @@ use adapter::ImageAdapter;
 ///
 /// A process-wide handle for the same reason the knowledge tools have one: the
 /// `execute_tool` signature must stay stable, and `tools` cannot read
-/// `~/.agents/credential/config.json` (that is `app`'s job). `None` means image
-/// generation was not configured, and the tool refuses with a sentence saying so.
+/// `~/.agents/credential/config.json` (that is `app`'s job). `None` means generation
+/// was not configured, and the tool refuses with a sentence saying so.
 #[derive(Clone, Debug)]
 pub struct ImageConfig {
     /// The image endpoint's API base, for example `https://api.openai.com/v1`.
@@ -57,8 +56,8 @@ pub fn image_config() -> Option<&'static ImageConfig> {
     CONFIG.get().and_then(|config| config.as_ref())
 }
 
-/// More than this and the provider's request ceiling is in reach before the
-/// conversation is; refusing is the honest failure, truncating is a corrupt image.
+/// More than this and the provider's request ceiling is in reach before the conversation
+/// is; refusing is the honest failure, truncating is a corrupt image.
 pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The prompt length a provider will usually accept.
@@ -81,9 +80,9 @@ impl LoadedImage {
 
 /// Validates and reads one image.
 ///
-/// The mime type comes from the bytes, never the extension: a `.png` holding
-/// prose is refused with a sentence that says what it actually is, instead of
-/// being sent to the provider as a corrupt image part.
+/// The mime type comes from the bytes, never the extension: a `.png` holding prose is
+/// refused with a sentence saying what it actually is, instead of being sent to the
+/// provider as a corrupt image part.
 pub fn load_image(path: &str) -> Result<LoadedImage, String> {
     let meta = fs::metadata(path).map_err(|error| format!("read_image({}): {}", path, error))?;
     if meta.len() > MAX_IMAGE_BYTES {
@@ -207,8 +206,8 @@ pub(super) fn generate_image(
 
 /// `WIDTHxHEIGHT` as two positive integers.
 ///
-/// Only the NIM adapter needs numbers; the OpenAI adapter passes the string through
-/// for the provider to judge, so a typo there keeps its provider error.
+/// Only the NIM adapter needs numbers; the OpenAI adapter passes the string through for
+/// the provider to judge, so a typo there keeps its provider error.
 pub(super) fn parse_size(size: &str) -> Result<(u32, u32), String> {
     let (width, height) = size
         .split_once(['x', 'X'])
@@ -223,8 +222,8 @@ pub(super) fn parse_size(size: &str) -> Result<(u32, u32), String> {
     }
 }
 
-/// `generated/<slug>-<millis>.<ext>`, so two generations never collide and the
-/// name still says what the picture is.
+/// `generated/<slug>-<millis>.<ext>`, so two generations never collide and the name
+/// still says what the picture is.
 fn default_path(dir: &Path, prompt: &str, mime: &str) -> PathBuf {
     let extension = match mime {
         "image/jpeg" => "jpg",

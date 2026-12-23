@@ -27,30 +27,31 @@ struct Listing {
     include_hidden: bool,
     max_results: usize,
     rows: Vec<EntryRow>,
+    truncated: bool,
 }
 
 impl Listing {
     fn collect(&mut self) -> Result<(), String> {
         self.walk(&self.root.clone(), 1)?;
-        self.rows.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(())
     }
 
     fn walk(&mut self, dir: &Path, depth: usize) -> Result<(), String> {
         let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)
             .map_err(|e| format!("list_dir({}): {}", dir.display(), e))?
-            .filter_map(|entry| entry.ok())
-            .collect();
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("list_dir({}): {}", dir.display(), e))?;
         entries.sort_by_key(|entry| entry.file_name());
 
-        for entry in entries {
-            if self.rows.len() >= self.max_results {
-                return Ok(());
-            }
+        for entry in &entries {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if !self.include_hidden && name.starts_with('.') {
                 continue;
+            }
+            if self.rows.len() >= self.max_results {
+                self.truncated = true;
+                return Ok(());
             }
 
             let path = entry.path();
@@ -89,8 +90,8 @@ impl Listing {
             return "(empty)".to_string();
         }
         let mut out: String = self.rows.iter().map(EntryRow::line).collect();
-        if self.rows.len() >= self.max_results {
-            out.push_str(&format!("... truncated at {} entries\n", self.max_results));
+        if self.truncated {
+            out.push_str(&format!("... more entries exist; showing the first {}\n", self.max_results));
         }
         out
     }
@@ -116,6 +117,7 @@ pub(super) fn list_dir(
         include_hidden,
         max_results,
         rows: Vec::new(),
+        truncated: false,
     };
     listing.collect()?;
     Ok(listing.render())
@@ -164,9 +166,8 @@ pub(super) fn find_files(pattern: &str, base: &str, max_results: usize) -> Resul
 
 /// One `grep` invocation, `rg` preferred and `grep` as the fallback.
 ///
-/// Both are built from the same request, so the flags cannot drift between the
-/// two programs; `rg` exiting 127 (absent) or failing to spawn both mean the
-/// fallback runs.
+/// Both are built from the same request, so the flags cannot drift between the two
+/// programs; `rg` exiting 127 (absent) or failing to spawn both mean the fallback runs.
 struct Search {
     pattern: String,
     path: String,
@@ -271,8 +272,8 @@ pub(super) fn run_output(program: &str, args: &[String]) -> io::Result<Output> {
 
 /// A search program's output, rendered for the model.
 ///
-/// `grep`'s exit status is the result, not an error: 1 means no matches, which
-/// is an answer.
+/// `grep`'s exit status is the result, not an error: 1 means no matches, which is an
+/// answer.
 struct Matches {
     status_code: Option<i32>,
     stdout: String,
@@ -291,21 +292,18 @@ impl Matches {
     fn render(self, max_results: usize) -> Result<String, String> {
         match self.status_code {
             Some(0) => {
-                // Count every match before truncating, so the footer can say how much
-                // was withheld instead of only that something was.
-                let mut lines: Vec<String> = self.stdout.lines().map(clip_match_line).collect();
-                let total = lines.len();
-                let truncated = total > max_results;
-                if truncated {
-                    lines.truncate(max_results);
-                }
+                // Keep one extra match so truncation is accurate without building a
+                // clipped string for every match in a large result.
+                let mut lines: Vec<String> = self.stdout.lines().take(max_results + 1).map(clip_match_line).collect();
+                let truncated = lines.len() > max_results;
+                lines.truncate(max_results);
                 let mut result = lines.join("\n");
                 if !result.is_empty() {
                     result.push('\n');
                 }
                 if truncated {
                     result.push_str(&format!(
-						"... showing {max_results} of {total} matching lines; raise max_results for more\n"
+						"... showing the first {max_results} matching lines; raise max_results for more\n"
 					));
                 }
                 Ok(result)
@@ -319,8 +317,8 @@ impl Matches {
     }
 }
 
-/// Clips one over-long match line. Path prefix and match text share the line,
-/// so this is a flat limit rather than a column-aware one.
+/// Clips one over-long match line. Path prefix and match text share the line, so this
+/// is a flat limit rather than a column-aware one.
 pub(super) fn clip_match_line(line: &str) -> String {
     if line.chars().count() <= GREP_LINE_MAX_CHARS {
         return line.to_string();

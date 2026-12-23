@@ -1,14 +1,8 @@
-//! The ranked candidates behind the `@` palette.
-//!
-//! Suggestions mirror the slash-command palette: the caller supplies entries
-//! (agent names, file paths, directory paths), the typed fragment is matched as
-//! a case-insensitive subsequence, and exact/prefix matches rank first. The
-//! crate owns the ranking so the order is the same everywhere it is used.
+//! Case-insensitive subsequence ranking for `@` palette candidates.
 
 use crate::token::MentionQuery;
 
-/// Most suggestions the palette offers at once; longer lists scroll around the
-/// selection in the UI.
+/// Maximum number of suggestions shown at once.
 pub const SUGGESTION_LIMIT: usize = 50;
 
 /// What kind of thing a mention refers to.
@@ -17,11 +11,11 @@ pub enum MentionKind {
     Agent,
     File,
     Directory,
-    /// An MCP server, addressed as `@mcp:<name>`.
+    /// `@mcp:<name>`.
     Mcp,
-    /// An installed skill, addressed as `@skill:<name>`.
+    /// `@skill:<name>`.
     Skill,
-    /// An installed workflow recipe, addressed as `@workflow:<name>`.
+    /// `@workflow:<name>`.
     Workflow,
 }
 
@@ -76,9 +70,7 @@ impl MentionEntry {
         }
     }
 
-    /// An MCP server. The `mcp:` prefix is part of the target because that is
-    /// exactly what the user types, so the palette row can be selected without
-    /// rewriting the token.
+    /// An MCP server, addressed as `@mcp:<name>`.
     pub fn mcp(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
             target: format!("mcp:{}", name.into()),
@@ -88,10 +80,6 @@ impl MentionEntry {
     }
 
     /// An installed skill, addressed as `@skill:<name>`.
-    ///
-    /// The `skill:` prefix is part of the target for the same reason as `mcp:`:
-    /// it is what the user types, and it keeps a skill from colliding with an
-    /// agent or a file that happens to share its name.
     pub fn skill(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
             target: format!("skill:{}", name.into()),
@@ -100,11 +88,7 @@ impl MentionEntry {
         }
     }
 
-    /// An installed workflow recipe, addressed as `@workflow:<name>`.
-    ///
-    /// The `workflow:` prefix is part of the target for the same reason as `mcp:`
-    /// and `skill:`: it is what the user types, and it keeps a workflow from
-    /// colliding with an agent or file that happens to share its name.
+    /// An installed workflow, addressed as `@workflow:<name>`.
     pub fn workflow(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
             target: format!("workflow:{}", name.into()),
@@ -114,22 +98,14 @@ impl MentionEntry {
     }
 }
 
-/// Ranks `entries` for the fragment typed at the cursor.
-///
-/// Agents are listed first so `@` alone reveals the personas, then skills, then
-/// files and directories by score. The input order is the tie-breaker, keeping
-/// the list stable between frames.
+/// Rank entries for the typed fragment, preserving input order for ties.
 pub fn suggest<'a>(query: &MentionQuery, entries: &'a [MentionEntry]) -> Vec<&'a MentionEntry> {
     let needle = query.target.to_ascii_lowercase();
     let mut scored: Vec<(i32, &MentionEntry)> = entries
         .iter()
         .filter_map(|entry| {
             score(&entry.target, &needle).map(|score| {
-                // A small, bounded nudge keeps agents above equal-scoring paths
-                // without letting a weak agent match beat a strong path match.
-                // Skills are nudged less: they are a short, deliberate list, but
-                // a persona is still the more common thing to reach for. Workflows
-                // get the same small nudge as skills.
+                // Agents beat skills and workflows on near ties.
                 let bump = match entry.kind {
                     MentionKind::Agent => 5,
                     MentionKind::Skill => 3,
@@ -152,9 +128,8 @@ pub fn suggest<'a>(query: &MentionQuery, entries: &'a [MentionEntry]) -> Vec<&'a
         .collect()
 }
 
-/// Scores a case-insensitive subsequence match, or `None` when the needle does
-/// not fit. Exact and prefix matches dominate; consecutive characters and an
-/// early first match improve the rest.
+/// Scores a case-insensitive subsequence match, or `None` when the needle does not
+/// fit. Exact and prefix matches dominate; consecutive characters help the rest.
 pub fn score(haystack: &str, needle: &str) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);

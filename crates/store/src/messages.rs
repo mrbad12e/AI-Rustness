@@ -32,8 +32,8 @@ pub struct StoredMessage {
     pub is_error: bool,
     /// Images this message carries, with their bytes. Empty for text rows.
     ///
-    /// Loaded with the row rather than fetched by the history builder, so a replay
-    /// is one load and the builder stays a pure function of the transcript.
+    /// Loaded with the row rather than fetched by the history builder, so a replay is one
+    /// load and the builder stays a pure function of the transcript.
     pub assets: Vec<crate::StoredAsset>,
 }
 
@@ -91,7 +91,7 @@ impl<'a> NewMessage<'a> {
 }
 
 impl Store {
-    /// Recent tool results across sessions, newest first. Read only the prefix for
+    /// Recent tool results across sessions, newest first. Reads only the prefix used for
     /// classifying empty searches; never load entire command logs for /doctor.
     pub fn recent_tool_results(&self, limit: u32) -> Result<Vec<(String, bool, bool, String)>> {
         let mut stmt = self.conn.prepare(
@@ -105,8 +105,8 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Appends a message and bumps `sessions.updated_at` in one transaction.
-    /// The first user message also becomes the session title.
+    /// Appends a message and bumps `sessions.updated_at` in one transaction. The first user
+    /// message also becomes the session title.
     pub fn append_message(
         &mut self,
         session_id: &str,
@@ -119,8 +119,8 @@ impl Store {
     /// Appends a message and links the images it carries, in one transaction.
     ///
     /// Separate from [`Store::append_message`] so the many text-only call sites are
-    /// untouched: an image row and its links must appear together, or a replay would
-    /// find a caption with no picture.
+    /// untouched: an image row and its links must appear together, or a replay would find a
+    /// caption with no picture.
     pub fn append_message_with_assets(
         &mut self,
         session_id: &str,
@@ -218,13 +218,12 @@ impl Store {
         Ok(points)
     }
 
-    /// The session's saved compaction summary and boundary, read straight from
-    /// the row.
+    /// The session's saved compaction summary and boundary, read straight from the row.
     ///
-    /// A caller that just ran a compaction may still be holding the `Session`
-    /// value it passed in ([`crate::Store::save_compaction`] takes an id, not a
-    /// `&mut Session`), so the UI reads the state here rather than from its own
-    /// copy. `None` when the session row is gone.
+    /// A caller that just ran a compaction may still be holding the `Session` value it passed
+    /// in ([`crate::Store::save_compaction`] takes an id, not a `&mut Session`), so the UI
+    /// reads the state here rather than from its own copy. `None` when the session row is
+    /// gone.
     pub fn compaction_state(&self, session_id: &str) -> Result<Option<(String, i64)>> {
         self.conn
             .query_row(
@@ -236,13 +235,13 @@ impl Store {
             .map_err(Into::into)
     }
 
-    /// Every non-system row folded into this session's compaction summary,
-    /// oldest first. Compaction only stores the summary and the boundary; the
-    /// rows stay in the table, and `load_session` filters them out, so this is
-    /// the on-demand reader that lets the UI show what was compacted.
+    /// Every non-system row folded into this session's compaction summary, oldest first.
+    /// Compaction only stores the summary and the boundary; the rows stay in the table, and
+    /// `load_session` filters them out, so this is the on-demand reader that lets the UI show
+    /// what was compacted.
     ///
-    /// With `compacted_until = -1` the subquery yields no rows, so this
-    /// naturally returns an empty vec.
+    /// With `compacted_until = -1` the subquery yields no rows, so this naturally returns an
+    /// empty vec.
     pub fn compacted_messages(&self, session_id: &str) -> Result<Vec<StoredMessage>> {
         let mut stmt = self.conn.prepare(
             "SELECT seq, role, content, reasoning_content, tool_calls_json,
@@ -270,9 +269,9 @@ impl Store {
         Ok(messages)
     }
 
-    /// Deletes the user message at `seq` and everything after it. Rewinding to
-    /// or before a compaction boundary also drops the now-invalid summary, so
-    /// the restored turns are visible again on the next load.
+    /// Deletes the user message at `seq` and everything after it. Rewinding to or before a
+    /// compaction boundary also drops the now-invalid summary, so the restored turns are
+    /// visible again on the next load.
     pub fn rewind_session(&mut self, session_id: &str, seq: i64) -> Result<()> {
         let role: Option<String> = self
             .conn
@@ -315,8 +314,8 @@ impl Store {
             )?;
         }
 
-        // The title always comes from the first user message, which may have
-        // just been deleted.
+        // The title always comes from the first user message, which may have just been
+        // deleted.
         let first_user: Option<String> = tx
             .query_row(
                 "SELECT content FROM messages WHERE session_id = ?1 AND role = 'user'
@@ -334,9 +333,9 @@ impl Store {
         Ok(())
     }
 
-    /// A crash between saving an assistant `tool_calls` message and its results would
-    /// leave a transcript the API rejects. Complete the trailing round with synthetic
-    /// error results so the session stays resumable.
+    /// A crash between saving an assistant `tool_calls` message and its results would leave a
+    /// transcript the API rejects. Complete the trailing round with synthetic error results so
+    /// the session stays resumable.
     pub(crate) fn repair_interrupted_tool_calls(
         &self,
         session_id: &str,
@@ -349,8 +348,8 @@ impl Store {
             return Ok(());
         };
 
-        // Only the trailing tool round can be incomplete. If later conversational
-        // messages exist, this session was already repaired or is malformed; leave it.
+        // Only the trailing tool round can be incomplete. If later conversational messages
+        // exist, this session was already repaired or is malformed; leave it.
         if messages[assistant_idx + 1..]
             .iter()
             .any(|m| m.role != "tool")

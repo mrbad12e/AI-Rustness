@@ -1,13 +1,9 @@
 //! Request/response cache for the one-shot, tool-less completions.
 //!
-//! Only [`crate::complete`] and [`crate::complete_responses`] use it. `run_turn`
-//! deliberately does not: every tool round changes the history, so an exact match
-//! is essentially impossible and a cached tool-calling response would replay stale
-//! calls.
-//!
-//! The cache is content-addressed — the key covers the model, the messages and
-//! the endpoint kind — so a different request always gets a different key. It is
-//! process-scoped and in-memory, and it is **off** until a TTL is set.
+//! Only [`crate::complete`] and [`crate::complete_responses`] use it: `run_turn`
+//! changes the history every tool round, so a cached tool-calling response would
+//! replay stale calls. The key is content-addressed over the model, the messages
+//! and the endpoint kind. Process-scoped, in-memory, and off until a TTL is set.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -17,13 +13,10 @@ use std::time::{Duration, Instant};
 use chat_protocol::TokenUsage;
 
 /// `HARNESS_CACHE_TTL_SECS=3600` enables caching with a one-hour TTL; zero or
-/// absent leaves it off, which is the default.
+/// absent leaves it off.
 pub const CACHE_TTL_ENV: &str = "HARNESS_CACHE_TTL_SECS";
 
-/// The content-addressed key for one request.
-///
-/// It covers everything that affects the reply, so two requests that agree on
-/// all of it agree on the answer (assuming deterministic generation).
+/// The content-addressed key for one request: everything that affects the reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheKey(String);
 
@@ -59,8 +52,8 @@ impl CacheEntry {
 
 /// The request/response cache: entries plus the TTL that governs them.
 ///
-/// A standalone struct so tests can own an instance instead of fighting over the
-/// process-wide singleton; the global cache is one of these.
+/// A standalone struct so a test can own an instance instead of sharing the
+/// process-wide singleton.
 #[derive(Default)]
 pub(crate) struct RequestCache {
     entries: Mutex<Vec<CacheEntry>>,
@@ -108,8 +101,7 @@ impl RequestCache {
         });
     }
 
-    /// Entries still inside the TTL, expired ones dropped. Called on every insert
-    /// so a long session cannot grow the cache without bound.
+    /// Entries still inside the TTL, expired ones dropped.
     pub(crate) fn evict_expired(&self) {
         let ttl = self.ttl_guard();
         if ttl.is_zero() {

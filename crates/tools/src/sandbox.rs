@@ -16,10 +16,9 @@ use permissions::AccessGrant;
 mod windows;
 
 /// Directories the user approved for this session, layered on top of the
-/// always-writable launch directory and `/tmp`. Process-wide because tools run
-/// inside `spawn_blocking` and the store's session value is not shared there;
-/// `chat::run_turn` resets it from the session at the start of every turn, so a
-/// grant cannot leak into another session or survive a one-turn approval.
+/// always-writable launch directory and `/tmp`. Process-wide because tools run inside
+/// `spawn_blocking`, where the store's session value is not shared; `chat::run_turn`
+/// resets it at the start of every turn, so a grant cannot leak into another session.
 static ACCESS_GRANTS: OnceLock<Mutex<Vec<AccessGrant>>> = OnceLock::new();
 
 fn access_grants_slot() -> &'static Mutex<Vec<AccessGrant>> {
@@ -32,14 +31,14 @@ fn lock_grants() -> std::sync::MutexGuard<'static, Vec<AccessGrant>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Directories that will still be granted after this turn ends: the session row
-/// plus the user's project-level `access` entries. Empty outside a turn.
+/// Directories that will still be granted after this turn ends: the session row plus
+/// the user's project-level `access` entries. Empty outside a turn.
 ///
-/// A `bash` call may use a one-turn `y` approval because it finishes inside the
-/// turn that granted it. A background job outlives the turn, and bwrap fixes its
-/// mounts at `exec`, so a directory that is only in [`access_grants`] would stay
-/// in the job's namespace long after the user's "this turn only" answer expired.
-/// `background_exec` refuses such a job instead of widening an approval.
+/// A `bash` call may use a one-turn `y` approval because it finishes inside the turn
+/// that granted it. A background job outlives the turn, and bwrap fixes its mounts at
+/// `exec`, so a one-turn directory would stay in the job's namespace long after the
+/// answer expired. `background_exec` refuses such a job instead of widening an
+/// approval.
 static PERSISTENT_GRANTS: OnceLock<Mutex<Vec<AccessGrant>>> = OnceLock::new();
 
 fn persistent_grants_slot() -> &'static Mutex<Vec<AccessGrant>> {
@@ -95,19 +94,17 @@ pub fn add_access_grant(grant: AccessGrant) -> Vec<AccessGrant> {
 }
 
 /// Validates a directory named by `request_access` and returns the grant it
-/// represents. The path must already exist and be a directory: bubblewrap
-/// cannot bind a path that is missing, and silently granting an ancestor would
-/// hand out more than the user approved.
+/// represents. The path must exist and be a directory: bubblewrap cannot bind a
+/// missing path, and granting an ancestor would hand out more than the user approved.
 pub fn grant_directory(path: &str, write: bool) -> Result<AccessGrant, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("request_access: 'path' must not be empty".to_string());
     }
-    // `canonicalize` fails for two very different reasons, and only one of them
-    // is the caller's mistake. Appending "Name an existing directory." to an
-    // EACCES told the model that `/root/.agents/skills` did not exist when it
-    // did — it was simply not ours to look into. A hint the caller cannot act
-    // on is worse than none: it invites a retry with another path.
+    // `canonicalize` fails for two very different reasons, and only one is the
+    // caller's mistake. Appending "Name an existing directory." to an EACCES told the
+    // model that `/root/.agents/skills` did not exist when it simply was not ours to
+    // look into, and a hint the caller cannot act on invites a doomed retry.
     let canonical = std::fs::canonicalize(trimmed).map_err(|error| {
         let hint = match error.kind() {
             io::ErrorKind::PermissionDenied => {
@@ -136,10 +133,9 @@ pub fn grant_directory(path: &str, write: bool) -> Result<AccessGrant, String> {
     })
 }
 
-/// Grants ordered widest-first, so a nested grant (a read-only hole inside a
-/// writable parent) is bound later and therefore wins. Paths that no longer
-/// exist are skipped rather than failing the whole command in bubblewrap, and a
-/// network grant is not a mount at all.
+/// Grants ordered widest-first, so a nested grant (a read-only hole inside a writable
+/// parent) is bound later and wins. Paths that no longer exist are skipped rather than
+/// failing the whole command in bubblewrap, and a network grant is not a mount at all.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn ordered_grants(grants: &[AccessGrant]) -> Vec<AccessGrant> {
     let mut ordered: Vec<AccessGrant> = grants
@@ -151,10 +147,9 @@ pub(crate) fn ordered_grants(grants: &[AccessGrant]) -> Vec<AccessGrant> {
     ordered
 }
 
-/// Default cap on a model-authored command. A command that outlives this is
-/// killed and reported as timed out instead of blocking the turn forever. The
-/// model may override it per call through the `bash` tool's `timeout_secs`
-/// argument, up to [`MAX_COMMAND_TIMEOUT`].
+/// Default cap on a model-authored command. A command that outlives this is killed and
+/// reported as timed out instead of blocking the turn forever. The model may override
+/// it per call through `bash`'s `timeout_secs`, up to [`MAX_COMMAND_TIMEOUT`].
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Ceiling for a model-chosen timeout. `timeout_secs` is untrusted input, and a
@@ -163,19 +158,18 @@ pub const MAX_COMMAND_TIMEOUT: Duration = Duration::from_secs(3_600);
 
 /// Resolves the `bash` tool's `timeout_secs` argument.
 ///
-/// `None` keeps the historical 300 s default, and anything outside
-/// 1..=3600 s is clamped rather than rejected: a model that asks for 0 still
-/// meant "run quickly", and the command loop treats zero as an immediate
-/// timeout.
+/// `None` keeps the 300 s default, and anything outside 1..=3600 s is clamped rather
+/// than rejected: a model that asks for 0 still meant "run quickly", and the command
+/// loop treats zero as an immediate timeout.
 pub fn command_timeout(requested: Option<usize>) -> Duration {
     let default = COMMAND_TIMEOUT.as_secs() as usize;
     let ceiling = MAX_COMMAND_TIMEOUT.as_secs() as usize;
     Duration::from_secs(requested.map_or(default, |secs| secs.clamp(1, ceiling)) as u64)
 }
 
-/// How long to keep reading after the command itself exits. A background child
-/// that inherited stdout can hold the pipe open, so this wait must be bounded
-/// (see `run_output`).
+/// How long to keep reading after the command itself exits. A background child that
+/// inherited stdout can hold the pipe open, so this wait must be bounded (see
+/// `run_output`).
 const DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -183,11 +177,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// How often to look at a long-running command's exit status and at the caller's
 /// hand-off request, as a function of how long it has already been running.
 ///
-/// `POLL_INTERVAL` is the right cadence for a command expected to finish in
-/// milliseconds; asking 100 times a second for ten minutes is not. The ceiling
-/// stays well under a tenth of a second, because this is also how long Ctrl-B can
-/// take to be noticed — a third of a second before a keystroke does anything is
-/// past the point where it reads as responsive.
+/// `POLL_INTERVAL` suits a command expected to finish in milliseconds; asking 100 times
+/// a second for ten minutes does not. The ceiling stays well under a tenth of a second,
+/// because this is also how long Ctrl-B takes to be noticed.
 fn poll_interval(waited: Duration) -> Duration {
     if waited < Duration::from_secs(1) {
         POLL_INTERVAL
@@ -200,18 +192,18 @@ fn poll_interval(waited: Duration) -> Duration {
 
 /// How waiting for one command ended.
 ///
-/// Kept separate from `Result<Output, io::Error>` because "the caller took this
-/// command away" is neither a result nor a failure: the command is still running
-/// and simply has a new owner.
+/// Kept separate from `Result<Output, io::Error>` because "the caller took this command
+/// away" is neither a result nor a failure: the command is still running and simply has
+/// a new owner.
 pub enum Ended {
     /// The command exited (successfully or not); the status is in the `Output`.
     Finished(Output),
-    /// Whoever was waiting walked away. **The child is still running** — this is
-    /// the difference between a hand-off and a timeout, so nothing here kills it.
+    /// Whoever was waiting walked away. **The child is still running** — this is the
+    /// difference between a hand-off and a timeout, so nothing here kills it.
     ///
     /// Reachable two ways: the caller's predicate returned `true` (Ctrl-B), or the
-    /// waiting period elapsed. Both leave an alive process, and only the caller
-    /// knows which of the two happened and what to do about it.
+    /// waiting period elapsed. Both leave an alive process, and only the caller knows
+    /// which happened and what to do about it.
     HandedOff {
         /// The live child and its reader threads, ready to be adopted.
         child: SpawnedCommand,
@@ -240,36 +232,34 @@ impl Ended {
     }
 }
 
-/// Hard cap on the stdout/stderr buffer per stream. The output is clipped to
-/// `MAX_TOOL_OUTPUT_CHARS` before the model sees it, but without this cap a
-/// command that produces gigabytes of output (e.g. `cat` on a large file,
-/// `find /`) would grow the buffer unboundedly in memory before the clip
-/// happens — spiking RSS and risking an OOM kill of the user's editor.
-/// 10 MB is generous for any output the model would usefully read; larger
-/// output should be written to a file and read with `read_lines`.
+/// Hard cap on the stdout/stderr buffer per stream. The output is clipped before the
+/// model sees it, but without this cap a command that produces gigabytes (`cat` on a
+/// large file, `find /`) would grow the buffer unboundedly before the clip — spiking RSS
+/// and risking an OOM kill of the user's editor. Larger output should be written to a
+/// file and read with `read_lines`.
 const MAX_STREAM_BUFFER_BYTES: usize = 10 * 1024 * 1024;
 
 /// Ceilings applied to every sandboxed command; `0` disables a dimension.
 ///
-/// Wall-clock time is bounded separately ([`COMMAND_TIMEOUT`]); these are what
-/// `bwrap` does not bound. On Linux `prlimit` applies them *before* `bwrap`, so
-/// the kernel inherits them across `exec` into everything the command starts.
+/// Wall-clock time is bounded separately ([`COMMAND_TIMEOUT`]); these are what `bwrap`
+/// does not bound. On Linux `prlimit` applies them *before* `bwrap`, so the kernel
+/// inherits them across `exec` into everything the command starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceLimits {
     /// `RLIMIT_AS`, in bytes. Generous on purpose: the JVM, Go's runtime and some
     /// allocators reserve far more address space than they touch.
     pub address_space_bytes: u64,
-    /// `RLIMIT_CPU`: CPU *seconds summed across every thread*, not wall time. Off
-    /// by default — a 16-core build burns it 16x faster than a single-threaded one.
+    /// `RLIMIT_CPU`: CPU *seconds summed across every thread*, not wall time. Off by
+    /// default — a 16-core build burns it 16x faster than a single-threaded one.
     pub cpu_seconds: u64,
-    /// `RLIMIT_NPROC`: processes, counted **per uid**, so the user's other
-    /// processes count against it too. Off by default: a value low enough to stop
-    /// a fork bomb can also stop the desktop session from starting the next app.
+    /// `RLIMIT_NPROC`: processes, counted **per uid**, so the user's other processes
+    /// count too. Off by default: a value low enough to stop a fork bomb can also stop
+    /// the desktop session from starting the next app.
     pub processes: u64,
 }
 
-/// Default `RLIMIT_AS` in MiB: 8 GiB. Generous on purpose — see
-/// [`ResourceLimits`] — and overridable through `HARNESS_SANDBOX_MEMORY_MB`.
+/// Default `RLIMIT_AS` in MiB: 8 GiB. Generous on purpose — see [`ResourceLimits`] —
+/// and overridable through `HARNESS_SANDBOX_MEMORY_MB`.
 pub const DEFAULT_MEMORY_MB: u64 = 8 * 1024;
 
 impl Default for ResourceLimits {
@@ -289,11 +279,11 @@ impl ResourceLimits {
         )
     }
 
-    /// The pure form of [`from_env`](Self::from_env), so the parsing is testable
-    /// without mutating process-wide state that other tests run alongside.
+    /// The pure form of [`from_env`](Self::from_env), so the parsing is testable without
+    /// mutating process-wide state other tests run alongside.
     ///
-    /// `None` keeps the default and an unparseable value also keeps it: a typo
-    /// must not silently *remove* a ceiling. Only an explicit `0` disables one.
+    /// `None` keeps the default and an unparseable value also keeps it: a typo must not
+    /// silently *remove* a ceiling. Only an explicit `0` disables one.
     pub(crate) fn from_values(
         memory_mb: Option<&str>,
         cpu_seconds: Option<&str>,
@@ -337,8 +327,8 @@ impl ResourceLimits {
         args
     }
 
-    /// One line for `/doctor`, so the effective ceiling is visible instead of
-    /// being something only the kernel knows.
+    /// One line for `/doctor`, so the effective ceiling is visible instead of being
+    /// something only the kernel knows.
     pub fn describe(&self) -> String {
         let memory = if self.address_space_bytes == 0 {
             "no memory limit".to_string()
@@ -368,9 +358,9 @@ fn parse_u64(value: Option<&str>) -> Option<u64> {
 
 /// A command configured for sandboxed execution.
 ///
-/// There is deliberately no unsandboxed variant: [`new`](Self::new) returns an
-/// error when no backend can confine the command, so a value of this type always
-/// represents a command a real sandbox built.
+/// There is deliberately no unsandboxed variant: [`new`](Self::new) returns an error
+/// when no backend can confine the command, so a value of this type always represents a
+/// command a real sandbox built.
 pub struct SandboxedCommand {
     command: Command,
     timeout: Duration,
@@ -378,21 +368,19 @@ pub struct SandboxedCommand {
     limits: ResourceLimits,
     /// Home entries this command cannot see because `mask_home` removed them.
     ///
-    /// Kept so the trade-off stays visible at the call site instead of being an
-    /// undocumented side effect: a command run this way can read the repository
-    /// and `/tmp`, but not its own cache in `$HOME`.
+    /// Kept so the trade-off stays visible at the call site: a command run this way can
+    /// read the repository and `/tmp`, but not its own cache in `$HOME`.
     masked_home: Vec<String>,
-    /// Runtime and socket paths hidden because they live outside `$HOME`, and
-    /// the home mask cannot reach them (`/run/user/<uid>`, `/tmp/.X11-unix`).
+    /// Runtime and socket paths hidden because they live outside `$HOME`, where the
+    /// home mask cannot reach them (`/run/user/<uid>`, `/tmp/.X11-unix`).
     masked_runtime: Vec<String>,
 }
 
 /// Whether this host can actually run a sandboxed command, and with what.
 ///
 /// `/doctor` reports this, and it deliberately uses the *same* lookup
-/// [`SandboxedCommand::new`] uses — including the resource-limit resolution — so
-/// a green check cannot promise a shell that the next `bash` call would refuse.
-/// The error text is the sentence the user needs, not a platform identifier.
+/// [`SandboxedCommand::new`] uses — including the resource-limit resolution — so a green
+/// check cannot promise a shell the next `bash` call would refuse.
 pub fn availability() -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
@@ -437,9 +425,9 @@ pub fn availability() -> Result<String, String> {
     }
 }
 
-/// The one sentence every no-backend path returns. It names the platforms that
-/// do work, because "operation not supported" tells a user nothing they can act
-/// on — and this refusal must never be mistaken for a transient failure.
+/// The one sentence every no-backend path returns. It names the platforms that do work,
+/// because "operation not supported" tells a user nothing they can act on — and this
+/// refusal must never be mistaken for a transient failure.
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 const PLATFORM_UNSUPPORTED: &str = "sandbox unavailable: this platform has no sandbox backend, so the command was not run; use Linux (bubblewrap), macOS (sandbox-exec) or Windows (AppContainer)";
 
@@ -451,9 +439,9 @@ impl SandboxedCommand {
 
     /// [`new`](Self::new) with explicit ceilings.
     ///
-    /// `new` reads the environment once; a test — or a caller with its own
-    /// policy — passes them here instead of mutating process-wide variables that
-    /// every other concurrently running command would observe.
+    /// `new` reads the environment once; a test — or a caller with its own policy —
+    /// passes them here instead of mutating process-wide variables that every other
+    /// concurrently running command would observe.
     pub fn new_with_limits(
         command: impl AsRef<str>,
         args: &[impl AsRef<str>],
@@ -532,22 +520,18 @@ impl SandboxedCommand {
             apply_sandbox_env(&mut cmd);
             let (masked_home, masked_runtime) = match &backend {
                 Backend::Bwrap(_) => {
-                    // A whitelist root, not `--ro-bind / /`. The old read-only
-                    // root left the whole filesystem readable, so a granted
-                    // interpreter could read every world-readable path — other
-                    // checkouts, `/mnt`, `/var` — even though the built-in file
-                    // tools were scoped. Here `/` is a throwaway tmpfs and only
-                    // the system tree, the project, `/tmp`, the toolchain caches,
-                    // and explicit grants are mounted into it.
+                    // A whitelist root, not `--ro-bind / /`: the old read-only root left
+                    // the whole filesystem readable, so a granted interpreter could read
+                    // every world-readable path. Here `/` is a throwaway tmpfs and only
+                    // the system tree, the project, `/tmp`, the toolchain caches and
+                    // explicit grants are mounted into it.
                     cmd.args(["--die-with-parent", "--new-session"])
-                        // Own PID namespace: `/proc` then lists only the sandbox,
-                        // so the harness process's `/proc/<pid>/environ` (tokens,
-                        // sockets) is not readable from a command.
+                        // Own PID namespace: `/proc` then lists only the sandbox, so the
+                        // harness process's `/proc/<pid>/environ` is not readable.
                         .arg("--unshare-pid");
-                    // The network is removed unless the session approved it
-                    // through `request_access`. It stays all-or-nothing: a
-                    // namespace is created at `exec`, so there is no per-host rule
-                    // to install here.
+                    // The network is removed unless the session approved it through
+                    // `request_access`; a namespace is created at `exec`, so there is no
+                    // per-host rule to install here.
                     if !grants.iter().any(|grant| grant.network) {
                         cmd.arg("--unshare-net");
                     }
@@ -562,29 +546,24 @@ impl SandboxedCommand {
                         .arg("--bind")
                         .arg(&project)
                         .arg(&project);
-                    // Hide the private part of the home directory from every
-                    // command.
+                    // Hide the private part of the home directory from every command.
                     //
-                    // Even the whitelist root still has the home directory's
-                    // re-bound entries, and no path rule can reach inside a shell
-                    // command: `python3 -c 'open(...).read()'` (an allow-listed
-                    // program) could read the API keys, and `cargo run` can run
-                    // code that does the same. Only removing the home directory
-                    // from the namespace closes that.
+                    // No path rule can reach inside a shell command: `python3 -c
+                    // 'open(...).read()'` (an allow-listed program) could read the API
+                    // keys, and `cargo run` can run code that does the same. Only
+                    // removing the home directory from the namespace closes that.
                     let masked_home = mask_home(&mut cmd, &project);
                     // Bind allow-listed program prefixes after the home mask so a
                     // toolchain installed under `$HOME` (a `~/.local/bin/git`) is
                     // not hidden by the `--tmpfs`.
                     bind_allowed_programs(&mut cmd);
                     // `/run` is absent from the whitelist root (which hides the
-                    // ssh-agent and session bus); `/tmp` is bound, so the X11
-                    // socket directory needs an explicit mask. Report what is
-                    // unreachable.
+                    // ssh-agent and session bus); `/tmp` is bound, so the X11 socket
+                    // directory needs an explicit mask.
                     let masked_runtime = mask_runtime_sockets(&mut cmd);
-                    // Session grants: directories the user approved through
-                    // request_access. Applied after the whitelist root, the
-                    // project bind, and the home mask, so they overlay all of
-                    // them. A network grant has no mount and was handled above.
+                    // Session grants, applied after the root, the project bind and the
+                    // home mask, so they overlay all of them. A network grant has no
+                    // mount and was handled above.
                     for grant in ordered_grants(&grants) {
                         cmd.arg(if grant.write { "--bind" } else { "--ro-bind" })
                             .arg(&grant.path)
@@ -598,13 +577,12 @@ impl SandboxedCommand {
                     (masked_home, masked_runtime)
                 }
                 Backend::Landlock { abi } => {
-                    // No namespaces and no mounts: the child restricts itself with
-                    // rules just before `exec`, and a path outside every rule is
-                    // simply inaccessible. The argv is the command's own, so the
-                    // wrapper stays command-agnostic.
+                    // No namespaces and no mounts: the child restricts itself with rules
+                    // just before `exec`, and a path outside every rule is inaccessible.
+                    // The argv is the command's own, so the wrapper stays agnostic.
                     cmd.args(&args);
-                    // Own process group: without `--die-with-parent` this is the
-                    // only thing that lets a timeout kill the whole tree.
+                    // Own process group: without `--die-with-parent` this is the only
+                    // thing that lets a timeout kill the whole tree.
                     {
                         use std::os::unix::process::CommandExt;
                         cmd.process_group(0);
@@ -632,9 +610,9 @@ impl SandboxedCommand {
 
         #[cfg(windows)]
         {
-            // The command is only a carrier for the program, its arguments, its
-            // cwd and its allowlisted environment; `spawn_output` reads those
-            // back and starts it with `CreateProcessW` inside an AppContainer.
+            // The command is only a carrier for the program, its arguments, its cwd and
+            // its allowlisted environment; `spawn_output` reads those back and starts it
+            // with `CreateProcessW` inside an AppContainer.
             let project = std::env::current_dir()?.canonicalize()?;
             let mut cmd = Command::new(command);
             cmd.args(&args).current_dir(&project);
@@ -658,12 +636,10 @@ impl SandboxedCommand {
 
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
-            // The silent-widening bug this branch used to be: a plain
-            // `Command::new` with `sandboxed: false`. On a target without a
-            // backend that was the *implemented* behaviour, so every `bash` call
-            // ran with the real `$HOME`, the network, and the inherited
-            // environment while the docs said the platform was unsupported.
-            // Refuse.
+            // The silent-widening bug this branch used to be: a plain `Command::new`
+            // with `sandboxed: false`. On a target without a backend every `bash` call
+            // ran with the real `$HOME`, the network and the inherited environment while
+            // the docs said the platform was unsupported. Refuse.
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 PLATFORM_UNSUPPORTED,
@@ -685,29 +661,28 @@ impl SandboxedCommand {
         }
     }
 
-    /// Overrides the hard time cap. Mainly for tests, which must not wait for
-    /// the production timeout.
+    /// Overrides the hard time cap. Mainly for tests, which must not wait for the
+    /// production timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
-    /// Runs the command and returns the raw output without interpreting the exit status.
-    /// Useful for tools like grep where a nonzero status can be a normal result.
+    /// Runs the command and returns the raw output without interpreting the exit
+    /// status, for tools like grep where a nonzero status can be a normal result.
     ///
-    /// The command is bounded by `self.timeout`. Output is read on background
-    /// threads rather than with `Command::output()`, because `output()` blocks
-    /// until every writer closes the pipe: `sleep 8 & echo launched` returned
-    /// only after 8s, even though the shell itself had already exited. Here the
-    /// readers get a short grace period after the child exits and then the
-    /// output so far is returned.
+    /// The command is bounded by `self.timeout`. Output is read on background threads
+    /// rather than with `Command::output()`, because `output()` blocks until every
+    /// writer closes the pipe: `sleep 8 & echo launched` returned only after 8s, even
+    /// though the shell itself had exited. Here the readers get a short grace period
+    /// after the child exits and then the output so far is returned.
     pub fn run_output(&mut self) -> io::Result<Output> {
         match self.run_or_hand_off(Instant::now() + self.timeout, || false)? {
             Ended::Finished(output) => Ok(output),
-            // `hand_off` returned `false` for the whole wait, so the only other
-            // ending is the deadline — and a caller that cannot act on a live
-            // child must not leak one. This is exactly the old timeout path:
-            // kill the group, let the readers hit EOF, then report both tails.
+            // `hand_off` returned `false` for the whole wait, so the only other ending
+            // is the deadline — and a caller that cannot act on a live child must not
+            // leak one. This is the old timeout path: kill the group, let the readers
+            // hit EOF, then report both tails.
             Ended::HandedOff {
                 mut child,
                 stdout,
@@ -723,26 +698,22 @@ impl SandboxedCommand {
         }
     }
 
-    /// [`run_output`](Self::run_output), except that the command can be *taken
-    /// away* from the caller instead of killed.
+    /// [`run_output`](Self::run_output), except the command can be *taken away* from the
+    /// caller instead of killed.
     ///
-    /// This is what makes `bash` escapable: the tool call polls a predicate — "has
-    /// the user asked for this to move to the background?" — and when it returns
-    /// `true`, or when `deadline` passes, the child is handed over live. Nothing
-    /// is killed, nothing restarts, and no elapsed work is lost, because the
-    /// [`SpawnedCommand`] the caller receives is the same process with the same
-    /// two reader threads still filling the same buffers.
+    /// This is what makes `bash` escapable: the tool call polls a predicate — "has the
+    /// user asked for this to move to the background?" — and when it returns `true`, or
+    /// when `deadline` passes, the child is handed over live. Nothing is killed, nothing
+    /// restarts, and no elapsed work is lost, because the [`SpawnedCommand`] the caller
+    /// receives is the same process with the same reader threads filling the same
+    /// buffers.
     ///
-    /// Two endings deliberately share one variant: past the deadline the child is
-    /// *still running*, and whether that becomes a timeout or a job is the
-    /// caller's decision. A `bash` call turns it into the timeout error; a caller
-    /// that would rather keep the work turns it into a job. Killing it here would
-    /// make that decision impossible to express.
+    /// Two endings deliberately share one variant: past the deadline the child is *still
+    /// running*, and whether that becomes a timeout or a job is the caller's decision.
+    /// Killing it here would make that decision impossible to express.
     ///
-    /// Output is *not* drained on either hand-off path. Taking it would report
-    /// what this call saw and throw away the rest, and the hand-off caller either
-    /// reports a tail it takes itself or leaves the buffer for the registry's next
-    /// poll.
+    /// Output is *not* drained on either hand-off path: taking it would report what this
+    /// call saw and throw away the rest.
     pub fn run_or_hand_off(
         &mut self,
         deadline: Instant,
@@ -755,9 +726,9 @@ impl SandboxedCommand {
             spawned.readers.clone(),
         );
 
-        // `POLL_INTERVAL` is 10 ms, which is right for a command expected to
-        // finish and wasteful for a ten-minute build; the predicate is a lock and
-        // an atomic read, so it can be asked less often the longer the wait.
+        // `POLL_INTERVAL` is 10 ms, which is right for a command expected to finish and
+        // wasteful for a ten-minute build; the predicate is a lock and an atomic read,
+        // so it can be asked less often the longer the wait.
         let mut waited = Duration::ZERO;
         loop {
             if let Some(status) = spawned.child.try_wait()? {
@@ -788,15 +759,14 @@ impl SandboxedCommand {
     /// Spawns the command with both streams piped to background readers, without
     /// waiting for it.
     ///
-    /// Split out of [`run_output`](Self::run_output) for `background_exec`, which
-    /// must return an id while the command keeps running: the registry owns the
-    /// child and drains the buffers later. This is deliberately the *same* spawn
-    /// path — same bwrap argv, same environment allowlist, same `--die-with-parent`
-    /// — because "the job is unbounded" must not buy it a wider view of the
-    /// machine than a bounded `bash` call gets.
+    /// Split out of [`run_output`](Self::run_output) for `background_exec`, which must
+    /// return an id while the command keeps running. Deliberately the *same* spawn path
+    /// — same bwrap argv, same environment allowlist, same `--die-with-parent` —
+    /// because "the job is unbounded" must not buy it a wider view of the machine than a
+    /// bounded `bash` call gets.
     pub fn spawn_output(&mut self) -> io::Result<SpawnedCommand> {
-        // Windows cannot go through `Command::spawn`: the AppContainer token is
-        // a process attribute, so `sandbox/windows.rs` owns the pipes and calls
+        // Windows cannot go through `Command::spawn`: the AppContainer token is a
+        // process attribute, so `sandbox/windows.rs` owns the pipes and calls
         // `CreateProcessW` itself. Every other target keeps the std path.
         #[cfg(windows)]
         {
@@ -833,11 +803,10 @@ impl SandboxedCommand {
 
     /// The error a command killed by its own timeout produces.
     ///
-    /// Both tails are reported, and stdout first: a killed command's buffered
-    /// stdout used to be discarded outright, so a model that logged progress to
-    /// stdout got a bare "timed out" with nothing to diagnose. The message also
-    /// names the recovery, because the model reads it at the moment it needs
-    /// that advice and not before.
+    /// Both tails are reported, stdout first: a killed command's buffered stdout used to
+    /// be discarded outright, so a model that logged progress to stdout got a bare
+    /// "timed out" with nothing to diagnose. The message also names the recovery,
+    /// because the model reads it at the moment it needs that advice.
     fn timed_out_error(&self, stdout: &[u8], stderr: &[u8]) -> io::Error {
         let mut message = format!(
             "command timed out after {} and was killed. Nothing started by this call survives it: \
@@ -910,10 +879,9 @@ fn read_in_background(
                 Ok(0) => break,
                 Ok(n) => {
                     if let Ok(mut buffer) = buffer.lock() {
-                        // Stop reading once the buffer is full. The remaining
-                        // output is discarded — it would be clipped by
-                        // `clip_tool_output` anyway, and keeping it in memory
-                        // serves no purpose beyond risking an OOM kill.
+                        // Stop reading once the buffer is full: the rest would be
+                        // clipped by `clip_tool_output` anyway, and keeping it only
+                        // risks an OOM kill.
                         if buffer.len() < MAX_STREAM_BUFFER_BYTES {
                             let room = MAX_STREAM_BUFFER_BYTES - buffer.len();
                             buffer.extend_from_slice(&chunk[..n.min(room)]);
@@ -934,8 +902,7 @@ fn read_in_background(
 /// `std::process::Command`: an AppContainer token is a process attribute and
 /// `CommandExt::raw_attribute` is still unstable, so `sandbox/windows.rs` calls
 /// `CreateProcessW` and owns raw handles instead.
-pub struct ChildProcess {
-    #[cfg(not(windows))]
+pub struct ChildProcess {    #[cfg(not(windows))]
     inner: Child,
     #[cfg(windows)]
     inner: windows::WinChild,
@@ -1501,14 +1468,16 @@ const SYSTEM_LINKS: &[&str] = &["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/l
 /// Programs the default profile allows without asking.
 ///
 /// Their resolved directories are mounted read-only when they live outside the
-/// system tree. `git` is the reason this exists: a source install can sit in a
-/// commands in the default profile, including the `system-cmd` inspection
-/// utilities. `uname` and `df` live under the mounted `/usr` system root on
-/// supported Linux installations, so they require no custom-prefix mount.
+/// system tree, because a source install can sit in a custom prefix — the case this
+/// exists for. The list is the default profile's basic commands, including the
+/// `system-cmd` inspection utilities. `uname` and `df` live under the mounted `/usr`
+/// system root on supported Linux installations, so they require no custom-prefix
+/// mount. `git` is deliberately absent: it is no longer allowlisted, and an approved
+/// `git` from a custom prefix needs `request_access` like any other granted program.
 #[cfg(target_os = "linux")]
 const ALLOWED_PROGRAMS: &[&str] = &[
-    "git", "pwd", "echo", "printf", "test", "true", "false", "head", "tail", "wc", "sort", "uniq",
-    "cut", "tr", "uname", "df",
+    "pwd", "echo", "printf", "test", "true", "false", "head", "tail", "wc", "sort", "uniq", "cut",
+    "tr", "uname", "df",
 ];
 
 /// Builds the read-only skeleton of the sandbox root.
@@ -1541,12 +1510,11 @@ fn bind_system_roots(cmd: &mut Command) {
 }
 
 /// Mounts the directories of allow-listed programs that live outside the system
-/// tree (a custom `git` prefix is the common case).
+/// tree (a toolchain install in a custom prefix is the common case).
 ///
-/// A `bin`/`sbin` directory is represented by its parent prefix, because a git
-/// installed at `<prefix>/bin/git` reads `<prefix>/libexec/git-core` and
-/// `<prefix>/share`; binding only the binary would make `git --version` work and
-/// a subcommand fail.
+/// A `bin`/`sbin` directory is represented by its parent prefix, because a program
+/// installed at `<prefix>/bin/x` may read `<prefix>/libexec` and `<prefix>/share`;
+/// binding only the binary would make `x --version` work and a subcommand fail.
 #[cfg(target_os = "linux")]
 fn bind_allowed_programs(cmd: &mut Command) {
     let Some(path) = std::env::var_os("PATH") else {
@@ -1686,38 +1654,31 @@ fn apply_sandbox_env_windows(cmd: &mut Command) {
 
 /// Removes the private part of the home directory from the command's view.
 ///
-/// Returns the entries that were hidden; empty when there was no home directory
-/// to hide.
+/// Returns the entries that were hidden; empty when there was no home directory to
+/// hide.
 ///
-/// A read-only bind of `/` would leave the whole filesystem *readable*, and no
-/// path rule can reach inside a shell command: `python3 -c 'open(...).read()'`
-/// (an allow-listed program) read the API keys, and `cargo run` can run code
-/// that does the same. Only removing the files from the namespace closes that.
+/// A read-only bind of `/` would leave the whole filesystem *readable*, and no path rule
+/// can reach inside a shell command, so only removing the files from the namespace
+/// closes that.
 ///
-/// **Fail closed.** The first version masked only `<home>/.agents` and returned
-/// early when that directory was missing — which handed back a sandbox with the
-/// entire home directory readable, and it did so silently. The mask now always
-/// emits a `--tmpfs <home>`: a home directory that has no `.agents` still holds
-/// `~/.ssh`, `~/.aws`, `~/.gnupg` and the browser profile, so "nothing to hide
-/// here" was the wrong conclusion. An absent `<home>/.agents` is only a reason
-/// to skip *re-binding skills*, never to skip the mask.
+/// **Fail closed.** The first version masked only `<home>/.agents` and returned early
+/// when that directory was missing, which handed back a sandbox with the entire home
+/// directory readable, silently. The mask now always emits a `--tmpfs <home>`: a home
+/// directory without `.agents` still holds `~/.ssh`, `~/.aws`, `~/.gnupg` and the
+/// browser profile.
 ///
 /// Ordering matters and every entry is derived from the real filesystem:
 ///
-/// - `--tmpfs <home>` hides everything under the home directory by replacing it
-///   with an empty writable one.
-/// - `--ro-bind <home>/.agents/skills …` puts the installed skills back, because
-///   a session is told where they are and is expected to read them. Read only is
-///   correct and not a regression: skills are created, edited, and removed by
-///   the harness in-process (`commands::edit_skill` runs a plain
-///   `std::process::Command`), never by a sandboxed shell.
+/// - `--tmpfs <home>` replaces the home directory with an empty writable one.
+/// - `--ro-bind <home>/.agents/skills …` puts the installed skills back, because a
+///   session is told where they are and expected to read them. Skills are created and
+///   edited by the harness in-process (`commands::edit_skill`), never by a sandboxed
+///   shell.
 /// - `--ro-bind <cargo home> …` and `--ro-bind <rustup home> …` put the build caches
-///   back. Read-only on purpose: a sandboxed command must not be able to replace
-///   the toolchain binaries it runs. A build against an already-populated cache
-///   works (verified with `cargo check`).
+///   back, read-only so a sandboxed command cannot replace the toolchain it runs.
 ///
-/// Paths are checked with `is_dir` before they are bound, because bubblewrap
-/// fails the whole command on a `--tmpfs`/`--bind` whose source is missing.
+/// Paths are checked with `is_dir` first, because bubblewrap fails the whole command on
+/// a `--tmpfs`/`--bind` whose source is missing.
 #[cfg(target_os = "linux")]
 fn mask_home(cmd: &mut Command, project: &Path) -> Vec<String> {
     let Some(home) = std::env::home_dir() else {

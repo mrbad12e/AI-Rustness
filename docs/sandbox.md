@@ -121,7 +121,7 @@ order:
 | Mount | Why |
 | --- | --- |
 | `/usr` | the dynamic loader, shells, `python3`, `gcc`, `make`, `rg`, coreutils |
-| `/etc` | `ld.so.cache`, `passwd`/`group`, `nsswitch.conf`, git's system config |
+| `/etc` | `ld.so.cache`, `passwd`/`group`, `nsswitch.conf` |
 | `/opt`, `/sys` | distro/toolchain layouts and the CPU-topology probes some tools make |
 | `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`, `/libx32` | usr-merge names recreated as symlinks into `/usr` (or bound read-only on a non-merged distro) |
 | `--dev /dev`, `--proc /proc` | device nodes and a procfs for the sandbox's own PID namespace |
@@ -149,15 +149,15 @@ survive the `/tmp` bind, so it gets an explicit `--tmpfs`.
 - `--chdir <project>` — the working directory is the launch project, not the
   harness's.
 
-### The custom-`git` exception
+### The custom-prefix exception
 
 `bind_allowed_programs` resolves the programs the default profile allows without
-asking (`git`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`, …). If one
+asking (`head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`, …). If one
 resolves outside the system tree, its prefix is mounted read-only. This exists
-for a source-installed `git` such as `<prefix>/bin/git`, which reads
-`<prefix>/libexec/git-core` and `<prefix>/share`; binding only the binary would
-run `git --version` and fail `git status`. Programs that are *not* on the
-allow-list (a custom `bun`, `java`, `node`, `pip`) are not bound — grant their
+for a toolchain installed under a custom prefix, which reads
+`<prefix>/libexec` and `<prefix>/share`; binding only the binary would make
+`x --version` work and a subcommand fail. Programs that are *not* on the
+allow-list (a custom `git`, `bun`, `java`, `node`, `pip`) are not bound — grant their
 directory with `request_access` if a task needs them.
 
 ## The Landlock backend (opt-in)
@@ -315,14 +315,14 @@ the model reports that instead of asking for the directory.
 The sandbox says what a process may touch; the policy says which *programs* may
 run in the first place. In the default profile:
 
-- **allowed without a prompt:** `git`, `cd`, `pwd`, `echo`, `printf`, `test`,
+- **allowed without a prompt:** `cd`, `pwd`, `echo`, `printf`, `test`,
   `true`, `false`, `[`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`,
   `uname`, `df` (the reviewed `system-cmd` pack). These are convenience
   defaults, not a shell-level security boundary; other programs still ask.
   See [`tool-packs.md`](tool-packs.md).
 - **denied, with a pointer to the built-in:** `sed`, `awk`, `cat`, `grep`,
   `find`, `ls`, `touch`, `more`, `less`, `nl`.
-- **ask first:** everything else (`cargo`, `rustc`, `python3`, `bun`, `rm`, …).
+- **ask first:** everything else (`git`, `cargo`, `rustc`, `python3`, `bun`, `rm`, …).
 
 A denial is a policy decision, not a sandbox failure:
 
@@ -357,7 +357,7 @@ For anything outside the project and `/tmp`, the intended path is the model's
 3. Answers:
    - `y` — this turn only (in memory),
    - `a` — this session (stored on the session row),
-   - `p` — this project (`~/.agents/projects/<hash>.json`, every session in
+   - `p` — this project (`<cwd>/.agents/settings.json`, every session in
      that working directory),
    - `n` / Esc — deny.
 4. After approval both work: `bash` gets `--bind`/`--ro-bind`; the built-in file

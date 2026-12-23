@@ -1,14 +1,13 @@
 //! Cross-session transcript search (episodic recall).
 //!
-//! The transcript is already the most valuable thing in the database and the
-//! least reachable: `--resume` is the only way back into it, and that requires
-//! knowing the session id up front. This module makes it searchable by content.
+//! The transcript is the most valuable thing in the database and the least reachable:
+//! `--resume` is the only way back into it, and that requires knowing the session id up
+//! front. This module makes it searchable by content.
 //!
-//! Search is FTS5/BM25 rather than embeddings. At the size this database
-//! reaches (a few thousand messages) keyword ranking is at least as good as
-//! approximate nearest neighbours and needs no model call, no network, and no
-//! extra dependency. If recall quality ever turns out to be the bottleneck, an
-//! embedding column can be added beside this without changing the query path.
+//! Search is FTS5/BM25 rather than embeddings. At the size this database reaches (a few
+//! thousand messages) keyword ranking is at least as good as approximate nearest neighbours
+//! and needs no model call, no network, and no extra dependency. An embedding column can be
+//! added beside this without changing the query path.
 
 use anyhow::{Context, Result};
 use rusqlite::params;
@@ -29,13 +28,12 @@ pub struct RecallHit {
     pub score: f64,
 }
 
-/// Excerpts are clipped for the same reason tool output is: a single long shell
-/// result must not fill the window it is being recalled into.
+/// Excerpts are clipped for the same reason tool output is: a single long shell result must
+/// not fill the window it is being recalled into.
 const EXCERPT_CHARS: usize = 320;
 
 impl Store {
-    /// Search every stored message for `query`, newest session first among equal
-    /// ranks.
+    /// Search every stored message for `query`, newest session first among equal ranks.
     pub fn recall(&self, query: &str, limit: usize) -> Result<Vec<RecallHit>> {
         let query = query.trim();
         if query.is_empty() {
@@ -43,10 +41,10 @@ impl Store {
         }
         let limit = limit.clamp(1, 50) as i64;
 
-        // FTS5 has its own expression syntax (`AND`, `OR`, `NEAR`, `*`, `-`, `:`),
-        // and a bare user query like `fn main()` is a syntax error. Quoting each
-        // term makes the search literal, which is what a code search wants: a
-        // stray `-` or `(` must not turn into a query error or a negation.
+        // FTS5 has its own expression syntax (`AND`, `OR`, `NEAR`, `*`, `-`, `:`), and a bare
+        // user query like `fn main()` is a syntax error. Quoting each term makes the search
+        // literal, which is what a code search wants: a stray `-` or `(` must not turn into a
+        // query error or a negation.
         let expression = match to_fts_expression(query) {
             Some(expression) => expression,
             None => return Ok(Vec::new()),
@@ -89,9 +87,8 @@ impl Store {
         Ok(hits)
     }
 
-    /// How many messages the index covers. `recall` returning nothing for text
-    /// that visibly exists in a session is otherwise indistinguishable from the
-    /// index being empty or stale.
+    /// How many messages the index covers. `recall` returning nothing for text that visibly
+    /// exists in a session is otherwise indistinguishable from the index being empty or stale.
     pub fn message_index_count(&self) -> Result<i64> {
         let count = self
             .conn
@@ -102,18 +99,18 @@ impl Store {
 
 /// Turn a literal query into an FTS5 expression that matches every term.
 ///
-/// Each whitespace-separated term is double-quoted so FTS5 treats it as text:
-/// `"fn" "main"`. Inside a quoted phrase a `"` is escaped by doubling it.
-/// Returns `None` when the query holds nothing searchable (only punctuation).
+/// Each whitespace-separated term is double-quoted so FTS5 treats it as text: `"fn" "main"`.
+/// Inside a quoted phrase a `"` is escaped by doubling it. `None` when the query holds
+/// nothing searchable (only punctuation).
 pub(crate) fn to_fts_expression(query: &str) -> Option<String> {
     to_fts_expression_or(query, false)
 }
 
-/// Like [`to_fts_expression`], but joins terms with `OR` instead of relying on
-/// FTS5's implicit AND.
+/// Like [`to_fts_expression`], but joins terms with `OR` instead of relying on FTS5's
+/// implicit AND.
 ///
-/// Used for clustering, where "mentioned anywhere nearby" is the goal, rather than
-/// for a search where the user typed terms they expect to co-occur.
+/// Used for clustering, where "mentioned anywhere nearby" is the goal, rather than for a
+/// search where the user typed terms they expect to co-occur.
 pub(crate) fn to_fts_expression_or(query: &str, any: bool) -> Option<String> {
     let terms: Vec<String> = query
         .split_whitespace()
@@ -129,9 +126,8 @@ pub(crate) fn to_fts_expression_or(query: &str, any: bool) -> Option<String> {
 
 /// Collapse a matched message to a bounded, single-line excerpt.
 ///
-/// Tool results and assistant turns can be enormous; a recall hit that returns
-/// the whole of one is worse than no hit at all, so this keeps the head and
-/// reports that it clipped.
+/// Tool results and assistant turns can be enormous; a recall hit that returns the whole of
+/// one is worse than no hit at all, so this keeps the head and reports that it clipped.
 fn excerpt(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= EXCERPT_CHARS {

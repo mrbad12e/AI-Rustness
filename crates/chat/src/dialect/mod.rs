@@ -1,33 +1,13 @@
 //! One provider's wire format, as a value the transport can drive.
 //!
-//! Three things differ between the providers this harness speaks to:
+//! The three providers differ in where a request goes and how it is authorized, in
+//! how a conversation is spelled, and in how a reply streams. [`Wire`] is the seam:
+//! the retry loop, the silence bounds, the cancellation and the tool loop are
+//! shared, and a dialect supplies only a [`Plan`] and a decoder.
 //!
-//! 1. **Where the request goes and how it is authorized.** OpenAI takes a bearer
-//!    token at `/chat/completions`; Anthropic takes `x-api-key` plus a version
-//!    header at `/messages`; Gemini takes `x-goog-api-key` and puts the model in
-//!    the *path* at `/models/{model}:generateContent`.
-//! 2. **How a conversation is spelled.** OpenAI is a flat message list with
-//!    `role: "tool"` rows keyed by `tool_call_id`. Anthropic hoists the system
-//!    prompt to a top-level `system` field and answers tool calls with
-//!    `tool_result` *content blocks inside a user turn*. Gemini uses `contents[]`
-//!    with `parts[]`, `functionCall`/`functionResponse` parts, and its own
-//!    `schema` vocabulary for tools.
-//! 3. **How a reply streams.** Three different accumulation strategies.
-//!
-//! [`Wire`] is the seam: the retry loop, the silence bounds, the cancellation and
-//! the tool loop are shared ([`crate::send_request`], [`crate::run_turn`]), and a
-//! dialect only supplies a [`Plan`] and a decoder. That is deliberate — three
-//! copies of the retry policy is exactly the drift `crate::retry` exists to
-//! prevent.
-//!
-//! ## Why a `Box<dyn Wire>` and not a match
-//!
-//! The request is built *before* the transport loop because a retry has to rebuild
-//! it, and the reply is decoded *after* the loop ends. A `match` at each of those
-//! two points would be fine, but it would also be the place a fourth dialect gets
-//! half-added. One trait with three implementations is the smaller risk, and the
-//! streaming decoder has to be a trait object anyway (its lifetime borrows the
-//! observer).
+//! The seam is a trait object rather than a match at each site, because a `match`
+//! is where a fourth dialect gets half-added, and the streaming decoder has to be a
+//! trait object anyway (its lifetime borrows the observer).
 
 use chat_protocol::{ChatMessage, ChatObserver, Dialect, ResponseFormat, TokenUsage};
 use serde_json::Value;
@@ -41,11 +21,8 @@ pub(crate) mod gemini;
 pub(crate) mod openai;
 pub(crate) mod responses;
 
-/// Everything one model request needs, in dialect-neutral terms.
-///
-/// A struct rather than positional arguments because all three constructors take
-/// the same nine values and three call sites with nine `&str`s is how an argument
-/// gets swapped without the compiler noticing.
+/// Everything one model request needs, in dialect-neutral terms. A struct because
+/// three call sites with nine `&str`s is how an argument gets swapped unnoticed.
 pub(crate) struct Request<'a> {
     pub model: &'a str,
     /// The provider's base URL, already trimmed of its trailing slash.
@@ -63,26 +40,19 @@ pub(crate) struct Request<'a> {
     /// The schema a machine-readable reply must have, or `None` for prose.
     ///
     /// A schema and tools are mutually exclusive in spirit rather than by rule:
-    /// a caller that wants a parsed answer has no tool loop to feed it back into,
-    /// which is why every caller of this field is a one-shot path (`complete`,
-    /// `complete_responses`). Passing both is allowed and each dialect spells it,
-    /// but `run_turn` never does.
+    /// every caller of this field is a one-shot path (`complete`,
+    /// `complete_responses`), and `run_turn` never sets it.
     pub format: Option<&'a ResponseFormat>,
     pub api_key: &'a str,
     /// `max_tokens` for this request, when the caller needs an output ceiling.
     ///
-    /// `None` for every ordinary turn: the dialects' own defaults are the largest
-    /// window they document, and a target-shaped cap on an interactive turn would
-    /// truncate long edits. A swarm attempt sets it, because a looping worker that
-    /// reaches a provider's ceiling is the failure the cap exists to make visible.
+    /// `None` for every ordinary turn, so an interactive reply is not truncated. A
+    /// swarm attempt sets it, to make a looping worker's ceiling failure visible.
     pub max_output_tokens: Option<u32>,
 }
 
-/// How a dialect wants to be authorized.
-///
-/// Returned rather than applied, because the caller owns the `RequestBuilder`. The
-/// variants are the three shapes actually needed; a provider that wants OAuth would
-/// add one, and the compiler would point at every place that has to decide.
+/// How a dialect wants to be authorized, returned rather than applied because the
+/// caller owns the `RequestBuilder`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Authorization {
     /// `Authorization: Bearer <key>`; an empty key means "no header at all", which
@@ -104,8 +74,7 @@ impl Authorization {
     pub(crate) fn apply(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match self {
             // An empty key is *not* sent: `Bearer ` with nothing after it is a
-            // malformed header, and the endpoints that need no credential reject it
-            // where no header at all would have worked.
+            // malformed header, where no header at all works.
             Authorization::Bearer(key) if key.is_empty() => request,
             Authorization::Bearer(key) => request.bearer_auth(key),
             Authorization::Anthropic { key, version } => {
@@ -126,13 +95,7 @@ impl Authorization {
 /// authorized.
 ///
 /// Boxed behind [`Wire::plan`] so the transport loop never learns which dialect it
-/// is carrying. Rebuilding is the retry's job, and it rebuilds by calling `plan`
-/// again on the same [`Wire`] — so a retry cannot re-send an OpenAI body to an
-/// Anthropic endpoint.
-///
-/// `Send + Sync` because the whole turn is spawned onto the async runtime by the
-/// TUI's event loop, and a plan that borrowed a non-`Sync` observer would make
-/// `run_turn` non-`Send` — which it is not: every field here is owned data.
+/// carries. Object-safe and owned, so `run_turn` stays `Send`.
 pub(crate) trait Plan: Send + Sync {
     fn url(&self) -> &str;
     fn body(&self) -> &Value;
@@ -155,11 +118,9 @@ pub(crate) trait Wire: Send + Sync {
     ) -> Box<dyn Streamer + 'a>;
 }
 
-/// The [`Wire`] value for a dialect.
-///
-/// The one place a dialect is turned into behaviour. Every caller — the turn loop,
-/// the one-shot completion, compaction — goes through this, so adding a fourth
-/// dialect is one arm here plus its module.
+/// The [`Wire`] value for a dialect. Every caller — the turn loop, the one-shot
+/// completion, compaction — goes through this, so a fourth dialect is one arm here
+/// plus its module.
 pub(crate) fn wire_for(dialect: Dialect) -> &'static dyn Wire {
     match dialect {
         Dialect::OpenAi => openai::wire(),
@@ -172,22 +133,14 @@ pub(crate) fn wire_for(dialect: Dialect) -> &'static dyn Wire {
 /// Whether a provider refused the request *because of the output format*, rather
 /// than because the request was wrong in general.
 ///
-/// This exists because not every endpoint speaks structured output. The three
-/// dialects all spell it and this harness sends all three, but an
-/// OpenAI-compatible gateway (vLLM, LM Studio, a corporate proxy), an older
-/// Anthropic model, and a Gemini preview endpoint may each answer a `400` naming
-/// the field they do not know — while everything else about the request is fine.
-/// `/dream` and `/memorize` cannot afford to fail there: their parsers already
-/// tolerate a prose or fenced-JSON answer, so the request is re-issued once
-/// without the schema and the tolerant path takes over.
-///
-/// The match is on the *field names* rather than on the status alone, because a
-/// plain `400` must not be retried: a bad model name would then be sent twice and
-/// still fail, and the user would wait twice as long for the same error.
+/// Not every endpoint speaks structured output — an OpenAI-compatible gateway, an
+/// older Anthropic model, a Gemini preview — and `/dream` and `/memorize` cannot
+/// afford to fail there, since their parsers already tolerate prose or fenced JSON.
+/// The match is on *field names*, not the status alone: a plain `400` must not be
+/// retried, or a bad model name would be sent twice.
 pub(crate) fn format_rejected(failure: &Failure) -> bool {
-    // Anything that is not a generic `Other` is already classified as something
-    // more specific — a rate limit, a bad key, a context overflow — and none of
-    // those is a schema the endpoint does not know.
+    // Anything that is not a generic `Other` is already something more specific — a
+    // rate limit, a bad key, a context overflow — none of which is an unknown schema.
     let Failure::Other { status, body } = failure else {
         return false;
     };
@@ -209,20 +162,13 @@ pub(crate) fn format_rejected(failure: &Failure) -> bool {
 /// Whether a provider refused the request *because* `/chat/completions` is gone on
 /// that gateway, so the turn should switch to the Responses API and retry.
 ///
-/// This is the shape several OpenAI-compatible gateways use when they retire the
-/// chat endpoint:
-///
-/// ```text
-/// 400 {"error":{"code":"chat_completions_disabled","message":"… use /v1/responses …"}}
-/// ```
-///
-/// It is matched on the body rather than the status alone because `400` is also a
-/// malformed request, and switching dialects on that would hide the real error
-/// behind a second, different failure. A `404` that names the endpoint counts too:
-/// a gateway that moved the path answers exactly that.
+/// Gateways that retire the chat endpoint answer
+/// `400 {"error":{"code":"chat_completions_disabled", …}}`. The match is on the body
+/// as well as the status, because switching dialects on a plain `400` (a malformed
+/// request) would hide the real error behind a second, different failure.
 pub(crate) fn chat_completions_disabled(failure: &Failure) -> bool {
-    // `404` is classified as `NotFound` by `Failure::from_status`, and a gateway
-    // that removed the route answers exactly that, so both variants are read.
+    // A gateway that removed the route answers `404`, which is classified as
+    // `NotFound`, so both variants are read.
     let (status, body) = match failure {
         Failure::Other { status, body } | Failure::NotFound { status, body } => (*status, body),
         _ => return false,
@@ -238,11 +184,9 @@ pub(crate) fn chat_completions_disabled(failure: &Failure) -> bool {
         return true;
     }
     let mentions_chat = body.contains("chat/completions") || body.contains("chat completions");
-    // Some gateways refuse with a generic `404 unsupported_endpoint` and spell
-    // the reason only in prose ("This service only supports the Responses API",
-    // "does not support Chat Completions"). Match that together with the chat
-    // endpoint or its Responses replacement so an unrelated 404 is still not
-    // mistaken for a retired route.
+    // Some gateways refuse with a generic `404 unsupported_endpoint` and spell the
+    // reason only in prose. Match that together with the chat endpoint or its
+    // Responses replacement, so an unrelated 404 is still not a retired route.
     let mentions_replacement = mentions_chat || body.contains("responses");
     let unsupported = body.contains("unsupported_endpoint")
         || body.contains("unsupported")
@@ -261,14 +205,11 @@ pub(crate) fn chat_completions_disabled(failure: &Failure) -> bool {
 /// Builds one round's request from a turn's live state.
 ///
 /// A free function rather than a method on `Wire` because every dialect needs the
-/// same five session-derived values plus the same options, and threading six
-/// arguments through three `plan` implementations is how they drift. The turn loop
-/// calls this once per tool round; `plan` is what re-builds the body on a retry.
+/// same session-derived values plus the same options, and threading six arguments
+/// through three `plan` implementations is how they drift.
 ///
-/// `format` is the structured-output schema, and it is `None` for the chat turn:
-/// a tool loop feeds a *tool call* back, so asking for a schema there would have
-/// the provider answer in a shape the loop cannot execute. Every caller that
-/// passes `Some` is a one-shot completion that parses the reply itself.
+/// `format` is `None` for the chat turn: a tool loop feeds a *tool call* back, so a
+/// schema there would answer in a shape the loop cannot execute.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dialect_plan(
     wire: &dyn Wire,
@@ -315,15 +256,10 @@ pub(crate) fn dialect_plan_with_cap(
 }
 
 /// What one building block of a conversation is, as far as every dialect is
-/// concerned.
-///
-/// The three APIs disagree about *how* to spell each of these, but not about which
-/// ones exist, so the conversion for each is written once and the spelling is left
-/// to the dialect modules.
+/// concerned. The three APIs disagree about *how* to spell each of these, not about
+/// which ones exist.
 pub(crate) enum Turn<'a> {
-    /// A system message. OpenAI keeps it inline; Anthropic and Gemini hoist it, and
-    /// the field is kept so a dialect that wants the system text in place can read
-    /// it without re-deriving it.
+    /// A system message. OpenAI keeps it inline; Anthropic and Gemini hoist it.
     System(#[allow(dead_code)] &'a ChatMessage),
     /// A user message, possibly with images.
     User(&'a ChatMessage),
@@ -339,11 +275,8 @@ pub(crate) enum Turn<'a> {
 }
 
 /// The pieces a request needs from a history, grouped the way every dialect needs
-/// them.
-///
-/// This exists so the three converters cannot disagree about *ordering*: a
-/// `tool_result` must follow the `tool_use` it answers, and an assistant's tool
-/// calls must be in the same turn as its text. Grouping first, spelling second.
+/// them. Grouping first, spelling second, so the three converters cannot disagree
+/// about ordering.
 pub(crate) struct Conversation<'a> {
     /// The system prompt, concatenated. Empty when the history has none.
     pub system: String,
@@ -354,15 +287,9 @@ pub(crate) struct Conversation<'a> {
 impl<'a> Conversation<'a> {
     /// Groups a history into the shape the dialects convert from.
     ///
-    /// Two normalizations happen here rather than three times over:
-    ///
-    /// - **The system prompt is hoisted**, because two of the three dialects cannot
-    ///   put it in the message list. It is *kept* in `turns` for OpenAI, which can.
-    ///   `hoist_system` decides which.
-    /// - **A tool result's name is resolved** from the assistant turn that asked for
-    ///   it. Anthropic and Gemini both require the name to answer a call, and the
-    ///   stored `tool` row carries only the id (`ChatMessage::tool_result`), so the
-    ///   lookup is done once here instead of twice in two modules.
+    /// Two normalizations happen here rather than three times over: the system
+    /// prompt is hoisted for the dialects that cannot keep it inline, and a tool
+    /// result's name is resolved once from the assistant turn that asked for it.
     pub fn new(messages: &'a [ChatMessage], hoist_system: bool) -> Self {
         let system = messages
             .iter()
@@ -389,16 +316,15 @@ impl<'a> Conversation<'a> {
                     content: message.content.as_deref().unwrap_or_default(),
                 });
             }
-            // Any other role is skipped rather than guessed at: a role this harness
-            // does not model has no spelling in any of the three dialects, and
-            // inventing one would corrupt the turn structure they all validate.
+            // Any other role is skipped rather than guessed at: inventing a spelling
+            // would corrupt the turn structure all three dialects validate.
         }
         Self { system, turns }
     }
 }
 
 /// The tool name behind a `tool_call_id`, from the assistant turn that made the
-/// call. Empty when the id is unknown, which a dialect reports as best it can.
+/// call. Empty when the id is unknown.
 fn name_for<'a>(messages: &'a [ChatMessage], id: &str) -> &'a str {
     if id.is_empty() {
         return "";

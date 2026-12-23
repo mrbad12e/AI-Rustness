@@ -2,7 +2,7 @@
 
 use chat_protocol::ChatObserver;
 
-/// Preserves the CLI's existing output format and prints streamed text live.
+/// Prints streamed text live in the CLI's plain-stdout format.
 #[derive(Default)]
 pub struct PrintObserver {
     thinking_open: bool,

@@ -1,9 +1,9 @@
 //! The administrative-request audit trail.
 //!
-//! Rows record what the model asked a human to do and how it ended. They grant
-//! nothing: there is no column an approval could be read back from, because the
-//! whole point of `request_admin` is that the model never holds administrative
-//! authority, not even after the user says yes. See `crates/permissions/src/admin.rs`.
+//! Rows record what the model asked a human to do and how it ended. They grant nothing: there
+//! is no column an approval could be read back from, because the whole point of
+//! `request_admin` is that the model never holds administrative authority, not even after the
+//! user says yes. See `crates/permissions/src/admin.rs`.
 
 use anyhow::Result;
 use rusqlite::params;
@@ -27,10 +27,9 @@ pub const ADMIN_HISTORY_LIMIT: usize = 10;
 impl Store {
     /// Records one request, resolved or refused.
     ///
-    /// Written after the outcome is known rather than before, so a row always
-    /// says how the request ended. A caller with a failure to record gets an
-    /// error it can turn into a warning; the turn itself must not fail because
-    /// the audit write did.
+    /// Written after the outcome is known rather than before, so a row always says how the
+    /// request ended. A caller with a failure to record gets an error it can turn into a
+    /// warning; the turn itself must not fail because the audit write did.
     pub fn record_admin_request(
         &self,
         session_id: &str,

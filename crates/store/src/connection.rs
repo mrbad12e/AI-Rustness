@@ -8,12 +8,12 @@ use rusqlite::Connection;
 
 use crate::migrate::migrate;
 
-/// Owns the SQLite connection. The `impl Store` blocks live in `sessions` and
-/// `messages`; this module only handles opening, pragmas, and migrations.
+/// Owns the SQLite connection. The `impl Store` blocks live in `sessions` and `messages`;
+/// this module only handles opening, pragmas, and migrations.
 pub struct Store {
     pub(crate) conn: Connection,
-    /// The file behind this connection, kept so `/doctor` can name it without
-    /// the caller repeating the path it opened the store with.
+    /// The file behind this connection, kept so `/doctor` can name it without the caller
+    /// repeating the path it opened the store with.
     path: PathBuf,
 }
 
@@ -29,12 +29,11 @@ impl Store {
 
         let conn = Connection::open(path)
             .with_context(|| format!("opening database {}", path.display()))?;
-        // The busy timeout has to be in place *before* the journal-mode switch, and
-        // the switch itself needs a retry loop on top of it: `PRAGMA journal_mode =
-        // WAL` needs a brief exclusive lock, and SQLite does not consistently consult
-        // the busy handler for it, so two connections opening the same database at
-        // once still race ("database is locked"). Retrying briefly converts that from
-        // a startup failure into a few milliseconds of waiting.
+        // The busy timeout has to be in place *before* the journal-mode switch, and the
+        // switch itself needs a retry loop on top of it: `PRAGMA journal_mode = WAL` needs a
+        // brief exclusive lock, and SQLite does not consistently consult the busy handler for
+        // it, so two connections opening the same database at once still race ("database is
+        // locked"). Retrying converts that from a startup failure into a few milliseconds.
         conn.busy_timeout(std::time::Duration::from_millis(5000))
             .context("setting busy timeout")?;
         enable_wal(&conn).with_context(|| format!("enabling WAL mode on {}", path.display()))?;
@@ -61,11 +60,10 @@ impl Store {
 
     /// Proves the database can take a write lock, without changing anything.
     ///
-    /// `/doctor` needs to report a read-only mount or a full disk *before* a turn
-    /// fails on it. `BEGIN IMMEDIATE` takes SQLite's reserved lock (so a
-    /// `SQLITE_READONLY`/`SQLITE_FULL` surfaces here) and the immediate `ROLLBACK`
-    /// leaves no trace. A plain `SELECT` would prove nothing: the read path can
-    /// work perfectly on a database that cannot be written.
+    /// `/doctor` needs to report a read-only mount or a full disk *before* a turn fails on
+    /// it. `BEGIN IMMEDIATE` takes SQLite's reserved lock (so `SQLITE_READONLY`/`SQLITE_FULL`
+    /// surfaces here) and the immediate `ROLLBACK` leaves no trace. A plain `SELECT` would
+    /// prove nothing: the read path can work perfectly on a database that cannot be written.
     pub fn verify_writable(&self) -> Result<()> {
         self.conn
             .execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
@@ -76,9 +74,9 @@ impl Store {
 
 /// Switch the database to WAL, retrying while another connection holds the lock.
 ///
-/// WAL is a persistent property of the file, so after the first successful switch
-/// this is a cheap no-op that cannot fail. Only the very first concurrent opens
-/// of a fresh database can contend.
+/// WAL is a persistent property of the file, so after the first successful switch this is a
+/// cheap no-op that cannot fail. Only the very first concurrent opens of a fresh database can
+/// contend.
 fn enable_wal(conn: &Connection) -> Result<()> {
     let mut last = None;
     for attempt in 0..50 {

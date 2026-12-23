@@ -1,22 +1,20 @@
 //! The run channel: `mailbox_send` and `mailbox_recv`.
 //!
 //! Both tools are *run-scoped*, and the scope is a session, not an identifier. The
-//! turn loop hands each tool call the session it is running in
-//! ([`with_swarm_scope`]); the tool resolves that session to a run through the
-//! store:
+//! turn loop hands each tool call the session it runs in ([`with_swarm_scope`]); the
+//! tool resolves that session to a run through the store:
 //!
 //! - an **orchestrator** session is the one `swarm_runs.orchestrator_session_id`
 //!   names;
 //! - a **worker** session names its orchestrator as `parent_id`, so a worker's
 //!   mailbox is the run its parent speaks for.
 //!
-//! That is why no run id travels through a prompt or a tool argument: a model that
-//! could name a run could name another one, and a message addressed into a foreign
-//! run is exactly the cross-run leak the mailbox's own `send` refuses to write.
+//! No run id travels through a prompt or a tool argument: a model that could name a
+//! run could name another one, and that is exactly the cross-run leak the mailbox's
+//! own `send` refuses to write.
 //!
-//! A call made outside a run gets an error naming that, rather than a silent
-//! no-op: `execute_tool` is reachable from an ordinary session, and "the mailbox
-//! is empty" would be a lie a model cannot tell from a real empty inbox.
+//! A call made outside a run gets an error naming that, rather than a silent no-op:
+//! "the mailbox is empty" would be a lie a model cannot tell from a real empty inbox.
 
 use std::cell::RefCell;
 
@@ -32,7 +30,7 @@ use super::*;
 /// The session a tool call is running in, as much of it as the run channel needs.
 ///
 /// Deliberately not `chat_protocol::Session`: `tools` must not depend on the chat
-/// client, and these four fields are the whole mapping.
+/// client, and these fields are the whole mapping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwarmSession {
     pub session_id: String,
@@ -44,8 +42,8 @@ pub struct SwarmSession {
 }
 
 thread_local! {
-    /// The session owning this thread's tool call. Set by `chat::run_turn` around
-    /// each `spawn_blocking` tool call, for the same reason the note scope is: the
+    /// The session owning this thread's tool call. Set by `chat::run_turn` around each
+    /// `spawn_blocking` tool call, for the same reason the note scope is: the
     /// blocking-pool thread is where `execute_tool` actually runs.
     static SWARM_SCOPE: RefCell<Option<SwarmSession>> = const { RefCell::new(None) };
 }
@@ -84,11 +82,10 @@ pub enum Role {
 
 /// Resolves the calling session into a run and a role.
 ///
-/// The role is derived from the session row, not passed in: an orchestrator is the
-/// session the run names, and anything else whose parent is that session is a
-/// worker. A grandchild (a worker's own sub-agent) resolves to the same run with
-/// role `Worker` — it may report findings to the orchestrator exactly as its parent
-/// could, and it holds no `mailbox_recv`, so it can never read one.
+/// The role comes from the session row, not from an argument: an orchestrator is the
+/// session the run names, and anything else whose parent is that session is a worker.
+/// A grandchild (a worker's own sub-agent) resolves to the same run with role
+/// `Worker` — it may report as its parent could, and it holds no `mailbox_recv`.
 fn resolve(store: &Store, scope: &SwarmSession) -> Result<(store::SwarmRun, Role), String> {
     let run = store
         .run_for_orchestrator(&scope.session_id)
@@ -115,10 +112,10 @@ fn resolve(store: &Store, scope: &SwarmSession) -> Result<(store::SwarmRun, Role
 
 /// The sender identity a session's messages carry.
 ///
-/// A worker reports as `worker:<role>`, where the role is the last `:`-separated
-/// part of `sessions.agent` (`swarm-worker:explorer`). An unset or unexpected agent
-/// falls back to the session id, which is ugly but never wrong — and never empty,
-/// which the mailbox refuses.
+/// A worker reports as `worker:<role>`, the last `:`-separated part of
+/// `sessions.agent` (`swarm-worker:explorer`). An unset or unexpected agent falls
+/// back to the session id: ugly, but never wrong and never empty, which the mailbox
+/// refuses.
 fn sender(scope: &SwarmSession, role: Role) -> Actor {
     let (kind, id) = match role {
         Role::Orchestrator => (ActorKind::Orchestrator, scope.session_id.clone()),
@@ -231,8 +228,8 @@ pub(super) fn mailbox_recv(args: &Args) -> Result<String, String> {
     let (run, role) = resolve(&store, &scope)?;
     if role != Role::Orchestrator {
         // The tool list already withholds `mailbox_recv` from workers; this is the
-        // second lock, because a replayed transcript can name a tool that a config
-        // change removed.
+        // second lock, because a replayed transcript can name a tool a config change
+        // removed.
         return Err(
             "only the run's orchestrator reads the mailbox: a worker reports to it and never \
              reads its peers"
@@ -293,12 +290,12 @@ pub(super) fn mailbox_recv(args: &Args) -> Result<String, String> {
 
 /// `spawn`: the orchestrator asks the run for a worker that covers one role.
 ///
-/// It is deliberately only a *request*. The scheduler owns every task and worker
-/// transition (see `crates/swarm/src/scheduler.rs`), so this tool cannot assign a
-/// task, start a turn or change a status — a model tool that could would be the
-/// second scheduler the slice's design forbids. The row it creates is `queued` with
-/// no session, and the scheduler binds a real session on its next pass, because
-/// credentials and prompts are the host's business and a tool has neither.
+/// Deliberately only a *request*. The scheduler owns every task and worker transition
+/// (see `crates/swarm/src/scheduler.rs`), so this tool cannot assign a task, start a
+/// turn or change a status — a model tool that could would be the second scheduler
+/// the design forbids. The row it creates is `queued` with no session, and the
+/// scheduler binds a real session on its next pass, because credentials and prompts
+/// are the host's business and a tool has neither.
 pub(super) fn spawn(args: &Args) -> Result<String, String> {
     let scope = current_swarm_scope()
         .ok_or("spawn needs a swarm run, and this call has no session context".to_string())?;
@@ -316,7 +313,7 @@ pub(super) fn spawn(args: &Args) -> Result<String, String> {
     // A finished run has no scheduler left to bind the worker, so the row would be
     // `queued` forever while the model is told it will run. A root session stays its
     // run's orchestrator after the run ends, which is exactly when this happens: the
-    // human cancels a review, then asks the same session to try a worker.
+    // human cancels a review, then asks the session to try a worker.
     if run.status.is_terminal() {
         return Err(format!(
             "this run has already ended ({}), so there is no scheduler to start a new \
@@ -343,8 +340,8 @@ pub(super) fn spawn(args: &Args) -> Result<String, String> {
     let provider = args.text_or("provider", "").trim().to_string();
     let model = args.text_or("model", "").trim().to_string();
 
-    // Default to the orchestrator's own provider/model, which is the run's known-good
-    // endpoint. A worker on another provider is a plan decision, so it is passed in.
+    // Default to the orchestrator's own provider/model, the run's known-good endpoint.
+    // A worker on another provider is a plan decision, so it is passed in.
     let (provider, model) = if provider.is_empty() {
         let loaded = store
             .load_session_row(&run.orchestrator_session_id)

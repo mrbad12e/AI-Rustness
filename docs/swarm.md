@@ -103,8 +103,8 @@ project approvals. A task that names an installed agent takes that agent file's
 keeps the capability rules alone. Those rules carry the default profile's read
 shape — the project root, its absolute subtree and a relative `**` twin behind a
 `/**` deny — and the same `permissions::basic_command_rules` the default profile
-installs, so an unnamed read-only task can `git diff` and list the project instead
-of having every path and command refused. The tool list is narrowed by the
+installs, so an unnamed read-only task can list the project and run the basic shell
+commands instead of having every path and command refused. The tool list is narrowed by the
 capability, the orchestrator's *denies*, a named agent's rules, worker exclusions
 and disabled tools; an orchestrator `ask` is not a refusal, because a worker has no
 approver, and `mailbox_send` is re-added behind a named profile so every worker keeps

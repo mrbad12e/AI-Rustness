@@ -25,8 +25,14 @@ fn default_shell_policy_denies_builtin_replacements() {
     assert_eq!(rustc.verdict, Verdict::Ask);
 
     // Basic shell tooling is still allowed without a prompt.
+    let echo = policy.allows_bash("echo hi").unwrap();
+    assert_eq!(echo.verdict, Verdict::Allowed);
+
+    // Version control is no longer in the basic profile: `git` can write to the
+    // working tree and to history, so it asks like a language runtime.
     let git = policy.allows_bash("git status --short").unwrap();
-    assert_eq!(git.verdict, Verdict::Allowed);
+    assert_eq!(git.verdict, Verdict::Ask);
+    assert_eq!(git.asks, vec![Action::run_command("git")]);
 
     // A program with no rule asks and reports what to grant.
     let unknown = policy.allows_bash("rm -rf target").unwrap();
@@ -56,10 +62,12 @@ fn a_denied_bash_call_reports_which_program_was_denied() {
     assert_eq!(both.verdict, Verdict::Denied);
     assert_eq!(both.denied, vec!["ls".to_string(), "cat".to_string()]);
 
-    // An allowed command reports nothing: the shell is fine, so the message must
-    // not imply a program was refused.
-    let ok = policy.allows_bash("cd crates/tools && git status").unwrap();
-    assert_eq!(ok.verdict, Verdict::Allowed);
+    // A command with no denied program reports nothing, even when it asks: the
+    // message must not imply a program was refused.
+    let ok = policy
+        .allows_bash("cd crates/tools && cargo build")
+        .unwrap();
+    assert_eq!(ok.verdict, Verdict::Ask);
     assert!(ok.denied.is_empty(), "{:?}", ok.denied);
 
     // A program that merely asks is not denied, so it must not be named either.
@@ -117,17 +125,31 @@ fn an_allowed_pipeline_is_not_vetoed_by_its_downstream_filter() {
     let policy = Policy::new().with_rules(default_session_rules("/repo"));
 
     // The producer is allowed; the filter only trims its output. Before this,
-    // one denied `tail`/`head`/`grep` turned the whole line into a denial.
+    // one denied `tail`/`head`/`grep` turned the whole line into a denial. The
+    // producer has to be allowed outright, so the lines use `echo`/`uname`/`df`
+    // rather than a program that only asks (`git`, `cargo`).
     for command in [
-        "git diff 2>&1 | tail -5",
-        "git diff src/main.rs | head -50",
-        "git status 2>&1 | grep -c warning",
-        "git diff --stat | head -c 100",
-        "cd crates/tools && git status | tail -20",
+        "echo diff 2>&1 | tail -5",
+        "echo diff -- src/main.rs | head -50",
+        "uname -a 2>&1 | grep -c Linux",
+        "df -h | head -c 100",
+        "cd crates/tools && df -h | tail -20",
     ] {
         assert_eq!(
             policy.allows_bash(command).unwrap().verdict,
             Verdict::Allowed,
+            "{command}"
+        );
+    }
+
+    // A producer that only *asks* leaves the filter unskipped, so the verdict stays
+    // whatever the programs add up to: `git` asks and the filter does not rescue it
+    // into an allow. This is what `git diff | tail -5` does now that version
+    // control left the basic profile.
+    for command in ["git diff 2>&1 | tail -5", "cargo build 2>&1 | tail -5"] {
+        assert_eq!(
+            policy.allows_bash(command).unwrap().verdict,
+            Verdict::Ask,
             "{command}"
         );
     }

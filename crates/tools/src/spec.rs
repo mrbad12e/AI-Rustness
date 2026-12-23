@@ -14,17 +14,16 @@ pub(super) const READ_MAX_CHARS: usize = 39_000;
 pub(super) const GREP_LINE_MAX_CHARS: usize = 400;
 
 /// Refusing an oversized file up front matters because the whole file is loaded
-/// before the output is clipped: a 500 MB log or a multi-GB dump spikes RSS and
-/// can trigger the OOM killer (often on the user's editor). Slice such a file
-/// with `bash` (`head`/`tail`) or search it with `grep`.
+/// before the output is clipped: a 500 MB log spikes RSS and can trigger the OOM
+/// killer. Slice such a file with `bash` (`head`/`tail`) or search it with `grep`.
 pub(super) const MAX_READ_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// A tool the dispatcher can run: name, description and JSON Schema.
 ///
-/// `name`/`description` are `Cow` so MCP specs carry runtime-built `mcp__`
-/// aliases while the built-ins borrow static strings. `Serialize` only — the
-/// wire body embeds `ToolSpec` directly, and `Cow<'static, str>` cannot
-/// deserialize without `'de: 'static`.
+/// `name`/`description` are `Cow` so MCP specs carry runtime-built `mcp__` aliases
+/// while the built-ins borrow static strings. Only `Serialize`: the wire body embeds
+/// `ToolSpec` directly, and `Cow<'static, str>` cannot deserialize without
+/// `'de: 'static`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolSpec {
     pub name: Cow<'static, str>,
@@ -60,8 +59,8 @@ impl ToolSpec {
     }
 }
 
-/// Tool definitions for reading, writing, searching, and executing commands.
-/// Implementations enforce the sandbox restrictions configured in `sandbox`.
+/// Tool definitions for reading, writing, searching, and executing commands. The
+/// implementations enforce the sandbox restrictions configured in `sandbox`.
 pub fn tools() -> &'static [ToolSpec] {
     static TOOLS: OnceLock<Vec<ToolSpec>> = OnceLock::new();
     TOOLS.get_or_init(|| {
@@ -93,7 +92,7 @@ pub fn tools() -> &'static [ToolSpec] {
 			),
 			ToolSpec::new(
 				"list_dir",
-				"List the entries of a directory, optionally recursing into subdirectories.",
+				"List directory entries, optionally recursively. A directory outside the current read permissions asks the user to approve read-only listing access before it runs; the launch directory, `/tmp` and directories already granted are listed without asking.",
 				json!({"type":"object","properties":{"path":{"type":"string","description":"Directory to list. Defaults to \".\"."},"recursive":{"type":"boolean","description":"Recurse into subdirectories. Defaults to false."},"max_depth":{"type":"integer","description":"Maximum recursion depth when recursive. Defaults to 8."},"include_hidden":{"type":"boolean","description":"Include entries whose name starts with a dot. Defaults to false."},"max_results":{"type":"integer","description":"Maximum entries to return. Defaults to 500."}},"required":[],"additionalProperties":false}),
 			),
 			ToolSpec::new(
@@ -103,13 +102,13 @@ pub fn tools() -> &'static [ToolSpec] {
 			),
 			ToolSpec::new(
 				"grep",
-				"Search file contents with ripgrep (rg), falling back to grep. Returns matching lines with file and line number. Each match line is clipped to 400 characters, and max_results caps the number of matches; the footer names the total when it truncated.",
+				"Search file contents with ripgrep (rg), falling back to grep. Returns matching lines with file and line number. Each match line is clipped to 400 characters, and max_results caps the number returned; a footer says when more matches exist.",
 				json!({"type":"object","properties":{"pattern":{"type":"string","description":"Regex to search for (literal text when fixed_strings is true)."},"path":{"type":"string","description":"File or directory to search. Defaults to \".\"."},"glob":{"type":"string","description":"Only search files matching this glob, e.g. \"*.rs\"."},"ignore_case":{"type":"boolean","description":"Case-insensitive search. Defaults to false."},"fixed_strings":{"type":"boolean","description":"Treat pattern as literal text instead of a regex. Defaults to false."},"max_results":{"type":"integer","description":"Maximum matching lines to return. Defaults to 100."}},"required":["pattern"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"bash",
-				"Use for foreground builds, tests, git and pipelines when the next step needs their result. Set `background: true` to start a managed background job that returns immediately; completion and output are available via background_poll. Prefer background for long jobs that can overlap other work. Run in the launch working directory. Each call starts a fresh shell, so a `cd` does not persist to the next bash call and the file tools never see it; change directory inside the same command (`cd sub && cargo test`) instead of relying on state. Use the dedicated file tools for reading and editing. Write access is limited to the launch directory and /tmp; call request_access first for any other directory. Commands are killed after 5 minutes by default; pass timeout_secs (1-3600) for a long test run, and the timeout applies only to this call. Put a long command's progress somewhere durable (`cmd 2>&1 | tee /tmp/x.log`) because on a timeout only the last 2000 chars of stderr are reported. stdin is closed. A process started here does not survive the call, so for a job of unknown duration use background: true instead. If a command backgrounds work anyway, redirect both streams (`cmd >/tmp/log 2>&1 &`) so the result is not delayed by the open pipe.",
-				json!({"type":"object","properties":{"command":{"type":"string","description":"Command line passed to bash -c."},"timeout_secs":{"type":"integer","description":"Seconds this command may run before it is killed. Defaults to 300; clamped to 1..=3600."},"background":{"type":"boolean","description":"Start without waiting and return a job id; completion is available via background_poll."},"workdir":{"type":"string","description":"Working directory for this command, relative to the launch directory or absolute."},"log":{"type":"string","description":"Optional full-output log path for background execution; defaults to a managed temporary log."}},"required":["command"],"additionalProperties":false}),
+				"Use for foreground builds, tests, git and pipelines when the next step needs their result. Set `query` to return only output lines containing a case-insensitive substring (foreground calls only); this is useful for filtering build output without a shell search program. Set `background: true` to start a managed background job that returns immediately; completion and output are available via background_poll. Prefer background for long jobs that can overlap other work. Run in the launch working directory. Each call starts a fresh shell, so a `cd` does not persist to the next bash call and the file tools never see it; change directory inside the same command (`cd sub && cargo test`) instead of relying on state. Use the dedicated file tools for reading and editing. Write access is limited to the launch directory and /tmp; call request_access first for any other directory. Commands are killed after 5 minutes by default; pass timeout_secs (1-3600) for a long test run, and the timeout applies only to this call. Put a long command's progress somewhere durable (`cmd 2>&1 | tee /tmp/x.log`) because on a timeout only the last 2000 chars of stderr are reported. stdin is closed. A process started here does not survive the call, so for a job of unknown duration use background: true instead. If a command backgrounds work anyway, redirect both streams (`cmd >/tmp/log 2>&1 &`) so the result is not delayed by the open pipe.",
+				json!({"type":"object","properties":{"command":{"type":"string","description":"Command line passed to bash -c."},"query":{"type":"string","description":"Optional case-insensitive substring filter for completed foreground output."},"timeout_secs":{"type":"integer","description":"Seconds this command may run before it is killed. Defaults to 300; clamped to 1..=3600."},"background":{"type":"boolean","description":"Start without waiting and return a job id; completion is available via background_poll."},"workdir":{"type":"string","description":"Working directory for this command, relative to the launch directory or absolute."},"log":{"type":"string","description":"Optional full-output log path for background execution; defaults to a managed temporary log."}},"required":["command"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"background_exec",
@@ -125,11 +124,6 @@ pub fn tools() -> &'static [ToolSpec] {
 				"background_kill",
 				"Stop a background job by id, killing its whole process group, and report the output it had produced. Use it when the job is no longer wanted or cannot finish inside the 45 minute limit.",
 				json!({"type":"object","properties":{"id":{"type":"string","description":"Job id from background_exec."}},"required":["id"],"additionalProperties":false}),
-			),
-			ToolSpec::new(
-				"request_access",
-				"Ask the user to make an existing directory outside the launch directory and /tmp available to bash, or to let sandboxed commands reach the network, which is otherwise disabled. A write grant also allows reading. The user chooses whether the grant lasts one turn or the rest of the session, so ask once when a copy, move, build output or dependency download needs it instead of reporting the task impossible.",
-				json!({"type":"object","properties":{"path":{"type":"string","description":"Existing directory to grant. Omit when asking for network access."},"access":{"type":"string","enum":["read","write"],"description":"'read' (default) or 'write' (read and write)."},"network":{"type":"boolean","description":"Set true to grant network access instead of a directory. Defaults to false."}},"required":[],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"request_admin",
@@ -252,16 +246,14 @@ pub fn tools() -> &'static [ToolSpec] {
 
 /// The tools a sub-agent run never gets, and why each is gone.
 ///
-/// `subagent` so delegation cannot recurse (`chat::MAX_SUBAGENT_DEPTH == 1` is
-/// the second lock); `request_access`, `decision_ask` and `multiple_ask`
-/// because nobody is watching this run to answer them; `request_admin` because a
-/// delegated child must not be able to ask a human for root operations — a
-/// capability the turn loop also refuses structurally; `list_subagents` because
-/// a child runs a fixed persona; the `background_*` family because a job the
-/// child left running would outlive its turn and hold the leader's grants.
+/// `subagent` so delegation cannot recurse (`chat::MAX_SUBAGENT_DEPTH == 1` is the
+/// second lock); `decision_ask` and `multiple_ask` because nobody is watching this
+/// run to answer them; `request_admin` because a delegated child must not be able to
+/// ask a human for root operations; `list_subagents` because a child runs a fixed
+/// persona; the `background_*` family because a job the child left running would
+/// outlive its turn and hold the leader's grants.
 pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
     "subagent",
-    "request_access",
     "request_admin",
     "decision_ask",
     "multiple_ask",
@@ -273,16 +265,15 @@ pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
 
 /// Tools a **swarm worker** never gets, laid over [`subagent_tools`].
 ///
-/// A worker is one attempt of one task: it is handed its task as the prompt, it runs,
-/// it returns. So it keeps `mailbox_send` and loses `mailbox_recv` (a worker that could
+/// A worker is one attempt of one task: handed its task as the prompt, it runs and
+/// returns. It keeps `mailbox_send` and loses `mailbox_recv` (a worker that could
 /// read would read its peers' mail), `spawn` (a run has one orchestrator), and the
-/// sub-agent family that [`SUBAGENT_EXCLUDED_TOOLS`] already removes.
+/// family [`SUBAGENT_EXCLUDED_TOOLS`] already removes.
 pub const WORKER_EXCLUDED_TOOLS: &[&str] = &["mailbox_recv", "spawn", "swarm_propose_plan"];
 
-/// The tool set a worker attempt may use.
-///
-/// Derived from the same spec list as `subagent_tools`, so a new tool is inherited
-/// (and a project's `disabled_tools` still applies) without a second registration.
+/// The tool set a worker attempt may use: the same spec list as `subagent_tools`, so
+/// a new tool is inherited (and `disabled_tools` still applies) without a second
+/// registration.
 pub fn worker_tools(available: &[&str]) -> Vec<&'static str> {
     subagent_tools(available)
         .into_iter()
@@ -291,23 +282,21 @@ pub fn worker_tools(available: &[&str]) -> Vec<&'static str> {
 }
 
 /// The tool set a sub-agent run may use: the built-in list minus
-/// [`SUBAGENT_EXCLUDED_TOOLS`], the project's disabled tools, and anything the
-/// parent did not have. Derived from the spec list, so a new tool is inherited
-/// without a second registration.
+/// [`SUBAGENT_EXCLUDED_TOOLS`], the project's disabled tools, and anything the parent
+/// did not have.
 pub fn subagent_tools(available: &[&str]) -> Vec<&'static str> {
     subagent_tools_with(available, disabled_tools())
 }
 
-/// [`subagent_tools`] against an explicit disable list, so the filter is
-/// testable without mutating the process-wide set (a test that installed `bash`
-/// as disabled would break every unrelated `execute_tool("bash", …)` call).
+/// [`subagent_tools`] against an explicit disable list, so the filter is testable
+/// without mutating the process-wide set (a test that disabled `bash` would break
+/// every unrelated `execute_tool("bash", …)` call).
 pub fn subagent_tools_with(available: &[&str], disabled: &[String]) -> Vec<&'static str> {
     tools()
         .iter()
         .map(ToolSpec::builtin_name)
-        // A project's `disabled_tools` bounds a child as well as the leader: a
-        // child's list comes from the static spec list, not from the parent's, so
-        // filtering only in `run_turn` would hand it the switched-off tool.
+        // A child's list comes from the static spec list, not the parent's, so
+        // filtering only in `run_turn` would hand it a switched-off tool.
         .filter(|name| !SUBAGENT_EXCLUDED_TOOLS.contains(name))
         .filter(|name| !disabled.iter().any(|off| off == name))
         .filter(|name| available.contains(name))
@@ -316,9 +305,9 @@ pub fn subagent_tools_with(available: &[&str], disabled: &[String]) -> Vec<&'sta
 
 /// Which lane a sub-agent may work in.
 ///
-/// The *tool-list* half of a lane; the agent's permission rules still bound what
-/// a kept tool may touch. It exists so a leader can ask for a web researcher
-/// without also handing it the repository.
+/// The *tool-list* half of a lane; the agent's permission rules still bound what a
+/// kept tool may touch. It exists so a leader can ask for a web researcher without
+/// also handing it the repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubagentScope {
     #[default]
@@ -331,10 +320,9 @@ impl SubagentScope {
     /// Tools that reach the network.
     const WEB: &'static [&'static str] = &["web_fetch", "web_search", "generate_image"];
 
-    /// Tools that read, edit or run against the repository. `background_*`
-    /// belongs here rather than in [`Self::WEB`]: a model that could poll a job
-    /// *and* fetch a URL could move its output off the machine, and keeping the
-    /// lanes apart makes that pairing unreachable by construction.
+    /// Tools that read, edit or run against the repository. `background_*` belongs
+    /// here rather than in [`Self::WEB`]: a model that could poll a job *and* fetch
+    /// a URL could move its output off the machine.
     const LOCAL: &'static [&'static str] = &[
         "read_file",
         "read_lines",

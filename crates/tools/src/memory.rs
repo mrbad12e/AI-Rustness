@@ -1,12 +1,11 @@
 use super::*;
 
-/// Roots for the memory tools: the project directory (`<root>/.agents/memory/`)
-/// and the directory that owns global memory (`<home>/.agents/memory/`).
+/// Roots for the memory tools: the project directory (`<root>/.agents/memory/`) and
+/// the directory that owns global memory (`<home>/.agents/memory/`).
 ///
-/// Set once at startup by the binary, like `KNOWLEDGE_DB`, so `execute_tool`
-/// keeps its signature. Tests point it at a temp directory instead: memory is
-/// real files, and a tool test must never write into the developer's repo or
-/// `$HOME`.
+/// Set once at startup by the binary, like `KNOWLEDGE_DB`, so `execute_tool` keeps its
+/// signature. Tests point it at a temp directory instead: a tool test must never write
+/// into the developer's repo or `$HOME`.
 pub(super) struct MemoryRoots(std::path::PathBuf, std::path::PathBuf);
 
 impl MemoryRoots {
@@ -27,9 +26,8 @@ pub(super) static MEMORY_ROOTS: OnceLock<MemoryRoots> = OnceLock::new();
 
 /// The machine-wide memory directory the tools read, when the binary installed one.
 ///
-/// Separate from [`MEMORY_ROOTS`] so a tools test that only sets project and home
-/// cannot read the host's `/etc`. The binary sets it at startup; without it the
-/// tools simply do not see system entries.
+/// Separate from [`MEMORY_ROOTS`] so a tools test that only sets project and home cannot
+/// read the host's `/etc`.
 pub(super) static SYSTEM_MEMORY_ROOT: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 /// Point the memory tools at a machine-wide directory. Only the first call has an
@@ -38,8 +36,8 @@ pub fn set_system_memory_root(dir: impl Into<std::path::PathBuf>) -> bool {
     SYSTEM_MEMORY_ROOT.set(dir.into()).is_ok()
 }
 
-/// Point the memory tools at `project` and `home`. Only the first call has an
-/// effect, so one test cannot redirect another mid-run.
+/// Point the memory tools at `project` and `home`. Only the first call has an effect, so
+/// one test cannot redirect another mid-run.
 pub fn set_memory_roots(
     project: impl Into<std::path::PathBuf>,
     home: impl Into<std::path::PathBuf>,
@@ -49,8 +47,8 @@ pub fn set_memory_roots(
         .is_ok()
 }
 
-/// The project directory memory entries are written under, falling back to the
-/// process CWD when no roots were configured.
+/// The project directory memory entries are written under, falling back to the process
+/// CWD when no roots were configured.
 pub(super) fn memory_project() -> String {
     match MEMORY_ROOTS.get() {
         Some(roots) => roots.project(),
@@ -73,8 +71,8 @@ pub(super) fn memory_add(
     body: &str,
     subject: &str,
 ) -> Result<String, String> {
-    // Memory is files, not rows, so this needs no database: a `project` entry
-    // lands next to the code it describes and a `global` one in `~/.agents`.
+    // Memory is files, not rows, so this needs no database: a `project` entry lands next
+    // to the code it describes, a `global` one in `~/.agents`.
     let memory = memory_store()
         .add(scope, kind, body, subject, None)
         .map_err(|e| format!("{:#}", e))?;
@@ -102,9 +100,9 @@ pub(super) fn memory_search(query: &str, limit: usize) -> Result<String, String>
     }
     let mut out = format!("{} memory match(es) for '{query}':\n", hits.len());
     for hit in &hits {
-        // `store::short_id` slices the tail of a UUIDv7, which is the handle the
-        // user can paste into `/memory`; the leading digits are a timestamp shared
-        // by every entry created in the same ~49-day window.
+        // `store::short_id` slices the tail of a UUIDv7, the handle the user can paste
+        // into `/memory`: the leading digits are a timestamp shared by every entry
+        // created in the same ~49-day window.
         out.push_str(&format!(
             "\n- {} [{}] {}: {}\n",
             store::short_id(&hit.memory.id),

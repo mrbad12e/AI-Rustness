@@ -1,5 +1,6 @@
 use super::*;
 
+#[tokio::test]
 async fn a_responses_turn_speaks_the_responses_protocol() {
     let call = r#"{"id":"resp_1","output":[{"type":"function_call","id":"fc_item","call_id":"call_a","name":"list_dir","arguments":"{\"path\":\"/tmp\"}"}],"usage":{"input_tokens":12,"output_tokens":6}}"#;
     let done = r#"{"id":"resp_2","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"there are files"}]}],"usage":{"input_tokens":30,"output_tokens":4}}"#;

@@ -93,8 +93,14 @@ fn a_read_only_capability_reads_the_root_relatively_and_runs_basic_commands() {
         Verdict::Allowed
     );
     assert_eq!(
-        policy.allows_bash("git diff -- src").unwrap().verdict,
+        policy.allows_bash("df -h").unwrap().verdict,
         Verdict::Allowed
+    );
+    // Version control left the basic profile, so a worker without an approver
+    // cannot use it: `ask` is a refusal there.
+    assert_eq!(
+        policy.allows_bash("git diff -- src").unwrap().verdict,
+        Verdict::Ask
     );
     // The relative twin is behind the blanket deny, so it cannot reach outside.
     assert_eq!(

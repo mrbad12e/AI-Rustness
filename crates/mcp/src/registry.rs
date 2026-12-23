@@ -1,7 +1,7 @@
 //! The McpHub: process-wide MCP client. Holds the server configs, a registry of
-//! alias -> (server, real name, ToolSpec) routes, a `connected` map guarded so
-//! concurrent calls to two tools of the same server serialize on a per-server
-//! connect future, and a cached `tools()` list rebuilt only by `refresh()`.
+//! alias -> (server, real name, ToolSpec) routes, a `connected` map guarded so concurrent
+//! calls to two tools of the same server serialize on a per-server connect future, and a
+//! cached `tools()` list rebuilt only by `refresh()`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,8 +17,8 @@ use super::{
 };
 use tools::ToolSpec;
 
-/// One alias route: the server it belongs to, the server's REAL tool name (what
-/// crosses the wire), and the `ToolSpec` offered to the model.
+/// One alias route: the server it belongs to, the server's REAL tool name (what crosses
+/// the wire), and the `ToolSpec` offered to the model.
 #[derive(Clone)]
 pub struct Route {
     pub server: String,
@@ -40,16 +40,16 @@ impl ConnectedServer {
 pub struct McpHub {
     config: Vec<McpServerConfig>,
     warnings: RwLock<Vec<String>>,
-    /// Guarded so concurrent calls to two tools of the same server serialize on
-    /// a per-server connect future. A failed connect is not cached, so the next
-    /// call retries.
+    /// Guarded so concurrent calls to two tools of the same server serialize on a
+    /// per-server connect future. A failed connect is not cached, so the next call
+    /// retries.
     connected: Mutex<HashMap<String, Arc<Mutex<ConnectedServer>>>>,
     specs: RwLock<Vec<ToolSpec>>,
     routes: RwLock<HashMap<String, Route>>,
     discovered: RwLock<HashMap<String, Vec<String>>>,
-    /// One background discovery at a time. Set before spawning and cleared when
-    /// the task finishes, so a failed first pass is retried on a later turn
-    /// instead of leaving MCP permanently empty.
+    /// One background discovery at a time. Set before spawning and cleared when the task
+    /// finishes, so a failed first pass is retried on a later turn instead of leaving MCP
+    /// permanently empty.
     discovering: AtomicBool,
 }
 
@@ -75,8 +75,8 @@ impl McpHub {
         self.warnings.read().unwrap().clone()
     }
 
-    /// Connect to `server` exactly once per process; concurrent calls serialize.
-    /// A failed connect is not cached, so the next call retries.
+    /// Connect to `server` exactly once per process; concurrent calls serialize. A failed
+    /// connect is not cached, so the next call retries.
     pub async fn connect_if_needed(&self, server: &str) -> Result<(), String> {
         let config = self
             .config
@@ -106,13 +106,12 @@ impl McpHub {
         Ok(())
     }
 
-    /// List tools for every configured server (connecting as needed), rebuild
-    /// the registry, and return all specs. Called only at a turn boundary.
+    /// List tools for every configured server (connecting as needed), rebuild the
+    /// registry, and return all specs. Called only at a turn boundary.
     ///
-    /// A server that fails is reported and skipped; the other servers still
-    /// contribute, and its previous routes are kept. Aborting the whole pass on
-    /// the first failure would make one bad entry hide every good server — the
-    /// opposite of the "broken server cannot delay every session" decision.
+    /// A server that fails is reported and skipped; the other servers still contribute, and
+    /// its previous routes are kept. Aborting the whole pass on the first failure would make
+    /// one bad entry hide every good server.
     pub async fn refresh(&self) -> Result<(), String> {
         let mut all_specs: Vec<ToolSpec> = self.specs.read().unwrap().clone();
         let mut all_routes: HashMap<String, Route> = self.routes.read().unwrap().clone();
@@ -194,11 +193,10 @@ impl McpHub {
 
     /// Start one background discovery pass if none has succeeded or is running.
     ///
-    /// The turn loop calls this at a turn boundary: discovery must not block a
-    /// turn (a broken server takes up to `MCP_CONNECT_TIMEOUT` to fail), so the
-    /// first turn offers only the built-ins and the servers' tools appear from
-    /// the next turn on. A failed pass clears the flag, so a later turn retries
-    /// instead of leaving MCP permanently empty.
+    /// The turn loop calls this at a turn boundary: discovery must not block a turn (a
+    /// broken server takes up to `MCP_CONNECT_TIMEOUT` to fail), so the first turn offers
+    /// only the built-ins and the servers' tools appear from the next turn on. A failed
+    /// pass clears the flag, so a later turn retries.
     pub fn ensure_discovered(&'static self) {
         if !self.specs.read().unwrap().is_empty() {
             return;
@@ -214,31 +212,29 @@ impl McpHub {
         });
     }
 
-    /// Take the warnings accumulated since the last call, so a turn can report a
-    /// discovery failure once instead of staying silent about it.
+    /// Take the warnings accumulated since the last call, so a turn can report a discovery
+    /// failure once instead of staying silent about it.
     pub fn take_warnings(&self) -> Vec<String> {
         std::mem::take(&mut *self.warnings.write().unwrap())
     }
 
-    /// Clone of the cached specs — cheap, no await, safe to call at a turn
-    /// boundary. Empty when no hub is installed.
+    /// Clone of the cached specs — cheap, no await, safe to call at a turn boundary. Empty
+    /// when no hub is installed.
     pub fn tools(&self) -> Vec<ToolSpec> {
         self.specs.read().unwrap().clone()
     }
 
     /// Look an alias up in the registry and dispatch with the REAL tool name.
     ///
-    /// An alias that is not in the registry yet is **discovered on demand** rather
-    /// than refused. The routes table is filled by the background pass, which a
-    /// turn deliberately does not wait for, so a model that calls an `mcp__` tool
-    /// on its very first turn (every fast, local model does) used to get
-    /// `mcp: unknown tool` for a tool the harness had just granted. The grant on
-    /// the session row is the user's decision that this alias exists, so the alias
-    /// is enough to resolve it: `mcp__<server>__…` names the server, and one
+    /// An alias that is not in the registry yet is **discovered on demand** rather than
+    /// refused. The routes table is filled by the background pass, which a turn
+    /// deliberately does not wait for, so a model that calls an `mcp__` tool on its very
+    /// first turn used to get `mcp: unknown tool` for a tool the harness had just granted.
+    /// The grant on the session row is the user's decision that this alias exists, so the
+    /// alias is enough to resolve it: `mcp__<server>__…` names the server, and one
     /// `refresh` pass registers every alias it lists.
     ///
-    /// A server that is not configured at all still fails, and fails *before* any
-    /// spawn: the alias's server prefix is checked against the config list first.
+    /// A server that is not configured at all still fails, and fails *before* any spawn.
     pub async fn call(&self, alias: &str, args: &Value) -> Result<String, String> {
         let mut route = {
             let routes = self.routes.read().unwrap();
@@ -251,8 +247,8 @@ impl McpHub {
                 .and_then(|rest| rest.split("__").next())
                 .ok_or_else(|| format!("mcp: unknown tool {alias}"))?
                 .to_string();
-            // Accept the sanitized spelling the alias carries, which is not
-            // necessarily the manifest's own name (`ki-cad` -> `ki_cad`).
+            // Accept the sanitized spelling the alias carries, which is not necessarily
+            // the manifest's own name (`ki-cad` -> `ki_cad`).
             let known = self
                 .server_names()
                 .into_iter()
@@ -313,14 +309,14 @@ impl McpHub {
             .collect()
     }
 
-    /// The rules a mention of `server` should add to a session: one allow per tool
-    /// it lists, plus the manifest's narrowings.
+    /// The rules a mention of `server` should add to a session: one allow per tool it
+    /// lists, plus the manifest's narrowings.
     ///
-    /// Eager on purpose — this is the one place connection is *not* deferred. A
-    /// mention says "use this server now", so waiting a turn for the lazy
-    /// discovery pass would mean the model is told to use tools it was never
-    /// offered. A failure comes back with the `connecting to <server> failed`
-    /// prefix so the caller can tell it apart from a tool that ran and failed.
+    /// Eager on purpose — this is the one place connection is *not* deferred. A mention
+    /// says "use this server now", so waiting a turn for the lazy discovery pass would
+    /// mean the model is told to use tools it was never offered. A failure comes back with
+    /// the `connecting to <server> failed` prefix so the caller can tell it apart from a
+    /// tool that ran and failed.
     pub async fn activate(
         &self,
         server: &str,
@@ -336,9 +332,9 @@ impl McpHub {
             .await
             .map_err(|error| format!("mcp: connecting to {server} failed: {error}"))?;
 
-        // Register the fresh specs so the very next turn offers them, without
-        // waiting for the background pass. Replacing this server's entries first
-        // keeps a re-activation from duplicating aliases.
+        // Register the fresh specs so the very next turn offers them, without waiting for
+        // the background pass. Replacing this server's entries first keeps a
+        // re-activation from duplicating aliases.
         self.install_routes(server, &tools);
 
         let activation = super::activate::session_rules(server, &tools, &narrowings);

@@ -1,21 +1,10 @@
 //! One-shot, tool-less completion against the OpenAI-compatible Responses API.
 //!
-//! Compaction talks to `POST {base_url}/responses` instead of
-//! `chat/completions`:
-//!
-//! ```text
-//! POST https://{workspace}.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/responses
-//! {"model": "qwen4-max", "input": "..."}
-//! ```
-//!
-//! The whole summarization prompt travels as one `input` string, and the request
-//! is streamed: some relays refuse a non-streamed body with a generic
-//! `400 upstream_error`, which no schema or field fallback can recover from. The
-//! deltas are reassembled into the one string the caller wanted.
-//!
-//! No output cap is sent: providers disagree about whether
-//! `max_output_tokens` is supported, and the reply is bounded afterwards by the
-//! stored-summary limit ([`context::SUMMARY_MAX_CHARS`]) instead.
+//! Compaction posts to `{base_url}/responses` with the whole summarization prompt
+//! as one `input` string. The request is streamed (some relays refuse a
+//! non-streamed body) and the deltas reassembled into the one string the caller
+//! wanted. No output cap is sent: providers disagree about `max_output_tokens`,
+//! and the reply is bounded afterwards by [`context::SUMMARY_MAX_CHARS`].
 
 use anyhow::{Result, anyhow};
 use chat_protocol::{ChatMessage, ChatObserver, ResponseFormat, Role, SessionOptions};
@@ -27,21 +16,12 @@ use store::Session;
 use crate::cancel::CancelToken;
 use crate::retry::Failure;
 
-/// Body of a Responses API request. Only the fields the endpoint needs are sent:
-/// the model, the single `input` string, `stream`, and — when a caller asked for
-/// a machine-readable answer — `text.format`.
+/// Body of a Responses API request: the model, the single `input` string, `stream`,
+/// and — when a caller asked for a machine-readable answer — `text.format`.
 ///
-/// `stream` is always `true`: some relays answer a non-streamed request with a
-/// generic `400 upstream_error`, and a one-shot has no user to retry it. The
-/// response is reassembled by the Responses streamer, so the caller still gets
-/// one string.
-///
-/// `max_output_tokens` is deliberately absent. Providers that implement the
-/// Responses API do not agree on the parameter — some reject it outright, which
-/// turns every `/compact` into a failed request — and omitting it lets each model
-/// stop at its own output ceiling. The reply is still bounded on our side by
-/// [`context::SUMMARY_MAX_CHARS`] before it is stored, so an unexpectedly long
-/// answer cannot defeat the compaction it was asked to perform.
+/// `stream` is always `true`, and `max_output_tokens` is deliberately absent: some
+/// providers reject it outright, which would turn every `/compact` into a failed
+/// request. The reply is bounded on our side instead, before it is stored.
 #[derive(Serialize)]
 pub(crate) struct ResponsesRequest<'a> {
     pub(crate) model: &'a str,
@@ -49,9 +29,9 @@ pub(crate) struct ResponsesRequest<'a> {
     pub(crate) stream: bool,
     /// `{"format": {"type": "json_schema", "name": …, "strict": …, "schema": …}}`.
     ///
-    /// The Responses API moved the schema here from chat-completions'
-    /// top-level `response_format`; it is *not* a rename of the same nesting, which
-    /// is the trap. Absent for a prose request, so a compaction body is unchanged.
+    /// The Responses API keeps the schema here, not in chat-completions'
+    /// top-level `response_format`; it is *not* a rename of the same nesting.
+    /// Absent for a prose request, so a compaction body is unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) text: Option<Value>,
 }
@@ -87,17 +67,10 @@ impl<'a> ResponsesRequest<'a> {
 
 /// Sends one Responses API request and returns the assistant text.
 ///
-/// Retrying here matters more than it looks: this is the request `/compact`
-/// spends a whole conversation summary on, and a single `429` used to discard
-/// that work outright rather than wait a moment for it. The policy is the chat
-/// turn's ([`crate::retry`]), including the session's attempt budget, and the
-/// body is rebuilt per attempt so a retry cannot re-send a consumed one.
-///
-/// `usage` receives the provider's token counts when it reports them. It is an
-/// out-parameter rather than a return value so every existing caller — which
-/// only wants the text — keeps its signature: the one-shot paths that would
-/// otherwise be free rides for `/cost` are precisely the ones a cost report is
-/// wrong without.
+/// The policy is the chat turn's ([`crate::retry`]), including the session's
+/// attempt budget, and the body is rebuilt per attempt so a retry cannot re-send a
+/// consumed one. `usage` is an out-parameter so callers that only want the text
+/// keep their signature.
 pub async fn complete_responses(
     client: &Client,
     session: &Session,
@@ -110,19 +83,14 @@ pub async fn complete_responses(
 
 /// [`complete_responses`], asking for a reply that follows `format`.
 ///
-/// The schema is sent as `text.format`, which is where the Responses API keeps it
-/// — not the chat-completions `response_format`. It is *the same type* the chat
-/// path sends, so a caller writes its schema once and the dialect (or the endpoint)
-/// decides how it is spelled.
+/// The schema is sent as `text.format`, where the Responses API keeps it. It is
+/// *the same type* the chat path sends, so a caller writes its schema once and the
+/// dialect decides how it is spelled.
 ///
-/// Two fallbacks, both deliberate:
-///
-/// - A dialect with no `/responses` endpoint goes through [`crate::complete`],
-///   which spells the schema in that provider's own vocabulary.
-/// - An endpoint that answers `400` naming the format field is re-asked **once**
-///   without it. `/dream` and `/memorize` already parse a fenced or bare JSON
-///   answer, so the degraded request produces a usable answer where failing
-///   would produce a broken feature on that provider only.
+/// Two deliberate fallbacks: a dialect with no `/responses` endpoint goes through
+/// [`crate::complete`], and an endpoint that answers `400` naming the format field
+/// is re-asked **once** without it (the callers already parse a fenced or bare
+/// JSON answer).
 pub async fn complete_responses_as(
     client: &Client,
     session: &Session,
@@ -131,11 +99,9 @@ pub async fn complete_responses_as(
     format: Option<&ResponseFormat>,
     usage: &mut Option<chat_protocol::TokenUsage>,
 ) -> Result<String> {
-    // The Responses API is an OpenAI invention. Anthropic's Messages API and
-    // Gemini's `generateContent` have no `/responses` equivalent, so posting there
-    // would produce a 404 that reads as "the provider is down" rather than "this
-    // endpoint does not exist". Those dialects summarize through their own
-    // tool-less shape instead, which is the same request `/dream` makes.
+    // Anthropic and Gemini have no `/responses` equivalent, so posting there would
+    // produce a 404 that reads as "the provider is down". Those dialects summarize
+    // through their own tool-less shape instead.
     if !crate::complete::has_responses_api(chat_protocol::Dialect::parse(&session.dialect)) {
         return crate::complete::complete(
             client,
@@ -164,16 +130,13 @@ pub async fn complete_responses_as(
     }
 }
 
-/// Why one Responses request failed.
-///
-/// The distinction exists for exactly one decision — whether the schema was
-/// rejected, so whether asking again without it is worth a request. Reading it back
-/// out of the message string would be a second parser of the same question.
+/// Why one Responses request failed: the only decision it serves is whether the
+/// schema was rejected, so whether asking again without it is worth a request.
 enum ResponsesError {
     /// A status the retry policy classified.
     Failure(Failure),
-    /// A `2xx` whose body could not be turned into an answer. Not a rejection, so
-    /// never a reason to re-ask, and its message is already self-explanatory.
+    /// A `2xx` whose body could not be turned into an answer, so never a reason to
+    /// re-ask.
     Unreadable(anyhow::Error),
 }
 
@@ -184,9 +147,8 @@ impl From<Failure> for ResponsesError {
 }
 
 impl ResponsesError {
-    /// The error as callers outside this module see it, in the historical text: a
-    /// classified status reads as `HTTP error …`/`Failed to send responses request: …`,
-    /// and an unreadable body keeps its own message.
+    /// The error as callers outside this module see it: a classified status reads
+    /// as `HTTP error …`, an unreadable body keeps its own message.
     fn into_anyhow(self) -> anyhow::Error {
         match self {
             Self::Failure(failure) => anyhow!(failure.message("responses request")),
@@ -195,13 +157,9 @@ impl ResponsesError {
     }
 }
 
-/// One Responses API request, with the shared retry policy.
-///
-/// Streamed, like every other request the harness sends. A relay that refuses a
-/// non-streamed body cannot be worked around from here — the refusal carries no
-/// field to correct, just `{"type":"upstream_error"}` — so the one-shot asks for
-/// the shape every provider accepts and reassembles it with the same
-/// [`crate::stream::send_request`] loop the turn uses.
+/// One Responses API request, with the shared retry policy. Streamed like every
+/// other request the harness sends, since a relay's refusal to stream carries no
+/// field to correct.
 async fn send_responses(
     client: &Client,
     session: &Session,
@@ -217,10 +175,8 @@ async fn send_responses(
         None => ResponsesRequest::text_only(&session.model, input),
     };
 
-    // Check the cache before sending. The key covers the model, the full input
-    // string and the schema, so identical compaction/dream/memorize requests return
-    // the cached response without hitting the API — and a prose request is never
-    // answered with a schema-constrained one or vice versa.
+    // The key covers the model, the full input string and the schema, so a prose
+    // request is never answered with a schema-constrained one or vice versa.
     let format_key = format
         .map(ResponseFormat::cache_key)
         .unwrap_or_else(|| "text".to_string());
@@ -250,8 +206,8 @@ async fn send_responses(
     .await
     .map_err(ResponsesError::Failure)?;
 
-    // Only on success: a failed attempt is retried, and its usage (if the
-    // provider sent any) describes a request that produced nothing the user kept.
+    // Only on success: a failed attempt is retried, and its usage describes a
+    // request that produced nothing the user kept.
     *usage = streamed.usage;
     let text = message
         .content
@@ -266,7 +222,7 @@ async fn send_responses(
 }
 
 /// A [`ChatObserver`] for a path nobody is watching: a streamed one-shot forwards
-/// deltas to nobody, exactly as the turn does when its observer is silent.
+/// deltas to nobody.
 struct Silent;
 
 impl ChatObserver for Silent {}

@@ -6,9 +6,9 @@ use tools::{ToolSpec, clip_tool_output};
 
 /// One content block from an MCP `tools/call` result.
 ///
-/// The wire format is internally tagged: `{"type":"text","text":"..."}`. The
-/// unit tests construct these values directly, so a missing `tag` here only
-/// fails against a real server — which is what the ignored e2e test is for.
+/// The wire format is internally tagged: `{"type":"text","text":"..."}`. The unit tests
+/// construct these values directly, so a missing `tag` here only fails against a real
+/// server — which is what the ignored e2e test is for.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ContentBlock {
@@ -42,11 +42,10 @@ pub struct CallToolResult {
     pub is_error: bool,
 }
 
-/// Derive the local-only alias `mcp__{server}__{tool}` with each part mapped
-/// byte-wise to [a-z0-9_] (ascii lowercase, everything else incl. `.` and `-`
-/// -> `_`). If the whole alias exceeds 64 chars, truncate the base prefix to
-/// 57 chars then append `_` + 6 lowercase hex of fnv1a_32 over
-/// `format!("{server}\0{tool}")`.
+/// Derive the local-only alias `mcp__{server}__{tool}` with each part mapped byte-wise to
+/// [a-z0-9_] (ascii lowercase, everything else incl. `.` and `-` -> `_`). If the alias
+/// exceeds 64 chars, truncate the base prefix to 57 chars then append `_` plus 6 hex of
+/// fnv1a_32 over `format!("{server}\0{tool}")`.
 pub fn alias(server: &str, tool: &str) -> String {
     let s = sanitize(server);
     let t = sanitize(tool);
@@ -59,12 +58,12 @@ pub fn alias(server: &str, tool: &str) -> String {
     format!("{prefix}_{hash:06x}")
 }
 
-/// Map every byte to [a-z0-9_]: ascii lowercase, anything else (including `.`
-/// and `-`) -> `_`.
+/// Map every byte to [a-z0-9_]: ascii lowercase, anything else (including `.` and `-`)
+/// -> `_`.
 ///
-/// Public because dispatch has to compare the sanitized spelling a manifest's
-/// name takes in an alias (`ki-cad` becomes `ki_cad`) with the prefix the model
-/// calls, and duplicating the mapping is how the two would drift apart.
+/// Public because dispatch has to compare the sanitized spelling a manifest's name takes
+/// in an alias (`ki-cad` becomes `ki_cad`) with the prefix the model calls, and
+/// duplicating the mapping is how the two would drift apart.
 pub fn sanitized(s: &str) -> String {
     sanitize(s)
 }
@@ -90,9 +89,8 @@ fn fnv1a_32(mut data: &[u8]) -> u32 {
     hash
 }
 
-/// Not used for dispatch (the registry is the authority) — kept only if a test
-/// needs it. Returns `None` unless the alias matches `mcp__{server}__{tool}`
-/// exactly.
+/// Not used for dispatch (the registry is the authority) — kept only for a test that
+/// needs it. `None` unless the alias matches `mcp__{server}__{tool}` exactly.
 pub fn split_alias(alias: &str) -> Option<(&str, &str)> {
     let rest = alias.strip_prefix("mcp__")?;
     let parts: Vec<&str> = rest.split("__").collect();
@@ -133,10 +131,9 @@ pub struct McpToolsList {
     pub next_cursor: Option<String>,
 }
 
-/// Convert an MCP `tools/call` result into the text the model sees: text blocks
-/// joined with "\n", image/audio/resource blocks as placeholders, optional
-/// structuredContent pretty-printed, and `isError:true` mapped to an `Err`.
-/// Clipped by `tools::clip_tool_output` on both Ok and Err paths (40k cap).
+/// Convert an MCP `tools/call` result into the text the model sees: text blocks joined
+/// with "\n", image/audio/resource blocks as placeholders, optional structuredContent
+/// pretty-printed, and `isError:true` mapped to an `Err`. Clipped on both paths (40k cap).
 pub fn call_result_text(result: &CallToolResult) -> Result<String, String> {
     let mut parts: Vec<String> = Vec::new();
     for block in &result.content {
@@ -247,9 +244,9 @@ mod tests {
 
     #[test]
     fn call_result_parses_the_real_wire_shape() {
-        // The MCP wire format is internally tagged (`type`) and uses camelCase
-        // for `mimeType`/`isError`/`structuredContent`. The hand-built values
-        // above cannot catch a serde attribute mistake; this does.
+        // The MCP wire format is internally tagged (`type`) and uses camelCase for
+        // `mimeType`/`isError`/`structuredContent`. The hand-built values above cannot
+        // catch a serde attribute mistake; this does.
         let value = serde_json::json!({
             "content": [
                 {"type": "text", "text": "hello"},

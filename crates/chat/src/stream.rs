@@ -1,10 +1,9 @@
 //! Sending requests and decoding JSON or SSE responses.
 //!
-//! The transport is one retry loop shared by every dialect; only the *shapes* in
-//! it differ. [`crate::dialect::Wire`] supplies the URL, the body, the credential
-//! header, and two decoders (a whole JSON reply, and an SSE one), so the retry
-//! policy, the silence bounds and the cancel handling cannot drift between
-//! providers.
+//! The transport is one retry loop shared by every dialect; only the *shapes* differ.
+//! [`crate::dialect::Wire`] supplies the URL, the body, the credential header and
+//! two decoders, so the retry policy, the silence bounds and the cancel handling
+//! cannot drift between providers.
 
 use std::time::Duration;
 
@@ -14,10 +13,7 @@ use crate::cancel::CancelToken;
 use crate::dialect::Wire;
 use crate::retry::{Failure, retry_after_seconds, wait_before_retry};
 
-/// The assistant reply, normalized out of whichever dialect produced it.
-///
-/// This is the one shape the rest of the crate reads: [`crate::run_turn`] persists
-/// it, reports it, and turns its tool calls into tool results. Keeping it
+/// The assistant reply, normalized out of whichever dialect produced it. Keeping it
 /// dialect-neutral is what lets the three decoders share one tool loop.
 #[derive(Debug)]
 pub(crate) struct ChatResponseMessage {
@@ -141,39 +137,24 @@ impl Attempt {
     }
 }
 
-/// Sends one chat request and returns the assembled message plus which blocks
-/// were already delivered through streaming deltas.
+/// Sends one chat request and returns the assembled message plus which blocks were
+/// already delivered through streaming deltas.
 ///
 /// The request is built by `build` rather than taken ready-made so it can be
-/// re-issued on a retry: `RequestBuilder` cannot be cloned by this build of
-/// reqwest (no `clone` feature), and rebuilding a small JSON body is cheaper
-/// than widening the dependency's feature set for it. Retrying is why the
-/// budget is a parameter at all: `options` carries the attempt count and the
-/// `Retry-After` clamp (see `SessionOptions::effective_retry_attempts`).
+/// re-issued on a retry: `RequestBuilder` cannot be cloned by this build of reqwest,
+/// and rebuilding a small JSON body is cheaper than widening the feature set.
 ///
-/// `wire` is the dialect, used only to *decode* the reply: the caller already
-/// built the request through the same value ([`Wire::plan`]/[`Wire::authorize`]),
-/// so a retry cannot accidentally re-send an OpenAI body at an Anthropic endpoint
-/// — the closure rebuilds from the same plan every time.
+/// `wire` is used only to *decode* the reply, so a retry cannot re-send an OpenAI
+/// body at an Anthropic endpoint: the closure rebuilds from the same plan.
 ///
-/// Only what can safely be repeated is repeated ([`Failure::is_retryable`]): a
-/// connection failure, a timeout, `429`, and `5xx`. Once the response body has
-/// started streaming, a failure is returned instead of retried — deltas for the
-/// abandoned attempt were already forwarded to the observer, so a second attempt
-/// would duplicate them in the transcript.
+/// Only what can safely be repeated is repeated ([`Failure::is_retryable`]). Once
+/// the body has started streaming, a failure is returned instead of retried, since
+/// deltas for the abandoned attempt were already shown.
 ///
-/// Every attempt is bounded twice, because the failure worth defending against is
-/// silence rather than slowness: the response must *start* within
-/// `request_timeout_secs`, and a stream must deliver its next chunk within the
-/// same bound. Without either, a half-open connection hung the turn with no error
-/// to retry and nothing to show — the worst outcome, since a `429` at least says
-/// what happened.
-///
-/// A wait is interruptible: `cancel` is tested before and during every backoff
-/// sleep. Without that, "retry a few more times" and "Esc stops the turn" would
-/// be in direct conflict, because the turn only otherwise checks the token at
-/// tool boundaries — so a wide budget would leave the user watching a frozen
-/// screen with no way out.
+/// Every attempt is bounded twice, because silence is worse than slowness: the
+/// response must *start* within `request_timeout_secs`, and a stream must deliver
+/// its next chunk within the same bound. A wait is interruptible, so a wide retry
+/// budget cannot leave the user watching a frozen screen.
 pub(crate) async fn send_request<F>(
     build: F,
     wire: &dyn Wire,
@@ -237,11 +218,9 @@ where
             let body = response.text().await.unwrap_or_default();
             last_error = Failure::from_status(status, body, wait);
             // The harness's patience, applied before the attempt budget: a provider
-            // asking for longer than the clamp will not be ready inside this turn,
-            // so four more attempts at `max_wait` each only hammer a window that is
-            // still shut. Stopping is the honest answer and `advice()` explains it;
-            // the failure stays `is_retryable`, so a delegation still reads it as
-            // "trying later could work".
+            // asking for longer than the clamp will not be ready inside this turn, so
+            // more attempts only hammer a window that is still shut. The failure stays
+            // `is_retryable`, so a delegation still reads it as "trying later works".
             if let Some(asked) = last_error.wait()
                 && let Some(max) = attempt.max_wait
                 && asked > max
@@ -264,12 +243,9 @@ where
         }
 
         // A *successful* response can still carry a provider error in its stream —
-        // gateways answer `200` and then send an SSE `error` event with a `5xx` inside.
-        // That failure only becomes retryable when nothing has reached the user yet:
-        // [`payload_failure`] classifies an in-stream server error as
-        // [`Failure::ServerError`] only before the first delta, so a retry here cannot
-        // duplicate output. Every other read failure is not retryable and `back_off`
-        // stops the loop at once.
+        // gateways answer `200` and then send an SSE `error` event with a `5xx`.
+        // [`payload_failure`] makes that retryable only before the first delta, so a
+        // retry here cannot duplicate output.
         match attempt
             .read(response, wire, stream, thinking, observer)
             .await
@@ -291,9 +267,8 @@ where
     Err(last_error)
 }
 
-/// Sleeps for `delay`, returning `true` if the turn was cancelled meanwhile.
-///
-/// The sleep is cut short rather than merely followed by a check, so a 15s
+/// Sleeps for `delay`, returning `true` if the turn was cancelled meanwhile. The
+/// sleep is cut short rather than merely followed by a check, so a 15s
 /// `Retry-After` does not keep Esc waiting 15s.
 async fn wait_or_cancel(delay: Duration, cancel: &CancelToken) -> bool {
     let deadline = tokio::time::Instant::now() + delay;
@@ -314,10 +289,9 @@ const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Waits for `future` at most `limit`, turning a stall into a describable reason.
 ///
-/// `Err` is the stall, with the number the user would change in it; `Ok` is the
-/// future's own result. Bounding the *await* rather than the whole request is what
-/// catches a provider that accepted the connection and then went quiet, which no
-/// client-level timeout distinguishes from slow work.
+/// Bounding the *await* rather than the whole request catches a provider that
+/// accepted the connection and then went quiet, which no client-level timeout
+/// distinguishes from slow work.
 async fn bounded<F, T>(
     limit: Option<Duration>,
     future: F,
@@ -340,10 +314,9 @@ where
 /// Decodes a successful response: SSE when the provider honoured `stream`, and
 /// ordinary JSON when it did not.
 impl Attempt {
-    /// The timeout bounds *silence* through the read as well, not just through the
-    /// send: a provider that answers `200`, streams two deltas and then stops
-    /// sending is the same hang as one that never answers, and it is the one a
-    /// user is most likely to mistake for "the model is still thinking".
+    /// The timeout bounds *silence* through the read as well: a provider that answers
+    /// `200`, streams two deltas and then stops is the same hang as one that never
+    /// answers, and the one a user mistakes for "the model is still thinking".
     async fn read(
         &self,
         mut response: reqwest::Response,
@@ -388,10 +361,8 @@ impl Attempt {
         ))
     }
 
-    /// Reads a whole (non-streamed) body under the same silence bound.
-    ///
-    /// Takes the response by value because `Response::text` consumes it; the
-    /// streaming path keeps the `&mut` borrow, and the two are alternative branches.
+    /// Reads a whole (non-streamed) body under the same silence bound. Takes the
+    /// response by value because `Response::text` consumes it.
     async fn read_body(&self, response: reqwest::Response) -> Result<String, Failure> {
         bounded(self.timeout, response.text())
             .await
@@ -407,15 +378,13 @@ impl Attempt {
     /// Reads an SSE stream, forwarding deltas as they arrive and accumulating the
     /// complete message for persistence and replay.
     ///
-    /// The line splitting, the silence bound and the failure classification are
-    /// shared; only the payload decoding is [`Wire::streamer`]'s. That split is
-    /// deliberate: three copies of this loop would be three places for the
-    /// cancellation and retry rules to drift.
+    /// Line splitting, the silence bound and the failure classification are shared;
+    /// only the payload decoding is [`Wire::streamer`]'s. Three copies of this loop
+    /// would be three places for the cancellation and retry rules to drift.
     ///
-    /// Every await on a chunk is bounded, so a stalled stream is reported as an
-    /// interrupted reply instead of holding the turn forever. A failure here is
-    /// *never* retried — the deltas already forwarded are the user's — which is
-    /// why the classification carries `received_output` rather than just "it broke".
+    /// Every await on a chunk is bounded, so a stalled stream is reported instead of
+    /// holding the turn forever. A failure here is *never* retried — the deltas
+    /// already forwarded are the user's.
     async fn read_stream(
         &self,
         response: &mut reqwest::Response,
@@ -431,8 +400,7 @@ impl Attempt {
             let chunk = match next {
                 Ok(Ok(chunk)) => chunk,
                 // A stall or a transport failure mid-stream: retrying would
-                // duplicate the deltas already shown, so it is reported with what
-                // arrived.
+                // duplicate the deltas already shown, so report what arrived.
                 Ok(Err(error)) => {
                     return Err(Failure::interrupted(
                         describe_error(&error),
@@ -444,9 +412,8 @@ impl Attempt {
                 }
             };
             let Some(chunk) = chunk else {
-                // End of stream. A compliant server sent its terminator first; a
-                // stream that just stops is treated the same way, because the two
-                // are indistinguishable once the body is exhausted.
+                // End of stream: a compliant server sent its terminator first, and a
+                // stream that just stops is indistinguishable once the body is spent.
                 break;
             };
 
@@ -472,12 +439,9 @@ impl Attempt {
     }
 }
 
-/// The longest body quoted in a decode failure.
-///
-/// The same rule the retry policy applies to an error response, applied here: a
-/// provider that answers `200` with something unreadable is not worth a
-/// transcript row, but the first few hundred characters are what makes it
-/// diagnosable.
+/// The longest body quoted in a decode failure: the same rule the retry policy
+/// applies to an error response, so an unreadable `200` is diagnosable without
+/// becoming a transcript row.
 const ERROR_BODY_CHARS: usize = 500;
 
 fn clip_body_for_error(body: &str) -> String {
@@ -492,11 +456,9 @@ fn clip_body_for_error(body: &str) -> String {
 
 /// Applies one SSE line to a dialect's streamer.
 ///
-/// The framing is the same in all three dialects — `data: {json}` lines, `:`
-/// comments, an optional `[DONE]` sentinel — so it is parsed once here. `event:`
-/// lines are deliberately ignored: every payload in every dialect carries its own
-/// `type`, and trusting the payload means a provider that omits or renames the
-/// event name still decodes.
+/// The framing is the same in all three dialects, so it is parsed once here.
+/// `event:` lines are deliberately ignored: every payload carries its own `type`, so
+/// a provider that omits or renames the event name still decodes.
 pub(crate) fn apply_sse_line(line: &[u8], streamer: &mut dyn Streamer) -> Result<(), PayloadError> {
     let line = String::from_utf8_lossy(line);
     let line = line.trim_end_matches(['\r', '\n']);
@@ -515,11 +477,9 @@ pub(crate) fn apply_sse_line(line: &[u8], streamer: &mut dyn Streamer) -> Result
 
 /// Why a stream payload could not be folded in.
 ///
-/// Two causes, kept apart because they want opposite answers: an unreadable payload
-/// is the provider/harness mismatch nothing can retry, while a provider *error event*
-/// may carry a status that says "try again". A `String` alone could not tell them
-/// apart, which is how an in-stream `504` was reported as a permanent failure before
-/// its first token ever arrived.
+/// Kept apart because the two want opposite answers: an unreadable payload is a
+/// provider/harness mismatch nothing can retry, while a provider *error event* may
+/// carry a status that says "try again".
 #[derive(Debug)]
 pub(crate) enum PayloadError {
     /// Bytes that are not the dialect's shape: bad JSON, a chunk that is not a delta.
@@ -534,11 +494,8 @@ impl From<String> for PayloadError {
     }
 }
 
-/// The message a payload failure is reported as.
-///
-/// One spelling for both causes, so the three dialect tests that read the text of an
-/// error event (`bad key`, `Overloaded`, `Quota exceeded`) keep working while the
-/// classification stays available beside it.
+/// The message a payload failure is reported as. One spelling for both causes, so
+/// the dialect tests that read the text of an error event keep working.
 impl std::fmt::Display for PayloadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -556,11 +513,10 @@ impl std::fmt::Display for PayloadError {
 
 /// Turns a stream payload failure into the failure the retry policy reads.
 ///
-/// The `started` flag is the whole safety argument for retrying: an error event that
-/// arrives **before any delta** lost nothing, so a `429`/`5xx` is the same transient
-/// failure the status line would have produced; once output has been forwarded, a
-/// second attempt would duplicate it, so the identical event is reported as a
-/// malformed stream instead.
+/// `started` is the whole safety argument for retrying: an error event that arrives
+/// **before any delta** lost nothing, so a `429`/`5xx` is the same transient failure
+/// the status line would have produced; once output has been forwarded a second
+/// attempt would duplicate it, so the identical event is reported as malformed.
 pub(crate) fn payload_failure(error: PayloadError, started: bool) -> Failure {
     match error {
         PayloadError::Malformed(detail) => Failure::malformed(detail),
@@ -583,9 +539,8 @@ pub(crate) fn payload_failure(error: PayloadError, started: bool) -> Failure {
 /// The numeric status inside a provider's streamed error object, when it sent one.
 ///
 /// Providers disagree on where it lives (`error.code` for Gemini, `error.status` for
-/// gateways, a top-level `code` for some proxies), and the message alone is not enough
-/// to distinguish "server broke" from "request was wrong". Only an integer counts: a
-/// symbolic `overloaded_error` is not a status and is left to the message.
+/// gateways, a top-level `code` for some proxies). Only an integer counts: a symbolic
+/// `overloaded_error` is not a status and is left to the message.
 pub(crate) fn provider_status(value: &serde_json::Value) -> Option<u16> {
     fn as_status(value: &serde_json::Value) -> Option<u16> {
         value.as_u64().and_then(|code| u16::try_from(code).ok())
@@ -605,14 +560,12 @@ pub(crate) fn provider_status(value: &serde_json::Value) -> Option<u16> {
 
 /// One dialect's SSE decoder, fed one `data:` payload at a time.
 ///
-/// Each implementation owns its own accumulation because the three providers
-/// disagree about how a reply arrives: OpenAI streams tool-call *fragments* keyed
-/// by index, Anthropic streams content *blocks* announced by a start event, and
-/// Gemini sends whole `parts` in every chunk.
+/// Each implementation owns its accumulation because the providers disagree about how
+/// a reply arrives: OpenAI streams tool-call *fragments* keyed by index, Anthropic
+/// streams content *blocks* announced by a start event, Gemini sends whole `parts` in
+/// every chunk.
 ///
-/// `Send` because the TUI drives a whole turn from a spawned task; the observer it
-/// borrows is already `Send` (`ChatObserver: Send`), so this only rules out a
-/// decoder that secretly holds an `Rc`.
+/// `Send` because the TUI drives a whole turn from a spawned task.
 pub(crate) trait Streamer: Send {
     /// Folds one payload in, forwarding text and reasoning deltas to the observer.
     fn payload(&mut self, data: &str) -> Result<(), PayloadError>;
@@ -653,8 +606,7 @@ impl Assembled {
     }
 
     /// Appends a reasoning delta. `thinking` gates only *reporting*: the text is
-    /// always kept, because the transcript persists it either way and a later
-    /// `/cost` or resume should not depend on a display toggle.
+    /// always kept, so a later `/cost` or resume does not depend on a display toggle.
     pub(crate) fn push_reasoning(
         &mut self,
         text: &str,
@@ -671,9 +623,8 @@ impl Assembled {
         }
     }
 
-    /// Keeps the last reported counts, and only when they say something. A provider
-    /// that repeats a running total per chunk must not have them summed, which is
-    /// why this replaces.
+    /// Keeps the last reported counts, and only when they say something: a provider
+    /// that repeats a running total per chunk must not have them summed.
     pub(crate) fn push_usage(&mut self, usage: TokenUsage) {
         if usage.is_reported() {
             let previous = self.usage.and_then(|counts| counts.reasoning);
@@ -688,9 +639,8 @@ impl Assembled {
 
     /// The call at `index`, created blank if the provider has not introduced it.
     ///
-    /// Positional because that is what all three dialects key their fragments by;
-    /// [`finish`] fills in an id and a type for a call the provider left without
-    /// one, rather than dropping work the model asked for.
+    /// Positional because all three dialects key their fragments that way;
+    /// [`finish`](Self::finish) fills in an id and a type rather than dropping work.
     pub(crate) fn call_slot(&mut self, index: usize) -> &mut ToolCall {
         while self.tool_calls.len() <= index {
             self.tool_calls.push(ToolCall::function("", "", ""));
@@ -710,15 +660,12 @@ impl Assembled {
             observer.assistant_end();
         }
         // A call with **no name** is not a call. A provider can reserve a slot and
-        // never fill it — a truncated fragment, or an empty `tool_calls` entry — and
-        // giving that phantom a positional id is what made it look executable: the
-        // turn stored `unknown tool: `, and every later request replayed an empty
-        // `function.name`, which providers reject with a 400 (`messages.N.
-        // tool_calls.0.function.name ... expected a non-empty string`) that no retry
-        // can fix. Dropping it loses no work, because nothing can run a nameless call.
-        //
-        // A call that omits only its id or type still did the work, so those are
-        // filled in below rather than dropped.
+        // never fill it, and giving that phantom a positional id is what made it look
+        // executable: the turn stored `unknown tool: `, and every later request
+        // replayed an empty `function.name`, which providers reject with a 400 that no
+        // retry can fix. Dropping it loses no work, since nothing can run a nameless
+        // call. A call missing only its id or type still did the work, so those are
+        // filled in below.
         let tool_calls = std::mem::take(&mut self.tool_calls)
             .into_iter()
             .filter(|call| !call.function.name.trim().is_empty())
@@ -755,9 +702,8 @@ impl Assembled {
 /// The pieces a dialect needs from a history message, extracted once so all three
 /// converters agree about what an image part contains.
 ///
-/// A part is a `data:` URL (see `chat_protocol::ContentPart::image`), which the
-/// three APIs all want as `(mime type, base64 payload)` — two different field
-/// names each, but one split.
+/// A part is a `data:` URL, which the three APIs all want as `(mime type, base64
+/// payload)` — different field names each, but one split.
 pub(crate) fn split_data_url(url: &str) -> Option<(&str, &str)> {
     let rest = url.strip_prefix("data:")?;
     let (mime, payload) = rest.split_once(";base64,")?;

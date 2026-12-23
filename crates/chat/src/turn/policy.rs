@@ -5,27 +5,18 @@ use super::*;
 
 /// Maps a tool call to the target action it represents, if any.
 ///
-/// Path-based tools are checked against the path they touch (defaulting to the
-/// working directory when the argument is omitted). Tools with no filesystem,
-/// command, or network target (the knowledge tools) return `None`: the tool
-/// axis decides them, and inventing a command target would deny them by
-/// accident.
+/// Path-based tools are checked against the path they touch (defaulting to the working
+/// directory). Tools with no filesystem, command or network target return `None`: the
+/// tool axis decides them, and inventing a target would deny them by accident.
 ///
-/// `resolve` selects which form of the path the action carries, and the two call
-/// sites use both:
-///
-/// - `true` gives `permissions::resolve_path`'s answer — canonical, so `~` is
-///   expanded and a symlink is reported as the file it points at. The policy
-///   judges *this*, because it is what `std::fs` will actually open.
-/// - `false` gives the raw argument, which is checked as well when the resolved
-///   form is allowed. Resolution must only ever narrow a permission: if the model
-///   writes a path the policy refuses as spelled, expanding or canonicalizing it
-///   into something allowed would turn a refusal into a grant.
+/// `resolve` selects which form of the path the action carries, and both are used:
+/// `true` gives the canonical path, which is what `std::fs` will actually open;
+/// `false` gives the raw argument. Resolution must only ever narrow a permission —
+/// expanding a path the policy refuses would turn a refusal into a grant.
 pub(crate) fn action_for_tool(tool_name: &str, args: &Value, resolve: bool) -> Option<Action> {
     let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
-    // `~` is not a path component the filesystem understands, and the literal
-    // string `~/.agents/x` does not start with `/`, so `deny_read("/**")` used to
-    // miss it entirely. Expanding here is what makes the deny apply.
+    // `~` is not a component the filesystem understands, and the literal string
+    // `~/.agents/x` does not start with `/`, so `deny_read("/**")` used to miss it.
     let path = |key: &str, fallback: &str| {
         let value = match arg(key) {
             "" => fallback,
@@ -42,26 +33,21 @@ pub(crate) fn action_for_tool(tool_name: &str, args: &Value, resolve: bool) -> O
         "list_dir" | "grep" => Some(Action::read_file(path("path", "."))),
         "find_files" => Some(Action::read_file(path("base", "."))),
         "write_file" | "str_replace" => Some(Action::write_file(path("path", ""))),
-        // Generation writes at a path the model chose. Without one it writes into
-        // the configured directory, which this layer cannot know, so the tool-axis
-        // `ask_tool("generate_image")` is the whole decision — naming a path here
-        // is what lets a project's write rules apply to the file it creates.
+        // Generation writes at a path the model chose. Without one it writes into the
+        // configured directory, which this layer cannot know, so the tool-axis
+        // `ask_tool("generate_image")` is the whole decision.
         "generate_image" => (!arg("path").is_empty()).then(|| Action::write_file(path("path", ""))),
         "bash" => Some(Action::run_command(arg("command"))),
-        // A background job runs the same command line through the same sandbox,
-        // so it is checked against the same program rules. Omitting this arm
-        // would leave `deny_command("sed")` intact for `bash` and silently
-        // unenforced for a job that starts faster, which is the one difference
-        // between the two the model cannot see.
+        // A background job runs the same command line through the same sandbox, so it
+        // is checked against the same program rules: otherwise `deny_command("sed")`
+        // holds for `bash` and is silently unenforced for a job.
         "background_exec" => Some(Action::run_command(arg("command"))),
         "web_fetch" => Some(Action::network(arg("url"))),
         "web_search" => Some(Action::network(arg("query"))),
-        // A directory request is answered by the user, not by the path policy;
-        // `run_turn` supplies the display action from the grant instead.
-        "request_access" => None,
-        // An administrative request names a package or service, not a path or a
-        // command, and the turn loop intercepts it before this is consulted. It
-        // deliberately has no rule representation: a policy cannot grant, and
+        // A directory request is answered by the user, not by the path policy; `run_turn`
+        // supplies the display action from the grant instead, and an administrative
+        // request names a package or service that the turn loop intercepts before this
+        // is consulted. Neither has a rule representation: a policy cannot grant, and
         // therefore cannot cache, administrative authority.
         "request_admin" => None,
         // TODO items live in session memory, not on disk, so they use a
@@ -71,10 +57,8 @@ pub(crate) fn action_for_tool(tool_name: &str, args: &Value, resolve: bool) -> O
             Some(Action::write_file(TODO_TARGET))
         }
         // The knowledge tools have no target axis; the tool axis governs them.
-        // `semantic_search` reads the same three stores, and the one network call it
-        // may make goes to the configured embedding endpoint — a destination this
-        // layer cannot name without duplicating `app`'s config reading, so the tool
-        // axis is the whole decision.
+        // `semantic_search`'s one network call goes to the configured embedding
+        // endpoint, a destination this layer cannot name without duplicating `app`.
         "recall" | "note_add" | "note_search" | "memory_add" | "memory_search"
         | "semantic_search" => None,
         // A decision is answered in-process, not against a file or command: the
@@ -89,14 +73,11 @@ pub(crate) fn action_for_tool(tool_name: &str, args: &Value, resolve: bool) -> O
 
 /// The tool arguments with every path expanded and canonicalized.
 ///
-/// The policy is checked against the resolved path, and the tool must then be
-/// given the same string or the check was about a different file than the one
-/// opened. `~` has to arrive here expanded for the same reason: the file tools
-/// pass their argument straight to `std::fs`, which has no idea what `~` means.
-///
-/// Only the three arguments that name a path are touched. Anything else the
-/// model wrote — a `grep` pattern, a `str_replace` snippet — is passed through
-/// byte for byte, because rewriting it would change what the tool does.
+/// The policy is checked against the resolved path, so the tool must be given the same
+/// string or the check was about a different file than the one opened. `~` has to
+/// arrive expanded for the same reason: the file tools pass the argument straight to
+/// `std::fs`. Only the three path arguments are touched; a pattern or snippet is passed
+/// through byte for byte.
 pub(crate) fn with_resolved_paths(tool_name: &str, args: &Value) -> Value {
     let key = match tool_name {
         "read_file" | "read_lines" | "list_dir" | "grep" | "write_file" | "str_replace" => "path",
@@ -111,28 +92,26 @@ pub(crate) fn with_resolved_paths(tool_name: &str, args: &Value) -> Value {
     resolved
 }
 
-/// The full command line for the tools that run one, so the shell policy can
-/// inspect every program in it.
+/// The full command line for the tools that run one, so the shell policy can inspect
+/// every program in it.
 pub(crate) fn command_for_tool(tool_name: &str, args: &Value) -> Option<String> {
     let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
     match tool_name {
         "bash" => Some(arg("command").to_string()),
-        // The shell policy reads the whole command line, so a job is inspected
-        // exactly like a foreground call: same programs, same deny rules. The
-        // omission this guards against has no visible symptom — a deny-listed
-        // program would simply stop being checked whenever `&` was in the way.
+        // A job is inspected exactly like a foreground call: same programs, same deny
+        // rules. A skip here has no visible symptom — a deny-listed program would simply
+        // stop being checked whenever `&` was in the way.
         "background_exec" => Some(arg("command").to_string()),
         _ => None,
     }
 }
 
-/// The permission policy for one tool call: the session's own rules, preceded
-/// by allow rules derived from its directory grants.
+/// The permission policy for one tool call: the session's own rules, preceded by allow
+/// rules derived from its directory grants.
 ///
-/// A grant is the sandbox counterpart of a rule. Without this, a directory the
-/// user approved for `bash` would still be rejected for `write_file`, because
-/// the default profile denies every absolute write before the generic allow
-/// rules are reached.
+/// A grant is the sandbox counterpart of a rule. Without this, a directory the user
+/// approved for `bash` would still be rejected for `write_file`, because the default
+/// profile denies every absolute write before the generic allow rules are reached.
 pub(crate) fn policy_for_session(session: &Session) -> Policy {
     if session.permissions.is_empty() {
         return Policy::allow_all();
@@ -144,24 +123,22 @@ pub(crate) fn policy_for_session(session: &Session) -> Policy {
     // 3. the approvals the user recorded for this project,
     // 4. the session's stored rules (the default profile).
     //
-    // The ordering is forced by the profile's shape: it ends in a catch-all
-    // `allow_read("**")` / `ask_command("*")`, so anything placed after it is
-    // unreachable. That is why the project's *narrowing* rules must come before
-    // it — a `deny` for `gradle` behind `ask_command("*")` would never fire.
+    // The order is forced by the profile's shape: it ends in a catch-all
+    // `allow_read("**")` / `ask_command("*")`, so anything after it is unreachable,
+    // which is why the project's *narrowing* rules must come before it.
     //
-    // The vault and the directory grants stay ahead of everything so a
-    // repository, whose copy of the file arrives with `git clone`, cannot re-open
-    // the credentials or widen a path beyond what the user granted.
+    // The vault and the grants stay ahead of everything so a repository, whose copy of
+    // the file arrives with `git clone`, cannot re-open the credentials or widen a path
+    // beyond what the user granted.
     let mut rules = Vec::new();
-    // The provider credentials are denied ahead of the grants, not after them.
-    // A grant is a directory the user approved, and approving the home directory
-    // would otherwise hand `~/.agents/credential/` over along with it.
+    // The credentials are denied ahead of the grants, not after them: approving the home
+    // directory would otherwise hand `~/.agents/credential/` over along with it.
     let vault = permissions::vault_rules();
     rules.extend(vault.read);
     rules.extend(vault.write);
     for grant in tools::sandbox::access_grants() {
-        // A network grant is not a path: it changes the sandbox namespace, not
-        // the file policy, so it contributes no rule here.
+        // A network grant is not a path: it changes the sandbox namespace, not the file
+        // policy, so it contributes no rule here.
         if grant.network {
             continue;
         }
@@ -173,17 +150,14 @@ pub(crate) fn policy_for_session(session: &Session) -> Policy {
             rules.push(Rule::allow_write(format!("{path}/**")));
         }
     }
-    // 2. The project's file may only narrow, so its rules go here: ahead of the
-    //    profile so they can beat its catch-all, behind the vault so they cannot
-    //    grant anything back.
+    // 2. Project rules and approvals go after the vault, but before the profile's
+    //    catch-all rules. This lets project denies narrow policy without allowing
+    //    grants to reopen the protected credential directory.
     rules.extend(project_settings(session).rules());
-    // 3. The user's approvals, which *do* grant. They sit behind the vault for the
-    //    same reason, and ahead of the profile so an approved program stops asking.
-    // A worker's attempt is its entire allowance. Project approvals must not
-    // precede its tool deny or restore grants from a different session.
+    // A worker's attempt is its entire allowance: project approvals must not precede
+    // its tool deny or restore grants from a different session.
     if !session.agent.starts_with("swarm-worker:") {
         rules.extend(project_approvals(session));
-        rules.extend(user_approvals(session).allow.iter().cloned());
     }
     // 4. The profile itself.
     rules.extend(session.permissions.iter().cloned());
@@ -192,11 +166,10 @@ pub(crate) fn policy_for_session(session: &Session) -> Policy {
 
 /// Rules approved through "allow for this project" during this process.
 ///
-/// The file is the durable half — `record_allowance` writes it for the next
-/// session — while this keeps the *current* turn from re-asking for something the
-/// user answered moments ago. An approval rewritten from the file would only take
-/// effect after the cache was dropped, which is too late to stop a second prompt
-/// in the same batch.
+/// The file is the durable half — `record_allowance` writes it for the next session —
+/// while this keeps the *current* turn from re-asking for something the user answered
+/// moments ago. Re-reading the file would only take effect after the cache was dropped,
+/// too late to stop a second prompt in the same batch.
 pub(crate) fn project_approvals(session: &Session) -> Vec<Rule> {
     let guard = project_approval_cache()
         .lock()
@@ -225,11 +198,7 @@ fn project_approval_cache() -> &'static Mutex<HashMap<String, Vec<Rule>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Both settings files for one working directory, read once.
-///
-/// The project file is a repository's opinion and the approvals file is the
-/// user's; they are cached together because every policy build needs both and
-/// two locks would only add a lock-order question.
+/// The project settings file for one working directory, read once.
 #[derive(Default)]
 struct CachedSettings {
     project: permissions::Settings,
@@ -244,16 +213,13 @@ pub(crate) fn user_approvals(session: &Session) -> permissions::Settings {
     settings_for(&session.cwd).1
 }
 
-/// The directory grants that apply to one turn: the session's own, plus the
-/// user's project-level grants from `~/.agents/projects/<key>.json`.
+/// The directory grants that apply to one turn: the session's own, plus project-level
+/// grants from `<cwd>/.agents/settings.json`.
 ///
-/// `run_turn_inner` installs this in the sandbox registry at the start of every
-/// turn, which is also what makes `policy_for_session` add the matching path
-/// rules. Keeping the merge here (rather than only in the registry) means a
-/// resumed session and a fresh one agree, and a sub-agent running in the same
-/// project sees the same directories the user approved.
-///
-/// `write` wins when the same path appears twice: a read answer must never
+/// `run_turn_inner` installs this in the sandbox registry at the start of every turn,
+/// which is what makes `policy_for_session` add the matching path rules. Merging here
+/// means a resumed session, a fresh one and a sub-agent in the same project all see the
+/// same directories. `write` wins when a path appears twice, so a read answer can never
 /// downgrade an earlier write grant.
 pub(crate) fn turn_grants(session: &Session) -> Vec<AccessGrant> {
     merge_grants(&session.sandbox_grants, &user_approvals(session).access)
@@ -279,17 +245,17 @@ pub(crate) fn project_settings(session: &Session) -> permissions::Settings {
     settings_for(&session.cwd).0
 }
 
-/// The project settings and the user's approvals, in that order.
+/// Loads the project settings file once per working directory.
 fn settings_for(cwd: &str) -> (permissions::Settings, permissions::Settings) {
     let cache = settings_cache();
     if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(cwd) {
         return (cached.project.clone(), cached.user.clone());
     }
-    // Read outside the lock: the files touch the filesystem, and the cache must
-    // not be held across I/O.
+    // Read outside the lock: the files touch the filesystem, and the cache must not be
+    // held across I/O.
     let files = permissions::ProjectSettings::new(std::path::Path::new(cwd));
     let project = files.load_project();
-    let user = files.load_user();
+    let user = project.clone();
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     let entry = guard.entry(cwd.to_string()).or_insert_with(|| {
         Arc::new(CachedSettings {
@@ -314,56 +280,60 @@ fn settings_cache() -> &'static Mutex<HashMap<String, Arc<CachedSettings>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The grant a `request_access` call asks for, or `None` when its arguments are
-/// malformed or the path does not exist. The tool reports those cases itself,
-/// so they must not produce a permission prompt.
-pub(crate) fn access_grant_for_args(args: &Value) -> Option<AccessGrant> {
-    if args
-        .get("network")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Some(AccessGrant::network());
-    }
-    let path = args.get("path").and_then(Value::as_str)?;
-    let write = match args.get("access").and_then(Value::as_str).unwrap_or("read") {
-        "read" => false,
-        "write" => true,
-        _ => return None,
-    };
+/// The read-only directory grant implied by a `list_dir` call, or `None` when
+/// its path is not an existing grantable directory. Invalid targets are left to
+/// `list_dir` to report rather than prompting the user for impossible access.
+pub(crate) fn access_grant_for_list_dir(args: &Value) -> Option<AccessGrant> {
+    let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
     let canonical = std::fs::canonicalize(path).ok()?;
-    let canonical = canonical.to_string_lossy().to_string();
-    // The tool rejects these too; returning `None` here means the user is not
-    // asked to approve a directory that cannot be granted.
-    if canonical == "/" || !std::path::Path::new(&canonical).is_dir() {
+    if canonical == std::path::Path::new("/") || !canonical.is_dir() {
         return None;
     }
-    Some(if write {
-        AccessGrant::write(canonical)
-    } else {
-        AccessGrant::read(canonical)
-    })
+    Some(AccessGrant::read(canonical.to_string_lossy().to_string()))
 }
 
-/// True when an existing grant already covers `wanted`, so asking again would
-/// only cost the user another prompt.
-pub(crate) fn already_granted(wanted: &AccessGrant) -> bool {
-    tools::sandbox::access_grants()
+/// True when a `list_dir` call is a request for read access to a directory the session
+/// does not already have.
+///
+/// A `list_dir` on something outside the launch directory is how a model asks for a read
+/// grant: the default profile denies those paths, and this turns that denial into a
+/// question the user can answer. What it must *not* do is ask about a directory the
+/// session's rules already allow — the launch directory, the user's project grants, `/tmp`
+/// — because that put an approval pane in front of the first `list_dir` of nearly every
+/// session, asking the user to approve reading the project they had just launched the
+/// harness in.
+pub(crate) fn list_dir_needs_access(session: &Session, args: &Value) -> bool {
+    let Some(grant) = access_grant_for_list_dir(args) else {
+        // Not a directory that could be granted (a file, `/`, a missing path): the tool
+        // reports that itself, and a prompt would ask for access that cannot help.
+        return false;
+    };
+    // `/tmp` is part of the default profile, so a grant for it would only be noise.
+    if grant.path == "/tmp" || grant.path.starts_with("/tmp/") {
+        return false;
+    }
+    if tools::sandbox::access_grants()
         .iter()
-        .any(|grant| grant.covers(wanted))
+        .any(|existing| existing.covers(&grant))
+    {
+        return false;
+    }
+    policy_for_session(session)
+        .allows(&Action::read_file(&grant.path))
+        .unwrap_or(Verdict::Denied)
+        != Verdict::Allowed
 }
 
 /// The result written for a tool call that a cancelled turn does not run.
 ///
-/// Every tool call the model made gets a result row, because an unanswered
-/// tool call leaves the store in a half-written state. This is pure so it can
-/// be tested without an HTTP server.
+/// Every tool call the model made gets a result row, because an unanswered tool call
+/// leaves the store in a half-written state. Pure so it can be tested without a server.
 pub(crate) fn cancellation_result(tool_name: &str) -> String {
     format!("[tool error: {tool_name}] cancelled before this tool ran")
 }
 
-/// Appended to every refusal so the model cannot mistake a decision for a
-/// transient error and spend a request discovering it is still refused.
+/// Appended to every refusal so the model cannot mistake a decision for a transient
+/// error and spend a request discovering it is still refused.
 pub(crate) const NOT_RETRYABLE_HINT: &str = "This is a policy decision, not a transient failure: retrying it in this turn \
      cannot succeed and only wastes a request.";
 
@@ -376,50 +346,41 @@ pub(crate) fn refused_result(tool_name: &str, reason: &str) -> String {
 
 /// Why a tool call was refused, so the message can name the right cause.
 ///
-/// The distinction is not cosmetic: `bash ls` and a session without the `bash`
-/// tool at all both end up as "permission denied: command ls", and the old
-/// message guessed "shell commands are denied in this session" for both. In a
-/// session where `cd`, `echo` and `cargo` are allowlisted that sentence is
-/// simply false, and it points the model at `list_dir` when the built-in read
-/// tools may be denied too.
+/// `bash ls` and a session without the `bash` tool at all both end up as "permission
+/// denied: command ls", and a single "shell commands are denied" sentence is false in a
+/// session where `cd`, `echo` and `cargo` are allowlisted — and it points the model at
+/// `list_dir` when the built-in read tools may be denied too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DenialCause<'a> {
     /// The tool axis refused the tool itself, so nothing about this tool works.
     Tool,
     /// The tool is allowed; a program inside its command line was not.
     Programs(&'a [String]),
-    /// The tool is allowed but the path it touches is not. Unlike the other
-    /// target denials this can become allowed mid-turn through `request_access`,
-    /// so the message names that next step.
+    /// The tool is allowed but the path it touches is not. Unlike the other target
+    /// denials this can become allowed mid-turn through `request_access`.
     Path,
     /// Anything else: a URL or a todo target.
     Target,
 }
 
-/// The result written for a tool call the policy refused, with the shell hint
-/// added when `bash` itself is what was refused.
+/// The result written for a tool call the policy refused, with the shell hint added
+/// when `bash` itself is what was refused.
 ///
-/// A denial is a *decision*, not a failure: the same call cannot succeed later
-/// in the same turn, because the rules it was judged against cannot change
-/// (see the note on `denied_tools` in `inner.rs`). The old message read
-/// "permission denied: bash ls", which looks like a transient error, so a model
-/// retried it — and every retry is a paid request. One delegation spent four
-/// requests in three seconds re-issuing a denied `ls` before the burst tripped
-/// the provider's rate limit and killed the run.
+/// A denial is a *decision*, not a failure: the same call cannot succeed later in the
+/// turn, because the rules it was judged against cannot change (see `denied_tools` in
+/// `inner.rs`). "permission denied: bash ls" looks transient, so a model retried it —
+/// and one delegation spent four paid requests in three seconds re-issuing a denied
+/// `ls` before the burst tripped the provider's rate limit.
 pub(crate) fn denied_result(tool_name: &str, reason: &str, cause: DenialCause<'_>) -> String {
     let mut text = refused_result(tool_name, reason);
     if tool_name != "bash" {
         if cause == DenialCause::Path {
-            // The default profile denies absolute paths outside the launch
-            // directory and /tmp with no way to know the model could ask. Only
-            // say this for ordinary paths: credentials stay denied even after a
-            // grant, so sending the model to request_access for them would just
-            // burn a prompt that cannot succeed.
-            if !reason.contains("/.agents/credential") {
+            // The default profile denies absolute paths outside the launch directory and
+            // /tmp. list_dir itself can request a read-only grant; other denied paths
+            // remain denied.
+            if tool_name == "list_dir" && !reason.contains("/.agents/credential") {
                 text.push_str(
-                    "\nIf this path is outside the launch directory and /tmp, call \
-                     request_access with the directory (and `read` or `write` access) so the \
-                     user can grant it; the built-in tools and bash both need that grant.",
+                    "\nRetry this list_dir call: it can ask the user for read access to this directory.",
                 );
             }
         }

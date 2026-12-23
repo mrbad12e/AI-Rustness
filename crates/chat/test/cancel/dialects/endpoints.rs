@@ -1,5 +1,6 @@
 use super::*;
 
+#[test]
 fn a_disabled_chat_endpoint_is_recognised_and_nothing_else_is() {
     use crate::retry::Failure;
     let disabled = Failure::from_status(

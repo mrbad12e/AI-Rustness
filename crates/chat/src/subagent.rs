@@ -1,24 +1,21 @@
-//! Delegation: running one self-contained task in its own session and reporting
-//! the answer back into the caller's turn.
+//! Delegation: running one self-contained task in its own session and reporting the
+//! answer back into the caller's turn.
 //!
-//! The shape of the feature is a *host* (this crate's [`SubagentHost`] plus a
-//! [`SubagentTarget`]) and a *runner* ([`run_subagent`]). The host lives in the
-//! binary because the decisions need state this crate deliberately does not own:
-//! the provider table in `~/.agents/config.json`, the agent definitions in
-//! `~/.agents/agents/`, and the API keys that go with them. This crate owns the
-//! conversation: the child session's system prompt, the nested tool loop, the
-//! transcript it leaves behind, and the report it returns.
+//! The feature is a *host* (this crate's [`SubagentHost`] plus a [`SubagentTarget`]) and
+//! a *runner* ([`run_subagent`]). The host lives in the binary because the decisions need
+//! state this crate does not own: the provider table, the agent definitions and the API
+//! keys. This crate owns the conversation: the child's system prompt, the nested tool
+//! loop, the transcript, and the report.
 //!
-//! Two properties are structural rather than prompt-level, because a model can
-//! argue with a prompt:
+//! Two properties are structural rather than prompt-level, because a model can argue
+//! with a prompt:
 //!
-//! 1. **No recursion.** A sub-agent's request carries no `subagent` tool, so the
-//!    nested loop cannot delegate again. (The depth counter is the second lock on
-//!    the same door; it also covers a host that hands back a tool list of its own.)
-//! 2. **Deny stays denied.** The child's rules are the union of the parent's rules
-//!    and the sub-agent's own, and a deny in the parent wins over an allow in the
-//!    agent. Otherwise naming a permissive agent would be a privilege escalation
-//!    available to a model.
+//! 1. **No recursion.** A sub-agent's request carries no `subagent` tool. The depth
+//!    counter is the second lock on the same door, covering a host that hands back a
+//!    tool list of its own.
+//! 2. **Deny stays denied.** The child's rules are the union of the parent's and the
+//!    sub-agent's own, and a parent deny wins over an agent allow. Otherwise naming a
+//!    permissive agent would be a privilege escalation available to a model.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -34,20 +31,16 @@ use crate::turn::{ApprovalFlow, run_turn_with};
 
 /// How deep delegation may nest.
 ///
-/// One: a user turn is depth 0 and its sub-agent is depth 1, which is as far as
-/// delegation goes. The `subagent` tool is not offered to a child at all (see
-/// `tools::SUBAGENT_EXCLUDED_TOOLS`), so this is the backstop that keeps a host
-/// which hands back a wider tool list from turning into unbounded recursion — a
-/// nested turn runs on the same thread, so depth is stack depth too.
+/// One: a user turn is depth 0 and its sub-agent is depth 1. The `subagent` tool is not
+/// offered to a child at all, so this is the backstop against a host handing back a
+/// wider tool list — a nested turn runs on the same thread, so depth is stack depth too.
 pub const MAX_SUBAGENT_DEPTH: u8 = 1;
 
 thread_local! {
     /// Delegation depth of the turn running on this thread.
     ///
-    /// A thread-local rather than a parameter threaded through `run_turn` and
-    /// every UI call site: depth describes the call stack, which is exactly what
-    /// a thread-local is for, and a parameter would have to be defaulted at every
-    /// one of those call sites to preserve their behaviour.
+    /// Thread-local rather than a parameter threaded through `run_turn` and every UI
+    /// call site: depth describes the call stack, which is what a thread-local is for.
     static DEPTH: Cell<u8> = const { Cell::new(0) };
 }
 
@@ -85,10 +78,9 @@ pub struct SubagentTarget {
     pub model: String,
     /// The wire format the child's provider speaks.
     ///
-    /// Carried rather than inherited: a child on a *different* provider must speak
-    /// that provider's protocol, and a child on the parent's keeps the parent's. The
-    /// host resolves it from the credentials file, so this crate still knows nothing
-    /// about `~/.agents`.
+    /// Carried rather than inherited: a child on a *different* provider must speak that
+    /// provider's protocol. The host resolves it from the credentials file, so this
+    /// crate still knows nothing about `~/.agents`.
     pub dialect: chat_protocol::Dialect,
     /// The installed agent to record on the session row.
     pub agent: String,
@@ -96,14 +88,13 @@ pub struct SubagentTarget {
     pub system_prompt: String,
     /// Machine-wide instructions from the host's administrator file.
     pub global_instructions: String,
-    /// Where the installed skills are, and which ones exist, as one line for the
-    /// child's prompt; empty to omit it.
+    /// Where the installed skills are, and which ones exist, as one line for the child's
+    /// prompt; empty to omit it.
     ///
-    /// Supplied by the host rather than read here: skills live in `~/.agents`,
-    /// which this crate knows nothing about, and a prompt built from ambient
-    /// state would not be testable. It is separate from `permissions` on purpose
-    /// — a read grant nothing is told about is a capability nothing uses, and a
-    /// child cannot run the `/skill` command that names it.
+    /// Supplied by the host because skills live in `~/.agents`, which this crate knows
+    /// nothing about, and a prompt built from ambient state would not be testable. It is
+    /// separate from `permissions` on purpose: a read grant nothing is told about is a
+    /// capability nothing uses, and a child cannot run the `/skill` command.
     pub skills: String,
     /// The rules that bound what it may do, already combined with the parent's.
     pub permissions: Vec<Rule>,
@@ -128,9 +119,9 @@ pub trait SubagentHost: Send + Sync {
 
 /// The host used when the binary installed none: delegation is unavailable.
 ///
-/// Failing here rather than falling back to an unrestricted child is the point:
-/// a host that cannot be consulted must not be replaced by a default that grants
-/// more than the parent had.
+/// Failing here rather than falling back to an unrestricted child is the point: a host
+/// that cannot be consulted must not be replaced by a default that grants more than the
+/// parent had.
 pub struct NoSubagentHost;
 
 impl SubagentHost for NoSubagentHost {
@@ -174,19 +165,18 @@ pub struct SubagentRequest {
     pub scope: tools::SubagentScope,
     pub model: Option<String>,
     pub provider: Option<String>,
-    /// A per-call override; `default` and `off` explicitly clear the inherited
-    /// level, so keep the parsed spelling rather than collapsing it to an enum.
+    /// A per-call override; `default` and `off` explicitly clear the inherited level, so
+    /// keep the parsed spelling rather than collapsing it to an enum.
     pub effort: Option<String>,
 }
 
 impl SubagentRequest {
-    /// The child's options: the parent's whole set, overridden only where the
-    /// request names something.
+    /// The child's options: the parent's whole set, overridden only where the request
+    /// names something.
     ///
-    /// Cloned rather than rebuilt from `thinking` and `effort`: a child on the
-    /// same provider inherits everything the parent's row carries (the reasoning
-    /// adapter, the output cap, the retry budget), and a field added to
-    /// [`SessionOptions`] later must not silently stop at the delegation.
+    /// Cloned rather than rebuilt: a child on the same provider inherits everything the
+    /// parent's row carries (reasoning adapter, output cap, retry budget), and a field
+    /// added to [`SessionOptions`] later must not silently stop at the delegation.
     pub(crate) fn child_options(&self, parent: &SessionOptions) -> Result<SessionOptions> {
         let mut options = parent.clone();
         if let Some(level) = &self.effort {
@@ -195,10 +185,8 @@ impl SubagentRequest {
         Ok(options)
     }
 
-    /// Parses the tool arguments.
-    ///
-    /// `task` is required: a delegation with no prompt would start a session that
-    /// only knows its own instructions, so it is reported as an error instead.
+    /// Parses the tool arguments. `task` is required: a delegation with no prompt would
+    /// start a session that only knows its own instructions.
     pub fn parse(args: &Value) -> Result<Self> {
         let field = |key: &str| {
             args.get(key)
@@ -241,8 +229,8 @@ impl SubagentRequest {
     }
 }
 
-/// Numeric snapshot before appending the reply. Use the context gauge for
-/// messages and the same four-character heuristic for serialized schemas.
+/// Numeric snapshot before appending the reply. Uses the context gauge for messages and
+/// the same four-character heuristic for serialized schemas.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PromptSample {
     system: usize,
@@ -411,16 +399,14 @@ pub struct SubagentReport {
     /// What the leader's notes already established for this run, so the parent
     /// model sees earlier findings alongside this child's answer.
     pub run_notes: Vec<NoteDigest>,
-    /// How many notes the run actually has: `run_notes` holds at most
-    /// `RUN_NOTES_SHOWN` (8), fetched with a probe of `RUN_NOTES_PROBE` (9)
-    /// so the report can admit when more exist.
+    /// How many notes the run actually has: `run_notes` holds at most `RUN_NOTES_SHOWN`,
+    /// fetched with a probe of `RUN_NOTES_PROBE` so the report can admit when more exist.
     pub run_note_total: usize,
 }
 
 impl SubagentReport {
-    /// Renders the text the parent model reads. The session id is included so a
-    /// human can `--resume` it: the child's transcript is the evidence for the
-    /// answer, and hiding it would make the report impossible to check.
+    /// Renders the text the parent model reads. The session id is included so a human can
+    /// `--resume` it: the child's transcript is the evidence for the answer.
     pub fn to_tool_text(&self) -> String {
         let who = if self.agent.is_empty() {
             "a sub-agent".to_string()
@@ -442,10 +428,10 @@ impl SubagentReport {
             );
         } else if let Some(stopped) = &self.stopped {
             out.push_str(&format!("\n\n[stopped: {stopped}]"));
-            // A rate limit is the common way a delegation stops early, and the
-            // parent model has no other way to know that trying again is
-            // reasonable rather than pointless. Left unsaid, it reads like a
-            // permanent failure and the work is silently dropped.
+            // A rate limit is the common way a delegation stops early, and the parent model
+            // has no other way to know that trying again is reasonable rather than
+            // pointless. Left unsaid, it reads like a permanent failure and the work is
+            // silently dropped.
             if crate::retry::is_retryable_failure(stopped) {
                 out.push_str(
                     "\n\n[retryable: this failure is temporary (a rate limit, a server error, a \
@@ -458,8 +444,8 @@ impl SubagentReport {
         }
         out.push_str("\n\n");
         if self.answer.is_empty() {
-            // A run that stopped early has a reason in the caveat above, and it
-            // would be misleading to suggest the work "may have been done".
+            // A run that stopped early has a reason in the caveat above, and it would be
+            // misleading to suggest the work "may have been done".
             out.push_str(if self.stopped.is_some() {
                 "(the sub-agent produced no final message: it stopped before it could answer, so \
                  there is no report to read. The reason is in the caveat above; its session has \
@@ -471,9 +457,8 @@ impl SubagentReport {
         } else {
             out.push_str(&self.answer);
         }
-        // The run's recorded findings follow the answer: the leader reads the
-        // report, then what the delegation tree already established, without
-        // spending a `note_search` call on it.
+        // The run's recorded findings follow the answer: the leader reads the report, then
+        // what the delegation tree already established, without spending a `note_search`.
         if !self.run_notes.is_empty() {
             out.push_str("\n\n");
             out.push_str(&render_run_notes(&self.run_notes, self.run_note_total));
@@ -484,13 +469,10 @@ impl SubagentReport {
 
 /// Runs one delegation and returns its report.
 ///
-/// `parent` is the session that asked; `parent_api_key` is the key the parent's
-/// turn authenticated with, which a child on the same provider reuses (the store
-/// holds no keys, so there is nowhere else to get it).
-///
-/// The child is a real session row, created here so it survives the turn: the
-/// parent model only sees the report, but the full transcript stays readable with
-/// `--resume`.
+/// `parent_api_key` is the key the parent's turn authenticated with, which a child on the
+/// same provider reuses (the store holds no keys). The child is a real session row,
+/// created here so it survives the turn: the parent model only sees the report, but the
+/// full transcript stays readable with `--resume`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_subagent(
     client: &reqwest::Client,
@@ -516,13 +498,12 @@ pub async fn run_subagent(
         .resolve(request, parent)
         .context("resolving the sub-agent")?;
 
-    // The tool list is computed from what the parent actually had, minus the
-    // excluded tools, and then narrowed to the requested lane. The child cannot
-    // gain a capability by being delegated to, and a web researcher is not handed
-    // the repository.
-    // `subagent_tools_scoped` needs &str refs while `run_turn_with` wants owned
-    // Strings; keep both forms so neither the parent's `&[String]` nor the child's
-    // `&[String]` borrows from a temporary.
+    // The tool list is computed from what the parent actually had, minus the excluded
+    // tools, then narrowed to the requested lane: the child cannot gain a capability by
+    // being delegated to, and a web researcher is not handed the repository.
+    //
+    // Both forms are kept (`subagent_tools_scoped` needs `&str`, `run_turn_with` wants
+    // owned `String`s) so neither borrows from a temporary.
     let refs: Vec<&str> = parent_tools.iter().map(String::as_str).collect();
     let tool_names = tools::subagent_tools_scoped(&refs, request.scope);
     if tool_names.is_empty() {
@@ -533,11 +514,9 @@ pub async fn run_subagent(
         );
     }
 
-    // What this delegation tree has already recorded, so the child does not
-    // re-derive it. The run id is the *root* session id, the same rule
-    // `run_turn_inner` uses for `note_run`: a child's notes carry the leader's
-    // id so the whole tree shares one tag. Read before the child is created so
-    // the digest can go into its prompt.
+    // What this delegation tree has already recorded, so the child does not re-derive
+    // it. The run id is the *root* session id (the same rule `run_turn_inner` uses for
+    // `note_run`), read before the child is created so the digest can go into its prompt.
     let run_id = if parent.parent_id.is_empty() {
         parent.id.clone()
     } else {
@@ -546,16 +525,16 @@ pub async fn run_subagent(
     let established_hits = store
         .notes_in_run(&run_id, RUN_NOTES_PROBE)
         .unwrap_or_default();
-    // The probe may return one more than the digest renders; that is how the
-    // child is told (in `render_run_notes`) that its brief was clipped.
+    // The probe may return one more than the digest renders; that is how the child is
+    // told (in `render_run_notes`) that its brief was clipped.
     let established_total = established_hits.len();
     let established: Vec<NoteDigest> = digests(&established_hits);
 
     let note_block = render_run_notes(&established, established_total);
     let prompt = compose_subagent_prompt(parent, &target, &tool_names, request, &note_block);
     let mut options = request.child_options(parent_options)?;
-    // The agent definition may set thinking and effort. An explicit effort in
-    // the request wins; otherwise the agent's profile applies.
+    // The agent definition may set thinking and effort. An explicit effort in the
+    // request wins; otherwise the agent's profile applies.
     if let Some(thinking) = target.thinking {
         options.thinking = thinking;
     }
@@ -634,11 +613,10 @@ pub async fn run_subagent(
     observer.subagent_started(&info);
     let mut child_observer = DelegationObserver::new(observer, info.clone());
 
-    // The sandbox grant registry is process-wide and reset from the session row at
-    // the start of every turn, so the child's (empty) grants would wipe the
-    // parent's approved directories for the rest of the parent's turn. Save and
-    // restore around the nested run: the parent's remaining steps must still see
-    // the directories the user approved.
+    // The sandbox grant registry is process-wide and reset from the session row at the
+    // start of every turn, so the child's (empty) grants would wipe the parent's approved
+    // directories for the rest of the parent's turn. Save and restore around the nested
+    // run so the parent's remaining steps still see what the user approved.
     let parent_grants = tools::sandbox::access_grants();
     let mut deny = permissions::DenyApprover;
     let counter = StepCounter {
@@ -659,10 +637,8 @@ pub async fn run_subagent(
         } else {
             approval
         };
-        // `run_turn_with` wants `&[String]` while `tool_names` is
-        // `Vec<&'static str>`; the owned copy is borrowed here, not moved, so the
-        // child's messages land in the caller's `history` (that is what
-        // `final_answer` reads) and its row updates stay visible to the report.
+        // `run_turn_with` wants `&[String]` while `tool_names` is `Vec<&'static str>`;
+        // the owned copy is borrowed here, not moved.
         Box::pin(run_turn_with(
             client,
             &mut session,
@@ -702,33 +678,30 @@ pub async fn run_subagent(
     };
 
     // `run_turn_with` returns `Ok` for a failed model request — the reason is in
-    // `TurnReport::failure` — so the report is built from whatever the child
-    // managed to say, plus that failure when there is one.
+    // `TurnReport::failure` — so the report is built from whatever the child managed to
+    // say, plus that failure when there is one.
     let (steps, cancelled, stopped) = match &outcome {
         Ok(report) => (
             report.steps,
             report.cancelled,
-            // A cancelled run already carries the better `cancelled` caveat, and
-            // its "failure" would be the cancellation itself.
+            // A cancelled run already carries the better `cancelled` caveat, and its
+            // "failure" would be the cancellation itself.
             report.failure.clone().filter(|_| !report.cancelled),
         ),
         Err(error) => (0, false, Some(format!("{:#}", error))),
     };
 
-    // One close signal, here, where the counts are known: `Finished` is the
-    // trait's only "this child is done" call, so a UI cannot be closed twice or
-    // be left running. A bail before `subagent_started` never reaches this, and
-    // that is correct — no child existed to finish.
+    // One close signal, here, where the counts are known: `Finished` is the trait's only
+    // "this child is done" call, so a UI cannot be closed twice or left running. A bail
+    // before `subagent_started` never reaches this, which is correct — no child existed.
     observer.subagent_finished(&info, steps, stopped.as_deref());
-    // The child's OWN notes, as a digest on the report. Re-queried after the run
-    // because the child was writing notes during it: `established` above is what
-    // it inherited, this is what it contributed. Without it the leader must call
-    // `note_search` (or re-read the source) to learn what the child found.
+    // The child's OWN notes, as a digest on the report. Re-queried after the run because
+    // the child was writing during it: `established` above is what it inherited, this is
+    // what it contributed. Without it the leader must call `note_search` to learn what the
+    // child found.
     //
-    // Notes the child wrote are tagged with the ROOT run id (that is what
-    // `note_scope` puts on the row), so the run filter is the attribution — no
-    // separate session filter is needed or wanted. Adding one would silently drop
-    // untagged notes, which `notes_in_run` deliberately keeps in scope.
+    // Notes are tagged with the ROOT run id, so the run filter is the attribution — a
+    // session filter would silently drop untagged notes, which `notes_in_run` keeps.
     let run_note_hits = store
         .notes_in_run(&run_id, RUN_NOTES_PROBE)
         .unwrap_or_default();
@@ -754,31 +727,27 @@ pub async fn run_subagent(
 pub struct TurnReport {
     pub(crate) metrics: Option<RequestMetrics>,
     pub steps: usize,
-    /// `true` when the run stopped because the user cancelled it. The turn
-    /// wrote a `[tool error: …] cancelled before this tool ran` result for
-    /// every tool call it did not run, so the transcript stays replayable.
+    /// `true` when the run stopped because the user cancelled it. The turn wrote a
+    /// `[tool error: …] cancelled before this tool ran` result for every call it did not
+    /// run, so the transcript stays replayable.
     pub cancelled: bool,
     /// Why the run stopped before the model finished its answer, when it did.
     ///
-    /// The loop treats a failed model request as "stop this turn", not as an
-    /// `Err`: the transcript is still valid and an interactive user can resume.
-    /// That leaves the *reason* with nowhere to go — `observer.error` shows it on
-    /// screen but writes no message row — so it is carried here instead. A
-    /// delegation depends on this: without it a child whose provider answered
-    /// `429` returned `Ok` with an empty answer, and the parent model was told
-    /// only that the child "produced no final message", with no way to tell a
-    /// rate limit from a crash from a prompt the child ignored.
+    /// The loop treats a failed model request as "stop this turn", not as an `Err`: the
+    /// transcript is still valid and an interactive user can resume. That leaves the
+    /// *reason* nowhere to go — `observer.error` shows it but writes no message row — so
+    /// it is carried here. A delegation depends on this: without it a child whose
+    /// provider answered `429` returned `Ok` with an empty answer and no way to tell a
+    /// rate limit from a crash.
     pub failure: Option<String>,
 }
 
 /// Counts the tool calls one delegated run makes.
 ///
-/// Delegation used to be capped at a fixed number of calls. That cap cut off
-/// legitimate exploration mid-batch and turned the rest of the run into budget
-/// errors the child had to work around, so the count is now reported rather
-/// than enforced: an interactive turn is stopped by the user, and a child is
-/// bounded by its own context window and the per-command timeout. The depth
-/// cap still prevents recursion.
+/// Reported rather than enforced: a fixed cap cut off legitimate exploration mid-batch
+/// and turned the rest of the run into budget errors. An interactive turn is stopped by
+/// the user, and a child is bounded by its own context window and the per-command
+/// timeout. The depth cap still prevents recursion.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StepCounter {
     steps: usize,
@@ -799,8 +768,8 @@ impl StepCounter {
 
 /// The last assistant message that carried text, which is the child's answer.
 ///
-/// Scanning backwards rather than taking the newest message matters: the newest
-/// row after a tool-heavy run is a `tool` result, and its text is not an answer.
+/// Scanning backwards matters: the newest row after a tool-heavy run is a `tool` result,
+/// and its text is not an answer.
 fn final_answer(history: &[ChatMessage]) -> String {
     history
         .iter()
@@ -813,8 +782,8 @@ fn final_answer(history: &[ChatMessage]) -> String {
         .to_string()
 }
 
-/// A note reduced to what fits in the established-notes block: a subject and
-/// the first body line, both hard-capped.
+/// A note reduced to what fits in the established-notes block: a subject and the first
+/// body line, both hard-capped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteDigest {
     pub subject: String,
@@ -823,19 +792,16 @@ pub struct NoteDigest {
 
 /// How many notes of a run the digest shows, and how many it asks the store for.
 ///
-/// The digest caps what it renders at `RUN_NOTES_SHOWN` (8), but `run_subagent`
-/// asks the store for `RUN_NOTES_PROBE` (9) so the 9th hit is a sentinel: if it
-/// comes back, the digest can honestly say more notes exist instead of silently
-/// clipping them. `total` is the store's count (clamped by the probe), and the
-/// rendered text admits the clipping when `total > RUN_NOTES_SHOWN`.
+/// The render caps at `RUN_NOTES_SHOWN`, but `run_subagent` asks for `RUN_NOTES_PROBE` so
+/// the 9th hit is a sentinel: if it comes back, the digest can say more notes exist
+/// instead of silently clipping them.
 const RUN_NOTES_SHOWN: usize = 8;
 const RUN_NOTES_PROBE: usize = RUN_NOTES_SHOWN + 1;
 
 /// Projects stored notes onto the digest's two fields.
 ///
-/// Both pipelines (the child's inherited brief and the report's contribution
-/// digest) need the hit count *before* the notes become digests, because that
-/// count is what tells `render_run_notes` its input was clipped.
+/// The hit count is needed *before* the notes become digests, because it is what tells
+/// `render_run_notes` its input was clipped.
 fn digests(hits: &[store::NoteHit]) -> Vec<NoteDigest> {
     hits.iter()
         .map(|hit| NoteDigest {
@@ -855,15 +821,12 @@ fn digests(hits: &[store::NoteHit]) -> Vec<NoteDigest> {
 /// Renders the "already established this run" block from a run's live notes.
 ///
 /// `total` is how many notes the run actually has (the caller fetches
-/// `RUN_NOTES_PROBE` so a 9th hit proves truncation). Returns an empty string
-/// when there are no notes, so callers can always append it without worrying
-/// about a blank section. Caps (hard): max `RUN_NOTES_SHOWN` notes, subject
-/// ≤40 chars, first body line ≤90 chars, truncating with `…`. Only the first
-/// `\n`-delimited line of a note body is used.
+/// `RUN_NOTES_PROBE` so a 9th hit proves truncation). Returns an empty string when
+/// there are no notes. Caps (hard): max `RUN_NOTES_SHOWN` notes, subject ≤40 chars,
+/// first body line ≤90 chars, truncating with `…`.
 ///
-/// When `total > RUN_NOTES_SHOWN` a final line admits the clipping — honestly
-/// as a lower bound, since the probe only ever fetches `RUN_NOTES_PROBE` and the
-/// true count may be higher — and points the reader at `note_search` with
+/// When `total > RUN_NOTES_SHOWN` a final line admits the clipping as a lower bound —
+/// the probe only ever fetches `RUN_NOTES_PROBE` — and points at `note_search` with
 /// `"scope":"run"`.
 pub(crate) fn render_run_notes(notes: &[NoteDigest], total: usize) -> String {
     if notes.is_empty() {
@@ -900,8 +863,8 @@ fn truncate(text: &str, max: usize) -> String {
     }
 }
 
-/// Builds the child's system prompt: its persona (if any), then the delegation
-/// framing that tells it what it is and how to answer.
+/// Builds the child's system prompt: its persona (if any), then the delegation framing
+/// that tells it what it is and how to answer.
 pub(crate) fn compose_subagent_prompt(
     parent: &Session,
     target: &SubagentTarget,
@@ -939,12 +902,12 @@ pub(crate) fn compose_subagent_prompt(
         },
     ));
     if !request.task.is_empty() {
-        // Restated in the system prompt as well as the user message: a model that
-        // opts to "read the instructions" should find the task there too.
+        // Restated in the system prompt as well as the user message: a model that opts to
+        // "read the instructions" should find the task there too.
         prompt.push_str(&format!("\n\nYour task:\n{}", request.task));
     }
-    // What an earlier sub-agent (or the leader) already established for this run,
-    // placed after the task restatement and before the tool list.
+    // What an earlier sub-agent (or the leader) already established for this run, placed
+    // after the task restatement and before the tool list.
     if !note_block.is_empty() {
         prompt.push_str("\n\n");
         prompt.push_str(note_block);
@@ -971,11 +934,9 @@ pub(crate) fn compose_subagent_prompt(
         "\n\nKnowledge handoff: notes are shared with the leader and siblings. \
         Your TODO list belongs to this sub-session. Leave memory promotion to the leader.\n",
     );
-    // A skill lives at an absolute path outside the launch directory, so a child
-    // told to follow one by name cannot find it by guessing. The permission rule
-    // that lets it read the file is only half the feature; the host supplies this
-    // line because `~/.agents` is the binary's business, not this crate's.
-    // Omitted entirely when no skills are installed.
+    // A skill lives at an absolute path outside the launch directory, so a child told to
+    // follow one by name cannot find it by guessing. The host supplies this line because
+    // `~/.agents` is the binary's business, not this crate's. Omitted when none exist.
     let skills = target.skills.trim();
     if !skills.is_empty() {
         prompt.push_str(&format!("\n\n{skills}"));
@@ -984,10 +945,10 @@ pub(crate) fn compose_subagent_prompt(
         "\n\nTools available to you: {}.",
         tool_names.join(", ")
     ));
-    // A denied tool once cost a whole delegation: the child re-issued `bash ls`
-    // four times in three seconds, and the burst tripped the provider's rate
-    // limit before it ever got to the task. The refusal message now says this
-    // too, but saying it up front is cheaper than one wasted request.
+    // A denied tool once cost a whole delegation: the child re-issued `bash ls` four times
+    // in three seconds and the burst tripped the provider's rate limit before it reached
+    // the task. The refusal message says this too, but saying it up front is cheaper than
+    // one wasted request.
     prompt.push_str(
         "\n\nTool refusals are final. If a tool answers `permission denied` or `not allowed`, do \
          not call it again with different arguments in the hope it will work: the refusal is a \
@@ -1000,28 +961,22 @@ pub(crate) fn compose_subagent_prompt(
 
 /// Forwards the child's output to the parent's observer, labelled.
 ///
-/// The label matters: without it a sub-agent's reasoning and tool calls appear in
-/// the parent's transcript as if the parent had done them, which is exactly the
-/// confusion delegation is supposed to remove.
+/// The label matters: without it a sub-agent's reasoning and tool calls appear in the
+/// parent's transcript as if the parent had done them.
 ///
-/// Streaming blocks (`thinking_delta`/`assistant_delta`) are bracketed
-/// start-to-end: the first delta of a block opens it with a one-time
-/// attribution header through `ChatObserver::attribution`, and `*_end` closes
-/// it with `ChatObserver::attribution_end`. Later deltas pass through raw so
-/// the label is never repeated before every token. A block that was never
-/// announced (non-streamed `assistant()`, or an `*_end` with no preceding
-/// delta) never gets an end.
+/// Streaming blocks are bracketed start-to-end: the first delta opens the block with a
+/// one-time attribution header, and `*_end` closes it. Later deltas pass through raw so
+/// the label is never repeated before every token. A block that was never announced
+/// (non-streamed `assistant()`, or an `*_end` with no preceding delta) never gets an end.
 pub(crate) struct DelegationObserver<'a> {
     inner: &'a mut dyn ChatObserver,
     info: SubagentInfo,
-    /// Whether the current assistant streamed block has already announced its
-    /// attribution header (and is waiting for its `attribution_end`).
+    /// Whether the current assistant streamed block has announced its header.
     assistant_announced: bool,
-    /// Whether the current thinking streamed block has already announced its
-    /// attribution header (and is waiting for its `attribution_end`).
+    /// Whether the current thinking streamed block has announced its header.
     thinking_announced: bool,
-    /// The assistant text accumulated during the current streamed block, so a
-    /// single `Message` can be emitted at `assistant_end` (never per delta).
+    /// The assistant text accumulated during the current streamed block, so a single
+    /// `Message` can be emitted at `assistant_end` rather than per delta.
     assistant_text: String,
 }
 
@@ -1043,8 +998,8 @@ impl<'a> DelegationObserver<'a> {
         }
     }
 
-    /// Emits the one-time attribution header for the given block kind, then
-    /// marks it announced so later deltas pass through raw.
+    /// Emits the one-time attribution header for the given block kind, then marks it
+    /// announced so later deltas pass through raw.
     fn announce(&mut self, block: Block) {
         let already = match block {
             Block::Assistant => self.assistant_announced,
@@ -1053,9 +1008,8 @@ impl<'a> DelegationObserver<'a> {
         if already {
             return;
         }
-        // Read the label before borrowing the flag back mutably: holding a
-        // `&mut` into one field across a call that borrows `*self` is what the
-        // borrow checker rejects.
+        // Read the label before borrowing the flag back mutably: holding a `&mut` into
+        // one field across a call that borrows `*self` is what the borrow checker rejects.
         let label = self.info.bracket();
         self.inner.attribution(&label);
         match block {

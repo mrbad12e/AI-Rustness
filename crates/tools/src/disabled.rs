@@ -2,9 +2,8 @@ use super::*;
 
 /// The tools a project's config switched off, held process-wide for the run.
 ///
-/// Removing a tool says "no network here" once, up front; a permission *deny*
-/// makes the model discover it by trying, at the cost of a request and an error
-/// row in the transcript.
+/// Removing a tool says "no network here" once, up front; a permission *deny* makes the
+/// model discover it by trying, at the cost of a request and an error row.
 struct DisabledTools(Vec<String>);
 
 impl DisabledTools {
@@ -12,8 +11,8 @@ impl DisabledTools {
         self.0.iter().any(|disabled| disabled == name)
     }
 
-    /// The names as configured, trimmed and emptied ones dropped. An unknown
-    /// name is harmless: the config loader already warned about it.
+    /// The names as configured, trimmed and emptied ones dropped. An unknown name is
+    /// harmless: the config loader already warned about it.
     fn new(names: impl IntoIterator<Item = String>) -> Self {
         Self(
             names
@@ -27,9 +26,9 @@ impl DisabledTools {
 
 static DISABLED: OnceLock<DisabledTools> = OnceLock::new();
 
-/// Switch off the named tools for the rest of the process. Only the first call
-/// has an effect, following the `OnceLock` pattern the knowledge roots use: the
-/// `execute_tool` signature stays stable and one test cannot redirect another.
+/// Switch off the named tools for the rest of the process. Only the first call has an
+/// effect, following the `OnceLock` pattern the knowledge roots use: the `execute_tool`
+/// signature stays stable and one test cannot redirect another.
 pub fn set_disabled_tools(names: impl IntoIterator<Item = String>) -> bool {
     DISABLED.set(DisabledTools::new(names)).is_ok()
 }

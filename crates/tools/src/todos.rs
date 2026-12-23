@@ -4,22 +4,22 @@ use std::cell::RefCell;
 
 /// Which session a `todo_*` call belongs to.
 ///
-/// Set by `chat::run_turn` around each blocking tool call, the same way the note
-/// scope is. One list is not shared between the leader and its sub-agents: the
-/// leader's plan and an explorer's checklist are different work, and mixing them
-/// made the TUI pane unreadable and let any session toggle another's items by id.
+/// Set by `chat::run_turn` around each blocking tool call, like the note scope. One
+/// list is not shared between a leader and its sub-agents: the leader's plan and an
+/// explorer's checklist are different work, and mixing them made the TUI pane
+/// unreadable and let any session toggle another's items by id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TodoOwner {
-    /// Session id. Empty means "no scope", which keeps direct/test calls on the
-    /// historical global list.
+    /// Session id. Empty means "no scope", which keeps direct/test calls on the global
+    /// list.
     id: String,
     /// Display label (`leader`, the agent name). Never used for matching.
     label: String,
 }
 
 impl TodoOwner {
-    /// The filter a call should use: `None` when there is no scope, so callers
-    /// outside a turn (and the tool tests) still see every item.
+    /// `None` when there is no scope, so callers outside a turn (and the tool tests)
+    /// still see every item.
     fn scope(&self) -> Option<&str> {
         if self.id.is_empty() {
             None
@@ -70,18 +70,18 @@ impl Drop for TodoOwnerGuard {
 
 /// Run `body` with `todo_*` tools scoped to `owner` (a session id) and `label`.
 ///
-/// `None` restores the unscoped, process-wide behaviour, so a direct caller and
-/// the tests keep working without inventing a session.
+/// `None` restores the unscoped, process-wide behaviour, so a direct caller and the
+/// tests keep working without inventing a session.
 pub fn with_todo_owner<R>(owner: Option<&str>, label: Option<&str>, body: impl FnOnce() -> R) -> R {
     TodoOwnerGuard::around(owner, label, body)
 }
 
 /// The process-wide TODO list shared by the `todo_*` tools and the TUI panel.
 ///
-/// Both sides resolve the same instance, so a list the user sees in the TUI is
-/// the list these tools mutate. Each item carries an owner (the session id of
-/// the turn that created it), and the tools below only ever see the caller's own
-/// owner; the UI snapshot carries every group so the pane can label them.
+/// Both sides resolve the same instance, so a list the user sees is the list these
+/// tools mutate. Each item carries an owner (the session id of the turn that created
+/// it), and the tools below only see the caller's own owner; the UI snapshot carries
+/// every group so the pane can label them.
 pub(super) fn todo_api_handle() -> &'static TodoApi {
     todo_api()
 }
@@ -107,8 +107,8 @@ pub(super) fn todo_list(filter: TodoFilter) -> Result<String, String> {
     let todos = api.list_for(scope, filter);
     let stats = api.stats_for(scope);
     let mut output = String::new();
-    // Naming the owner is what stops a sub-agent's list from reading as the
-    // leader's plan (and the reverse).
+    // Naming the owner is what stops a sub-agent's list reading as the leader's plan
+    // (and the reverse).
     if owner.is_labelled() {
         output.push_str(&format!("owner: {}\n", owner.label));
     }
@@ -123,9 +123,8 @@ pub(super) fn todo_list(filter: TodoFilter) -> Result<String, String> {
             output.push_str(&format!("{}\n", todo));
         }
     }
-    // The totals describe the whole list, so the line names the filter that
-    // produced the rows above them: "7 total, 1 active" beside one row reads as a
-    // contradiction otherwise.
+    // The totals describe the whole list, so the line names the filter that produced the
+    // rows above them: "7 total, 1 active" beside one row reads as a contradiction.
     let shown = match filter {
         TodoFilter::All => "all".to_string(),
         TodoFilter::Active => "active".to_string(),

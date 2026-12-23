@@ -1,17 +1,10 @@
-//! `@`-mentions in user prompts: finding them, suggesting them, and expanding
-//! them into attachment blocks.
+//! `@`-mentions in user prompts: finding, suggesting, and expanding them.
 //!
-//! Three kinds are supported: a file (`@src/main.rs`), a directory (`@src`), and
-//! an agent (`@reviewer`). Two namespaced kinds are added on top of those: an MCP
-//! server (`@mcp:fs`) and a skill (`@skill:swarm`). The tokenizer, the suggestion
-//! ranking, and the block formats live here so the REPL, the `/review` command, and
-//! the TUI palette all agree on what a mention is and what it becomes.
+//! Kinds: file (`@src/main.rs`), directory (`@src`), agent (`@reviewer`), MCP
+//! server (`@mcp:fs`) and skill (`@skill:swarm`). Expansion happens once, before
+//! the message is sent, so a resumed session replays what the model saw.
 //!
-//! Expansion happens once, before the message is sent and persisted, so a
-//! resumed session replays exactly the content the model originally saw.
-//!
-//! Layout:
-//! - `expand`: turning a mention into a `<file>`/`<directory>`/`<agent>` block.
+//! - `expand`: a mention becomes a `<file>`/`<directory>`/`<agent>` block.
 //! - `suggest`: the ranked candidates behind the TUI's `@` palette.
 //! - `token`: finding mentions in a message and at the cursor.
 //! - `walk`: a bounded project walk that feeds the palette.
@@ -23,6 +16,7 @@ mod walk;
 
 pub use expand::{
     AgentInfo, Expanded, ImageRef, MAX_IMAGE_BYTES, McpInfo, SkillInfo, ToolInfo, WorkflowInfo,
+    match_skill_names,
     expand_mentions, expand_mentions_all, expand_mentions_full, expand_mentions_in,
     expand_mentions_with, is_mention_start,
 };

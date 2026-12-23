@@ -43,8 +43,8 @@ impl MemoryFile {
                 Value::from(memory.created_at.clone()),
             );
         }
-        // `updated_at` deliberately stays equal to `created_at` until the entry is
-        // actually corrected, so a `git log`/`git diff` reader can tell them apart.
+        // `updated_at` deliberately stays equal to `created_at` until the entry is actually
+        // corrected, so a `git log`/`git diff` reader can tell them apart.
         if !memory.updated_at.is_empty() && memory.updated_at != memory.created_at {
             header.insert(
                 "updated_at".to_string(),
@@ -72,11 +72,10 @@ impl MemoryFile {
             .map(|value| value.to_string())
     }
 
-    /// Preserve the doc on the converting method:
-    /// Turn the parsed file into a [`Memory`]. `scope`/`project` are supplied by
-    /// the caller from *where the file was found*, not from the header: a file in
-    /// the global directory is global no matter what its header claims, so moving a
-    /// file between the two directories changes its scope and cannot lie.
+    /// Turn the parsed file into a [`Memory`]. `scope`/`project` are supplied by the caller
+    /// from *where the file was found*, not from the header: a file in the global directory
+    /// is global no matter what its header claims, so moving a file between the two
+    /// directories changes its scope and cannot lie.
     ///
     /// Own keys this version does not recognise stay in `header` and survive
     /// [`MemoryStore::update`], which is why editing re-reads the file instead of
@@ -125,11 +124,10 @@ impl MemoryFile {
 
     /// Serialize back to the on-disk form: YAML front matter, blank line, body.
     ///
-    /// Front matter rather than a JSON header because the file is a Markdown
-    /// document the user reads and edits: `---` fences render as a table in most
-    /// editors, a diff shows the sentence that changed, and the fact is not
-    /// wrapped in punctuation. It is still machine-readable, which the id, kind,
-    /// and timestamps have to be — see [`MemoryFile::parse`].
+    /// Front matter rather than a JSON header because the file is a Markdown document the
+    /// user reads and edits: `---` fences render as a table in most editors, a diff shows the
+    /// sentence that changed, and the fact is not wrapped in punctuation. It is still
+    /// machine-readable, which the id, kind and timestamps have to be.
     pub fn write(&self) -> String {
         let mut out = String::from("---\n");
         for (key, value) in &self.header {
@@ -145,13 +143,11 @@ impl MemoryFile {
 
     /// Parse the on-disk form.
     ///
-    /// Three shapes are accepted, because all three occur in a directory the user
-    /// owns:
+    /// Three shapes are accepted, because all three occur in a directory the user owns:
     ///
     /// * YAML front matter — what [`MemoryFile::write`] emits;
     /// * a JSON header — every file written before the front-matter change;
-    /// * no header at all, just Markdown — a file the user wrote by hand. The
-    ///   kind/timestamps default and the id is derived from the body.
+    /// * no header at all, just Markdown — a file the user wrote by hand.
     pub fn parse(text: &str) -> Result<Self> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let trimmed = text.trim_start();
@@ -161,8 +157,8 @@ impl MemoryFile {
         if !trimmed.starts_with('{') {
             return Ok(Self::new(Map::new(), text.to_string()));
         }
-        // The header ends at the matching closing brace at the start of a line;
-        // scanning for the first `}` would break on a JSON string containing one.
+        // The header ends at the matching closing brace at the start of a line; scanning for
+        // the first `}` would break on a JSON string containing one.
         let close = header_end(trimmed)
             .ok_or_else(|| anyhow::anyhow!("no closing '}}' for the JSON header"))?;
         let header: Map<String, Value> =
@@ -173,10 +169,8 @@ impl MemoryFile {
 
 /// One front-matter value, rendered the way YAML reads it back.
 ///
-/// Everything this module writes is a string, a number, or a bool, so the only
-/// interesting case is a string that would be misread as another type: an id or
-/// timestamp is emitted bare because it is unambiguous, while a body-ish value
-/// that could look like a number gets quoted. Multi-line values are folded onto
+/// Everything this module writes is a string, a number, or a bool, so the only interesting
+/// case is a string that would be misread as another type. Multi-line values are folded onto
 /// one line, because the header is metadata and a fact belongs in the body.
 pub(super) fn front_matter_value(value: &Value) -> Option<String> {
     match value {
@@ -184,13 +178,13 @@ pub(super) fn front_matter_value(value: &Value) -> Option<String> {
         Value::Bool(flag) => Some(flag.to_string()),
         Value::Number(number) => Some(number.to_string()),
         Value::String(text) => {
-            // Collapse newlines: a header line is one line by definition, and an
-            // embedded newline would be an injection point for a hand-crafted body.
+            // Collapse newlines: a header line is one line by definition, and an embedded
+            // newline would be an injection point for a hand-crafted body.
             let text = text.replace(['\n', '\r'], " ");
             Some(front_matter_string(&text))
         }
-        // Arrays/objects are the user's own additions; keep them as JSON on one
-        // line rather than inventing a YAML flow style for every shape.
+        // Arrays/objects are the user's own additions; keep them as JSON on one line rather
+        // than inventing a YAML flow style for every shape.
         other => serde_json::to_string(other).ok(),
     }
 }
@@ -211,22 +205,20 @@ pub(super) fn front_matter_string(text: &str) -> String {
     if !needs_quotes {
         return text.to_string();
     }
-    // Single quotes: YAML only needs `''` escaped inside them, and timestamps and
-    // paths (the common quoted cases) contain no single quotes at all.
+    // Single quotes: YAML only needs `''` escaped inside them, and timestamps and paths (the
+    // common quoted cases) contain no single quotes at all.
     format!("'{}'", text.replace('\'', "''"))
 }
 
 /// Parse YAML front matter at the top of `text`.
 ///
-/// Returns `None` when the document does not start with a `---` fence, and
-/// `Some((header, body))` otherwise. Only the flat `key: value` subset this module
-/// writes is understood; an unparseable line is skipped rather than failing the
-/// whole file, matching [`MemoryStore::all`]'s "one bad entry must not cost the
-/// user their other memories".
+/// `None` when the document does not start with a `---` fence, `Some((header, body))`
+/// otherwise. Only the flat `key: value` subset this module writes is understood; an
+/// unparseable line is skipped rather than failing the whole file, matching
+/// [`MemoryStore::all`]'s "one bad entry must not cost the user their other memories".
 ///
-/// The same shape as the `SKILL.md` front matter parser in `crates/commands`, which
-/// is the format the rest of the harness already uses for Markdown metadata — and
-/// no YAML dependency is pulled in for it.
+/// The same shape as the `SKILL.md` front matter parser in `crates/commands`, and no YAML
+/// dependency is pulled in for it.
 pub(super) fn parse_front_matter(text: &str) -> Option<(Map<String, Value>, String)> {
     let mut lines = text.lines();
     if lines.next().map(str::trim) != Some("---") {
@@ -256,8 +248,8 @@ pub(super) fn parse_front_matter(text: &str) -> Option<(Map<String, Value>, Stri
         header.insert(key.to_string(), front_matter_scalar(value.trim()));
     }
     if !closed {
-        // An unterminated fence is not front matter; treat it as body text so the
-        // fact is still injected instead of disappearing into a broken header.
+        // An unterminated fence is not front matter; treat it as body text so the fact is
+        // still injected instead of disappearing into a broken header.
         return None;
     }
     Some((header, text[consumed.min(text.len())..].to_string()))
@@ -281,8 +273,8 @@ pub(super) fn front_matter_scalar(raw: &str) -> Value {
     {
         return Value::String(inner.replace("\\\"", "\""));
     }
-    // A bare `[...]`/`{...}` is what `front_matter_value` emits for the shapes it
-    // does not model natively.
+    // A bare `[...]`/`{...}` is what `front_matter_value` emits for the shapes it does not
+    // model natively.
     if (raw.starts_with('[') && raw.ends_with(']')) || (raw.starts_with('{') && raw.ends_with('}'))
     {
         if let Ok(value) = serde_json::from_str::<Value>(raw) {

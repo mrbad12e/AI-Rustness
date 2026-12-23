@@ -1,9 +1,9 @@
 /// A pattern that names a program, not a whole command line.
 ///
-/// A path to an executable is still a program pattern. Keeping that path is
-/// important for project-local runtimes such as `.venv/bin/python`: reducing it
-/// to `python` would make an approval for the project runtime indistinguishable
-/// from an approval for a system executable with the same basename.
+/// A path to an executable is still a program pattern. Keeping that path matters for
+/// project-local runtimes such as `.venv/bin/python`: reducing it to `python` would make
+/// an approval for the project runtime indistinguishable from one for a system executable
+/// with the same basename.
 pub(super) fn is_program_pattern(pattern: &str) -> bool {
     !pattern.is_empty()
         && !pattern
@@ -16,9 +16,9 @@ pub(super) fn is_command_pattern(pattern: &str) -> bool {
     !is_program_pattern(pattern)
 }
 
-/// Programs that read stdin and write stdout. Downstream of a pipe they trim
-/// another program's output; they are in the deny list because using them on a
-/// *file* duplicates `read_file`/`read_lines`/`grep`.
+/// Programs that read stdin and write stdout. Downstream of a pipe they trim another
+/// program's output; they are in the deny list because using them on a *file* duplicates
+/// `read_file`/`read_lines`/`grep`.
 pub(super) fn is_output_filter(program: &str) -> bool {
     matches!(
         program.rsplit('/').next().unwrap_or(program),
@@ -28,10 +28,10 @@ pub(super) fn is_output_filter(program: &str) -> bool {
 
 /// A shell command string, read the way the policy needs it.
 ///
-/// The split is a heuristic that backs a nudge, not a shell parser. It handles
-/// the common `a && b`, `a | b`, `a; b`, `sudo`, `env`, `xargs` and `sh -c`
-/// forms. Obfuscation (`eval`, encoded strings, aliases) can still bypass it;
-/// the sandbox remains the real boundary.
+/// The split is a heuristic that backs a nudge, not a shell parser. It handles the common
+/// `a && b`, `a | b`, `a; b`, `sudo`, `env`, `xargs` and `sh -c` forms. Obfuscation
+/// (`eval`, encoded strings, aliases) can still bypass it; the sandbox remains the real
+/// boundary.
 #[derive(Debug, Clone)]
 pub struct CommandLine {
     text: String,
@@ -50,8 +50,7 @@ impl CommandLine {
         &self.text
     }
 
-    /// The programs it invokes, each tagged with whether it sits downstream of a
-    /// pipe.
+    /// The programs it invokes, each tagged with whether it sits downstream of a pipe.
     ///
     /// [`Command::parse`] is the policy-facing reading of the same string.
     pub fn programs(&self) -> Vec<(String, bool)> {
@@ -215,8 +214,8 @@ fn collect_programs(segment: &str, out: &mut Vec<String>, depth: usize) {
     let words = shell_words(segment);
     let mut index = 0;
 
-    // Skip leading shell keywords and their syntax. Without this, `for`, `do`,
-    // and `done` are reported as programs and each one contributes its own ask.
+    // Skip leading shell keywords and their syntax. Without this, `for`, `do`, and `done`
+    // are reported as programs and each one contributes its own ask.
     loop {
         while index < words.len() && looks_like_assignment(&words[index]) {
             index += 1;
@@ -266,9 +265,9 @@ fn collect_programs(segment: &str, out: &mut Vec<String>, depth: usize) {
     let Some(word) = words.get(index) else {
         return;
     };
-    // Keep the executable's spelling, including a directory. A project-local
-    // runtime such as `.venv/bin/python` must remain distinguishable from a
-    // system `python`; program rules can still match its basename below.
+    // Keep the executable's spelling, including a directory. A project-local runtime such
+    // as `.venv/bin/python` must remain distinguishable from a system `python`; program
+    // rules can still match its basename below.
     let program = word.clone();
     let name = basename(&program);
     if name.is_empty() {

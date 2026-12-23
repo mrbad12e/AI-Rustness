@@ -1,19 +1,18 @@
 //! `semantic_search`: the model's half of the optional embedding index.
 //!
 //! The three text search tools each own a store — `recall` the transcript FTS,
-//! `note_search` the notes FTS, `memory_search` a substring scan — and all three
-//! miss a paraphrase. This tool is the one call that does not need the right words.
+//! `note_search` the notes FTS, `memory_search` a substring scan — and all three miss a
+//! paraphrase. This tool is the one call that does not need the right words.
 //!
 //! Two constraints shape it:
 //!
-//! - **It never degrades an FTS answer.** With no `[embedding]` section there is
-//!   nothing stored, so it returns a sentence saying the layer is off and pointing at
-//!   the FTS tool for the same corpus. Answering "no match" would be a lie the model
-//!   cannot distinguish from an empty index.
-//! - **It refuses rather than mixing models.** Vectors from two embedding models are
-//!   not comparable, so a query embedded by model A can only be matched against
-//!   vectors from A. `store::search_embeddings` filters on the source for exactly
-//!   this reason, and the report says so when the corpus is empty because of it.
+//! - **It never degrades an FTS answer.** With no `[embedding]` section there is nothing
+//!   stored, so it returns a sentence saying the layer is off and pointing at the FTS
+//!   tool for the same corpus. Answering "no match" would be a lie the model cannot
+//!   distinguish from an empty index.
+//! - **It refuses rather than mixing models.** Vectors from two embedding models are not
+//!   comparable, so `store::search_embeddings` filters on the source, and the report says
+//!   so when the corpus is empty because of it.
 //!
 //! The endpoint arrives through a process-wide handle like `configure_images`:
 //! `execute_tool` takes no context, and this crate must not read
@@ -29,8 +28,8 @@ use super::*;
 /// The embedding endpoint, installed once at startup by the binary.
 ///
 /// `None` means semantic search is not configured, which is the default and not an
-/// error: the tool stays offered so the model can learn that the layer is off rather
-/// than silently falling back to a keyword search it did not ask for.
+/// error: the tool stays offered so the model learns the layer is off rather than
+/// silently falling back to a keyword search it did not ask for.
 #[derive(Clone, Debug)]
 pub struct SemanticConfig {
     /// Provider name, for the message. Never the key.
@@ -38,9 +37,9 @@ pub struct SemanticConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
-    /// The `input_type` a query must carry, for an asymmetric endpoint such as
-    /// NVIDIA's NIM embedding models. `None` leaves the field out entirely, which is
-    /// what a symmetric model (OpenAI's) expects.
+    /// The `input_type` a query must carry, for an asymmetric endpoint such as NVIDIA's
+    /// NIM embedding models. `None` omits the field, which is what a symmetric model
+    /// (OpenAI's) expects.
     pub input_type: Option<String>,
 }
 
@@ -63,15 +62,15 @@ pub fn semantic_config() -> Option<&'static SemanticConfig> {
     CONFIG.get().and_then(|config| config.as_ref())
 }
 
-/// How long one embedding request may take. A turn must not hang forever on a
-/// provider that never answers.
+/// How long one embedding request may take. A turn must not hang forever on a provider
+/// that never answers.
 const EMBED_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The most text one message contributes to its vector.
 ///
-/// A tool result can be 40k characters; the vector is meant to describe the *subject*
-/// of a row, and the opening few thousand characters name it. Sending the whole thing
-/// costs tokens for no gain in ranking.
+/// A tool result can be 40k characters; the vector describes the *subject* of a row, and
+/// the opening few thousand characters name it. Sending the whole thing costs tokens for
+/// no gain in ranking.
 const MAX_EMBED_CHARS: usize = 8_000;
 
 #[derive(serde::Serialize)]
@@ -102,8 +101,7 @@ struct EmbeddingDatum {
 /// Blocking because `execute_tool` is: it runs inside `spawn_blocking`, so a
 /// `reqwest::blocking` call is the right shape and an async one would need a runtime
 /// this crate deliberately does not depend on.
-fn embed_one(config: &SemanticConfig, text: &str) -> Result<Vec<f32>, String> {
-    let url = format!("{}/embeddings", config.base_url.trim_end_matches('/'));
+fn embed_one(config: &SemanticConfig, text: &str) -> Result<Vec<f32>, String> {    let url = format!("{}/embeddings", config.base_url.trim_end_matches('/'));
     let body = EmbeddingRequest {
         model: &config.model,
         input: &[text.to_string()],
@@ -159,9 +157,8 @@ fn kind_from(name: Option<&str>) -> Result<EmbeddingKind, String> {
 
 /// `semantic_search`: embed the query, rank the stored vectors, resolve the hits.
 ///
-/// The excerpt each hit prints is read from the row's own table, never from the
-/// vector: the vector is a number, and a model that got only ids could not act on the
-/// answer.
+/// The excerpt each hit prints is read from the row's own table, never from the vector:
+/// a model that got only ids could not act on the answer.
 pub(super) fn semantic_search(
     query: &str,
     limit: usize,
@@ -193,8 +190,8 @@ pub(super) fn semantic_search(
             fts_hint(kind)
         ));
     }
-    // An embed is a network call, so it happens after the cheap checks above: a
-    // corpus that does not exist is not worth a request.
+    // An embed is a network call, so it happens after the cheap checks above: a corpus
+    // that does not exist is not worth a request.
     let vector = embed_one(config, &queried_text(query))?;
     let hits = store
         .search_embeddings(kind, &config.source(), &vector, limit)
@@ -242,8 +239,8 @@ pub(super) fn semantic_search(
     Ok(out)
 }
 
-/// The text a query is embedded as — trimmed and bounded the same way an indexed row
-/// is, so a query and a row that say the same thing produce comparable vectors.
+/// The text a query is embedded as — trimmed and bounded the same way an indexed row is,
+/// so a query and a row that say the same thing produce comparable vectors.
 fn queried_text(query: &str) -> String {
     let trimmed = query.trim();
     if trimmed.chars().count() <= MAX_EMBED_CHARS {
@@ -261,8 +258,7 @@ fn fts_hint(kind: EmbeddingKind) -> &'static str {
     }
 }
 
-/// Another model's source in the corpus, if any, so an empty result can explain
-/// itself.
+/// Another model's source in the corpus, if any, so an empty result can explain itself.
 fn other_source(store: &Store, kind: EmbeddingKind, config: &SemanticConfig) -> Option<String> {
     let mine = config.source();
     store
@@ -278,10 +274,10 @@ fn resolve_hit(store: &Store, kind: EmbeddingKind, row_id: &str) -> Option<Strin
     match kind {
         EmbeddingKind::Message => message_excerpt(store, row_id),
         EmbeddingKind::Note => note_excerpt(store, row_id),
-        // Memory is files, not rows, so `embedding_row_text` cannot resolve it. The id
-        // is the file stem and `MemoryStore` is the only thing that can find the
-        // entry — searched by id prefix, which `find` already accepts from either end
-        // because the printed handle is the tail.
+        // Memory is files, not rows, so `embedding_row_text` cannot resolve it. The id is
+        // the file stem and `MemoryStore` is the only thing that can find the entry —
+        // searched by id prefix, which `find` accepts from either end because the printed
+        // handle is the tail.
         EmbeddingKind::Memory => memory_excerpt(row_id),
     }
 }

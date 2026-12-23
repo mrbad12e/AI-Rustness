@@ -1,14 +1,13 @@
 //! Binary attachments: a content-addressed file store plus the link table.
 //!
-//! Why files instead of a `BLOB` column: the same image is frequently referenced
-//! by two messages (a rewind and a replay, a compaction and the live window), and
-//! base64 in a `TEXT` column would put it in the WAL, in every `.db` backup and in
-//! every `/export`. The database keeps the *link*; `assets/<sha256>` keeps the
-//! bytes, exactly once.
+//! Why files instead of a `BLOB` column: the same image is frequently referenced by two
+//! messages (a rewind and a replay, a compaction and the live window), and base64 in a `TEXT`
+//! column would put it in the WAL, in every `.db` backup and in every `/export`. The database
+//! keeps the *link*; `assets/<sha256>` keeps the bytes, exactly once.
 //!
-//! Missing files are not an error. A user who deletes `~/.agents/assets` should
-//! lose the picture, not the session, so [`Store::asset_bytes`] failing turns into
-//! `data: None` and the history builder renders an honest placeholder.
+//! Missing files are not an error. A user who deletes `~/.agents/assets` should lose the
+//! picture, not the session, so [`Store::asset_bytes`] failing turns into `data: None` and the
+//! history builder renders an honest placeholder.
 
 use std::collections::HashSet;
 use std::fs;
@@ -19,8 +18,8 @@ use rusqlite::params;
 
 use crate::connection::Store;
 
-/// One image a message references. `bytes` is the stored size, for the transcript
-/// row and the asset report; the data itself is read on demand.
+/// One image a message references. `bytes` is the stored size, for the transcript row and the
+/// asset report; the data itself is read on demand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetRef {
     pub sha256: String,
@@ -49,8 +48,8 @@ impl AssetRef {
 
 /// An attachment as loaded from the database.
 ///
-/// `data` is `None` when the file behind the link is gone, which the caller must
-/// report rather than fail on.
+/// `data` is `None` when the file behind the link is gone, which the caller must report rather
+/// than fail on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredAsset {
     pub asset: AssetRef,
@@ -60,8 +59,8 @@ pub struct StoredAsset {
 impl Store {
     /// Where asset bytes live: a directory beside the database.
     ///
-    /// An in-memory store has no directory to live beside, so it has no asset
-    /// store. That is a test-only shape; every real run opens a file.
+    /// An in-memory store has no directory to live beside, so it has no asset store. That is a
+    /// test-only shape; every real run opens a file.
     pub fn assets_dir(&self) -> Option<PathBuf> {
         let path = self.path();
         if path.as_os_str() == ":memory:" {
@@ -72,8 +71,8 @@ impl Store {
 
     /// Stores `bytes` once and returns the reference to link.
     ///
-    /// Content addressing is what makes a retry, a replay and a second mention of
-    /// the same file free: the write is skipped when the hash is already present.
+    /// Content addressing is what makes a retry, a replay and a second mention of the same file
+    /// free: the write is skipped when the hash is already present.
     pub fn put_asset(&self, bytes: &[u8], mime: &str, name: &str) -> Result<AssetRef> {
         let sha256 = sha256_hex(bytes);
         let asset = AssetRef {
@@ -91,9 +90,9 @@ impl Store {
         if target.exists() {
             return Ok(asset);
         }
-        // Write under a name the reader can never pick up, then rename: a crash
-        // mid-write must not leave a truncated file under a valid hash, because the
-        // hash is then trusted forever.
+        // Write under a name the reader can never pick up, then rename: a crash mid-write must
+        // not leave a truncated file under a valid hash, because the hash is then trusted
+        // forever.
         let tmp = dir.join(format!("{}.tmp-{}", asset.sha256, std::process::id()));
         fs::write(&tmp, bytes).with_context(|| format!("writing asset {}", tmp.display()))?;
         fs::rename(&tmp, &target)
@@ -101,8 +100,8 @@ impl Store {
         Ok(asset)
     }
 
-    /// The bytes behind a hash. Errors when the file is gone or the name is not a
-    /// hash, so a corrupt link cannot be turned into a path traversal.
+    /// The bytes behind a hash. Errors when the file is gone or the name is not a hash, so a
+    /// corrupt link cannot be turned into a path traversal.
     pub fn asset_bytes(&self, sha256: &str) -> Result<Vec<u8>> {
         if !is_sha256(sha256) {
             bail!("not an asset hash: {:?}", sha256);
@@ -113,8 +112,8 @@ impl Store {
         fs::read(dir.join(sha256)).with_context(|| format!("reading asset {sha256}"))
     }
 
-    /// Links an asset to a message. Re-linking the same pair is a no-op, so a
-    /// repaired or replayed turn cannot fail on a duplicate.
+    /// Links an asset to a message. Re-linking the same pair is a no-op, so a repaired or
+    /// replayed turn cannot fail on a duplicate.
     pub(crate) fn link_asset(
         tx: &rusqlite::Transaction<'_>,
         session_id: &str,
@@ -140,10 +139,10 @@ impl Store {
 
     /// Deletes asset files no message references. Returns how many went.
     ///
-    /// Deliberately a separate pass rather than a delete on row removal:
-    /// `/rewind` and compaction rewrite rows, and a half-applied delete would leave
-    /// a dangling link whose replay fails. This way a stale file costs disk until
-    /// the next sweep, and no live reference is ever broken.
+    /// Deliberately a separate pass rather than a delete on row removal: `/rewind` and
+    /// compaction rewrite rows, and a half-applied delete would leave a dangling link whose
+    /// replay fails. This way a stale file costs disk until the next sweep, and no live
+    /// reference is ever broken.
     pub fn gc_assets(&self) -> Result<usize> {
         let Some(dir) = self.assets_dir() else {
             return Ok(0);
@@ -217,8 +216,7 @@ impl Store {
     }
 }
 
-/// Whether `name` is 64 lowercase hex characters, the only shape an asset file
-/// may have.
+/// Whether `name` is 64 lowercase hex characters, the only shape an asset file may have.
 fn is_sha256(name: &str) -> bool {
     name.len() == 64
         && name
@@ -228,10 +226,9 @@ fn is_sha256(name: &str) -> bool {
 
 /// SHA-256 of `bytes`, lowercase hex.
 ///
-/// Hand-written rather than pulled in as a dependency: this is the *only* hash the
-/// harness needs, and the offline registry is not a place to discover that a crate
-/// is missing. The algorithm is the standard one, pinned by the NIST vectors in the
-/// store tests.
+/// Hand-written rather than pulled in as a dependency: this is the *only* hash the harness
+/// needs, and the offline registry is not a place to discover that a crate is missing. The
+/// algorithm is the standard one, pinned by the NIST vectors in the store tests.
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut state: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
@@ -309,8 +306,8 @@ fn compress(state: &mut [u32; 8], block: &[u8]) {
     state[7] = state[7].wrapping_add(h);
 }
 
-/// Content-address id for a byte blob. Exposed for the tests that pin the vectors
-/// and for a caller that only needs the id.
+/// Content-address id for a byte blob. Exposed for the tests that pin the vectors and for a
+/// caller that only needs the id.
 pub fn content_id(bytes: &[u8]) -> String {
     sha256_hex(bytes)
 }

@@ -1,9 +1,8 @@
 //! The OpenAI-compatible wire format: `/chat/completions`, `choices[]`,
 //! fragment-keyed tool calls.
 //!
-//! This is the dialect the harness spoke before [`crate::Dialect`] existed, so it is
-//! the reference implementation: the other two normalize *into* the shapes this
-//! module produces.
+//! This is the reference implementation: the other two normalize *into* the shapes
+//! this module produces.
 
 mod reasoning;
 pub(crate) use reasoning::adapter_name;
@@ -70,9 +69,8 @@ pub(crate) struct ChatResponse {
 
 /// The provider's `usage` object, in the OpenAI-compatible shape.
 ///
-/// Reasoning counts are diagnostic only. `total_tokens` is
-/// deliberately ignored: providers disagree about whether it includes
-/// reasoning or cached tokens, and summing the two parts keeps `/cost`'s own
+/// `total_tokens` is deliberately ignored: providers disagree about whether it
+/// includes reasoning or cached tokens, and summing the two parts keeps `/cost`'s
 /// arithmetic self-consistent.
 #[derive(Deserialize, Debug, Clone, Copy)]
 pub(crate) struct UsageBody {
@@ -109,9 +107,8 @@ pub(crate) struct StreamChunk {
     pub choices: Vec<StreamChoice>,
     #[serde(default)]
     pub error: Option<Value>,
-    /// Streaming providers send the counts in a final chunk (usually one with an
-    /// empty `choices` array), so the field is read on every chunk and kept when
-    /// present. A stream that never sends one simply reports no usage.
+    /// Streaming providers send the counts in a final chunk, so the field is read on
+    /// every chunk and kept when present.
     #[serde(default)]
     pub usage: Option<UsageBody>,
 }
@@ -178,15 +175,13 @@ impl Plan for OpenAiPlan {
 }
 
 /// The endpoint. The OpenAI shape asks for a stream with `"stream": true` in the
-/// body, so the path is the same either way; the branch exists so all three
-/// dialects answer "where does this request go" in one place.
+/// body, so the path is the same either way.
 pub(crate) fn endpoint(base_url: &str, _model: &str, _stream: bool) -> String {
     format!("{}/chat/completions", base_url.trim_end_matches('/'))
 }
 
 pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
-    // The tool array is built from the caller's specs; the shape is
-    // `{"type":"function","function":{...}}`, which is what every
+    // The tool array shape is `{"type":"function","function":{...}}`, which every
     // OpenAI-compatible provider expects for native tool calling.
     let tools: Vec<ApiTool> = request
         .tools
@@ -196,12 +191,10 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
             function: spec.clone(),
         })
         .collect();
-    // The messages are rebuilt as values rather than handed to `serde_json::to_value`
-    // on the struct, for one reason: a message carrying images must become the
-    // *parts array* this dialect expects (`text` and `image_url` parts), while a
-    // text-only message must stay byte-identical to the old derive — that shape is
-    // what every existing provider accepts and what the request cache keys on. The
-    // text-only path therefore goes through `ChatMessage`'s own `Serialize`.
+    // The messages are rebuilt as values rather than serialized from the struct,
+    // because an image-bearing message must become the parts array while a text-only
+    // one stays byte-identical to the derived shape — that is what every existing
+    // provider accepts and what the request cache keys on.
     let messages: Vec<Value> = request
         .messages
         .iter()
@@ -214,9 +207,8 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
         tools: (!tools.is_empty()).then_some(tools),
         tool_choice: Some(request.tool_choice.to_string()),
         response_format: request.format.map(|format| {
-            // The one spelling this dialect has. `name` is required — a missing one
-            // is a 400 rather than a default — and `strict: true` is what turns
-            // "please answer in JSON" into a guarantee.
+            // `name` is required — a missing one is a 400 rather than a default — and
+            // `strict: true` turns "please answer in JSON" into a guarantee.
             json!({
                 "type": "json_schema",
                 "json_schema": {
@@ -240,10 +232,9 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
 
 /// One message as this dialect spells it.
 ///
-/// A text-only message is `{"role":…, "content":"…", "tool_calls":[…]}` exactly as
-/// the derived impl produced it, because a provider that only reads that shape must
-/// keep working and the request cache keys on the bytes. A message with images
-/// becomes the parts array, which is the only form that carries them.
+/// A text-only message keeps the derived shape, because a provider that only reads
+/// that shape must keep working and the request cache keys on the bytes. A message
+/// with images becomes the parts array, the only form that carries them.
 fn openai_message(message: &ChatMessage) -> Result<Value, Failure> {
     if message.parts.is_empty() {
         return serde_json::to_value(message).map_err(|error| {
@@ -262,7 +253,7 @@ fn openai_message(message: &ChatMessage) -> Result<Value, Failure> {
     }
     let mut value = json!({"role": message.role.as_str(), "content": parts});
     // A tool call on an image-bearing message would be unusual, but dropping it
-    // would corrupt the turn structure the API validates, so it is carried over.
+    // would corrupt the turn structure the API validates.
     if let Some(calls) = &message.tool_calls {
         value["tool_calls"] = serde_json::to_value(calls).unwrap_or(Value::Null);
     }
@@ -272,8 +263,8 @@ fn openai_message(message: &ChatMessage) -> Result<Value, Failure> {
     Ok(value)
 }
 
-// New vLLM uses `reasoning`. Prefer nonempty legacy text when both are
-// present; unrelated structured reasoning metadata is not display text.
+// New vLLM uses `reasoning`. Prefer nonempty legacy text when both are present;
+// unrelated structured reasoning metadata is not display text.
 fn reasoning_text(legacy: Option<String>, reasoning: Value) -> Option<String> {
     match reasoning {
         Value::String(text) => legacy.filter(|s| !s.is_empty()).or(Some(text)),
@@ -379,10 +370,6 @@ fn extend_tool_call(assembled: &mut Assembled, call: StreamToolCall) {
 }
 
 /// The wire value for one image part: `{"type":"image_url","image_url":{"url":…}}`.
-///
-/// Used by `openai_message` and kept public to the module for that reason; the
-/// `pub(crate)` marker exists because `dialect/mod.rs` re-exports the pattern for a
-/// future dialect that also takes OpenAI's `image_url` spelling.
 pub(crate) fn image_part(url: &str) -> Value {
     json!({"type": "image_url", "image_url": {"url": url}})
 }
@@ -392,8 +379,8 @@ pub(crate) fn text_part(text: &str) -> Value {
     json!({"type": "text", "text": text})
 }
 
-/// The dialect as a value, so the turn loop can build a request and decode the
-/// reply without matching on the enum itself.
+/// The dialect as a value, so the turn loop can build a request and decode the reply
+/// without matching on the enum itself.
 struct OpenAiWire;
 
 impl Wire for OpenAiWire {

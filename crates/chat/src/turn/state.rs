@@ -3,29 +3,21 @@ use super::*;
 /// Synthetic permission target for the model's `todo_*` tools.
 pub(crate) const TODO_TARGET: &str = "todo:todos";
 
-/// The tool the model uses to ask for a directory the sandbox does not expose.
-pub(crate) const REQUEST_ACCESS_TOOL: &str = "request_access";
-
 /// The tool that delegates work to a sub-agent.
 pub(crate) const SUBAGENT_TOOL: &str = "subagent";
 
-/// Every MCP tool's local alias starts with this. Built-ins are all bare
-/// `snake_case`, so the prefix collides with nothing, and it is what the turn
-/// loop tests to route a call to the MCP hub instead of `execute_tool`.
+/// Every MCP tool's local alias starts with this; it is how the turn loop routes
+/// a call to the MCP hub instead of `execute_tool`.
 pub(crate) const MCP_TOOL_PREFIX: &str = "mcp__";
 
-/// How long a turn waits for a human `ask` answer. `poll` is answered by the
-/// UI's event loop. A person deciding needs minutes, so the cap is generous;
-/// but it is a *backstop* for an unanswered prompt (user walked away, terminal
-/// detached, or no panel was ever raised), so the wait is announced first and
-/// never runs forever.
+/// How long a turn waits for a human `ask` answer: a backstop for a prompt nobody
+/// answers (user walked away, terminal detached), announced before it waits.
 pub(super) const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Steering messages typed while a turn is already running.
 ///
-/// The UI owns the text; this handle is the shared mailbox between the event
-/// loop (which fills it) and the turn (which drains it at tool boundaries). It
-/// is cheap to clone, so the UI can hold a copy while the turn owns another.
+/// Shared mailbox between the UI's event loop (which fills it) and the turn
+/// (which drains it at tool boundaries).
 #[derive(Clone, Default)]
 pub struct Steering {
     pending: Arc<Mutex<Vec<String>>>,
@@ -69,8 +61,6 @@ impl Steering {
 
 /// How a run of the tool loop answers an `ask` verdict.
 ///
-/// A sub-agent run borrows the parent's approver, and the borrow has to outlive
-/// the (boxed) nested future. Naming the shape here keeps `run_turn_with`
-/// monomorphic instead of generic over the approver, which would make the
-/// recursion in [`run_turn_with`] infinitely sized.
+/// Naming the shape keeps `run_turn_with` monomorphic; a generic approver would
+/// make the nested future (and the recursion) infinitely sized.
 pub type ApprovalFlow<'a> = &'a mut (dyn Approver + 'a);

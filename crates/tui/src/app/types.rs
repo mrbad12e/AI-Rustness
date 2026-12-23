@@ -571,6 +571,11 @@ impl ToolView {
             body.split('\n').collect()
         };
 
+        let style = bash_style(if is_error {
+            BashStatus::Failed
+        } else {
+            BashStatus::Success
+        });
         let expanded = expanded || show_tool_output;
         let shown = if expanded {
             lines.len()
@@ -578,30 +583,13 @@ impl ToolView {
             lines.len().min(TOOL_PREVIEW_LINES)
         };
         if shown == 0 {
-            ToolNote::new("  │ (no output)").push_with_style(
-                width,
-                out,
-                bash_style(if is_error {
-                    BashStatus::Failed
-                } else {
-                    BashStatus::Success
-                }),
-            );
+            ToolNote::new("  │ (no output)").push_with_style(width, out, style);
         } else {
             let body: Vec<String> = lines[..shown]
                 .iter()
                 .map(|line| (*line).to_string())
                 .collect();
-            HardLines::with_style(
-                &body,
-                "│ ",
-                bash_style(if is_error {
-                    BashStatus::Failed
-                } else {
-                    BashStatus::Success
-                }),
-            )
-            .draw(width, out);
+            HardLines::with_style(&body, "│ ", style).draw(width, out);
         }
 
         let hidden = lines.len().saturating_sub(shown);
@@ -610,13 +598,13 @@ impl ToolView {
                 "  {} {hidden} more lines · Ctrl-] expand",
                 if is_error { "!" } else { "▸" }
             ))
-            .push(width, out);
+            .push_with_style(width, out, style);
         } else if expanded && lines.len() > TOOL_PREVIEW_LINES {
             ToolNote::new(&format!(
                 "  {} Ctrl-] collapse",
                 if is_error { "!" } else { "▾" }
             ))
-            .push(width, out);
+            .push_with_style(width, out, style);
         }
         Some(())
     }
@@ -646,13 +634,13 @@ impl Command {
             if clipped {
                 if expanded {
                     HardLines::with_style(&[self.first.clone()], "│ ", style).draw(width, out);
-                    ToolNote::new("  Ctrl-] collapse").push(width, out);
+                    ToolNote::new("  Ctrl-] collapse").push_with_style(width, out, style);
                 } else {
                     ToolNote::new(&format!(
                         "  ▸ {} chars · Ctrl-] expand",
                         format_count(self.total_chars)
                     ))
-                    .push(width, out);
+                    .push_with_style(width, out, style);
                 }
             }
             return;
@@ -672,12 +660,14 @@ impl Command {
         let undrawn = self.line_count.saturating_sub(1 + shown);
         if expanded {
             if undrawn > 0 {
-                ToolNote::new(&format!("  {undrawn} more lines · Ctrl-] expand")).push(width, out);
+                ToolNote::new(&format!("  {undrawn} more lines · Ctrl-] expand"))
+                    .push_with_style(width, out, style);
             } else {
-                ToolNote::new("  Ctrl-] collapse").push(width, out);
+                ToolNote::new("  Ctrl-] collapse").push_with_style(width, out, style);
             }
         } else if undrawn > 0 {
-            ToolNote::new(&format!("  ▸ {undrawn} more lines · Ctrl-] expand")).push(width, out);
+            ToolNote::new(&format!("  ▸ {undrawn} more lines · Ctrl-] expand"))
+                .push_with_style(width, out, style);
         }
     }
 

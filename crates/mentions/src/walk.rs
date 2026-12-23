@@ -1,10 +1,4 @@
-//! A bounded, dependency-free walk that feeds the `@` palette with the files and
-//! directories a user is likely to mention.
-//!
-//! The walk is deliberately shallow and capped: the palette only needs enough
-//! candidates to make `@src/ma` findable, and a full tree walk of a large repo
-//! on every keystroke (or at startup) would stall the UI. Build output, VCS
-//! metadata, and dependency trees are skipped because they are noise.
+//! Bounded, dependency-free filesystem walk for the `@` palette.
 
 use std::fs;
 use std::path::Path;
@@ -28,16 +22,10 @@ const SKIPPED_DIRS: &[&str] = &[
 /// Largest file size the walk will suggest.
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 
-/// Default cap on walked entries. Enough for a medium repository without making
-/// startup or a refresh noticeable.
+/// Default cap on walked entries.
 pub const DEFAULT_WALK_LIMIT: usize = 2_000;
 
-/// Builds the palette's initial entry list: every agent, then every skill, then
-/// every workflow, then up to `limit` files and directories under `base`.
-///
-/// Skills and workflows sit between the two for the same reason agents lead:
-/// both are short, deliberate lists the user cannot find by guessing a path,
-/// while the walked tree is long and deprioritised.
+/// Builds the palette list: agents, skills, workflows, then walked paths.
 pub fn collect_entries(
     base: &Path,
     agents: &[AgentInfo],
@@ -76,13 +64,11 @@ pub fn walk(base: &Path, limit: usize) -> Vec<MentionEntry> {
             continue;
         };
 
-        // Sort each directory so the list is stable between runs and the
-        // palette does not reshuffle when the filesystem order changes.
+        // Keep filesystem order stable.
         let mut children: Vec<_> = read.flatten().collect();
         children.sort_by_key(|entry| entry.file_name());
 
-        // Push directories in reverse so the depth-first walk visits them in
-        // sorted order after the files at this level.
+        // Reverse push preserves sorted depth-first traversal.
         let mut subdirs = Vec::new();
         for child in children {
             if entries.len() >= limit {
@@ -109,7 +95,6 @@ pub fn walk(base: &Path, limit: usize) -> Vec<MentionEntry> {
                     subdirs.push(path);
                 }
                 Ok(kind) if kind.is_file() => {
-                    // Huge files are attachable but never useful to suggest.
                     if child
                         .metadata()
                         .map(|meta| meta.len() > MAX_FILE_BYTES)

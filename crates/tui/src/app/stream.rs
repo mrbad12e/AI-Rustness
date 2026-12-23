@@ -187,6 +187,13 @@ impl App {
             } => {
                 let name = self.routed_tool_name(&name);
                 let text = if text.is_empty() { name.clone() } else { text };
+                // Bash reports nonzero exits in its body even when the tool call
+                // itself completed successfully (also true for replayed results).
+                let body = text.strip_prefix("[tool result: bash]\n").unwrap_or(&text);
+                let is_error = is_error
+                    || (name == "bash"
+                        && (body.starts_with("command exited with status ")
+                            || body.starts_with("command was killed by a signal")));
                 let role = if is_error { Role::Error } else { Role::Tool };
                 if name == "bash"
                     && let Some(request) = self.target_entries().iter_mut().rev().find(|entry| {

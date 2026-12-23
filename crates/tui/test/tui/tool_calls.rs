@@ -196,6 +196,105 @@ fn failed_bash_command_and_output_share_the_failed_background() {
 }
 
 #[test]
+fn bash_preview_notes_share_the_surrounding_background() {
+    let running = Color::Rgb {
+        r: 249,
+        g: 226,
+        b: 175,
+    };
+    let success = Color::Rgb {
+        r: 166,
+        g: 227,
+        b: 161,
+    };
+    let failed = Color::Rgb {
+        r: 243,
+        g: 139,
+        b: 168,
+    };
+    for command in ["echo long-command".repeat(10), "echo step\n".repeat(10)] {
+        for status in [None, Some(false), Some(true)] {
+            let mut app = App::new("t");
+            app.apply(Update::ToolCall {
+                name: "bash".to_string(),
+                arguments: serde_json::json!({"command": command}).to_string(),
+            });
+            if let Some(is_error) = status {
+                app.apply(Update::Tool {
+                    name: "bash".to_string(),
+                    text: format!("[tool result: bash]\n{}", "output\n".repeat(10)),
+                    is_error,
+                });
+            }
+            let expected = match status {
+                None => running,
+                Some(false) => success,
+                Some(true) => failed,
+            };
+            for expanded in [false, true] {
+                if expanded {
+                    for index in 0..app.entries().len() {
+                        app.toggle_collapse(index);
+                    }
+                }
+                let lines = wrapped_lines(app.entries(), 60, app.shows_tool_output()).0;
+                let notes: Vec<_> = lines
+                    .iter()
+                    .filter(|line| line.text().contains("Ctrl-]"))
+                    .collect();
+                assert!(!notes.is_empty());
+                for note in notes {
+                    assert!(
+                        note.spans
+                            .iter()
+                            .all(|span| span.style.bg == Some(expected)),
+                        "{}",
+                        note.text()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bash_failure_report_is_red_even_without_the_tool_error_flag() {
+    for prefix in ["", "[tool result: bash]\n"] {
+        for report in [
+            "command exited with status 101: error: test failed, to rerun pass `--lib`",
+            "command was killed by a signal before it finished. This is not a timeout",
+        ] {
+            let mut app = App::new("t");
+            app.apply(Update::ToolCall {
+                name: "bash".to_string(),
+                arguments: serde_json::json!({"command": "cargo test"}).to_string(),
+            });
+            // Populate the request's layout cache before its status changes.
+            draw_screen(&mut app, 60, 24);
+            app.apply(Update::Tool {
+                name: "bash".to_string(),
+                text: format!("{prefix}{report}"),
+                is_error: false,
+            });
+            assert_eq!(app.entries().last().unwrap().role, Role::Error);
+            let lines = wrapped_lines(app.entries(), 60, app.shows_tool_output()).0;
+            for line in lines {
+                assert!(
+                    line.spans.iter().all(|span| span.style.bg
+                        == Some(Color::Rgb {
+                            r: 243,
+                            g: 139,
+                            b: 168,
+                        })),
+                    "{}",
+                    line.text()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn edit_tool_sections_use_the_yellow_background() {
     let mut app = App::new("t");
     app.apply(Update::ToolCall {

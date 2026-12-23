@@ -5,10 +5,10 @@ use rusqlite::{Connection, TransactionBehavior};
 
 /// The highest schema version this build knows.
 ///
-/// Exposed because a test that hardcodes a number is a test that has to be edited
-/// on every migration, which is how a stale assertion ("still 12?") passes a
-/// migration nobody applied. `migrations_apply_once_and_survive_reopen` compares
-/// against this, so a new entry in `MIGRATIONS` is exercised by an existing check.
+/// Exposed because a test that hardcodes a number has to be edited on every migration, which
+/// is how a stale assertion passes a migration nobody applied.
+/// `migrations_apply_once_and_survive_reopen` compares against this, so a new entry in
+/// `MIGRATIONS` is exercised by an existing check.
 pub const LATEST_SCHEMA_VERSION: i64 = LATEST;
 
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -39,16 +39,15 @@ const MIGRATIONS: &[(i64, &str)] = &[
 /// The newest version in [`MIGRATIONS`], as an integer literal.
 ///
 /// A `const` cannot read the slice, so the number is written here beside it and
-/// `the_published_version_is_the_newest_migration` fails when the two drift — which
-/// is the only way a new migration goes unexercised by the existing test.
+/// `the_published_version_is_the_newest_migration` fails when the two drift.
 const LATEST: i64 = 22;
 
 #[cfg(test)]
 mod latest_check {
     use super::*;
 
-    /// The hand-written constant has to equal the newest entry, or a migration is
-    /// unverified: `LATEST_SCHEMA_VERSION` is what the migration test asserts against.
+    /// The hand-written constant has to equal the newest entry, or a migration is unverified:
+    /// `LATEST_SCHEMA_VERSION` is what the migration test asserts against.
     #[test]
     fn the_published_version_is_the_newest_migration() {
         assert_eq!(
@@ -72,11 +71,10 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
 
     for &(target, sql) in MIGRATIONS.iter().filter(|entry| entry.0 > version) {
         // `BEGIN IMMEDIATE` takes the write lock up front, so two processes (or two
-        // connections) opening the same database cannot both decide to apply the
-        // same migration. Without it, the version read above and the batch below are
-        // not atomic: the loser of the race re-runs an already-applied migration and
-        // dies on a duplicate column or table. The version is therefore re-read
-        // inside the lock and the migration skipped if someone else applied it.
+        // connections) opening the same database cannot both decide to apply the same
+        // migration. Without it, the version read above and the batch below are not atomic:
+        // the loser of the race re-runs an already-applied migration and dies on a duplicate
+        // column or table. The version is therefore re-read inside the lock.
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("starting migration transaction")?;

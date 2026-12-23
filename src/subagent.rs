@@ -98,7 +98,6 @@ pub use permissions::bounded_rules;
 impl SubagentHost for HarnessSubagentHost {
     fn resolve(&self, request: &SubagentRequest, parent: &Session) -> Result<SubagentTarget> {
         let global_store = agents::AgentStore::open().context("opening the agent directory")?;
-        let project_store = agents::AgentStore::for_project(std::path::Path::new(&parent.cwd));
         let agent = agents::AgentStore::resolve(
             std::path::Path::new(&parent.cwd),
             &global_store,

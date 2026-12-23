@@ -1,30 +1,9 @@
 //! Chat wire types and the native tool-calling turn loop.
 //!
 //! The crate owns the request/response shape and the assistant -> tools ->
-//! assistant cycle, but not the UI: prompts, slash commands, and history
-//! rendering live in the binary crate.
-//!
-//! Layout:
-//! - `cache`: the opt-in request cache for one-shot completions.
-//! - `complete`: a one-shot, tool-less request for background work (compaction).
-//! - `dialect`: one module per provider wire format (`openai`, `anthropic`,
-//!   `gemini`) behind one `Wire` seam, so the retry loop and the tool loop are
-//!   shared and only the shapes differ.
-//! - `history`: persisted rows <-> API-shaped messages.
-//! - `http`: the one `reqwest::Client` constructor, so every provider request
-//!   carries the same `User-Agent` (see `http` for why that header decides a
-//!   gateway's answer).
-//! - `observer`: plain-stdout output.
-//! - `responses`: one-shot Responses API request (used by compaction).
-//! - `retry`: the one retry policy every provider request shares, including the
-//!   `Failure` classification (429 / 5xx / timeout / connection / context-length /
-//!   auth) that also carries the advice shown to the user.
-//! - `stream`: HTTP send plus SSE framing and the shared stream assembly.
-//! - `turn`: the tool-calling loop.
-//!
-//! The dialect is a value (`chat_protocol::Dialect`) stored on the session, not a
-//! guess made per request: a resumed session must speak the protocol it was created
-//! with, and a fallback to another vendor switches it deliberately.
+//! assistant cycle, but not the UI. The dialect is a value stored on the session,
+//! not a per-request guess: a resumed session must speak the protocol it was
+//! created with.
 
 pub mod cache;
 mod cancel;
@@ -66,7 +45,6 @@ pub use turn::{
 #[cfg(test)]
 pub(crate) use stream::Assembled;
 /// Explain how a selected effort resolves through provider/model metadata.
-/// No metadata means provider default, not a hardcoded capability guess.
 /// `None` when no level was chosen, thinking is disabled, or the level is exact.
 pub fn effective_effort_note(
     _dialect: Dialect,
@@ -117,10 +95,8 @@ pub fn system_prompt() -> String {
         repo-root-relative path such as crates/todo/src/lib.rs to the tools and to \
         `cargo` alike.\n\n\
         The command sandbox can only write inside the launch directory and /tmp. When a \
-        task needs another directory (copying a build result to a sibling project, for \
-        example), call request_access with that directory and the access it needs instead \
-        of reporting the task impossible; the user approves it, and the file tools then \
-        accept the same directory.\n\n\
+        task needs another directory, use list_dir on it to ask the user for read access; \
+        the user can approve listing access inline.\n\n\
         Do not over-think. When the fix looks obvious, write the code first and refine \
         it afterwards instead of planning at length up front.\n\n\
         For multi-step tasks, keep a plan with the todo_add and todo_list tools, and mark \

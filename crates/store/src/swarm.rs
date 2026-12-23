@@ -1,25 +1,20 @@
-//! Swarm runtime persistence over SQLite: runs, events, mailbox messages,
-//! and mailbox cursors.
+//! Swarm runtime persistence over SQLite: runs, events, mailbox messages, and mailbox cursors.
 //!
-//! `swarm_runs.status` is a [`SwarmStatus`], not a string: §4 of
-//! `docs/swarm-architecture.md` is a state machine, and a state the code cannot
-//! name is one the coordinator would have to guess about. The column stays
-//! `TEXT` with no `CHECK` — the only writers are `create_run` and
-//! `set_run_status`, both of which take the enum, and enforcing it in SQLite
-//! would mean rebuilding `swarm_runs` and every cascading child for a constraint
-//! the API already holds.
+//! `swarm_runs.status` is a [`SwarmStatus`], not a string: the design is a state machine, and a
+//! state the code cannot name is one the coordinator would have to guess about. The column
+//! stays `TEXT` with no `CHECK` — the only writers are `create_run` and `set_run_status`, both
+//! of which take the enum, and enforcing it in SQLite would mean rebuilding `swarm_runs` and
+//! every cascading child.
 //!
-//! `swarm_messages.delivery_state` is **reserved, not live**: delivery is
-//! cursor-based (a reader asks for `recipient_seq > cursor` and `acknowledge`
-//! advances `swarm_mailbox_cursors`), so `send` leaves the column at its schema
-//! default and nothing transitions it. A later transition pass can use it
-//! without a migration.
+//! `swarm_messages.delivery_state` is **reserved, not live**: delivery is cursor-based (a
+//! reader asks for `recipient_seq > cursor` and `acknowledge` advances
+//! `swarm_mailbox_cursors`), so `send` leaves the column at its schema default. A later
+//! transition pass can use it without a migration.
 //!
 //! `SqliteMailbox` implements `mailbox::Mailbox` on top of `Store`, guarded by
-//! `Arc<Mutex<Store>>` because `Store` is `Send + !Sync`. A mailbox is bound
-//! to a single run at construction, which is how cross-run isolation is
-//! achieved while keeping the `Mailbox` trait signature free of a run argument
-//! (see [`mailbox::Mailbox`]). Two mailboxes for the same run should share one
+//! `Arc<Mutex<Store>>` because `Store` is `Send + !Sync`. A mailbox is bound to a single run at
+//! construction, which is how cross-run isolation is achieved while keeping the `Mailbox` trait
+//! signature free of a run argument. Two mailboxes for the same run should share one
 //! `Arc<Mutex<Store>>` so they serialize on the same lock.
 
 use std::sync::{Arc, Mutex};
@@ -43,9 +38,9 @@ pub struct SqliteMailbox {
 }
 
 impl SqliteMailbox {
-    /// Binds a mailbox to one run. Two mailboxes for the same run must share one
-    /// `Store` when they are used concurrently, which is why the constructor takes
-    /// ownership and the type is cheap to `Clone`.
+    /// Binds a mailbox to one run. Two mailboxes for the same run must share one `Store` when
+    /// they are used concurrently, which is why the constructor takes ownership and the type is
+    /// cheap to `Clone`.
     pub fn new(store: Store, run_id: RunId) -> Self {
         Self {
             store: Arc::new(Mutex::new(store)),
@@ -68,17 +63,16 @@ impl SqliteMailbox {
         )
     }
 
-    /// Hands `recipient` everything it has not read yet and advances its durable
-    /// cursor to the last message returned.
+    /// Hands `recipient` everything it has not read yet and advances its durable cursor to the
+    /// last message returned.
     ///
-    /// This is the one pull a reader performs, and it is `receive` + `acknowledge`
-    /// in one call for a reason: a tool call has no memory between invocations, so
-    /// a reader that received without acknowledging would re-serve its whole mailbox
-    /// on the next call, and one that acknowledged a guessed cursor would skip a
-    /// report. Both halves want the same lock, so they belong together.
+    /// This is the one pull a reader performs, and it is `receive` + `acknowledge` in one call
+    /// for a reason: a tool call has no memory between invocations, so a reader that received
+    /// without acknowledging would re-serve its whole mailbox on the next call, and one that
+    /// acknowledged a guessed cursor would skip a report. Both halves want the same lock.
     ///
-    /// `receive` is still the primitive: `Cursor` stays the caller's decision
-    /// wherever a reader needs to re-read (a monitor resuming at a position).
+    /// `receive` is still the primitive: `Cursor` stays the caller's decision wherever a reader
+    /// needs to re-read (a monitor resuming at a position).
     pub fn receive_next(
         &self,
         recipient: &Recipient,
@@ -136,8 +130,8 @@ impl mailbox::Mailbox for SqliteMailbox {
             .is_some();
         ensure!(run_exists, "run {} does not exist", self.run_id);
 
-        // Dedupe: an identical (run_id, message_id) returns the original
-        // receipt without allocating a second recipient sequence.
+        // Dedupe: an identical (run_id, message_id) returns the original receipt without
+        // allocating a second recipient sequence.
         let existing: Option<i64> = tx
             .query_row(
                 "SELECT recipient_seq FROM swarm_messages
@@ -169,9 +163,9 @@ impl mailbox::Mailbox for SqliteMailbox {
             )
             .context("allocating recipient sequence")?;
 
-        // `delivery_state` is deliberately absent from this column list: it is
-        // reserved for a later transition pass, and cursor-based delivery is
-        // what actually decides whether a message was seen.
+        // `delivery_state` is deliberately absent from this column list: it is reserved for a
+        // later transition pass, and cursor-based delivery is what actually decides whether a
+        // message was seen.
         tx.execute(
             "INSERT INTO swarm_messages
              (message_id, run_id, task_id, worker_id, attempt_id,
@@ -333,8 +327,8 @@ where
     }
 }
 
-/// Wraps an `anyhow::Error` so it implements `std::error::Error` for
-/// conversion into a `rusqlite::Error` inside `query_map` closures.
+/// Wraps an `anyhow::Error` so it implements `std::error::Error` for conversion into a
+/// `rusqlite::Error` inside `query_map` closures.
 #[derive(Debug)]
 struct AnyhowError(anyhow::Error);
 
@@ -356,12 +350,12 @@ fn into_rusqlite(error: anyhow::Error) -> rusqlite::Error {
     )
 }
 
-/// Maps a `swarm_runs` row (in the column order every query in this module
-/// selects) to a [`SwarmRun`].
+/// Maps a `swarm_runs` row (in the column order every query in this module selects) to a
+/// [`SwarmRun`].
 ///
 /// Shared for the reason [`event_from_row`] is: `fetch_run`, `list_runs` and
-/// `latest_run_for_session` must not disagree about what a row means, and the
-/// status parse in particular is the one place a reader could diverge.
+/// `latest_run_for_session` must not disagree about what a row means, and the status parse in
+/// particular is the one place a reader could diverge.
 fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SwarmRun> {
     Ok(SwarmRun {
         id: row.get(0)?,
@@ -378,9 +372,9 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SwarmRun> {
     })
 }
 
-/// Maps a `swarm_events` row (in the column order every query in this module
-/// selects) to a [`SwarmEvent`]. Shared so `append_event`'s read-back and
-/// `list_events` cannot disagree about what a row means.
+/// Maps a `swarm_events` row (in the column order every query in this module selects) to a
+/// [`SwarmEvent`]. Shared so `append_event`'s read-back and `list_events` cannot disagree about
+/// what a row means.
 #[allow(dead_code)]
 fn event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SwarmEvent> {
     Ok(SwarmEvent {
@@ -432,11 +426,11 @@ fn parse_delivery_state(value: String) -> Result<DeliveryState> {
 
 // --- Store-level swarm API --------------------------------------------------
 
-/// The run state machine from `docs/swarm-architecture.md` §4.
+/// The run state machine.
 ///
-/// The database stores the text form; every read parses it through this type, so
-/// a row whose status this build does not know is an error rather than a run the
-/// coordinator silently mis-drives.
+/// The database stores the text form; every read parses it through this type, so a row whose
+/// status this build does not know is an error rather than a run the coordinator silently
+/// mis-drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwarmStatus {
     Created,
@@ -451,7 +445,7 @@ pub enum SwarmStatus {
 }
 
 impl SwarmStatus {
-    /// Every state, in the order §4 introduces them.
+    /// Every state, in introduction order.
     pub const ALL: [Self; 9] = [
         Self::Created,
         Self::Planning,
@@ -479,20 +473,18 @@ impl SwarmStatus {
         }
     }
 
-    /// `completed`, `failed` and `cancelled` end a run: a later user request
-    /// opens a new run linked to this one instead of reopening its history.
+    /// `completed`, `failed` and `cancelled` end a run: a later user request opens a new run
+    /// linked to this one instead of reopening its history.
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
 
-    /// The transitions §4 permits.
+    /// The transitions the state machine permits.
     ///
-    /// `created -> failed` and `planning -> failed | cancelling` are drawn there
-    /// because a run whose plan cannot be produced has to be able to end: §15 q11
-    /// records that the first version of this table omitted them, which left a
-    /// coordinator with nothing to do but leak the row. They are the only edges
-    /// added — a `created -> completed` shortcut would let a run claim work it
-    /// never planned.
+    /// `created -> failed` and `planning -> failed | cancelling` are drawn because a run whose
+    /// plan cannot be produced has to be able to end: omitting them left a coordinator with
+    /// nothing to do but leak the row. They are the only edges added — a `created -> completed`
+    /// shortcut would let a run claim work it never planned.
     pub fn can_transition_to(self, next: Self) -> bool {
         match self {
             Self::Created => matches!(next, Self::Planning | Self::Failed),
@@ -542,8 +534,8 @@ pub struct SwarmRun {
     pub id: String,
     /// The human's session: what a report is asked for.
     pub owner_session_id: String,
-    /// The session that speaks for this run (the orchestrator's). Empty for a row
-    /// created before migration 018.
+    /// The session that speaks for this run (the orchestrator's). Empty for a row created
+    /// before migration 018.
     pub orchestrator_session_id: String,
     pub project_root: String,
     pub status: SwarmStatus,
@@ -592,10 +584,10 @@ pub struct SwarmMessage {
 impl Store {
     /// Creates a swarm run row. Returns an error if the run id already exists.
     ///
-    /// The caller chooses the initial status — a coordinator-created run starts
-    /// at [`SwarmStatus::Created`], while a run reconstructed from another
-    /// machine may start further along. The state machine governs *transitions*
-    /// (see [`Store::set_run_status`]), not the first row.
+    /// The caller chooses the initial status — a coordinator-created run starts at
+    /// [`SwarmStatus::Created`], while a run reconstructed from another machine may start
+    /// further along. The state machine governs *transitions* (see [`Store::set_run_status`]),
+    /// not the first row.
     pub fn create_run(
         &mut self,
         run_id: &str,
@@ -626,12 +618,11 @@ impl Store {
             .ok_or_else(|| anyhow::anyhow!("run {run_id} disappeared after insert"))
     }
 
-    /// Moves a run to `next`, refusing a transition §4 does not permit and
+    /// Moves a run to `next`, refusing a transition the state machine does not permit and
     /// bumping `updated_at` in the same statement.
     ///
-    /// The current status is read inside the `BEGIN IMMEDIATE` transaction, so
-    /// two coordinators racing the same run get one winner and one rejection
-    /// rather than a lost check.
+    /// The current status is read inside the `BEGIN IMMEDIATE` transaction, so two coordinators
+    /// racing the same run get one winner and one rejection rather than a lost check.
     pub fn set_run_status(&mut self, run_id: &str, next: SwarmStatus) -> Result<SwarmRun> {
         let tx = self
             .conn
@@ -672,10 +663,9 @@ impl Store {
             .ok_or_else(|| anyhow::anyhow!("run {run_id} disappeared after the status update"))
     }
 
-    /// Appends an event to a run under `BEGIN IMMEDIATE`, allocating a
-    /// monotonic per-run sequence `COALESCE(MAX(seq), 0) + 1`. The `actor_kind`
-    /// must be one of `user`, `orchestrator`, `worker`, `coordinator`, `system`
-    /// and the payload is capped at 64 KB.
+    /// Appends an event to a run under `BEGIN IMMEDIATE`, allocating a monotonic per-run
+    /// sequence `COALESCE(MAX(seq), 0) + 1`. The `actor_kind` must be one of `user`,
+    /// `orchestrator`, `worker`, `coordinator`, `system` and the payload is capped at 64 KB.
     pub fn append_event(
         &mut self,
         run_id: &str,
@@ -738,16 +728,14 @@ impl Store {
         .context("inserting swarm event")?;
         tx.commit()?;
 
-        // Read the row back so `created_at` is the database's value rather than
-        // an invented `""`: the timestamp is written by the column default, and
-        // an event whose time is empty is an event nothing can order or
-        // correlate against a mailbox message.
+        // Read the row back so `created_at` is the database's value rather than an invented
+        // `""`: the timestamp is written by the column default, and an event whose time is
+        // empty is an event nothing can order or correlate against a mailbox message.
         self.fetch_event(&event_id)?
             .ok_or_else(|| anyhow::anyhow!("event {event_id} disappeared after insert"))
     }
 
-    /// Lists events for a run with `seq > after_seq`, ordered by `seq`,
-    /// bounded by `limit`.
+    /// Lists events for a run with `seq > after_seq`, ordered by `seq`, bounded by `limit`.
     pub fn list_events(
         &self,
         run_id: &str,
@@ -770,8 +758,8 @@ impl Store {
         Ok(events)
     }
 
-    /// Lists messages for a recipient in a run with `recipient_seq > after_seq`,
-    /// ordered by `recipient_seq`, bounded by `limit`.
+    /// Lists messages for a recipient in a run with `recipient_seq > after_seq`, ordered by
+    /// `recipient_seq`, bounded by `limit`.
     pub fn list_messages(
         &self,
         run_id: &str,
@@ -829,13 +817,13 @@ impl Store {
         Ok(messages)
     }
 
-    /// A recipient's durable read cursor in this run: the highest
-    /// `recipient_seq` it has acknowledged (`0` when it never has).
+    /// A recipient's durable read cursor in this run: the highest `recipient_seq` it has
+    /// acknowledged (`0` when it never has).
     ///
-    /// `mailbox_recv` reads this, asks the mailbox for what is after it, and
-    /// acknowledges up to the last message it handed back. The cursor lives here
-    /// rather than in the tool because a tool call has no memory between calls, and
-    /// a reader that guessed would either re-serve a report or skip one.
+    /// `mailbox_recv` reads this, asks the mailbox for what is after it, and acknowledges up to
+    /// the last message it handed back. The cursor lives here rather than in the tool because a
+    /// tool call has no memory between calls, and a reader that guessed would either re-serve a
+    /// report or skip one.
     pub fn mailbox_cursor(
         &self,
         run_id: &str,
@@ -856,11 +844,10 @@ impl Store {
 
     /// The run whose orchestrator is `session_id`, or `None`.
     ///
-    /// This is the lookup that makes `spawn` and `mailbox_send` scoped without a
-    /// run identifier anywhere in a prompt or a tool argument: the turn loop knows
-    /// which session it is running, and the run row knows which session speaks for
-    /// it. A session that speaks for no run gets `None`, so a tool reached from an
-    /// ordinary session fails as "outside a run" rather than acting on a stale one.
+    /// This is the lookup that makes `spawn` and `mailbox_send` scoped without a run identifier
+    /// anywhere in a prompt or a tool argument: the turn loop knows which session it is running,
+    /// and the run row knows which session speaks for it. A session that speaks for no run gets
+    /// `None`, so a tool reached from an ordinary session fails as "outside a run".
     pub fn run_for_orchestrator(&self, session_id: &str) -> Result<Option<SwarmRun>> {
         let row = self
             .conn
@@ -880,21 +867,19 @@ impl Store {
 
     /// Reads one run, or `None` when the id is unknown.
     ///
-    /// A row whose status this build cannot parse is an **error**, not `None`:
-    /// "this run is in a state I do not understand" and "there is no such run"
-    /// are different answers, and a monitor that shows the second for the first
-    /// is worse than one that shows a failure.
+    /// A row whose status this build cannot parse is an **error**, not `None`: "this run is in a
+    /// state I do not understand" and "there is no such run" are different answers, and a
+    /// monitor that shows the second for the first is worse than one that shows a failure.
     pub fn get_run(&self, run_id: &str) -> Result<Option<SwarmRun>> {
         self.fetch_run(run_id)
     }
 
     /// Runs newest first, bounded by `limit`.
     ///
-    /// The listing exists for the two readers that need one without an id: bare
-    /// `/swarm` reporting the owning session's run, and (later) the monitor. It is
-    /// deliberately a plain list rather than a filter language — a query surface
-    /// that can express "every run with status X" is a control surface, and this
-    /// version is read-only.
+    /// The listing exists for the two readers that need one without an id: bare `/swarm`
+    /// reporting the owning session's run, and the monitor. It is deliberately a plain list
+    /// rather than a filter language — a query surface that can express "every run with status
+    /// X" is a control surface, and this version is read-only.
     pub fn list_swarm_runs(&self, limit: usize) -> Result<Vec<SwarmRun>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, owner_session_id, project_root, status, protocol_version,
@@ -913,8 +898,8 @@ impl Store {
 
     /// The newest run owned by `owner_session_id`, or `None`.
     ///
-    /// This is what a bare `/swarm` reports: a store read, so asking "what did my
-    /// run do?" costs no coordinator work and no model call.
+    /// This is what a bare `/swarm` reports: a store read, so asking "what did my run do?"
+    /// costs no coordinator work and no model call.
     pub fn latest_run_for_session(&self, owner_session_id: &str) -> Result<Option<SwarmRun>> {
         let row = self
             .conn

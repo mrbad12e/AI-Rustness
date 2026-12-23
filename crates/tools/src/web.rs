@@ -1,7 +1,7 @@
 use super::*;
 
-/// Decoy helper used only to exercise the grep and range-reading tools.
-/// It is intentionally unused by the rest of the harness.
+/// Decoy helper used only to exercise the grep and range-reading tools. It is
+/// intentionally unused by the rest of the harness.
 #[allow(dead_code)]
 pub(super) fn decoy_checksum_seed() -> u64 {
     0xCAFE
@@ -47,7 +47,7 @@ pub(super) fn web_fetch(url: &str, max_bytes: usize) -> Result<String, String> {
         return Err(format!("web_fetch: HTTP {} for {}", status, url));
     }
     let mut body = Vec::new();
-    // `take` caps the download at max_bytes so a large body can't blow up memory.
+    // `take` caps the download at max_bytes so a large body cannot blow up memory.
     resp.take(max_bytes as u64)
         .read_to_end(&mut body)
         .map_err(|e| format!("web_fetch: read body: {}", e))?;
@@ -143,8 +143,8 @@ pub(super) fn strip_tags(html: &str) -> String {
     out
 }
 
-/// Percent-encode a query string value (alphanumeric and `-_.~` pass through,
-/// spaces become `+`, everything else becomes `%XX`).
+/// Percent-encode a query string value (alphanumeric and `-_.~` pass through, spaces
+/// become `+`, everything else becomes `%XX`).
 pub(super) fn url_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {

@@ -1,22 +1,15 @@
-//! The Anthropic Messages API: `POST {base}/messages`, `content[]` blocks, SSE
-//! events per block.
+//! The Anthropic Messages API: `POST {base}/messages`, `content[]` blocks, SSE events
+//! per block.
 //!
 //! Four differences from the OpenAI shape drive this module:
 //!
-//! 1. **The system prompt is a top-level field**, not a message. A `system` role in
-//!    `messages` is a 400.
-//! 2. **Tool results are `user` turns.** There is no `tool` role: the answer to a
-//!    `tool_use` block is a `tool_result` block inside the next `user` message, and
-//!    every call in an assistant turn must be answered in *one* such turn.
-//! 3. **`max_tokens` is required.** There is no way to omit it, so the harness sends
-//!    the largest window the endpoint documents as its ceiling and lets the model
-//!    stop on its own — a small cap would truncate a long tool-call argument.
-//! 4. **Streaming is block-oriented.** `content_block_start` announces a block with
-//!    its type and id, `content_block_delta` carries the pieces, and
-//!    `content_block_stop` closes it. Tool arguments arrive as
-//!    `input_json_delta` fragments that must be concatenated, exactly like OpenAI's
-//!    argument fragments but with the id and name arriving *first* instead of
-//!    alongside.
+//! 1. **The system prompt is a top-level field**; a `system` role in `messages` is a 400.
+//! 2. **Tool results are `user` turns**, and every call in an assistant turn must be
+//!    answered in *one* such turn.
+//! 3. **`max_tokens` is required**, so the harness sends the largest window the endpoint
+//!    documents and lets the model stop on its own.
+//! 4. **Streaming is block-oriented**: a start event announces a block, deltas carry the
+//!    pieces, a stop event closes it.
 //!
 //! The API reference this follows is `platform.claude.com/docs/en/api/messages`.
 
@@ -33,25 +26,16 @@ use crate::stream::{
 /// The `anthropic-version` this module speaks.
 ///
 /// Pinned deliberately: the header is required, and an unpinned value would make a
-/// resumed session behave differently after a server-side deploy. `2023-06-01` is
-/// the version that introduced the Messages API and is still accepted; the newer
-/// `2024-…` versions change features this harness does not use.
+/// resumed session behave differently after a server-side deploy.
 pub(crate) const API_VERSION: &str = "2023-06-01";
 
-/// The `max_tokens` every request sends.
-///
-/// Required by the API, so it cannot be omitted. It is a *ceiling on the reply*, not
-/// a target, and the number is the largest output window the current model family
-/// documents (64k) so a long `str_replace` argument is not cut in half. A model with
-/// a smaller window clamps it itself; one with a larger window still stops at the
-/// model's own end-of-turn.
+/// The `max_tokens` every request sends, since the API requires one. It is a
+/// *ceiling on the reply*, not a target: 64k so a long `str_replace` argument is not
+/// cut in half, and a model with a smaller window clamps it itself.
 pub(crate) const MAX_TOKENS: u64 = 64_000;
 
-/// Whether extended thinking is requested, and with what budget.
-///
-/// Thinking on this API is a token budget, not a flag, and `max_tokens` must exceed
-/// it. The two are therefore coupled: a budget larger than [`MAX_TOKENS`] would make
-/// every request a 400, so it is clamped.
+/// Whether extended thinking is requested, and with what budget. `max_tokens` must
+/// exceed the budget, so the two are coupled and the value is clamped.
 pub(crate) const THINKING_BUDGET: u64 = 8_000;
 
 /// Per-level extended-thinking budgets for models that still accept that shape.
@@ -65,9 +49,8 @@ pub(crate) fn budget_for(level: chat_protocol::ThinkingEffort) -> u64 {
 }
 /// This API's spelling of one effort level, for the models that take one.
 ///
-/// `none` and `minimal` have no level of their own: the cheapest accepted level
-/// is how a request for "almost no reasoning" is expressed, and `None` (no
-/// effort at all) leaves the field out so the model's own default applies.
+/// `none` and `minimal` have no level of their own, so the cheapest accepted level is
+/// how "almost no reasoning" is expressed.
 pub(crate) fn effort_name(level: chat_protocol::ThinkingEffort) -> Option<&'static str> {
     use chat_protocol::ThinkingEffort;
     Some(match level {
@@ -81,10 +64,9 @@ pub(crate) fn effort_name(level: chat_protocol::ThinkingEffort) -> Option<&'stat
 }
 /// Whether this model takes `thinking: {type: "adaptive"}` plus an effort.
 ///
-/// Claude 5 introduced the shape and rejects the legacy budget alongside it.
-/// The generation is read from the model name (`claude-<family>-<n>…`), and an
-/// unrecognised name keeps the budget: it is the shape every older model
-/// accepts, and a wrong guess there is a soft limit rather than a 400.
+/// Claude 5 introduced the shape and rejects the legacy budget alongside it. An
+/// unrecognised name keeps the budget: it is the shape every older model accepts, and
+/// a wrong guess there is a soft limit rather than a 400.
 pub(crate) fn uses_adaptive_thinking(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
     let Some(rest) = model.strip_prefix("claude-") else {
@@ -98,11 +80,8 @@ pub(crate) fn uses_adaptive_thinking(model: &str) -> bool {
     matches!(generation, Some(generation) if generation >= 5)
 }
 
-/// The endpoint: `{base}/messages`.
-///
-/// Unlike the other two, the path does not change for a streamed request — the
-/// `stream` field in the body does — so the parameter is unused. It stays in the
-/// signature so all three dialects answer the same question.
+/// The endpoint: `{base}/messages`. The `stream` field in the body decides streaming,
+/// so the parameter is unused but stays so all three dialects answer one question.
 pub(crate) fn endpoint(base_url: &str, _model: &str, _stream: bool) -> String {
     format!("{}/messages", base_url.trim_end_matches('/'))
 }
@@ -134,9 +113,8 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
     let messages = body_messages(&conversation);
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
-    // The API requires a ceiling. A caller that asked for a smaller one gets it; the
-    // dialect default stays for everyone else. It is never *raised* above MAX_TOKENS,
-    // which is the largest window this model family documents.
+    // The API requires a ceiling. A caller that asked for a smaller one gets it; it is
+    // never *raised* above MAX_TOKENS, the largest window this model family documents.
     let max_tokens = request
         .max_output_tokens
         .map(|cap| u64::from(cap).min(MAX_TOKENS))
@@ -150,8 +128,7 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
     if !request.tools.is_empty() {
         body.insert("tools".into(), Value::Array(tool_values(request.tools)));
         // `auto` and `required` are the harness's two words; this API spells them
-        // `auto` and `any`, and a `tool_choice` it does not recognise is a 400 —
-        // so anything else falls back to `auto` rather than being forwarded.
+        // `auto` and `any`, and anything else is a 400 — so it falls back to `auto`.
         let kind = match request.tool_choice {
             "required" | "any" => "any",
             _ => "auto",
@@ -161,15 +138,12 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
     if request.thinking && request.effort != Some(chat_protocol::ThinkingEffort::None) {
         // Two shapes, and the model generation decides which:
         //
-        // - Claude 5 and later take `thinking: {type: "adaptive"}` and express
-        //   effort as `output_config.effort`. The old budget shape is a 400
-        //   there, which is why this is not one code path for every model.
-        // - Opus/Sonnet/Haiku 4.5 and earlier take only the budget shape, with
-        //   `enabled` and a token count; a budget at or above `max_tokens` is a
-        //   400, so the clamp is not optional.
+        // - Claude 5 and later take `thinking: {type: "adaptive"}` with effort in
+        //   `output_config.effort`; the old budget shape is a 400 there.
+        // - Earlier models take only the budget shape, and a budget at or above
+        //   `max_tokens` is a 400, so the clamp is not optional.
         //
-        // `disabled` is omitted rather than sent: several models reject it, and
-        // omitting the field is the documented way to leave thinking off.
+        // `disabled` is omitted rather than sent: several models reject it.
         if uses_adaptive_thinking(&request.model) {
             let mut output_config = Map::new();
             if let Some(level) = request.effort {
@@ -205,9 +179,8 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
     }
     if let Some(format) = request.format {
         // `output_config.format` — *not* `output_format`, which is the SDK helper
-        // name: the wire field is nested, and the SDK turns `output_format` into
-        // this. A schema is always required here (there is no schema-less JSON mode
-        // on this API), which is why `ResponseFormat` always carries one.
+        // name. A schema is always required here; this API has no schema-less JSON
+        // mode, which is why `ResponseFormat` always carries one.
         body.insert(
             "output_config".into(),
             json!({
@@ -231,19 +204,16 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
 
 /// A JSON Schema prepared for this API's `output_config.format`.
 ///
-/// The vocabulary is the same one the harness already emits for OpenAI, but this
-/// API's schema compiler rejects two things a hand-written schema often has, and
-/// both produce a `400` rather than a degraded answer:
+/// The vocabulary is the same one the harness emits for OpenAI, but this API's schema
+/// compiler rejects two things a hand-written schema often has, both as a `400`:
 ///
-/// - An **object with `properties` but no `required`** is invalid here, even
-///   though plain JSON Schema allows it. The fix is one line — an empty array — and
-///   it is applied rather than reported, because a caller writing "these fields,
-///   all optional" means something the API can express with `required: []`.
-/// - `additionalProperties: true` is refused: a schema has to say which keys exist.
-///   Every object the harness emits sets `false` already, so this only fires on a
-///   caller who asked for an open object, and the strict `false` is the closer one.
+/// - An **object with `properties` but no `required`**. The fix is one line, and a
+///   caller writing "these fields, all optional" means something `required: []` can
+///   express.
+/// - `additionalProperties: true`, which is refused: a schema has to say which keys
+///   exist. The strict `false` is the closer one.
 ///
-/// A `nil`-ish schema is replaced with an empty strict object so the request is
+/// A non-object schema is replaced with an empty strict object so the request is
 /// always valid.
 pub(crate) fn json_schema_for(schema: &Value) -> Value {
     match schema {
@@ -288,19 +258,16 @@ fn harden(value: &mut Value) {
     }
 }
 
-/// The `messages` array: this dialect's hardest conversion.
+/// The `messages` array: this dialect's hardest conversion. A `tool_result` belongs to
+/// a **user** turn, which has two consequences:
 ///
-/// The rule it enforces is that a `tool_result` belongs to a **user** turn. Two
-/// consequences, both of which are the reason this is not a one-line map:
-///
-/// - Consecutive tool results merge into one user message. The API documents that
-///   consecutive same-role turns are *combined*, but combining them client-side
-///   keeps the request readable and the cache key stable.
-/// - A user message that follows a tool result is merged into the same turn, since
-///   the harness emits the attached `read_image` image as a separate user message
-///   right after the tool rows. Left separate, that is two user turns in a row,
-///   which the API accepts by merging — but the image would then land before the
-///   results it depends on, so the merge is done here in the intended order.
+/// - Consecutive tool results merge into one user message: the API would combine them
+///   itself, but doing it client-side keeps the request readable and the cache key
+///   stable.
+/// - A user message after a tool result is merged into the same turn, because the
+///   harness emits an attached `read_image` image as a separate user message right
+///   after the tool rows. Left separate, the image would land before the results it
+///   depends on.
 fn body_messages(conversation: &Conversation<'_>) -> Vec<Value> {
     let mut messages: Vec<Value> = Vec::with_capacity(conversation.turns.len());
     for turn in &conversation.turns {
@@ -308,8 +275,8 @@ fn body_messages(conversation: &Conversation<'_>) -> Vec<Value> {
             Turn::System(_) => {}
             Turn::Assistant(message) => {
                 let blocks = assistant_blocks(message);
-                // An assistant turn with neither text nor calls is not a turn at
-                // all, and this API rejects an empty `content` array.
+                // An assistant turn with neither text nor calls is not a turn at all,
+                // and this API rejects an empty `content` array.
                 if !blocks.is_empty() {
                     messages.push(json!({"role": "assistant", "content": blocks}));
                 }
@@ -335,8 +302,8 @@ fn body_messages(conversation: &Conversation<'_>) -> Vec<Value> {
                     "type": "tool_result",
                     "tool_use_id": id,
                     // A tool result is always a block array here, even for a plain
-                    // string: `is_error` is a sibling field, and the array form is
-                    // the one that accepts it alongside text.
+                    // string: `is_error` is a sibling field, and the array form is the
+                    // one that accepts it alongside text.
                     "content": [{"type": "text", "text": content}],
                 });
                 match messages.last_mut() {
@@ -353,13 +320,11 @@ fn body_messages(conversation: &Conversation<'_>) -> Vec<Value> {
     messages
 }
 
-/// One assistant message's blocks: reasoning, text, then the calls it asked for.
+/// One assistant message's blocks: text, then the calls it asked for.
 ///
-/// Reasoning is **not** replayed. This API requires a `thinking` block to be passed
-/// back byte-identical, including its `signature`, and the signature is only ever in
-/// the streaming payload — the harness persists reasoning text for display and
-/// deliberately drops it on replay (`history_from_stored`). Sending the text without
-/// the signature is a 400, so the block is omitted; the model does not need its own
+/// Reasoning is **not** replayed: this API requires a `thinking` block back
+/// byte-identical including its `signature`, which only ever exists in the streaming
+/// payload, and sending the text without it is a 400. The model does not need its own
 /// earlier reasoning to continue, and the tool results carry what actually happened.
 fn assistant_blocks(message: &ChatMessage) -> Vec<Value> {
     let mut blocks = Vec::new();
@@ -372,9 +337,8 @@ fn assistant_blocks(message: &ChatMessage) -> Vec<Value> {
             "id": call.id,
             "name": call.function.name,
             // The API wants an object here, not the JSON *string* the OpenAI shape
-            // carries. A malformed string is sent as an empty object rather than
-            // dropped: the call still has to be answered, and an empty input reads
-            // as "no arguments" instead of corrupting the turn structure.
+            // carries. A malformed string becomes an empty object rather than being
+            // dropped: the call still has to be answered.
             "input": parse_input(&call.function.arguments),
         }));
     }
@@ -415,12 +379,10 @@ fn user_blocks(message: &ChatMessage) -> Vec<Value> {
     blocks
 }
 
-/// The tool declarations, with this API's `input_schema`.
+/// The tool declarations, with this API's `input_schema` wrapper.
 ///
-/// The JSON Schema vocabulary is the same one the harness already emits for OpenAI,
-/// and this API accepts `additionalProperties`, `enum` and `required` as-is, so the
-/// spec is forwarded with only the wrapper renamed. A spec without a `type` gets
-/// `object`, which every current tool has anyway.
+/// The JSON Schema vocabulary is the one the harness emits for OpenAI and this API
+/// accepts it as-is, so the spec is forwarded with only the wrapper renamed.
 fn tool_values(tools: &[ToolSpec]) -> Vec<Value> {
     tools
         .iter()
@@ -455,10 +417,8 @@ pub(crate) fn decode(body: &str) -> Result<(ChatResponseMessage, Option<TokenUsa
     Ok((reply, usage_of(&parsed)))
 }
 
-/// A whole reply's blocks, folded into the harness's neutral shape.
-///
-/// `thinking` blocks are read as reasoning and *kept only for display*; see
-/// [`assistant_blocks`] for why they are not replayed.
+/// A whole reply's blocks, folded into the harness's neutral shape. `thinking` blocks
+/// are read as reasoning and kept only for display.
 fn fold_blocks(blocks: &[Value]) -> ChatResponseMessage {
     let mut content = String::new();
     let mut reasoning = String::new();
@@ -484,18 +444,17 @@ fn fold_blocks(blocks: &[Value]) -> ChatResponseMessage {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                // `input` is an object; the harness's tool loop parses a *string*
-                // (that is what the OpenAI shape delivers), so it is re-serialized
-                // rather than special-cased at every reader.
+                // `input` is an object; the harness's tool loop parses a *string*, so
+                // it is re-serialized rather than special-cased at every reader.
                 let arguments = block
                     .get("input")
                     .map(|input| input.to_string())
                     .unwrap_or_else(|| "{}".to_string());
                 calls.push(ToolCall::function(id, name, arguments));
             }
-            // Server-side tools and citations are reported by the API but have no
-            // equivalent here; ignoring them keeps the reply readable rather than
-            // failing a turn over a block this harness never asked for.
+            // Server-side tools and citations have no equivalent here; ignoring them
+            // keeps the reply readable rather than failing a turn over a block this
+            // harness never asked for.
             _ => {}
         }
     }
@@ -507,11 +466,9 @@ fn fold_blocks(blocks: &[Value]) -> ChatResponseMessage {
     }
 }
 
-/// `usage.input_tokens` / `usage.output_tokens`.
-///
-/// The streamed `message_delta` carries `output_tokens` and the `message_start`
-/// event carries `input_tokens`, so both are read wherever they appear and the
-/// last complete pair wins.
+/// `usage.input_tokens` / `usage.output_tokens`. The streamed `message_delta`
+/// carries the output count and `message_start` the input, so both are read wherever
+/// they appear and the last complete pair wins.
 fn usage_of(parsed: &Value) -> Option<TokenUsage> {
     let usage = parsed.get("usage")?;
     let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
@@ -532,22 +489,15 @@ fn error_message(error: &Value) -> Option<String> {
 
 /// The Anthropic stream decoder.
 ///
-/// Block-oriented, so the state is the block index the deltas belong to rather than
-/// a call index carried in every fragment. Two kinds of block matter:
-///
-/// - `text` / `thinking` deltas append to the reply.
-/// - `tool_use` arrives as a `content_block_start` carrying its id and name, then
-///   `input_json_delta` fragments that concatenate into the arguments.
-///
-/// The input-token count comes in `message_start` and the output count in the final
-/// `message_delta`, which is why usage is merged rather than replaced: the last
-/// event to speak sets its own half.
+/// Block-oriented, so the state is the block index the deltas belong to rather than a
+/// call index carried in every fragment. `text`/`thinking` deltas append to the reply;
+/// `tool_use` arrives as a start event with its id and name, then `input_json_delta`
+/// fragments that concatenate into the arguments.
 pub(crate) struct AnthropicStream<'a> {
     pub(crate) assembled: Assembled,
     pub(crate) thinking: bool,
     pub(crate) observer: &'a mut dyn ChatObserver,
-    /// `input_tokens` from `message_start`, kept because the later events never
-    /// repeat it.
+    /// `input_tokens` from `message_start`, kept because later events never repeat it.
     pub(crate) input_tokens: u64,
     /// Which block index each tool call came from, so a fragment knows its call.
     pub(crate) call_for_block: std::collections::HashMap<u64, usize>,
@@ -581,8 +531,7 @@ impl Streamer for AnthropicStream<'_> {
         match event {
             "message_start" => {
                 // The prompt count is only ever here; the closing `message_delta`
-                // speaks about output tokens alone, so the two halves are merged
-                // rather than replaced.
+                // speaks about output tokens alone, so the halves are merged.
                 if let Some(usage) = parsed.get("message").and_then(usage_of) {
                     self.input_tokens = usage.input;
                     self.assembled.push_usage(usage);
@@ -612,8 +561,8 @@ impl Streamer for AnthropicStream<'_> {
                                 .to_string();
                         }
                         // A text block announces itself with its first piece of text
-                        // already in `content_block.text`; some gateways send it
-                        // empty and start with the delta, hence the filter.
+                        // already in `content_block.text`; some gateways send it empty
+                        // and start with the delta, hence the filter.
                         "text" => {
                             if let Some(text) = block.get("text").and_then(Value::as_str) {
                                 let text = text.to_string();
@@ -657,9 +606,8 @@ impl Streamer for AnthropicStream<'_> {
                         }
                     }
                     "input_json_delta" => {
-                        // The arguments arrive as a fragmented JSON *string*, which
-                        // is what the harness stores and replays, so the fragments
-                        // concatenate verbatim.
+                        // The arguments arrive as a fragmented JSON *string*, which is
+                        // what the harness stores, so the fragments concatenate.
                         if let Some(slice) = delta.get("partial_json").and_then(Value::as_str) {
                             let call = self.call_for_block.get(&index).copied().unwrap_or(0);
                             let slot = self.assembled.call_slot(call);
@@ -670,10 +618,9 @@ impl Streamer for AnthropicStream<'_> {
                 }
             }
             "message_delta" => {
-                // The only place `output_tokens` is final, and the only place a
-                // `stop_reason` other than "the model finished" appears. A reply cut
-                // off by `max_tokens` is reported: silently presenting a truncated
-                // answer as complete is the worse outcome.
+                // The only place `output_tokens` is final. A reply cut off by
+                // `max_tokens` is reported: silently presenting a truncated answer as
+                // complete is the worse outcome.
                 if let Some(usage) = parsed.get("usage") {
                     let output = usage
                         .get("output_tokens")
@@ -684,9 +631,8 @@ impl Streamer for AnthropicStream<'_> {
                 }
             }
             // `ping`, `content_block_stop`, `message_stop`: nothing to accumulate.
-            // `content_block_stop` is in particular not where a tool call's arguments
-            // are validated — a partial JSON document is the provider's problem, and
-            // the tool loop reports a parse failure like any other.
+            // `content_block_stop` in particular does not validate a tool call's
+            // arguments — the tool loop reports a parse failure like any other.
             _ => {}
         }
         Ok(())

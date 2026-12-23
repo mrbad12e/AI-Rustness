@@ -1,7 +1,7 @@
 //! File-backed per-provider, per-model reasoning effort capabilities.
 //!
-//! Project entries override user entries. Metadata is the only source of named
-//! levels; request adapters translate resolved selections to each wire format.
+//! Project entries override user entries, and metadata is the only source of
+//! named levels.
 use chat_protocol::ThinkingEffort;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -115,8 +115,8 @@ pub fn supported_efforts(provider: &str, model: &str) -> Vec<ThinkingEffort> {
         .unwrap_or_default()
 }
 
-/// Resolve a saved/CLI/agent selection through the same metadata used by the UI.
-/// Missing or empty metadata leaves the provider's default effort in charge.
+/// Resolve a saved/CLI/agent selection through the same metadata the UI uses.
+/// Missing or empty metadata leaves the provider's default in charge.
 pub(crate) fn resolve(
     entry: Option<&ModelEfforts>,
     requested: ThinkingEffort,

@@ -1,15 +1,14 @@
 //! Uncurated, append-only notes: the inbox that curated memory is promoted from.
 //!
-//! A note is cheap to write and is never injected into the prompt. The point of
-//! having it at all is to keep the *write* path free (the model can jot a fact
-//! mid-task without a curation decision) while keeping the *read* path clean (only
-//! reviewed, deduplicated memory reaches the context). Free-form memory writes
-//! without this staging layer are the classic way an agent poisons itself: one
-//! wrong turn becomes permanent context in every later session.
+//! A note is cheap to write and is never injected into the prompt. The point is to keep the
+//! *write* path free (the model can jot a fact mid-task without a curation decision) while
+//! keeping the *read* path clean (only reviewed, deduplicated memory reaches the context).
+//! Free-form memory writes without this staging layer are the classic way an agent poisons
+//! itself: one wrong turn becomes permanent context in every later session.
 //!
-//! Notes are also the only place a "dreaming" pass can work: it reads notes plus
-//! transcripts and promotes a few of them, so the curation decision is made once,
-//! offline, with the whole corpus in view. See [`crate::dream`].
+//! Notes are also the only place a "dreaming" pass can work: it reads notes plus transcripts
+//! and promotes a few of them, so the curation decision is made once, offline, with the whole
+//! corpus in view. See [`crate::dream`].
 
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
@@ -20,19 +19,18 @@ use crate::connection::Store;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Note {
     pub id: String,
-    /// The delegation run the note belongs to, or `None` when it was written
-    /// outside a turn. The value is the *root* session id: a child's note carries
-    /// the leader's id, so the whole delegation tree shares one tag and
-    /// `note_search` scope `run` can return a sibling's findings. It is not a
-    /// foreign key, so a note outlives the session (or run) that produced it.
+    /// The delegation run the note belongs to, or `None` when it was written outside a turn.
+    /// The value is the *root* session id: a child's note carries the leader's id, so the
+    /// whole delegation tree shares one tag. It is not a foreign key, so a note outlives the
+    /// session (or run) that produced it.
     pub session_id: Option<String>,
     pub kind: String,
     pub body: String,
     pub subject: String,
     pub created_at: String,
     pub hits: i64,
-    /// Set when a later note supersedes this one. Superseded notes are hidden from
-    /// search but kept: a wrong promotion must stay auditable.
+    /// Set when a later note supersedes this one. Superseded notes are hidden from search but
+    /// kept: a wrong promotion must stay auditable.
     pub superseded_by: Option<String>,
 }
 
@@ -96,21 +94,18 @@ impl Store {
         Ok(note)
     }
 
-    /// Search note bodies. Superseded notes are excluded: they were replaced on
-    /// purpose.
+    /// Search note bodies. Superseded notes are excluded: they were replaced on purpose.
     pub fn search_notes(&self, query: &str, limit: usize) -> Result<Vec<NoteHit>> {
         self.search_notes_scoped(query, limit, None)
     }
 
     /// Like [`Store::search_notes`], but with an optional delegation-run filter.
     ///
-    /// A delegation tags every note with the *root* session id, so the leader and
-    /// all of its sub-agents share one "run" and can read each other's findings.
-    /// When `run` is `Some`, only notes tagged with that id plus untagged notes
-    /// are returned. Untagged notes are included because they predate the tag (or
-    /// were written by a caller with no run context); hiding them from `run`
-    /// would make a scope that is meant to be a superset of the old behaviour
-    /// silently lose knowledge the user can still see with `all`.
+    /// A delegation tags every note with the *root* session id, so the leader and all of its
+    /// sub-agents share one "run". When `run` is `Some`, only notes tagged with that id plus
+    /// untagged notes are returned. Untagged notes are included because they predate the tag
+    /// (or were written by a caller with no run context); hiding them from `run` would make a
+    /// scope meant to be a superset of the old behaviour silently lose knowledge.
     pub fn search_notes_scoped(
         &self,
         query: &str,
@@ -148,9 +143,8 @@ impl Store {
         Ok(hits)
     }
 
-    /// The newest live notes for one run: its own notes plus untagged ones,
-    /// ordered `created_at DESC`, superseded notes excluded. `limit` is clamped
-    /// to 1..=50. No FTS — `created_at DESC` only.
+    /// The newest live notes for one run: its own notes plus untagged ones, ordered
+    /// `created_at DESC`, superseded notes excluded. `limit` is clamped to 1..=50. No FTS.
     pub fn notes_in_run(&self, run: &str, limit: usize) -> Result<Vec<NoteHit>> {
         let limit = limit.clamp(1, 50) as i64;
         let mut stmt = self.conn.prepare(
@@ -188,9 +182,8 @@ impl Store {
 
     /// Live notes old enough to be considered, oldest first.
     ///
-    /// A promotion pass uses this so a note written seconds ago is not curated
-    /// before the session that wrote it has finished; a note is evidence, and
-    /// evidence needs to settle.
+    /// A promotion pass uses this so a note written seconds ago is not curated before the
+    /// session that wrote it has finished; a note is evidence, and evidence needs to settle.
     pub fn list_promotable_notes(&self, older_than_iso: &str, limit: usize) -> Result<Vec<Note>> {
         let limit = limit.clamp(1, 200) as i64;
         let mut stmt = self.conn.prepare(
@@ -218,8 +211,8 @@ impl Store {
 
     /// Mark a note as replaced by a memory entry or a newer note.
     ///
-    /// This is a soft delete on purpose: the note stays readable so a bad promotion
-    /// can be traced, matching how `/skill remove` refuses to delete silently.
+    /// A soft delete on purpose: the note stays readable so a bad promotion can be traced,
+    /// matching how `/skill remove` refuses to delete silently.
     pub fn supersede_note(&self, id: &str, superseded_by: &str) -> Result<()> {
         let changed = self.conn.execute(
             "UPDATE notes SET superseded_by = ?2 WHERE id = ?1",
@@ -231,12 +224,12 @@ impl Store {
         Ok(())
     }
 
-    /// Record that a note was actually used (shown to the model), so an unused one
-    /// can later be retired on evidence rather than guesswork.
+    /// Record that a note was actually used (shown to the model), so an unused one can later
+    /// be retired on evidence rather than guesswork.
     pub fn bump_note_hits(&self, ids: &[String]) -> Result<()> {
         for id in ids {
-            // Timestamped by SQLite rather than Rust so it matches the column
-            // default exactly; this crate has no clock dependency.
+            // Timestamped by SQLite rather than Rust so it matches the column default
+            // exactly; this crate has no clock dependency.
             self.conn.execute(
                 "UPDATE notes
 				 SET hits = hits + 1, last_used = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')

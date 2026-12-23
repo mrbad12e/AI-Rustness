@@ -1,23 +1,21 @@
 //! Scheduled jobs: when a task runs, and the record of what it did.
 //!
-//! This is the one feature that acts with nobody watching, so the design is
-//! deliberately conservative:
+//! This is the one feature that acts with nobody watching, so the design is deliberately
+//! conservative:
 //!
-//! * A job declares its [`Mode`]. `Propose` may only write a proposal; it never
-//!   touches the working tree. `Apply` may change files, and is **refused** unless
-//!   the job carries an explicit permission rule set (see [`Store::add_schedule`]).
-//!   An empty rule set means "unrestricted" everywhere else in this harness, which
-//!   is exactly the wrong default for an unattended run.
-//! * Runs are recorded, including failures and proposals, so "nothing happened" is
-//!   never ambiguous.
-//! * The model's own shell is sandboxed (no network, no writes outside the repo and
-//!   `/tmp`), but `web_fetch`/`web_search` are not, so a scheduled job is the one
-//!   path that can both read the internet and write the repository. That is why
-//!   `Apply` has to be asked for explicitly.
+//! * A job declares its [`Mode`]. `Propose` may only write a proposal; it never touches the
+//!   working tree. `Apply` may change files, and is **refused** unless the job carries an
+//!   explicit permission rule set (see [`Store::add_schedule`]). An empty rule set means
+//!   "unrestricted" everywhere else in this harness, which is exactly the wrong default for
+//!   an unattended run.
+//! * Runs are recorded, including failures and proposals, so "nothing happened" is never
+//!   ambiguous.
+//! * The model's own shell is sandboxed, but `web_fetch`/`web_search` are not, so a scheduled
+//!   job is the one path that can both read the internet and write the repository. That is
+//!   why `Apply` has to be asked for explicitly.
 //!
-//! Scheduling is a *trigger*, not a kind of memory: it decides when work happens,
-//! never what is durable. Keeping it in separate tables means a bad job cannot
-//! corrupt memory or notes.
+//! Scheduling is a *trigger*, not a kind of memory: keeping it in separate tables means a bad
+//! job cannot corrupt memory or notes.
 
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
@@ -117,14 +115,13 @@ pub struct Run {
 
 /// Validate a serialized permission rule set for an unattended job.
 ///
-/// Parsed into real [`permissions::Rule`] values rather than checked for "is a JSON
-/// array": `add_schedule` only needs to know the set is non-empty, but a rule set
-/// that does not deserialize is not a policy — the scheduler would later fall back
-/// to whatever `Policy` does when rules are absent, which is the unrestricted
-/// behaviour this whole check exists to prevent.
+/// Parsed into real [`permissions::Rule`] values rather than checked for "is a JSON array":
+/// `add_schedule` only needs to know the set is non-empty, but a rule set that does not
+/// deserialize is not a policy — the scheduler would later fall back to whatever `Policy` does
+/// when rules are absent, which is the unrestricted behaviour this check exists to prevent.
 ///
-/// Also refuses an empty set and a rule set with no `allow` rule: a set of only
-/// denials would silently behave like the policy default for everything else.
+/// Also refuses an empty set and a set with no `allow` rule: a set of only denials would
+/// silently behave like the policy default for everything else.
 pub fn validate_rules(rules_json: &str) -> Result<Vec<permissions::Rule>> {
     let rules: Vec<permissions::Rule> = serde_json::from_str(rules_json)
 		.context("rules must be a JSON array of {\"kind\", \"pattern\", \"allow\"} objects, where allow is true, false, or \"ask\"")?;
@@ -162,10 +159,9 @@ pub struct NewSchedule<'a> {
 impl Store {
     /// Store a new job.
     ///
-    /// Refuses `Mode::Apply` with no permission rules. `permissions::Policy`
-    /// treats an empty rule set as unrestricted, so allowing it here would create
-    /// an unattended job with full write access to the repository — the exact
-    /// failure this feature has to avoid.
+    /// Refuses `Mode::Apply` with no permission rules. `permissions::Policy` treats an empty
+    /// rule set as unrestricted, so allowing it here would create an unattended job with full
+    /// write access to the repository — the exact failure this feature has to avoid.
     pub fn add_schedule(&self, new: &NewSchedule<'_>) -> Result<Schedule> {
         if new.name.trim().is_empty() {
             anyhow::bail!("a schedule needs a name");
@@ -176,10 +172,10 @@ impl Store {
         if new.every_minutes < 1 {
             anyhow::bail!("a schedule must run at least every minute");
         }
-        // Parse the rules rather than trusting the string: a malformed rule set must
-        // not look like a non-empty one. The specific parse error is kept and
-        // reported, because "no permission rules" would be misleading when the user
-        // did supply rules and one of them was invalid.
+        // Parse the rules rather than trusting the string: a malformed rule set must not look
+        // like a non-empty one. The specific parse error is kept and reported, because "no
+        // permission rules" would be misleading when the user did supply rules and one of them
+        // was invalid.
         match validate_rules(new.rules_json) {
             Ok(_) => {}
             Err(error) if new.mode == Mode::Apply => {
@@ -307,9 +303,8 @@ impl Store {
 
     /// Advance the job's clock after a run.
     ///
-    /// Scheduling from the previous `next_run_at` rather than from "now" keeps a
-    /// daily job at the same time of day instead of drifting later by however long
-    /// each run took.
+    /// Scheduling from the previous `next_run_at` rather than from "now" keeps a daily job at
+    /// the same time of day instead of drifting later by however long each run took.
     pub fn advance_schedule(&self, id: &str) -> Result<()> {
         let every: i64 = self
             .conn
@@ -390,8 +385,8 @@ impl Store {
         Ok(runs)
     }
 
-    /// Every run still marked running, so a crashed run can be reported rather
-    /// than hidden forever.
+    /// Every run still marked running, so a crashed run can be reported rather than hidden
+    /// forever.
     pub fn stale_runs(&self, started_before_iso: &str) -> Result<Vec<Run>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, schedule_id, started_at, finished_at, status, summary, error,
@@ -417,8 +412,8 @@ impl Store {
 }
 
 fn rules_are_empty(rules_json: &str) -> bool {
-    // Unparseable rules are not "permissive"; they are unknown, so treat them as
-    // absent and refuse an unattended apply.
+    // Unparseable rules are not "permissive"; they are unknown, so treat them as absent and
+    // refuse an unattended apply.
     validate_rules(rules_json).is_err()
 }
 
@@ -430,8 +425,8 @@ fn row_to_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
         name: row.get(1)?,
         task: row.get(2)?,
         kind: Kind::parse(&kind),
-        // A stored mode is validated by the CHECK constraint, so an unexpected value
-        // can only mean schema drift; fall back to the safe mode rather than panic.
+        // A stored mode is validated by the CHECK constraint, so an unexpected value can only
+        // mean schema drift; fall back to the safe mode rather than panic.
         mode: Mode::parse(&mode).unwrap_or(Mode::Propose),
         cwd: row.get(5)?,
         every_minutes: row.get(6)?,

@@ -3,22 +3,22 @@ use std::cell::RefCell;
 use super::*;
 
 thread_local! {
-    /// The delegation run (root session id) this thread's `note_*` tools tag and
-    /// search. Set by `chat::run_turn` around each `spawn_blocking` tool call.
+    /// The delegation run (root session id) this thread's `note_*` tools tag and search.
+    /// Set by `chat::run_turn` around each `spawn_blocking` tool call.
     ///
     /// A thread-local rather than a process-wide handle: `execute_tool` runs on a
-    /// blocking-pool thread, and one turn is the unit that owns the scope. `None`
-    /// means "no run context", so a call made outside a turn behaves as before.
+    /// blocking-pool thread, and one turn owns the scope. `None` means "no run context",
+    /// so a call made outside a turn behaves as before.
     static NOTE_SCOPE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// The scope of the `note_*` calls on this thread, and the guard that puts back
-/// whatever was there before.
+/// The scope of the `note_*` calls on this thread, and the guard that puts back whatever
+/// was there before.
 struct NoteScopeGuard(Option<String>);
 
 impl NoteScopeGuard {
-    /// Installs `run` for the duration of `body`, restoring the previous scope on
-    /// the way out — including on a panic, since the restore is a `Drop`.
+    /// Installs `run` for the duration of `body`, restoring the previous scope on the way
+    /// out — including on a panic, since the restore is a `Drop`.
     fn around<R>(run: Option<&str>, body: impl FnOnce() -> R) -> R {
         let previous = NOTE_SCOPE.with(|cell| {
             let mut cell = cell.borrow_mut();
@@ -39,27 +39,27 @@ impl Drop for NoteScopeGuard {
     }
 }
 
-/// Run `body` with notes attributed to `run`, the root session id shared by the
-/// leader and every sub-agent it delegated to. That is what makes notes a *shared
-/// bus* inside one delegation tree; `None` leaves a note untagged.
+/// Run `body` with notes attributed to `run`, the root session id shared by the leader
+/// and every sub-agent it delegated to. That is what makes notes a *shared bus* inside
+/// one delegation tree; `None` leaves a note untagged.
 pub fn with_note_scope<R>(run: Option<&str>, body: impl FnOnce() -> R) -> R {
     NoteScopeGuard::around(run, body)
 }
 
 /// Database path for the knowledge tools (`recall`, `note_*`, `memory_*`).
 ///
-/// A process-wide handle keeps `execute_tool`'s signature stable; tests point it
-/// at a temporary database.
+/// A process-wide handle keeps `execute_tool`'s signature stable; tests point it at a
+/// temporary database.
 pub(super) static KNOWLEDGE_DB: OnceLock<std::path::PathBuf> = OnceLock::new();
 
-/// Point the knowledge tools at a database. Only the first call has an effect,
-/// so a test cannot be redirected mid-run by another test in the same process.
+/// Point the knowledge tools at a database. Only the first call has an effect, so a test
+/// cannot be redirected mid-run by another test in the same process.
 pub fn set_knowledge_db(path: impl Into<std::path::PathBuf>) -> bool {
     KNOWLEDGE_DB.set(path.into()).is_ok()
 }
 
-/// Open the configured knowledge database. Each call opens its own connection:
-/// tools run inside `spawn_blocking` and `Store` is not `Sync`.
+/// Open the configured knowledge database. Each call opens its own connection: tools run
+/// inside `spawn_blocking` and `Store` is not `Sync`.
 pub(super) fn knowledge_store() -> Result<store::Store, String> {
     let path = KNOWLEDGE_DB
         .get()
@@ -136,7 +136,7 @@ pub(super) fn note_add(kind: &str, body: &str, subject: &str) -> Result<String, 
 /// Which notes `note_search` reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NoteSearchScope {
-    /// Every live note, from every session (the historical behaviour).
+    /// Every live note, from every session.
     All,
     /// The current delegation run plus untagged notes.
     Run,

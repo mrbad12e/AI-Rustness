@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn a_project_settings_file_can_deny_and_ask_but_never_grant() {
+fn project_settings_deny_ask_and_allow_are_applied_in_order() {
     use crate::turn::policy_for_session;
     use permissions::{Action, Verdict};
 
@@ -50,14 +50,18 @@ fn a_project_settings_file_can_deny_and_ask_but_never_grant() {
         policy.allows(&Action::run_command("bun")).unwrap(),
         Verdict::Ask
     );
-    // And the profile still works: `git` stays allowed, while `cargo` falls
-    // through to the profile's `ask_command("*")` catch-all.
+    // And the profile still works: `echo` stays allowed, while `cargo` and `git`
+    // fall through to the profile's `ask_command("*")` catch-all.
     assert_eq!(
-        policy.allows(&Action::run_command("git")).unwrap(),
+        policy.allows(&Action::run_command("echo")).unwrap(),
         Verdict::Allowed
     );
     assert_eq!(
         policy.allows(&Action::run_command("cargo")).unwrap(),
+        Verdict::Ask
+    );
+    assert_eq!(
+        policy.allows(&Action::run_command("git")).unwrap(),
         Verdict::Ask
     );
     // A project file cannot re-open the credentials.

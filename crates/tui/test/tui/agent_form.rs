@@ -64,7 +64,7 @@ fn agent_form_starts_at_name_and_steps_through() {
     assert_eq!(agent.system_prompt, "You are a code reviewer.");
     assert_eq!(agent.model.as_deref(), Some("model-x"));
     assert_eq!(agent.provider, None);
-    assert_eq!(agent.permissions.len(), 8);
+    assert_eq!(agent.permissions.len(), 7);
     assert!(!agent.permissions[0].is_allow());
     assert!(app.agent_form().is_none());
 }
@@ -236,25 +236,23 @@ fn agent_form_default_permissions_are_basic_commands_with_an_ask_catch_all() {
     app.start_agent_form();
     let form = app.agent_form().unwrap();
 
-    // The agent-creation allowlist follows the session profile: version control
-    // stays allowed, and builds/language runtimes are not pre-approved.
-    assert!(
-        form.permissions
-            .iter()
-            .any(|rule| rule.pattern == "git" && rule.is_allow())
-    );
+    // The agent-creation allowlist follows the session profile: the basic shell
+    // catch-all asks, and no program is pre-approved — not a language runtime,
+    // and not `git` either.
     assert!(
         form.permissions
             .iter()
             .any(|rule| { rule.pattern == "*" && rule.decision == permissions::Decision::Ask })
     );
-    assert!(
-        !form
-            .permissions
-            .iter()
-            .any(|rule| rule.pattern.starts_with("cargo")),
-        "cargo must not be pre-approved for a new agent"
-    );
+    for program in ["git", "cargo"] {
+        assert!(
+            !form
+                .permissions
+                .iter()
+                .any(|rule| rule.pattern == program && rule.is_allow()),
+            "{program} must not be pre-approved for a new agent"
+        );
+    }
 }
 
 #[test]
@@ -304,7 +302,7 @@ fn agent_form_allow_all_clears_rules_and_toggles_back() {
     app.handle_key(key(KeyCode::Char('a')));
     let form = app.agent_form().unwrap();
     assert!(!form.allow_all);
-    assert_eq!(form.permissions.len(), 8);
+    assert_eq!(form.permissions.len(), 7);
 
     app.handle_key(key(KeyCode::Char('a')));
     app.handle_key(key(KeyCode::Enter)); // permissions -> done

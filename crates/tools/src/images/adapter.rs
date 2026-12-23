@@ -8,12 +8,12 @@
 //! | `open-weight` | `POST <base>/models/<owner>/<name>/predictions` | an output URL, fetched |
 //! | `self-hosted` | `POST <base>/<model>` (genai) | `artifacts[].base64` |
 //!
-//! An adapter answers one question: given a prompt, return the bytes. Everything
-//! about naming the file, checking the bytes and reporting lives in the parent module.
+//! An adapter answers one question: given a prompt, return the bytes. Naming the file,
+//! checking the bytes and reporting live in the parent module.
 //!
-//! The replication of a *serverless runner* is the odd one: a prediction is a job, so
-//! the reply is either the finished output or an id to poll. The polling loop lives
-//! here because the deadline belongs to the same exchange as the request.
+//! The *serverless runner* is the odd one: a prediction is a job, so the reply is either
+//! the finished output or an id to poll. The polling loop lives here because the deadline
+//! belongs to the same exchange as the request.
 
 use std::time::{Duration, Instant};
 
@@ -22,8 +22,8 @@ use serde_json::{Value, json};
 
 use super::ImageConfig;
 
-/// How long one generation may take. Image models routinely need a minute; a turn
-/// must not hang forever on a provider that never answers.
+/// How long one generation may take. Image models routinely need a minute; a turn must
+/// not hang forever on a provider that never answers.
 pub(super) const GENERATION_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How long to wait between polls of a prediction that is still running.
@@ -31,8 +31,8 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Which request and response shape an image endpoint speaks.
 ///
-/// A stored value, never guessed from the URL, for the same reason the chat dialects
-/// are: one endpoint cannot be told from another by looking at it.
+/// A stored value, never guessed from the URL, for the same reason the chat dialects are:
+/// one endpoint cannot be told from another by looking at it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ImageAdapter {
@@ -84,14 +84,14 @@ pub(crate) fn prepare(
             let (width, height) = super::parse_size(size)?;
             Ok(Prepared {
                 url: format!("{base}/{model}"),
-                // NIM streams unless JSON is asked for, and a stream is not the
-                // JSON body the parser reads.
+                // NIM streams unless JSON is asked for, and a stream is not the JSON
+                // body the parser reads.
                 headers: vec![("Accept", "application/json")],
                 body: json!({ "prompt": prompt, "width": width, "height": height }),
             })
         }
-        // The model-scoped route needs no version hash. Only the prompt is sent:
-        // every open-weight model defines its own `input` schema, and inventing
+        // The model-scoped route needs no version hash. Only the prompt is sent: every
+        // open-weight model defines its own `input` schema, and inventing
         // `width`/`height` for one that wants `aspect_ratio` is a 422.
         ImageAdapter::OpenWeight => {
             if !model.contains('/') {
@@ -102,8 +102,8 @@ pub(crate) fn prepare(
             }
             Ok(Prepared {
                 url: format!("{base}/models/{model}/predictions"),
-                // Ask the API to hold the connection until the job settles; a slow
-                // model still answers with an id, and the loop below polls it.
+                // Ask the API to hold the connection until the job settles; a slow model
+                // still answers with an id, and the loop below polls it.
                 headers: vec![("Prefer", "wait=60")],
                 body: json!({ "input": { "prompt": prompt } }),
             })
@@ -223,8 +223,8 @@ impl ReplyBody {
             .find_map(|image| image.b64_json.as_deref().or(image.base64.as_deref()))
     }
 
-    /// A prediction is either finished (a URL or a `data:` URL), still running (an
-    /// id to poll), or failed with the provider's own message.
+    /// A prediction is either finished (a URL or a `data:` URL), still running (an id to
+    /// poll), or failed with the provider's own message.
     fn prediction(&self) -> Result<Reply, String> {
         match self.status.as_deref().unwrap_or("") {
             "succeeded" => {
@@ -289,8 +289,8 @@ fn get(client: &reqwest::blocking::Client, api_key: &str, url: &str) -> Result<S
     send(request, url)
 }
 
-/// One request, with the provider's own failure text kept (clipped): it is the only
-/// thing that explains a 400 from an image endpoint.
+/// One request, with the provider's own failure text kept (clipped): it is the only thing
+/// that explains a 400 from an image endpoint.
 fn send(request: reqwest::blocking::RequestBuilder, url: &str) -> Result<String, String> {
     let response = request.send().map_err(|error| format!("{url}: {error}"))?;
     let status = response.status();

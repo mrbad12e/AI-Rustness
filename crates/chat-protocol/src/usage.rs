@@ -1,18 +1,8 @@
-//! The provider's reported token counts, and the running totals built from them.
+//! Provider-reported token counts and running totals.
 
 use serde::{Deserialize, Serialize};
 
-/// The provider's own token counts for one request.
-///
-/// These are *reported* numbers, not the four-characters-per-token estimate in
-/// `crates/context` that drives the context gauge: the estimate has to work
-/// before a request is sent, this only exists after the provider answers, and
-/// using one for the other's job would either under-count the window or invent a
-/// bill.
-///
-/// `total` is deliberately not a field — providers disagree about whether it
-/// includes reasoning tokens — so it is summed from the parts and a broken
-/// total cannot make `/cost` disagree with its own components.
+/// Provider-reported token counts for one request. `total` sums input and output.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     /// Tokens the provider charged for the request (the whole history sent).
@@ -26,7 +16,6 @@ pub struct TokenUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<u64>,
 }
-
 impl TokenUsage {
     pub fn new(input: u64, output: u64) -> Self {
         Self {
@@ -40,11 +29,9 @@ impl TokenUsage {
         self.input.saturating_add(self.output)
     }
 
-    /// Whether the provider actually reported anything.
-    ///
-    /// An absent count and a count of zero mean different things to a cost
-    /// report, so a gateway that omits `usage` is skipped rather than recorded
-    /// as a free request.
+    /// Whether the provider actually reported anything. An absent count and a
+    /// zero mean different things to a cost report, so a gateway that omits
+    /// `usage` is skipped rather than recorded as a free request.
     pub fn is_reported(&self) -> bool {
         self.input > 0 || self.output > 0
     }
@@ -61,9 +48,8 @@ impl TokenUsage {
 /// Running totals for one session (or for the whole database, when summed).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UsageTotals {
-    /// Requests that reported usage, not messages: one turn is one or more
-    /// requests (every tool round is another), and this is what a per-request
-    /// average needs.
+    /// Requests that reported usage, not messages: every tool round is another
+    /// request, and a per-request average needs this.
     pub requests: u64,
     pub input: u64,
     pub output: u64,

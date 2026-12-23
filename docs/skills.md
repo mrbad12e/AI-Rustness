@@ -13,9 +13,13 @@ project-first precedence: a project skill shadows a same-named global skill.
 are not overwritten.
 
 `/skill` runs a task under an installed skill, and lists, reads, edits, or
-removes one. A skill is a directory at `~/.agents/skills/<name>/` (or the
-project-local path above) containing `SKILL.md`, and the point of the command is `/skill:<name> <task>`: it puts that
-file in front of the model and runs one ordinary turn, so the model follows the
+removes one. `/skill:<name> <task>` and `@skill:<name> <task>` share the same
+name resolution: exact match, then a unique case-insensitive prefix, then a
+unique case-insensitive substring. Missing or ambiguous `@skill:` references,
+and turns that name multiple skills, are rejected before a model request instead
+of silently running under only the first skill. A skill is a directory at `~/.agents/skills/<name>/` (or the
+project-local path above) containing `SKILL.md`. The invocation puts that file
+in front of the model and runs one ordinary turn, so the model follows the
 procedure while it does the work.
 
 Skills are directories a user creates — there is no `skill` tool in

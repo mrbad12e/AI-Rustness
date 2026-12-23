@@ -67,35 +67,78 @@ fn turn_grants_merge_session_and_project_access_by_path() {
 }
 
 #[test]
-fn an_unrestricted_session_still_asks_for_directory_access() {
-    // A session with no rules uses `Policy::allow_all`, which must not turn the
-    // consent request into an automatic grant. The turn forces the ask; this
-    // pins the policy half of that, and `request_access` is not in the path
-    // map, so only the tool axis sees it.
+fn an_unrestricted_list_dir_can_request_read_access_inline() {
     use permissions::{Action, Verdict};
 
     let session = session_at("/var/tmp/project", "You are a test.");
     assert!(session.permissions.is_empty());
     let policy = crate::turn::policy_for_session(&session);
+    assert_eq!(policy.allows(&Action::tool("list_dir")).unwrap(), Verdict::Allowed);
     assert_eq!(
-        policy.allows(&Action::tool("request_access")).unwrap(),
-        Verdict::Allowed
+        crate::turn::access_grant_for_list_dir(&serde_json::json!({"path": "/"})),
+        None
     );
+}
+
+#[test]
+fn listing_the_launch_directory_does_not_prompt() {
+    use crate::turn::list_dir_needs_access;
+    use permissions::AccessGrant;
+
+    // Regression: every `list_dir` was treated as a directory request, so the first
+    // call in a fresh session asked the user to approve reading the very project
+    // they launched the harness in — a prompt nobody could answer usefully, since
+    // that read is already part of the session's rules.
+    let launch = std::env::current_dir().expect("a launch directory");
+    let launch = launch.canonicalize().unwrap_or(launch);
+    let launch = launch.to_string_lossy().to_string();
+    let cwd = launch.clone();
+    let mut session = session_at(&cwd, "You are a test.");
+    session.permissions = permissions::default_session_rules(&cwd);
+    tools::sandbox::set_access_grants(Vec::new());
+
+    let args = serde_json::json!({ "path": launch });
     assert!(
-        crate::turn::action_for_tool("request_access", &serde_json::json!({}), false).is_none()
+        !list_dir_needs_access(&session, &args),
+        "the launch directory is part of the session's own rules"
     );
-    // Malformed and ungrantable requests must reach the tool (and its error)
-    // without consuming a permission prompt first.
+    // The pathless and relative spellings name the same directory.
+    assert!(!list_dir_needs_access(&session, &serde_json::json!({})));
+    assert!(!list_dir_needs_access(
+        &session,
+        &serde_json::json!({ "path": "crates" })
+    ));
+    // `/tmp` is granted by the default profile.
+    assert!(!list_dir_needs_access(
+        &session,
+        &serde_json::json!({ "path": "/tmp" })
+    ));
+    // A file, or `/`, is the tool's own error to report, not a permission question.
+    assert!(!list_dir_needs_access(
+        &session,
+        &serde_json::json!({ "path": format!("{launch}/Cargo.toml") })
+    ));
+    assert!(!list_dir_needs_access(
+        &session,
+        &serde_json::json!({ "path": "/" })
+    ));
+
+    // A directory outside every root is a request.
+    let outside =
+        std::path::PathBuf::from("/var/tmp").join(format!("chat-outside-{}", std::process::id()));
+    std::fs::create_dir_all(&outside).unwrap();
+    let _cleanup = TempDir(outside.clone());
+    let outside_args = serde_json::json!({ "path": outside.to_string_lossy() });
     assert!(
-        crate::turn::access_grant_for_args(&serde_json::json!({"path": "/", "access": "write"}))
-            .is_none()
+        list_dir_needs_access(&session, &outside_args),
+        "a directory the session may not read is what the question is for"
     );
-    assert!(
-        crate::turn::access_grant_for_args(
-            &serde_json::json!({"path": "/var/tmp", "access": "execute"})
-        )
-        .is_none()
-    );
+    // ... unless a grant already covers it.
+    tools::sandbox::set_access_grants(vec![AccessGrant::read(
+        outside.to_string_lossy().to_string(),
+    )]);
+    assert!(!list_dir_needs_access(&session, &outside_args));
+    tools::sandbox::set_access_grants(Vec::new());
 }
 
 #[test]

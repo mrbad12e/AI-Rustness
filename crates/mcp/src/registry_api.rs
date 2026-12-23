@@ -1,7 +1,4 @@
-//! Pure parsing of the Official MCP Registry (v0) responses plus the
-//! installability classification. No network, no HTTP crate: the binary fetches
-//! the JSON and hands `&str` to these functions, which keeps `crates/mcp`
-//! dependency-light and this module testable offline with captured fixtures.
+//! Offline parsing and installability classification for MCP Registry v0.
 
 /// One registry entry as the list/detail endpoints return it.
 #[derive(Debug, Clone)]
@@ -48,27 +45,20 @@ pub struct Remote {
     pub headers: Vec<(String, String)>,
 }
 
-/// Classification of whether a registry server can be installed by this
-/// harness, which is stdio-only.
+/// Whether a registry server can be installed here. This harness is stdio-only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Class {
-    /// Installable: at least one package carries `transport.type == "stdio"`.
+    /// At least one package carries `transport.type == "stdio"`.
     Installable,
-    /// Refused class B: stdio package exists but requires interactive OAuth
-    /// files the child process handles; lists the exact required env var names.
+    /// A stdio package exists, but it needs interactive OAuth files the child
+    /// obtains itself. Lists the exact required env var names.
     RefusedOAuth { required_env: Vec<String> },
-    /// Refused class C: no stdio package, only `remotes[]` (streamable-http),
-    /// which this harness has no transport for.
+    /// No stdio package, only `remotes[]` (streamable-http), which this harness
+    /// has no transport for.
     RefusedRemoteOnly,
 }
 
-/// Parse a registry list response body into typed entries, filtering out
-/// anything whose `status` is not `"active"`.
-///
-/// The live `/v0/servers` endpoint answers `{"metadata": …, "servers": […]}`;
-/// older captures (and the `limit`-only form) are a bare array. Both are
-/// accepted because a parser that insists on the old shape made `/mcp search`
-/// fail outright against the current registry.
+/// Parse active entries from either the wrapped live response or a bare array.
 pub fn parse_list(json: &str) -> Result<Vec<RegistryServer>, String> {
     let value: serde_json::Value = serde_json::from_str(json)
         .map_err(|error| format!("registry list is not valid JSON: {error}"))?;
@@ -134,8 +124,7 @@ pub fn parse_detail(json: &str) -> Result<RegistryServer, String> {
     parse_server(server)
 }
 
-/// The JSON type of a value, so an error names the shape without pasting a
-/// multi-kilobyte response body into the transcript.
+/// Describe a JSON value's type in parse errors.
 fn json_kind(value: &serde_json::Value) -> &'static str {
     match value {
         serde_json::Value::Null => "null",
@@ -394,9 +383,9 @@ pub fn classify(server: &RegistryServer) -> Class {
     Class::Installable
 }
 
-/// Heuristic: an env var whose name or description suggests interactive OAuth
-/// files the child must obtain itself (browser redirect / consent), which this
-/// harness never emulates.
+/// Heuristic: an env var whose name or description suggests interactive OAuth the
+/// child must obtain itself (browser redirect / consent), which this harness never
+/// emulates.
 fn looks_like_oauth(env: &EnvVar) -> bool {
     let name = env.name.to_ascii_uppercase();
     if name.contains("OAUTH") || name.contains("CREDENTIALS") {
@@ -409,10 +398,10 @@ fn looks_like_oauth(env: &EnvVar) -> bool {
         || desc.contains("oauth")
 }
 
-/// Map a registry name (e.g. `io.github.Digital-Confirmed/mcp-filesystem`) to
-/// a usable local manifest name: segment after the last `/`, lowercase, replace
-/// only chars outside `[a-z0-9._-]` with `_`, truncate to 64, then on collision
-/// append `-2`, `-3`… keeping <= 64.
+/// Map a registry name (e.g. `io.github.Digital-Confirmed/mcp-filesystem`) to a
+/// usable local manifest name: the segment after the last `/`, lowercased, chars
+/// outside `[a-z0-9._-]` replaced with `_`, at most 64 chars, with `-2`, `-3`… on
+/// collision.
 pub fn local_name(registry_name: &str, existing: &[String]) -> String {
     let base = registry_name
         .rsplit_once('/')

@@ -2,11 +2,44 @@ use super::*;
 
 use agents;
 
+#[cfg(test)]
+#[path = "../test/tools/bash_query.rs"]
+mod bash_query_tests;
+
+/// Filters completed bash output by case-insensitive substring, preserving report lines
+/// that carry tool status or error information.
+fn filter_bash_output(report: &str, query: &str) -> String {
+    if query.is_empty() {
+        return report.to_string();
+    }
+    let mut matched = Vec::new();
+    let mut metadata = Vec::new();
+    for line in report.lines() {
+        if line.starts_with("[tool ") {
+            metadata.push(line);
+        } else if line.to_lowercase().contains(&query.to_lowercase()) {
+            matched.push(line);
+        }
+    }
+    if matched.is_empty() {
+        let notice = "[query: no matching output lines]";
+        return if metadata.is_empty() {
+            notice.to_string()
+        } else {
+            format!("{}\n{notice}", metadata.join("\n"))
+        };
+    }
+    if metadata.is_empty() {
+        matched.join("\n")
+    } else {
+        format!("{}\n{}", metadata.join("\n"), matched.join("\n"))
+    }
+}
+
 /// The arguments of one tool call, read field by field.
 ///
-/// Every arm used to re-derive `args.get(..).and_then(Value::as_str)` with its
-/// own error text; one reader gives the whole dispatch table the same shape and
-/// the same `"{tool}: missing '..' argument"` sentence.
+/// One reader gives the whole dispatch table the same shape and the same
+/// `"{tool}: missing '..' argument"` sentence.
 pub(crate) struct Args<'a> {
     tool: &'a str,
     value: &'a Value,
@@ -59,10 +92,10 @@ impl<'a> Args<'a> {
 
 /// Execute a registered tool by name with JSON arguments, returning a string result.
 ///
-/// A tool the project's config switched off is refused here as well as removed
-/// from the offered list: the list is built once per turn, so a call that
-/// arrives with the name anyway — a stale transcript replayed after a config
-/// change, an MCP alias resolving late — must still be refused rather than run.
+/// A tool the project's config switched off is refused here as well as removed from
+/// the offered list: the list is built once per turn, so a call that arrives with
+/// the name anyway — a stale transcript replayed after a config change, an MCP alias
+/// resolving late — must still be refused rather than run.
 pub fn execute_tool(name: &str, args: &Value) -> Result<String, String> {
     if is_tool_disabled(name) {
         return Err(format!(
@@ -139,8 +172,9 @@ fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
         }
         "bash" => {
             let command = args.text("command")?;
-            // OpenCode-style explicit background execution. The legacy Ctrl-B and
-            // long-timeout hand-off paths remain available when this is omitted.
+            let query = args.text_or("query", "");
+            // OpenCode-style explicit background execution; the legacy Ctrl-B and
+            // long-timeout hand-off paths still apply when this is omitted.
             let workdir = args.text_or("workdir", "");
             if args.flag("background") {
                 let log = args.text_or("log", "");
@@ -155,18 +189,18 @@ fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
                 // The model decides per call, and `command_timeout` keeps the value
                 // bounded so a typo cannot stall a turn for hours.
                 let timeout = sandbox::command_timeout(args.positive("timeout_secs"));
-                // A call that asked for a long timeout is announcing that it expects to
-                // be slow. Waiting for it is what leaves the user with no escape but
-                // Ctrl-C, so past `ESCALATE_AFTER` the command becomes a job instead of
-                // blocking the turn. A default call (no `timeout_secs`) is expected to
-                // finish and is waited for, with Ctrl-B as the explicit way out.
+                // A long timeout announces an expected slow call, and waiting would
+                // leave the user no escape but Ctrl-C, so past `ESCALATE_AFTER` the
+                // command becomes a job. A default call is expected to finish and is
+                // waited for, with Ctrl-B as the explicit way out.
                 let escalate = background::escalation(args.positive("timeout_secs"));
-                background::run_bash_in(
+                let report = background::run_bash_in(
                     command,
                     std::time::Instant::now() + timeout,
                     escalate,
                     workdir,
-                )
+                );
+                filter_bash_output(&report, query)
             }
         }
         "background_exec" => {
@@ -177,10 +211,9 @@ fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
         }
         "background_poll" => background::poll(args.text_or("id", ""))?,
         "background_kill" => background::kill(args.text("id")?)?,
-        "request_access" => request_access(args)?,
         // Answered by the session's turn loop, which owns the approver and the audit
-        // log. Refused here as well as intercepted there: the dispatcher is public, and
-        // "the caller never does that" is not a boundary.
+        // log. Refused here too: the dispatcher is public, and "the caller never does
+        // that" is not a boundary.
         "request_admin" => {
             return Err(ToolOutput::err(
                 "request_admin is answered by the session's turn loop, which asks the user: \
@@ -275,43 +308,6 @@ fn parse_note_scope(args: &Args) -> Result<NoteSearchScope, ToolOutput> {
     }
 }
 
-/// `request_access` asks for either a directory or the network namespace, and
-/// the network check comes first: a model that asked for the network must never
-/// be told its `path` is missing.
-fn request_access(args: &Args) -> Result<String, ToolOutput> {
-    if args.flag("network") {
-        sandbox::add_access_grant(permissions::AccessGrant::network());
-        return Ok(
-            "network access is granted; commands run from this session can reach the network now. \
-			 A one-turn approval ends with this turn, a session approval is kept on resume, and a \
-			 project approval is kept for every session in this directory."
-                .to_string(),
-        );
-    }
-    let path = args.text("path").map_err(|missing| {
-        ToolOutput::err(format!(
-            "{missing} (pass network: true to ask for network access instead)"
-        ))
-    })?;
-    let write = match args.text_or("access", "read") {
-        "read" => false,
-        "write" => true,
-        other => {
-            return Err(ToolOutput::err(format!(
-                "request_access: 'access' must be 'read' or 'write', got '{other}'"
-            )));
-        }
-    };
-    let grant = sandbox::grant_directory(path, write).map_err(ToolOutput::err)?;
-    let message = format!(
-        "{} access to {} is granted; bash can use it now. A one-turn approval ends with this turn, a session approval is kept on resume, and a project approval is kept for every session in this directory.",
-        grant.mode_label(),
-        grant.path
-    );
-    sandbox::add_access_grant(grant);
-    Ok(message)
-}
-
 fn list_subagents() -> Result<String, String> {
     agents::AgentStore::open()
         .and_then(|store| store.list())
@@ -321,9 +317,9 @@ fn list_subagents() -> Result<String, String> {
 
 /// Renders the installed agents as the `list_subagents` result.
 ///
-/// Split out so the wording — including the empty install and the `-`
-/// placeholders — is testable without a filesystem: `agents::Agent` can be built
-/// in memory, while `AgentStore::open()` needs `$HOME`.
+/// Split out so the wording — including the empty install and the `-` placeholders
+/// — is testable without a filesystem: `agents::Agent` can be built in memory,
+/// while `AgentStore::open()` needs `$HOME`.
 pub fn render_subagent_list(agents: &[agents::Agent]) -> String {
     if agents.is_empty() {
         return "No sub-agents installed.".to_string();
@@ -346,9 +342,9 @@ pub fn render_subagent_list(agents: &[agents::Agent]) -> String {
 
 /// The error half of one tool call: the text the model reads back.
 ///
-/// `run_tool` returns `Result<String, ToolOutput>` so every implementation's
-/// plain `Result<_, String>` converts with `?`, and `execute_tool` clips both
-/// sides through [`ToolOutput::clipped`] before the model sees either.
+/// `run_tool` returns it so every implementation's plain `Result<_, String>` converts
+/// with `?`, and `execute_tool` clips both sides through [`ToolOutput::clipped`]
+/// before the model sees either.
 pub(crate) struct ToolOutput(String);
 
 impl From<String> for ToolOutput {

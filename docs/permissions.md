@@ -173,7 +173,7 @@ ask beats allow**. The `BashVerdict` it returns also carries `denied`: the
 programs inside the line that were refused outright. The refusal message needs
 that, because a denied `ls` and a session with no `bash` tool at all both look
 like "permission denied: command ls" otherwise — and the model was told "shell
-commands are denied in this session" while `cd`, `echo` and `git` worked.
+commands are denied in this session" while `cd`, `echo` and `pwd` worked.
 
 This is what makes the profile usable. A single rule `deny_command("sed")`
 catches all of these:
@@ -200,8 +200,8 @@ exactly what `a` will store.
 
 ### Pipelines: a downstream filter does not veto the line
 
-Combining verdicts naively made `git diff 2>&1 | tail -5` a denial, because
-`tail` was denied even though `git` was allowed and the model only wanted to
+Combining verdicts naively made `echo diff 2>&1 | tail -5` a denial, because
+`tail` was denied even though `echo` was allowed and the model only wanted to
 trim the output. A filter at the end of a pipe is not a file read, so its
 read-replacement rule is skipped when:
 
@@ -391,12 +391,13 @@ Denied, because a built-in does it better and safer:
 
 Allowed as basic shell tooling, including the `basic-cmd` pack conveniences:
 
-`git`, `cd`, `pwd`, `echo`, `printf`, `test`, `true`, `false`, `[`, `head`,
+`cd`, `pwd`, `echo`, `printf`, `test`, `true`, `false`, `[`, `head`,
 `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`.
 
 The reviewed `system-cmd` pack adds `uname` and `df` for read-only system
 inspection. These program-level allows are convenience defaults, not a shell-level
-security boundary. Other commands—including mixed-purpose programs such as `ip`—
+security boundary. Other commands—including mixed-purpose programs such as `ip`,
+and version control (`git`), which can write to the working tree and to history—
 continue to ask. See [`tool-packs.md`](tool-packs.md) for the rationale and
 catalog policy.
 
@@ -484,7 +485,6 @@ each rule toggleable between allow and deny:
 | read `*.md` | allow |
 | read `*.toml` | allow |
 | write `src/**` | allow |
-| command `git` | allow |
 | command `*` | ask |
 | read `todo:todos` | allow |
 | write `todo:todos` | allow |
@@ -620,17 +620,23 @@ user approved. The two `canonicalize` failures are reported differently on
 purpose: `EACCES` means the directory may well exist, so telling the model to
 "name an existing directory" would send it retrying the same path forever.
 
-`request_access` is the one tool that **forces an approval even on an
-unrestricted session** — the request *is* the consent question. A path already
-covered by an existing grant is not asked again; malformed arguments fall
-through to the tool's own error instead of prompting.
+`list_dir` on a directory the session's rules do **not** allow is how a model asks
+for a read grant: the turn loop shows the resolved directory and, on `a`/`p`,
+records a read-only [`AccessGrant`](#directory-grants) for it. The question is
+only asked when the answer could change something — a directory the rules
+already allow (the launch directory, `/tmp`, an existing grant) is listed
+without a pane, because otherwise the first `list_dir` of a fresh session asked
+the user to approve reading the project they had just launched the harness in.
+
+A path already covered by an existing grant is not asked again; malformed
+arguments fall through to the tool's own error instead of prompting.
 
 ### Where grants live
 
 A grant has two possible durable homes:
 
 - `sessions.sandbox_grants` for `a` (allow for this session);
-- `~/.agents/projects/<hash>.json` → `access` for `p` (allow for this project).
+- `<cwd>/.agents/settings.json` → `access` for `p` (allow for this project).
 
 At runtime both are merged into a process-wide registry in
 `crates/tools/src/sandbox.rs`. `chat::run_turn` resets that registry from
@@ -638,7 +644,7 @@ At runtime both are merged into a process-wide registry in
 
 - `a` (session approval) persists and survives a resume of that session;
 - `p` (project approval) survives a resume *and* applies to every new session in
-  the same directory, because `turn_grants` reads the user's approvals file;
+  the same directory, because `turn_grants` reads project `access` entries;
 - `y` (one-turn approval) does not survive the turn, let alone a resume;
 - one project's grants cannot leak into another (the file is keyed by the
   resolved working directory).
@@ -647,8 +653,8 @@ The registry is process-wide because tools run inside `spawn_blocking`, where
 the session value is not shared. A sub-agent running in the same project gets
 the same project grants; its own session grants remain separate.
 
-Only the user's approvals file may grant. A repository that ships `access` in
-`<cwd>/.agents/settings.json` gets a warning, not a bind.
+Project `access` entries in `<cwd>/.agents/settings.json` are applied as
+sandbox grants.
 
 ### What a grant does
 
@@ -687,31 +693,17 @@ for the network twice produces one entry and one prompt.
 
 ### Grants are not an allowlist
 
-A new session starts with **none**, except the user's project-level `access`
-entries for the directory it launches in. They are not read from the
-repository's settings file, not global, and not inherited from a parent
-session's `y`/`a` answers. `--prompt` and schedules use `DenyApprover`, so they
+A new session starts with **none**, except project-level `access` entries in
+`<cwd>/.agents/settings.json`. They are not global, and are not inherited from
+a parent session's `y`/`a` answers. `--prompt` and schedules use `DenyApprover`, so they
 can never acquire one by asking.
 
-## Project settings — two files, two authors
+## Project settings
 
-Re-approving `bun` or `java` in every session is the friction that makes people
-disable the prompt entirely, so approvals can be recorded. The safety of that
-depends on **which file** holds them:
-
-| File | Author | May grant? |
-|---|---|---|
-| `<cwd>/.agents/settings.json` | the repository (arrives with `git clone`) | **no** — `deny` and `ask` only |
-| `~/.agents/projects/<hash>.json` | the user (answering "allow for this project") | **yes** — `allow` and `access` apply |
-
-The split is not tidiness. A single file cannot both persist an approval and
-refuse to grant one, and a repository's file must never grant anything: a
-`.agents/settings.json` in a hostile repo would otherwise be one `git clone` away
-from handing the model whatever it asked for. Making the user's approvals live
-outside the working tree also means `git checkout .` cannot revoke one and a
-colleague cannot inherit one.
-
-The repository's file may narrow, and the user's file may also grant:
+Rules and project-scoped approvals are stored together in `<cwd>/.agents/settings.json`.
+Interactive project approvals are appended to this file, alongside hand-written `deny` and
+`ask` rules. Since grants are loaded from the project file, treat committed settings as
+trusted policy: a project may share `allow` and `access` entries with its collaborators.
 
 ```json
 {

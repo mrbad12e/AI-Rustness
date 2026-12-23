@@ -20,21 +20,19 @@ pub struct Agent {
     pub name: String,
     /// Instructions fed to the model as the system prompt.
     pub system_prompt: String,
-    /// Preferred model; `None` means keep the session's current model.
+    /// Preferred model; `None` keeps the session's current model.
     pub model: Option<String>,
-    /// Preferred provider; `None` means keep the session's current provider.
+    /// Preferred provider; `None` keeps the session's current provider.
     pub provider: Option<String>,
-    /// Human-readable description shown in `/agents`.
+    /// Shown in `/agents`.
     pub description: String,
-    /// Permissions granted to this agent when it runs tools. Older agent files
-    /// predate this field, so it defaults to an empty (deny-by-default) list.
+    /// Deny-by-default; agent files that predate the field get an empty list.
     #[serde(default)]
     pub permissions: Vec<Rule>,
-    /// Thinking override for sub-agents run as this agent: `Some(false)` turns
-    /// thinking off, `None` keeps the parent's setting.
+    /// Sub-agent thinking override; `None` keeps the parent's setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
-    /// Reasoning effort override for sub-agents. `None` keeps the parent's level.
+    /// Sub-agent reasoning-effort override; `None` keeps the parent's level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<ThinkingEffort>,
     pub created_at: String,
@@ -59,13 +57,13 @@ impl Agent {
         })
     }
 
-    /// Returns the on-disk path for this agent's definition file.
+    /// Path of this agent's definition file inside `dir`.
     pub fn path(&self, dir: &Path) -> PathBuf {
         dir.join(format!("{}.json", self.name))
     }
 }
 
-/// Validates an agent name to prevent path traversal and weird filenames.
+/// Rejects names that would escape the agent directory or confuse a shell.
 pub fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() {
         bail!("agent name must not be empty");
@@ -76,8 +74,8 @@ pub fn validate_name(name: &str) -> Result<()> {
     if name == "." || name == ".." {
         bail!("agent name '{}' is reserved", name);
     }
-    // Reject explicitly so the error explains the safe subset rather than only
-    // naming the first offending character.
+    // Named explicitly so the error states the safe subset instead of only the
+    // first offending character.
     if name.contains('/') || name.contains('\\') || name.contains('\0') {
         bail!("agent name must not contain '/', '\\\\', or NUL");
     }
@@ -93,8 +91,7 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Unix seconds as a string: enough to sort agents without pulling in a time
-/// crate.
+/// Unix seconds as a string: enough to sort agents, without a time crate.
 pub(super) fn current_timestamp() -> String {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
