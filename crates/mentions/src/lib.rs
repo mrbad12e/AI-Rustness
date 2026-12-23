@@ -16,6 +16,7 @@ mod walk;
 
 pub use expand::{
     AgentInfo, Expanded, ImageRef, MAX_IMAGE_BYTES, McpInfo, SkillInfo, ToolInfo, WorkflowInfo,
+    match_skill_names,
     expand_mentions, expand_mentions_all, expand_mentions_full, expand_mentions_in,
     expand_mentions_with, is_mention_start,
 };

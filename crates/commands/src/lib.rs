@@ -918,9 +918,6 @@ pub struct SkillInvocation {
     pub instructions: String,
 }
 
-/// What closes a `<skill>` block, defused inside the body.
-const SKILL_BLOCK_CLOSERS: &[&str] = &["skill"];
-
 impl SkillInvocation {
     /// The user message the model receives.
     ///
@@ -930,36 +927,13 @@ impl SkillInvocation {
     /// The absolute path is included because a skill may ship sibling files, and
     /// `read_file` on them is already allowed by `skill_read_rules`.
     pub fn prompt(&self) -> String {
-        let mut out = format!(
-            "The user invoked the skill `{}` with the task below. Follow the skill's \
-             instructions while you do it: they describe how this kind of work is done here, so \
-             they take precedence over your general habits for it. They do not grant any \
-             capability — this session's permission rules and the project's AGENTS.md still \
-             apply, and a tool they suggest may still be denied.\n\n\
-             <skill name=\"{name}\" path=\"{path}\">\n",
-            self.name,
-            name = self.name,
-            path = self.path.display(),
-        );
-        out.push_str(&defuse(&self.instructions, SKILL_BLOCK_CLOSERS));
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str("</skill>\n\nTask:\n");
-        out.push_str(self.task.trim());
-        // The directory is named so the model does not have to guess whether it may
-        // read the helper files a skill ships with.
-        out.push_str(&format!(
-            "\n\nThe skill's directory is `{}`; read files beside it with `read_file` if the \
-             instructions refer to them. If the task needs no work beyond answering, answer it \
-             directly. If it means reading many files, you may delegate it with the `subagent` \
-             tool, passing these instructions on in the child's task.",
-            self.path
-                .parent()
-                .map(|dir| dir.display().to_string())
-                .unwrap_or_else(|| self.path.display().to_string())
-        ));
-        out
+        mentions::SkillInfo::new(
+            &self.name,
+            "",
+            &self.instructions,
+            self.path.display().to_string(),
+        )
+        .prompt(&self.task)
     }
 
     /// The one line shown in the transcript for this turn.
@@ -993,18 +967,10 @@ impl SkillInvocation {
     }
 }
 
-/// Keeps skill text from closing the block that carries it, the same way
-/// `mentions::expand` defuses an attached agent prompt: a `</skill>` inside a
-/// `SKILL.md` would otherwise make the rest of the file read as prose from the
-/// harness rather than as that skill's own text.
-fn defuse(text: &str, closing_tags: &[&str]) -> String {
-    let mut out = text.to_string();
-    for tag in closing_tags {
-        out = out.replace(&format!("</{tag}>"), &format!("&lt;/{tag}>"));
-    }
-    out
-}
-
+/// Renders one `/skill` subcommand. `Show` and `List` are read-only, so they
+/// produce text; `Edit`/`Remove` mutate the skills directory, so the caller runs
+/// them (it owns the confirmation prompt and the editor process). `Invoke` is
+/// handed back whole, because running a turn needs the caller's chat client.
 /// Renders one `/skill` subcommand. `Show` and `List` are read-only, so they
 /// produce text; `Edit`/`Remove` mutate the skills directory, so the caller runs
 /// them (it owns the confirmation prompt and the editor process). `Invoke` is
@@ -1629,23 +1595,7 @@ impl SkillStore {
 }
 
 fn match_skill_names(names: &[String], skill: &str) -> Vec<String> {
-    let needle = skill.to_ascii_lowercase();
-    if names.iter().any(|name| name == skill) {
-        return vec![skill.to_string()];
-    }
-    let prefix: Vec<String> = names
-        .iter()
-        .filter(|name| name.to_ascii_lowercase().starts_with(&needle))
-        .cloned()
-        .collect();
-    if !prefix.is_empty() {
-        return prefix;
-    }
-    names
-        .iter()
-        .filter(|name| name.to_ascii_lowercase().contains(&needle))
-        .cloned()
-        .collect()
+    mentions::match_skill_names(names, skill)
 }
 
 /// Picks the editor for `/skill:<name> edit`: `$VISUAL`, then `$EDITOR`, then

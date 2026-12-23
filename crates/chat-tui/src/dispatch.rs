@@ -787,6 +787,12 @@ async fn run_skill_invocation(
     for warning in &expanded.warnings {
         chat.app().apply(Update::Warning(warning.clone()));
     }
+    if !expanded.skill_errors.is_empty() {
+        for error in &expanded.skill_errors {
+            chat.error(error.clone());
+        }
+        return Ok(SubmissionResult::Continue);
+    }
     // A skill task may name `@image.png`; the same reader the typed path uses, so
     // the composed prompt does not keep an `[image attached: …]` line with no
     // picture behind it.

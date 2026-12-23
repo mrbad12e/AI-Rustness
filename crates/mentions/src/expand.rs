@@ -97,6 +97,14 @@ impl SkillInfo {
         }
         out.push_str("</skill>\n\nTask:\n");
         out.push_str(task.trim());
+        let directory = Path::new(&self.path).parent().unwrap_or_else(|| Path::new(&self.path));
+        out.push_str(&format!(
+            "\n\nThe skill's directory is `{}`; read files beside it with `read_file` if the \
+             instructions refer to them. If the task needs no work beyond answering, answer it \
+             directly. If it means reading many files, you may delegate it with the `subagent` \
+             tool, passing these instructions on in the child's task.",
+            directory.display()
+        ));
         out
     }
 }
@@ -191,6 +199,8 @@ pub struct Expanded {
     /// Problems worth telling the user about. The raw token is never dropped, so
     /// the model still sees what was typed.
     pub warnings: Vec<String>,
+    /// Skill invocation errors that must stop the turn before a model request.
+    pub skill_errors: Vec<String>,
     /// MCP servers this message named, in the order they were mentioned. Reported
     /// rather than acted on: only the caller can turn a name into a session grant.
     pub mcp_servers: Vec<String>,
@@ -263,6 +273,8 @@ pub fn expand_mentions_all(
     let mut remaining = MAX_TOTAL_BYTES;
     let mut mcp_servers: Vec<String> = Vec::new();
     let mut invoked: Vec<SkillInfo> = Vec::new();
+    let mut skill_errors = Vec::new();
+    let skill_names: Vec<String> = skills.iter().map(|skill| skill.name.clone()).collect();
     let mut invoked_workflows: Vec<String> = Vec::new();
     let mut images: Vec<ImageRef> = Vec::new();
 
@@ -292,16 +304,21 @@ pub fn expand_mentions_all(
         // is removed so what remains reads as the task.
         if let Some(name) = skill_target(&mention.target) {
             if seen.insert(format!("skill:{name}")) {
-                match skills.iter().find(|skill| skill.name == name) {
-                    Some(skill) => {
+                let matches = match_skill_names(&skill_names, name);
+                if matches.len() == 1 {
+                    let skill = skills.iter().find(|skill| skill.name == matches[0]).unwrap();
+                    if !invoked.iter().any(|known| known.name == skill.name) {
                         invoked.push(skill.clone());
-                        expanded = expanded.replacen(&mention.raw, "", 1);
                     }
-                    None => warnings.push(format!(
-                        "no skill named '{name}' (from {}); see {}/<name>/SKILL.md or run /skill list",
-                        mention.raw,
-                        skill_directory_hint()
-                    )),
+                    expanded = expanded.replacen(&mention.raw, "", 1);
+                } else {
+                    let error = if matches.is_empty() {
+                        format!("no skill named '{name}'; see {}/<name>/SKILL.md or run /skill list", skill_directory_hint())
+                    } else {
+                        format!("'{name}' matches {} skills: {}. Use the full name.", matches.len(), matches.join(", "))
+                    };
+                    warnings.push(error.clone());
+                    skill_errors.push(error);
                 }
             }
             continue;
@@ -340,9 +357,13 @@ pub fn expand_mentions_all(
         }
     }
 
+    if invoked.len() > 1 {
+        skill_errors.push("Only one skill may run per turn; invoke skills in separate turns.".to_string());
+    }
     Expanded {
         text: expanded,
         warnings,
+        skill_errors,
         mcp_servers,
         skills: invoked,
         workflows: invoked_workflows,
@@ -358,6 +379,21 @@ fn mcp_target(target: &str) -> Option<&str> {
         return None;
     }
     Some(name)
+}
+
+/// Resolves skill names by exact match, unique case-insensitive prefix, then substring.
+pub fn match_skill_names(names: &[String], skill: &str) -> Vec<String> {
+    let needle = skill.to_ascii_lowercase();
+    if names.iter().any(|name| name == skill) {
+        return vec![skill.to_string()];
+    }
+    let prefix: Vec<String> = names.iter()
+        .filter(|name| name.to_ascii_lowercase().starts_with(&needle))
+        .cloned().collect();
+    if !prefix.is_empty() { return prefix; }
+    names.iter()
+        .filter(|name| name.to_ascii_lowercase().contains(&needle))
+        .cloned().collect()
 }
 
 /// The skill name in a `skill:<name>` target, under the same rules as

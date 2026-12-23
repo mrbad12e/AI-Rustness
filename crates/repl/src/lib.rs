@@ -66,25 +66,23 @@ mod agent_activation_tests;
 /// Only `/skill` reaches this: every other `/`-command keeps its existing
 /// meaning in `--prompt` (a literal message), and widening that here would make
 /// `--prompt "/help"` a different program from today's.
-fn skill_invocation_from_line(text: &str) -> Option<commands::SkillInvocation> {
-    let global = commands::SkillStore::default().ok()?;
-    let project = commands::SkillStore::for_project(std::env::current_dir().ok()?);
-    match commands::Command::parse(text) {
-        Some(commands::Command::Skill(commands::SkillSubcommand::Invoke(name, task))) => {
-            match commands::SkillStore::resolve_invocation_scoped(&project, &global, &name, &task) {
-                Ok(invocation) => Some(invocation),
-                Err(message) => {
-                    eprintln!("{}", message);
-                    None
-                }
-            }
+fn skill_invocation_from_line(
+    text: &str,
+) -> Option<std::result::Result<commands::SkillInvocation, String>> {
+    let command = commands::Command::parse(text)?;
+    match command {
+        commands::Command::Skill(commands::SkillSubcommand::Invoke(name, task)) => {
+            Some((|| {
+                let global = commands::SkillStore::default().map_err(|e| format!("{e:#}"))?;
+                let project = commands::SkillStore::for_project(
+                    std::env::current_dir().map_err(|e| format!("{e:#}"))?,
+                );
+                commands::SkillStore::resolve_invocation_scoped(&project, &global, &name, &task)
+            })())
         }
-        Some(commands::Command::Skill(_)) => {
-            eprintln!(
-                "--prompt: only /skill:<name> <task> runs a skill; use the interactive session for management."
-            );
-            None
-        }
+        commands::Command::Skill(_) => Some(Err(
+            "--prompt: only /skill:<name> <task> runs a skill; use the interactive session for management.".to_string(),
+        )),
         _ => None,
     }
 }
@@ -127,7 +125,11 @@ pub async fn run_once(
     decision::decision_api().set_listener(None);
     let mut approver = DenyApprover;
     let cancel = CancelToken::default();
-    if let Some(invocation) = skill_invocation_from_line(text) {
+    if let Some(resolution) = skill_invocation_from_line(text) {
+        let invocation = match resolution {
+            Ok(invocation) => invocation,
+            Err(error) => anyhow::bail!("{error}"),
+        };
         return run_skill(
             client,
             session,
@@ -218,6 +220,12 @@ pub async fn run_once_report(
     let expanded = crate::mentions::expand_and_activate(text, &cwd, session, store).await;
     for warning in &expanded.warnings {
         observer.warning(warning);
+    }
+    if !expanded.skill_errors.is_empty() {
+        for error in &expanded.skill_errors {
+            observer.error(error);
+        }
+        anyhow::bail!("Skill invocation rejected; no model request was sent.");
     }
 
     // `@skill:<name> <task>` is an invocation, not a prompt: the expander removed

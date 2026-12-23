@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn skill_names_use_the_shared_exact_prefix_and_substring_resolution() {
+    let names = vec!["graphify".to_string(), "graphify-plus".to_string(), "ui-ux-pro-max".to_string()];
+    assert_eq!(match_skill_names(&names, "graphify"), vec!["graphify"]);
+    assert_eq!(match_skill_names(&names, "UI-UX"), vec!["ui-ux-pro-max"]);
+    assert_eq!(match_skill_names(&names, "graph"), vec!["graphify", "graphify-plus"]);
+}
+
+#[test]
+fn a_skill_mention_uses_loose_shared_resolution_and_rejects_ambiguity() {
+    let dir = scratch_dir("skill-loose");
+    let skills = [
+        SkillInfo::new("graphify", "", "# One", "/skills/graphify/SKILL.md"),
+        SkillInfo::new("graphify-plus", "", "# Two", "/skills/graphify-plus/SKILL.md"),
+    ];
+    let expanded = expand_mentions_all("@skill:GRAPHIFY-PLUS do it", &dir, &[], &[], &skills, &[]);
+    assert_eq!(expanded.skills[0].name, "graphify-plus");
+    assert!(expanded.skill_errors.is_empty());
+
+    let ambiguous = expand_mentions_all("@skill:graph do it", &dir, &[], &[], &skills, &[]);
+    assert_eq!(ambiguous.skills.len(), 0);
+    assert_eq!(ambiguous.skill_errors.len(), 1);
+    cleanup(&dir);
+}
+
+#[test]
 fn a_skill_mention_is_reported_and_its_token_removed() {
     // `@skill:<name>` is an invocation: the caller runs the turn under the skill,
     // so the skill must come back in `Expanded::skills` and the token must not be
