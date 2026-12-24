@@ -5,11 +5,10 @@
 //!
 //! * **AppContainer** is the filesystem and network boundary. A profile SID is
 //!   granted access to the launch directory, the temp directory and the
-//!   session's `AccessGrant`s, and nothing else. With no `internetClient` /
-//!   `privateNetworkClientServer` capability the child cannot open a socket,
-//!   which is the `--unshare-net` equivalent. `%USERPROFILE%` is *not* granted,
-//!   so the home directory is denied rather than removed — the same shape as
-//!   the Landlock backend.
+//!   session's directory grants, and nothing else. The child receives
+//!   `internetClient` / `privateNetworkClientServer` capabilities so dependency
+//!   managers can fetch packages. `%USERPROFILE%` is *not* granted, so the home
+//!   directory is denied rather than removed — the same shape as the Landlock backend.
 //! * **Job Object** is the lifecycle and resource boundary. It is the Windows
 //!   term for `--die-with-parent` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), the
 //!   process ceiling and the memory ceiling, and `TerminateJobObject` kills the
@@ -68,9 +67,8 @@ const APP_CONTAINER_NAME: &str = "my-rust-harness-sandbox";
 /// reports a second creation of the same name this way.
 const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
 
-/// Capability SIDs an explicit network grant turns on:
-/// `internetClient` and `privateNetworkClientServer`. The harness's network
-/// grant is all-or-nothing, so both are added together.
+/// AppContainer capabilities required for sandboxed dependency downloads:
+/// `internetClient` and `privateNetworkClientServer`.
 const NETWORK_CAPABILITIES: [&str; 2] = ["S-1-15-3-1", "S-1-15-3-2"];
 
 static PROFILE: OnceLock<Result<Profile, String>> = OnceLock::new();
@@ -90,7 +88,7 @@ fn profile() -> Result<&'static Profile, String> {
 struct Profile {
     sid: PSID,
     sid_string: String,
-    /// One entry per capability, only used when a network grant is present.
+    /// One entry per capability required for network access.
     capability_sids: Vec<SID_AND_ATTRIBUTES>,
 }
 
@@ -164,12 +162,8 @@ impl Profile {
     }
 
     /// A `SECURITY_CAPABILITIES` that keeps its capability array alive.
-    fn capabilities(&self, network: bool) -> Capabilities {
-        let mut sids = if network {
-            self.capability_sids.clone()
-        } else {
-            Vec::new()
-        };
+    fn capabilities(&self) -> Capabilities {
+        let mut sids = self.capability_sids.clone();
         let caps = SECURITY_CAPABILITIES {
             AppContainerSid: self.sid,
             Capabilities: sids.as_mut_ptr(),
@@ -223,7 +217,7 @@ pub(super) fn grant_paths(project: &Path, grants: &[AccessGrant]) -> Result<(), 
     // The child needs a writable temp directory; `%TEMP%` lives under the user
     // profile, which is otherwise denied.
     grant(profile, &std::env::temp_dir(), true)?;
-    for grant_request in grants.iter().filter(|grant| !grant.network) {
+    for grant_request in grants.iter() {
         let path = Path::new(&grant_request.path);
         // A stale grant is skipped, exactly like the bwrap backend: bubblewrap
         // cannot bind a missing path, and `icacls` cannot grant one.
@@ -317,15 +311,14 @@ pub(super) fn spawn(command: &mut Command, limits: ResourceLimits) -> io::Result
     let grants = access_grants();
     grant_paths(&project, &grants).map_err(unsupported)?;
 
-    let network = grants.iter().any(|grant| grant.network);
-    if network && profile.capability_sids.is_empty() {
+    if profile.capability_sids.is_empty() {
         return Err(unsupported(
-            "sandbox unavailable: a network grant was requested, but this system could not \
-             resolve the AppContainer network capability SIDs, so the command was not run"
+            "sandbox unavailable: this system could not resolve the AppContainer network \
+             capability SIDs, so the command was not run"
                 .to_string(),
         ));
     }
-    let capabilities = profile.capabilities(network);
+    let capabilities = profile.capabilities();
     let mut attributes = AttributeList::new(&capabilities.caps)?;
 
     // Pipes: the read ends stay in the harness; the write ends are inherited by

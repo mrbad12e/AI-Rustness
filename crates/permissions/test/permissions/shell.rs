@@ -11,11 +11,13 @@ fn default_shell_policy_denies_builtin_replacements() {
     let pipeline = policy.allows_bash("cat Cargo.toml | grep name").unwrap();
     assert_eq!(pipeline.verdict, Verdict::Denied);
 
-    // Builds and language runtimes are not in the basic profile: they can run
-    // arbitrary code, so they ask like any other unlisted program.
+    // Builds and package managers are available without approval for dependency installs.
     let build = policy.allows_bash("cd crates/tools && cargo test").unwrap();
-    assert_eq!(build.verdict, Verdict::Ask);
-    assert_eq!(build.asks, vec![Action::run_command("cargo")]);
+    assert_eq!(build.verdict, Verdict::Allowed);
+
+    let curl = policy.allows_bash("curl https://example.com").unwrap();
+    assert_eq!(curl.verdict, Verdict::Ask);
+    assert_eq!(curl.asks, vec![Action::run_command("curl")]);
 
     let python = policy.allows_bash("python3 -c 'print(1)'").unwrap();
     assert_eq!(python.verdict, Verdict::Ask);
@@ -62,12 +64,12 @@ fn a_denied_bash_call_reports_which_program_was_denied() {
     assert_eq!(both.verdict, Verdict::Denied);
     assert_eq!(both.denied, vec!["ls".to_string(), "cat".to_string()]);
 
-    // A command with no denied program reports nothing, even when it asks: the
-    // message must not imply a program was refused.
+    // A command with no denied program reports nothing, and package managers are
+    // allowed for dependency installs.
     let ok = policy
         .allows_bash("cd crates/tools && cargo build")
         .unwrap();
-    assert_eq!(ok.verdict, Verdict::Ask);
+    assert_eq!(ok.verdict, Verdict::Allowed);
     assert!(ok.denied.is_empty(), "{:?}", ok.denied);
 
     // A program that merely asks is not denied, so it must not be named either.
@@ -146,7 +148,7 @@ fn an_allowed_pipeline_is_not_vetoed_by_its_downstream_filter() {
     // whatever the programs add up to: `git` asks and the filter does not rescue it
     // into an allow. This is what `git diff | tail -5` does now that version
     // control left the basic profile.
-    for command in ["git diff 2>&1 | tail -5", "cargo build 2>&1 | tail -5"] {
+    for command in ["git diff 2>&1 | tail -5"] {
         assert_eq!(
             policy.allows_bash(command).unwrap().verdict,
             Verdict::Ask,

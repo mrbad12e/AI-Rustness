@@ -48,7 +48,7 @@ fn persistent_grants_slot() -> &'static Mutex<Vec<AccessGrant>> {
 /// Replaces the active grant set. Called at the start of a turn so a resumed
 /// session only sees the directories recorded on its own row.
 pub fn set_access_grants(grants: Vec<AccessGrant>) {
-    *lock_grants() = grants;
+    *lock_grants() = grants.into_iter().filter(|grant| !grant.network).collect();
 }
 
 /// Replaces the set of grants that outlive the turn. See [`PERSISTENT_GRANTS`].
@@ -73,16 +73,14 @@ pub fn access_grants() -> Vec<AccessGrant> {
     lock_grants().clone()
 }
 
-/// Adds a grant, widening an existing entry for the same path instead of
-/// duplicating it. Returns the resulting set.
+/// Adds a directory grant, widening an existing entry for the same path instead of
+/// duplicating it. Network grants are ignored because sandbox networking is enabled
+/// by default. Returns the resulting set.
 pub fn add_access_grant(grant: AccessGrant) -> Vec<AccessGrant> {
-    let mut current = lock_grants();
     if grant.network {
-        if !current.iter().any(|existing| existing.network) {
-            current.push(grant);
-        }
-        return current.clone();
+        return access_grants();
     }
+    let mut current = lock_grants();
     match current
         .iter_mut()
         .find(|existing| existing.path == grant.path)
@@ -95,7 +93,7 @@ pub fn add_access_grant(grant: AccessGrant) -> Vec<AccessGrant> {
 
 /// Grants ordered widest-first, so a nested grant (a read-only hole inside a writable
 /// parent) is bound later and wins. Paths that no longer exist are skipped rather than
-/// failing the whole command in bubblewrap, and a network grant is not a mount at all.
+/// failing the whole command in bubblewrap.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn ordered_grants(grants: &[AccessGrant]) -> Vec<AccessGrant> {
     let mut ordered: Vec<AccessGrant> = grants
@@ -357,8 +355,7 @@ pub fn availability() -> Result<String, String> {
                 path.display()
             ),
             Backend::Landlock { abi } => format!(
-                "landlock (ABI {abi}) is available; network denied for TCP, no PID namespace; \
-                 {limits_line}"
+                "landlock (ABI {abi}) is available; network enabled, no PID namespace; {limits_line}"
             ),
         })
     }
@@ -489,12 +486,9 @@ impl SandboxedCommand {
                         // Own PID namespace: `/proc` then lists only the sandbox, so the
                         // harness process's `/proc/<pid>/environ` is not readable.
                         .arg("--unshare-pid");
-                    // The network is removed unless the session has an active network
-                    // grant; a namespace is created at `exec`, so there is no per-host
-                    // rule to install here.
-                    if !grants.iter().any(|grant| grant.network) {
-                        cmd.arg("--unshare-net");
-                    }
+                    // Keep the host network namespace so approved package managers and
+                    // download tools can fetch dependencies. Command policy still asks
+                    // before running tools such as curl and wget.
                     cmd.arg("--tmpfs").arg("/");
                     bind_system_roots(&mut cmd);
                     cmd.args(["--dev", "/dev"])
@@ -521,9 +515,8 @@ impl SandboxedCommand {
                     // ssh-agent and session bus); `/tmp` is bound, so the X11 socket
                     // directory needs an explicit mask.
                     let masked_runtime = mask_runtime_sockets(&mut cmd);
-                    // Session grants, applied after the root, the project bind and the
-                    // home mask, so they overlay all of them. A network grant has no
-                    // mount and was handled above.
+                    // Directory grants, applied after the root, project bind and home
+                    // mask, so they overlay all of them.
                     for grant in ordered_grants(&grants) {
                         cmd.arg(if grant.write { "--bind" } else { "--ro-bind" })
                             .arg(&grant.path)
@@ -547,12 +540,7 @@ impl SandboxedCommand {
                         use std::os::unix::process::CommandExt;
                         cmd.process_group(0);
                     }
-                    let ruleset = landlock_ruleset(
-                        &project,
-                        &grants,
-                        grants.iter().any(|grant| grant.network),
-                        *abi,
-                    )?;
+                    let ruleset = landlock_ruleset(&project, &grants, *abi)?;
                     // Fails closed: a restriction that does not apply aborts the
                     // exec, so the command never starts unconfined.
                     attach_landlock(&mut cmd, ruleset);
@@ -862,7 +850,8 @@ fn read_in_background(
 /// `std::process::Command`: an AppContainer token is a process attribute and
 /// `CommandExt::raw_attribute` is still unstable, so `sandbox/windows.rs` calls
 /// `CreateProcessW` and owns raw handles instead.
-pub struct ChildProcess {    #[cfg(not(windows))]
+pub struct ChildProcess {
+    #[cfg(not(windows))]
     inner: Child,
     #[cfg(windows)]
     inner: windows::WinChild,
@@ -1023,14 +1012,9 @@ fn seatbelt_profile(project: &Path, grants: &[AccessGrant]) -> String {
             escape_seatbelt(Path::new(&grant.path))
         ));
     }
-    // Same rule as `--unshare-net`: the network is denied unless the session
-    // asked for it. The profile is `(deny default)`, so no line means denied,
-    // but the explicit deny keeps the intent readable in the profile text.
-    if grants.iter().any(|grant| grant.network) {
-        profile.push_str("(allow network*)\n");
-    } else {
-        profile.push_str("(deny network*)\n");
-    }
+    // Networking is available inside the sandbox. Command policy separately asks
+    // before running download tools such as curl and wget.
+    profile.push_str("(allow network*)\n");
     profile
 }
 
@@ -1106,7 +1090,7 @@ pub(crate) enum Backend {
     /// `bwrap`: namespaces, a whitelist mount root and a PID namespace.
     Bwrap(PathBuf),
     /// Landlock: unprivileged, self-imposed rules with no namespace. `abi` is the
-    /// kernel's Landlock level, used only for the report and the network gate.
+    /// kernel's Landlock level, used in the availability report.
     Landlock { abi: i32 },
 }
 
@@ -1144,13 +1128,12 @@ pub(crate) fn resolve_backend(
         "auto" => bwrap.map(Backend::Bwrap).ok_or_else(bwrap_missing),
         "bwrap" => bwrap.map(Backend::Bwrap).ok_or_else(bwrap_missing),
         "landlock" => match landlock {
-            Some(abi) if abi >= 4 => Ok(Backend::Landlock { abi }),
+            Some(abi) if abi >= 1 => Ok(Backend::Landlock { abi }),
             Some(abi) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
                     "sandbox unavailable: {BACKEND_ENV}=landlock was requested, but this kernel's Landlock \
-					 ABI {abi} cannot confine the network (ABI 4, Linux 6.7, is the minimum), so the \
-					 command was not run; install bubblewrap or update the kernel"
+					 ABI {abi} is unsupported, so the command was not run; install bubblewrap or update the kernel"
                 ),
             )),
             None => Err(io::Error::new(
@@ -1174,8 +1157,7 @@ fn bwrap_missing() -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
         "sandbox unavailable: bubblewrap (bwrap) is not installed, so the command was not run; \
-		 install bubblewrap, or set HARNESS_SANDBOX_BACKEND=landlock on a kernel with Landlock ABI 4 \
-		 or newer",
+		 install bubblewrap, or set HARNESS_SANDBOX_BACKEND=landlock on a kernel with Landlock support",
     )
 }
 
@@ -1204,9 +1186,8 @@ fn check_macos_backend_override() -> Result<(), String> {
 /// `landlock` crate deliberately hides the number: there, behaviour is driven by
 /// the access rights a caller requests, not by a version, because rules that
 /// differ between kernels are how a sandbox becomes unpredictable. Here the
-/// number is used for the `/doctor` line and for the network gate (network rules
-/// do not exist before ABI 4), while every rule itself is expressed through the
-/// crate.
+/// number is used for the `/doctor` line, while every rule itself is expressed
+/// through the crate.
 #[cfg(target_os = "linux")]
 fn landlock_abi() -> Option<i32> {
     const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
@@ -1233,30 +1214,20 @@ fn landlock_abi() -> Option<i32> {
 fn landlock_ruleset(
     project: &Path,
     grants: &[AccessGrant],
-    network_allowed: bool,
     abi: i32,
 ) -> io::Result<landlock::RulesetCreated> {
-    use landlock::{
-        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr,
-    };
+    use landlock::{ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr};
 
     let abi = ABI::from(abi);
     let read = AccessFs::from_read(abi);
     let all = AccessFs::from_all(abi);
 
-    let mut ruleset = Ruleset::default()
+    let ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         // Handle every right this ABI defines, so nothing is left outside the
         // ruleset and therefore unconfined.
         .handle_access(all)
         .map_err(landlock_error)?;
-    if !network_allowed {
-        // A handled right with no rule is a denial. Network rights start at ABI 4,
-        // which `choose_backend` has already required.
-        ruleset = ruleset
-            .handle_access(AccessNet::from_all(ABI::V4))
-            .map_err(landlock_error)?;
-    }
     let mut ruleset = ruleset.create().map_err(landlock_error)?;
 
     // The system tree, read and execute only — the same skeleton bwrap mounts

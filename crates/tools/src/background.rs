@@ -986,7 +986,8 @@ fn masked_path_hint(report: String, masked_home: &[String]) -> String {
 ///
 /// `run()`'s semantics, kept identical on purpose: a nonzero exit is an error with
 /// stderr attached, and stdout is the answer otherwise.
-fn finished_report(output: Output) -> String {    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+fn finished_report(output: Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     if output.status.success() {
         stdout
@@ -1102,20 +1103,14 @@ pub fn start_in(command: &str, log: &str, workdir: &str) -> Result<String, Strin
         ));
     }
 
-    // Only grants that survive this turn. A one-turn approval is enough for `bash`,
-    // which finishes inside the turn, but a job keeps its bwrap mounts and network
-    // namespace for as long as it runs.
+    // Only directory grants that survive this turn. A one-turn approval is enough for
+    // `bash`, which finishes inside the turn, but a job keeps its mounts for as long as it runs.
     let (installed, persistent) = sandbox::access_grants_with_persistence();
     let transient: Vec<&str> = installed
         .iter()
+        .filter(|grant| !grant.network)
         .filter(|grant| !persistent.iter().any(|kept| kept.covers(grant)))
-        .map(|grant| {
-            if grant.network {
-                "the network"
-            } else {
-                grant.path.as_str()
-            }
-        })
+        .map(|grant| grant.path.as_str())
         .collect();
     if !transient.is_empty() {
         return Err(format!(
@@ -1171,8 +1166,8 @@ pub fn started_message(id: &str, log: &str) -> String {
 		 and do other work in between\n\
 		 - it is killed after {} min; if the command needs longer, stop it and tell the user to run \
 		 it themselves\n\
-		 - it dies when the harness exits, and it sees the same sandbox as bash: no network, no \
-		 $HOME, no secrets",
+		 - it dies when the harness exits, and it sees the same sandbox as bash: network enabled, no \
+		   $HOME, no secrets",
         BACKGROUND_TTL.as_secs() / 60
     )
 }

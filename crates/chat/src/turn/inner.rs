@@ -470,8 +470,8 @@ pub(super) async fn run_turn_inner<'a>(
             // Permission check: a session with no stored rules stays unrestricted (the
             // historical behavior). Otherwise the policy is evaluated on two axes:
             // whether this tool may run, and what the call touches.
-            let list_dir_access_request = tool_name == "list_dir"
-                && list_dir_needs_access(session, &args);
+            let list_dir_access_request =
+                tool_name == "list_dir" && list_dir_needs_access(session, &args);
             let delegated = tool_name == SUBAGENT_TOOL;
             // MCP tools are the only names in the `mcp__` namespace; built-ins are all
             // bare snake_case. The alias is local only — `hub.call` looks it up and
@@ -566,7 +566,9 @@ pub(super) async fn run_turn_inner<'a>(
             };
             // When list_dir's target needs a grant, show and approve precisely the
             // read-only directory capability rather than an allow rule for the tool.
-            let display_action = access_grant.as_ref().map(|grant| Action::read_file(&grant.path));
+            let display_action = access_grant
+                .as_ref()
+                .map(|grant| Action::read_file(&grant.path));
             if list_dir_access_request && tool_verdict != Verdict::Denied {
                 verdict = Verdict::Ask;
                 asked.clear();
@@ -951,24 +953,15 @@ pub(super) async fn run_turn_inner<'a>(
             if session_grant
                 && !is_error
                 && let Some(grant) = &access_grant
+                && !grant.network
             {
-                if grant.network {
-                    if !session
-                        .sandbox_grants
-                        .iter()
-                        .any(|existing| existing.network)
-                    {
-                        session.sandbox_grants.push(grant.clone());
-                    }
-                } else {
-                    match session
-                        .sandbox_grants
-                        .iter_mut()
-                        .find(|existing| existing.path == grant.path)
-                    {
-                        Some(existing) => existing.write |= grant.write,
-                        None => session.sandbox_grants.push(grant.clone()),
-                    }
+                match session
+                    .sandbox_grants
+                    .iter_mut()
+                    .find(|existing| existing.path == grant.path)
+                {
+                    Some(existing) => existing.write |= grant.write,
+                    None => session.sandbox_grants.push(grant.clone()),
                 }
                 if let Err(error) =
                     store.update_sandbox_grants(&session.id, &session.sandbox_grants)

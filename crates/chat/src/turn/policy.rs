@@ -137,11 +137,6 @@ pub(crate) fn policy_for_session(session: &Session) -> Policy {
     rules.extend(vault.read);
     rules.extend(vault.write);
     for grant in tools::sandbox::access_grants() {
-        // A network grant is not a path: it changes the sandbox namespace, not the file
-        // policy, so it contributes no rule here.
-        if grant.network {
-            continue;
-        }
         let path = grant.path.trim_end_matches('/').to_string();
         rules.push(Rule::allow_read(path.clone()));
         rules.push(Rule::allow_read(format!("{path}/**")));
@@ -227,8 +222,12 @@ pub(crate) fn turn_grants(session: &Session) -> Vec<AccessGrant> {
 
 /// Merges two grant lists by path, widening `write` and preserving order.
 pub(crate) fn merge_grants(session: &[AccessGrant], project: &[AccessGrant]) -> Vec<AccessGrant> {
-    let mut grants = session.to_vec();
-    for grant in project {
+    let mut grants: Vec<AccessGrant> = session
+        .iter()
+        .filter(|grant| !grant.network)
+        .cloned()
+        .collect();
+    for grant in project.iter().filter(|grant| !grant.network) {
         match grants
             .iter_mut()
             .find(|existing| existing.path == grant.path)

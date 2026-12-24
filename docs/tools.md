@@ -320,7 +320,7 @@ exit.
 > every credential bwrap hides. The poll/tail *code* is the pattern; `start()` is
 > the trap.
 
-### `request_access` and directory grants
+### Directory grants
 
 > **There used to be an `execute` tool** taking `program` + `args` and running it
 > without a shell. It was removed because it bought nothing: the sandbox and the
@@ -331,13 +331,13 @@ exit.
 > `action_for_tool`, `command_for_tool`, the TUI's typed view, and the sub-agent
 > tool lanes. One shell tool is one set of rules to reason about.
 
-### `request_access` and directory grants
-
 | Tool | Arguments | Notes |
 | --- | --- | --- |
 | `request_access` | `path`, `access` (`"read"` default, or `"write"`) | asks the user, installs a directory grant |
-| `request_admin` | `operation` (`install_package`/`restart_service`), `target`, `reason`; or `command` + `args` in privileged mode | manual mode asks the user to perform it themselves; os-managed mode runs the one fixed command under `sudo -n`, and the host's policy decides; privileged mode runs one program with the argv words you see in the prompt, after the user approves that exact command line. Every mode refuses a shell line, stores no approval and grants the model nothing ([`administration.md`](administration.md)) |
-| `request_access` | `network: true` | asks the user, lets sandboxed commands reach the network |
+
+In the default command policy, dependency managers such as `cargo`, `npm`, and
+`pip` are allowed so installs can run unattended. Direct download clients (`curl`,
+`wget`) still prompt for approval; other unlisted programs remain ask-first.
 
 This is the only tool that **forces a user approval even on an unrestricted
 session** — the request *is* the consent question. Validation lives in
@@ -356,10 +356,9 @@ duplicating) and the tool returns:
 > approval ends with this turn, a session approval is kept on resume, and a
 > project approval is kept for every session in this directory.`
 
-A network grant has no path and installs no mount: it stops
-`SandboxedCommand::new` from adding `--unshare-net`, under the same one-turn /
-session / project lifetime as a directory grant. It is all-or-nothing — a
-`bwrap` namespace is fixed at `exec` — so there is no per-host variant.
+Sandboxed commands have network access by default for dependency downloads. The
+command permission profile still asks before programs such as `curl` and `wget`
+run; approval allows the program but is not a per-host network restriction.
 
 The full lifecycle — where grants are stored, how they are bound, `covers()` —
 is in [`permissions.md`](permissions.md#directory-grants). The short version is
@@ -380,9 +379,8 @@ Both use `reqwest::blocking` with `user_agent("my-rust-harness/0.1.0")`, and bot
 are **denied** by the default profile.
 
 These do **not** go through the sandbox — they are the harness's own HTTP
-client, which is why a `bash` call without a network grant cannot reach the
-network while `web_fetch` can. The distinction is worth being precise about:
-`--unshare-net` confines the *command*, not the process.
+client. Shell commands also have network access, but their program names remain
+subject to the command policy.
 
 `web_search` parses the HTML with hand-rolled string scanning
 (`extract_duckduckgo_results` → `extract_attr` → `strip_tags`), not an HTML
@@ -545,7 +543,7 @@ There is no unsandboxed variant — see "Neither available" below.
 
 ```
 prlimit --as=<bytes> [--cpu=<secs>] [--nproc=<n>] --   only when limited
---die-with-parent --new-session [--unshare-net unless a network grant]
+--die-with-parent --new-session   (host network namespace)
 --tmpfs /                the root is a whitelist, not a read-only host
 --ro-bind /usr /usr ...  system tree read-only
 --dev /dev  --proc /proc
@@ -575,7 +573,7 @@ tools and `Ctrl-B` can see them.
 (allow file-write* (subpath "<project>"))
 (deny file-write* (subpath "<project>/.git"))
 (allow file-write* (subpath "<grant>"))   per write grant
-(deny network*)           (allow network* when a network grant is installed)
+(allow network*)
 ```
 
 Note the asymmetry: on macOS every read is allowed, so read grants need no
@@ -584,8 +582,8 @@ profile line at all. On both platforms `.git` is protected from writes.
 **Windows — AppContainer + Job Object.** The child runs under a stable
 `my-rust-harness-sandbox` profile whose SID is granted the project, temp, the
 toolchain caches, skills and session grants with `icacls`; `%USERPROFILE%` is
-not granted, and no network capability is attached unless the session asked for
-one. A Job Object fixes the tree kill on timeout and the resource ceilings.
+not granted, and the network capabilities are attached so package managers can
+fetch dependencies. A Job Object fixes the tree kill on timeout and the resource ceilings.
 Because the security-capabilities attribute cannot go through
 `std::process::Command`, the backend calls `CreateProcessW` itself. See
 [`sandbox.md`](sandbox.md#windows-appcontainer-and-a-job-object).
@@ -636,7 +634,7 @@ through `OnceLock`s set once at startup:
 | `set_memory_roots(project, home)` | `MEMORY_ROOTS` | `src/main.rs:701` | `memory_*` |
 | `set_system_memory_root(dir)` | `SYSTEM_MEMORY_ROOT` | `src/main.rs:702` | `memory_*` (machine-wide, read-only) |
 | `configure_semantic(config)` | `semantic::CONFIG` | `app::semantic::install` | `semantic_search` |
-| `sandbox::set_access_grants` / `add_access_grant` | `ACCESS_GRANTS` | `chat::run_turn` | `bash`, `request_access` |
+| `sandbox::set_access_grants` / `add_access_grant` | `ACCESS_GRANTS` | `chat::run_turn` | `bash`, `request_access` (directory grants only) |
 
 Each setter returns `bool`, and **only the first call takes effect**. That is a
 feature for tests — one test cannot redirect another mid-run — and a constraint

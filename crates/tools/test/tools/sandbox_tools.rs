@@ -165,8 +165,8 @@ fn the_sandbox_hides_the_home_directory_beyond_skills_and_cargo() {
         );
     }
 
-    // Cargo's registry is re-bound read-write, because a build that cannot read
-    // it would try to re-download crates into a network-isolated namespace.
+    // Cargo's registry stays readable inside the sandbox; package downloads use the
+    // writable project or /tmp rather than the protected cache directory.
     let cargo_home = std::env::var_os("CARGO_HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| home.join(".cargo"));
@@ -334,39 +334,22 @@ fn the_sandbox_keeps_the_allowlisted_toolchain_usable() {
     assert!(cargo.contains("cargo"), "{cargo}");
 }
 
-/// The network is removed only while no grant opens it. This pins the pairing:
-/// a command built with a network grant must not carry `--unshare-net`, or the
-/// grant would be accepted, stored, displayed, and still do nothing.
+/// Sandbox commands keep the host network namespace by default.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_network_grant_removes_the_network_namespace_flag() {
+fn the_sandbox_keeps_the_host_network_namespace_by_default() {
     let _guard = grant_guard();
-    if !sandbox_available() {
-        return;
-    }
-    if landlock_backend() {
-        // There is no argv flag to inspect: the network is a rule in the ruleset,
-        // pinned behaviourally by `a_landlock_backend_denies_the_network`.
+    if !sandbox_available() || landlock_backend() {
         return;
     }
     sandbox::set_access_grants(Vec::new());
-    let confined = sandbox::SandboxedCommand::new("sh", &["-c", "true"])
+    let command = sandbox::SandboxedCommand::new("sh", &["-c", "true"])
         .expect("build a sandboxed command")
         .into_command();
     assert!(
-        confined.get_args().any(|arg| arg == "--unshare-net"),
-        "the default sandbox must remove the network"
+        !command.get_args().any(|arg| arg == "--unshare-net"),
+        "the default sandbox must keep the host network namespace"
     );
-
-    sandbox::set_access_grants(vec![permissions::AccessGrant::network()]);
-    let open = sandbox::SandboxedCommand::new("sh", &["-c", "true"])
-        .expect("build a sandboxed command")
-        .into_command();
-    assert!(
-        !open.get_args().any(|arg| arg == "--unshare-net"),
-        "a network grant must keep the network namespace"
-    );
-    sandbox::set_access_grants(Vec::new());
 }
 
 #[test]
@@ -605,7 +588,7 @@ fn availability_names_the_backend_and_the_effective_limits() {
     );
     if landlock_backend() {
         assert!(report.contains("landlock (ABI "), "{report}");
-        assert!(report.contains("network denied"), "{report}");
+        assert!(report.contains("network enabled"), "{report}");
     } else {
         assert!(report.contains("bubblewrap"), "{report}");
     }
@@ -639,9 +622,12 @@ fn backend_selection_prefers_bwrap_and_never_falls_back_silently() {
         sandbox::resolve_backend(Some("landlock"), bwrap.clone(), Some(6)).expect("landlock"),
         Backend::Landlock { abi: 6 }
     ));
-    // ABI 3 cannot deny the network, so it is refused rather than narrowed.
-    let old = sandbox::resolve_backend(Some("landlock"), None, Some(3)).expect_err("abi 3");
-    assert!(old.to_string().contains("ABI 3"), "{old}");
+    // Older Landlock ABIs are usable because networking is no longer denied by
+    // the ruleset; the host network namespace remains available.
+    assert!(matches!(
+        sandbox::resolve_backend(Some("landlock"), None, Some(3)).expect("Landlock ABI 3"),
+        Backend::Landlock { abi: 3 }
+    ));
     // A kernel without Landlock.
     let absent = sandbox::resolve_backend(Some("landlock"), None, None).expect_err("no landlock");
     assert!(absent.to_string().contains("provide Landlock"), "{absent}");
@@ -654,12 +640,11 @@ fn backend_selection_prefers_bwrap_and_never_falls_back_silently() {
     );
 }
 
-/// Landlock's own contract: the system tree stays readable, the project and
-/// `/tmp` stay writable, and the network is denied by a rule rather than by a
-/// namespace. Skips unless the opt-in backend is in force.
+/// `/tmp` stay writable, and network access is not blocked by Landlock. Skips unless
+/// the opt-in backend is in force.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_landlock_backend_reads_the_system_tree_and_denies_the_network() {
+fn a_landlock_backend_keeps_network_access_enabled() {
     let _guard = grant_guard();
     if !sandbox_available() || !landlock_backend() {
         return;
@@ -682,7 +667,8 @@ fn a_landlock_backend_reads_the_system_tree_and_denies_the_network() {
     if !has_program("python3") {
         return;
     }
-    // A TCP connection is refused by the ruleset, not by the network being down.
+    // A TCP connection is not blocked by Landlock; port 9 should reject it
+    // unless a local service happens to be listening there.
     let probe = "import socket\n\
 	             s = socket.socket()\n\
 	             s.settimeout(1)\n\
@@ -696,20 +682,7 @@ fn a_landlock_backend_reads_the_system_tree_and_denies_the_network() {
     let output = assert_allowed(&script, "the network probe");
     assert_eq!(
         output.trim(),
-        "denied",
-        "the network must be denied: {output}"
-    );
-
-    // The same switch bwrap reads (`--unshare-net`) also turns the network rules
-    // off, so a grant cannot be accepted, stored, and still do nothing.
-    sandbox::set_access_grants(vec![permissions::AccessGrant::network()]);
-    let with_grant = sandbox::run_command("sh", &["-c", script.as_str()]);
-    sandbox::set_access_grants(Vec::new());
-    let with_grant = with_grant
-        .unwrap_or_else(|error| panic!("a network grant must not break the command: {error}"));
-    assert_ne!(
-        with_grant.trim(),
-        "denied",
-        "a network grant must allow a connection: {with_grant}"
+        "reached",
+        "the network must not be blocked: {output}"
     );
 }

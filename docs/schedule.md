@@ -162,10 +162,10 @@ interactive prompt, and an `ask` rule fails closed (`permissions::DenyApprover`)
 
 ## Gotchas
 
-- **A scheduled job is the one path that can both read the internet and write the
-  repository.** Its own `bash` is sandboxed (no network, writes only inside the
-  project and `/tmp`), but `web_fetch`/`web_search` are not. That asymmetry is why
-  `apply` has to be asked for explicitly.
+- **A scheduled job can both read the internet and write the repository.** Its own
+  `bash` has network access and writes only inside the project and `/tmp`; it also
+  keeps the normal command policy, while `web_fetch`/`web_search` use the harness
+  network directly. `apply` still has to be asked for explicitly.
 - **A propose job ignores a rule set you give it**, and says so rather than silently
   dropping the file you just named. Rules mean nothing to a job that cannot act.
 - **A dream job ignores the mode.** The pass writes curated memory and never the

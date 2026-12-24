@@ -129,8 +129,9 @@ pub fn system_prompt() -> String {
         plan and does not appear in your list. You are the curator: promote stable findings with \
         `memory_add` yourself; children should write notes.\n\n\
         The `web_fetch` and `web_search` tools reach the internet directly. Use them for \
-        upstream documentation, release notes, issue threads, and external research; the shell \
-        is network-isolated, so `curl` in `bash` will not work.",
+        upstream documentation, release notes, issue threads, and external research; shell \
+        commands also have network access, while command policy asks before tools such as \
+        `curl` and `wget` run.",
     )
 }
 

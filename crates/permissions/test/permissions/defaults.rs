@@ -114,10 +114,20 @@ fn default_session_rules_allow_project_reads() {
         policy.allows_bash("df -h").unwrap().verdict,
         Verdict::Allowed
     );
-    assert_eq!(
-        policy.allows_bash("cargo test").unwrap().verdict,
-        Verdict::Ask
-    );
+    for command in ["cargo test", "npm install", "pip install requests"] {
+        assert_eq!(
+            policy.allows_bash(command).unwrap().verdict,
+            Verdict::Allowed,
+            "expected dependency manager {command} to be available unattended"
+        );
+    }
+    for command in ["curl https://example.com", "wget https://example.com"] {
+        assert_eq!(
+            policy.allows_bash(command).unwrap().verdict,
+            Verdict::Ask,
+            "expected download client {command} to require approval"
+        );
+    }
     assert_eq!(
         policy.allows_bash("ip addr show").unwrap().verdict,
         Verdict::Ask
@@ -127,7 +137,7 @@ fn default_session_rules_allow_project_reads() {
             .allows_bash("uname -a && cargo test")
             .unwrap()
             .verdict,
-        Verdict::Ask
+        Verdict::Allowed
     );
     assert_eq!(
         Policy::new()

@@ -21,10 +21,10 @@ boundary: `crates/tools/src/sandbox.rs`.
 | `/run` (ssh-agent, session bus) | **no** | no |
 | `/tmp/.X11-unix` | **no** | no |
 | another checkout / `/mnt` sibling | **no** | no |
-| the network | **no** | n/a |
+| the network | **yes** | n/a |
 
-A command cannot reach the internet, cannot read the provider credentials, and
-cannot write outside the project, `/tmp`, and an explicit grant. It *can* still
+A command can reach the internet, but cannot read the provider credentials or
+write outside the project, `/tmp`, and an explicit directory grant. It *can* still
 run a deny-listed program (`ls`, `sed`, …) if a granted interpreter launches it;
 that is a policy-nudge bypass, not an escape — the child is confined by the same
 root.
@@ -59,10 +59,9 @@ builds the confinement from two primitives:
   access to the launch directory (`modify`), `%TEMP%` (`modify`), the session's
   directory grants, and `~/.agents/skills`, `CARGO_HOME` and `RUSTUP_HOME`
   read-only. `%USERPROFILE%` gets no grant, so `~/.ssh`, `~/.aws` and
-  `~/.agents/config.json` are denied. The child is created with no
-  `internetClient` capability, so it cannot open a socket; `request_access`
-  with `network: true` adds the `internetClient` and
-  `privateNetworkClientServer` capability SIDs.
+  `~/.agents/config.json` are denied. The child receives the `internetClient`
+  and `privateNetworkClientServer` capability SIDs so dependency managers can
+  reach package registries.
 - **Job Object** is the lifecycle and resource boundary. It carries
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (the `--die-with-parent` equivalent),
   `ACTIVE_PROCESS` and process/job memory limits from the same
@@ -139,10 +138,9 @@ survive the `/tmp` bind, so it gets an explicit `--tmpfs`.
 
 - `--die-with-parent --new-session` — the command cannot outlive the harness,
   and the timeout can kill its whole process tree.
-- `--unshare-net` — added unless the session holds a network grant (see
-  [The network](#the-network)). Without it there is no network namespace, so
-  `cargo fetch`, `curl`, and a Python `socket` call all fail with "Network is
-  unreachable".
+- No `--unshare-net` — sandboxed commands keep the host network namespace so
+  dependency managers can download packages. The command policy still asks before
+  programs such as `curl` and `wget` run.
 - `--unshare-pid` — the command gets its own PID namespace. `/proc` then lists
   only the sandbox, so the harness process's `/proc/<pid>/environ` (which holds
   provider tokens and session sockets) is not readable.
@@ -176,14 +174,13 @@ It is **opt-in** and never chosen silently:
 | `landlock` | Landlock, even when `bwrap` is installed (otherwise the switch could not be tried) |
 | anything else | an error naming the accepted values |
 
-An explicit `landlock` request needs kernel Landlock ABI 4 (Linux 6.7) or newer,
-because ABI 1–3 cannot deny the network; on such a kernel the request is refused
-rather than quietly confining less.
+Landlock ABI 1 or newer is sufficient because this backend no longer applies network
+restrictions.
 
 The rules are the same shape as the bwrap mounts — the system tree read-only, the
 project and `/tmp` read-write, `~/.agents/skills`, `CARGO_HOME` and `RUSTUP_HOME`
-read-only, every `request_access` grant (read or read-write), the network denied
-unless the session granted it — imposed in the child between `fork` and `exec`.
+read-only, and every `request_access` directory grant (read or read-write) — imposed
+in the child between `fork` and `exec`. Networking stays enabled.
 A ruleset that is not *fully enforced* aborts the exec, so the command never runs
 unconfined.
 
@@ -199,7 +196,7 @@ This is the honest list, and the reason for the opt-in:
 | `/tmp/.X11-unix` | masked | **reachable** (`/tmp` is granted; Landlock has no deny rule) |
 | read-only grant inside a writable path | narrows it (deepest mount wins) | **cannot narrow** (rules are a union) |
 | process tree on timeout | `--die-with-parent` | process group only; a `SIGKILL` of the harness can orphan children |
-| network | always denied unless granted | TCP denied (ABI 4+); **UDP is not confined by ABI below 10** |
+| network | enabled | enabled (network rights are not handled by Landlock) |
 
 `masked_home()` still reports the home directory, with the "no rule covers it"
 meaning rather than "removed from the namespace". `/tmp/.X11-unix` is
@@ -338,9 +335,9 @@ program". The policy cannot see the child, so a denied `ls` still runs under
 
 What changed is the blast radius. The child is still inside the whitelist root:
 it cannot read `$HOME`, `/run`, another checkout, or the harness environment, it
-cannot write outside the project/`/tmp`/grant, and it has no network unless the
-session approved one. A deny-list bypass is now an efficiency and audit concern,
-not a credential escape.
+cannot write outside the project/`/tmp`/grant, and it has network access. A
+network-using command may contact any host reachable by the harness. A deny-list
+bypass is now an efficiency and audit concern, not a credential escape.
 
 Full interception would need seccomp or a per-program sandbox profile. That is
 out of scope here and is the honest remaining limitation.
@@ -369,22 +366,11 @@ directory request — they fail closed.
 
 ## The network
 
-The sandbox has no network unless the session granted it. The model asks for one
-with `request_access` and no path:
-
-```json
-{ "network": true }
-```
-
-It goes through the same approval and storage path as a directory grant — one
-turn, session, or project — so a resumed session keeps what it was approved for.
-The grant installs no mount; it simply stops `SandboxedCommand::new` from adding
-`--unshare-net` (and turns the macOS seatbelt `(deny network*)` into an allow).
-
-This is all-or-nothing and deliberately so: `bwrap` creates the namespace at
-`exec`, so there is no per-host or per-port rule to install. Grant the network
-when a build must fetch dependencies, and remember that every program in that
-command can then reach anything the host can.
+Sandboxed shell commands have network access by default on every supported backend.
+This lets package managers fetch dependencies. Command policy remains separate:
+programs such as `curl` and `wget` are not allowlisted, so their use prompts for
+approval under the default profile. Approving a command does not limit which hosts
+it can contact; networking is all-or-nothing at the sandbox boundary.
 
 ## Decision guide
 
@@ -398,8 +384,8 @@ command can then reach anything the host can.
 - Write outside the project → **`request_access` (write)**, then either.
 - A toolchain outside `/usr`/`CARGO_HOME`/`RUSTUP_HOME` → grant its directory
   with `request_access`, or run it outside the sandbox.
-- A command that must reach the network → **`request_access` (`network: true`)**,
-  then `bash`.
+- A command that must download dependencies → **`bash`**; networking is enabled,
+  while commands such as `curl` and `wget` still ask first.
 
 ## What is not protected
 
