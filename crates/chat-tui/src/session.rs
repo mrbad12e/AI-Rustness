@@ -393,6 +393,7 @@ impl ChatSession<'_> {
             &self.session.provider,
             &base_url,
             &key,
+            chat::Dialect::parse(&self.session.dialect),
             &mut self.app,
         )
         .await

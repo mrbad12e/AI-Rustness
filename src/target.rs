@@ -64,8 +64,9 @@ async fn choose_model(
     client: &Client,
     base_url: &str,
     api_key: &str,
+    dialect: Dialect,
 ) -> Result<ChosenModel, Box<dyn Error>> {
-    let models_res = fetch_models(client, base_url, api_key).await?;
+    let models_res = fetch_models(client, base_url, api_key, dialect).await?;
     println!("\nAvailable models:");
     for (idx, model) in models_res.data.iter().enumerate() {
         println!("[{}] {}", idx, model.id);
@@ -87,10 +88,11 @@ async fn lookup_context_window(
     base_url: &str,
     api_key: &str,
     model: &str,
+    dialect: Dialect,
 ) -> Option<usize> {
     let response = tokio::time::timeout(
         Duration::from_secs(10),
-        fetch_models(client, base_url, api_key),
+        fetch_models(client, base_url, api_key, dialect),
     )
     .await
     .ok()?
@@ -124,11 +126,11 @@ pub(super) async fn choose_new_target(
     };
     let Some(provider_name) = chosen_provider else {
         let (provider, base_url, api_key) = choose_provider(cfg)?;
-        let chosen = choose_model(client, &base_url, &api_key).await?;
         let dialect = cfg
             .get(&provider)
             .map(|provider| provider.dialect())
             .unwrap_or_else(|| Dialect::infer(&base_url));
+        let chosen = choose_model(client, &base_url, &api_key, dialect).await?;
         return Ok(NewTarget {
             provider,
             base_url,
@@ -160,11 +162,11 @@ pub(super) async fn choose_new_target(
                 "Using model '{}' from provider '{}' (--choose to pick another).",
                 model, provider_name
             );
-            let window = lookup_context_window(client, &base_url, &api_key, &model).await;
+            let window = lookup_context_window(client, &base_url, &api_key, &model, dialect).await;
             (model, window)
         }
         None => {
-            let chosen = choose_model(client, &base_url, &api_key).await?;
+            let chosen = choose_model(client, &base_url, &api_key, dialect).await?;
             (chosen.id, chosen.context_window)
         }
     };

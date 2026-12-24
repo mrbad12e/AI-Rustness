@@ -343,7 +343,7 @@ pub(super) async fn fetch_models_flow(
     dialect: chat::Dialect,
     app: &mut App,
 ) -> Result<Option<ProviderFlow>> {
-    match fetch_models_timeout(client, base_url, api_key).await {
+    match fetch_models_timeout(client, base_url, api_key, dialect).await {
         Ok(response) if response.data.is_empty() => {
             app.apply(Update::Warning(format!(
                 "Provider '{}' reports no models.",
@@ -407,9 +407,10 @@ pub(super) async fn show_models_picker(
     provider: &str,
     base_url: &str,
     api_key: &str,
+    dialect: chat::Dialect,
     app: &mut App,
 ) -> Vec<(String, Option<usize>)> {
-    match fetch_models_timeout(client, base_url, api_key).await {
+    match fetch_models_timeout(client, base_url, api_key, dialect).await {
         Ok(response) if response.data.is_empty() => {
             app.apply(Update::Warning(format!(
                 "Provider '{}' reports no models.",

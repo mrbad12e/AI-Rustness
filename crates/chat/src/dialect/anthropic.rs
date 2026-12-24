@@ -27,7 +27,7 @@ use crate::stream::{
 ///
 /// Pinned deliberately: the header is required, and an unpinned value would make a
 /// resumed session behave differently after a server-side deploy.
-pub(crate) const API_VERSION: &str = "2023-06-01";
+pub const API_VERSION: &str = "2023-06-01";
 
 /// The `max_tokens` every request sends, since the API requires one. It is a
 /// *ceiling on the reply*, not a target: 64k so a long `str_replace` argument is not

@@ -47,9 +47,14 @@ pub(crate) async fn models(
         .timeout(std::time::Duration::from_secs(12))
         .build()
         .map_err(ApiError::internal)?;
-    let models = app::models::fetch_models_timeout(&client, &provider.base_url, &provider.key)
-        .await
-        .map_err(|error| ApiError::bad_request(format!("could not fetch models: {error}")))?;
+    let models = app::models::fetch_models_timeout(
+        &client,
+        &provider.base_url,
+        &provider.key,
+        provider.dialect(),
+    )
+    .await
+    .map_err(|error| ApiError::bad_request(format!("could not fetch models: {error}")))?;
     Ok(Json(
         models
             .data

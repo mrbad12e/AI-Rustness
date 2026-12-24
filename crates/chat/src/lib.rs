@@ -21,6 +21,7 @@ mod tool_guidance;
 mod turn;
 
 pub use cancel::CancelToken;
+pub use dialect::anthropic::API_VERSION as ANTHROPIC_API_VERSION;
 pub use chat_protocol::{
     ChatMessage, ChatObserver, Dialect, FunctionCall, ResponseFormat, Role, SessionOptions,
     SubagentEvent, SubagentInfo, ThinkingKwargs, TokenUsage, ToolCall, UsageTotals,

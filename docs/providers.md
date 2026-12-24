@@ -365,8 +365,17 @@ endpoint the session ends up on.
 dialect directly, and its cache key includes the dialect so two protocols cannot
 collide on one entry.
 
-`/models` stays an OpenAI-compatible endpoint in all cases: it is how a provider is
-asked what it has, and a provider reached through a gateway exposes it there.
+`/models` asks `GET {base}/models` for every dialect, because each provider answers
+that path with the same `{"data":[{"id":…}]}` body (Anthropic's is at
+`https://api.anthropic.com/v1/models`). The credential headers follow the dialect,
+though: Anthropic requires `x-api-key` plus `anthropic-version`, not a bearer token,
+so `app::models` sends those for `Dialect::Anthropic` and a bearer token otherwise —
+a bearer-only request is a `401` there. `fetch_models` takes the `Dialect` for that
+reason; callers pass it from the stored session row (`Dialect::parse(&session.dialect)`)
+or the provider's configured type. Anthropic's `max_input_tokens` on each model is
+read as a context-window hint. `/models` is still optional in practice — a gateway
+may refuse it while serving chat, which is why `/provider` and `/models` fall back to
+a manually entered model ID.
 
 ---
 
