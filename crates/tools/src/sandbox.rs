@@ -93,46 +93,6 @@ pub fn add_access_grant(grant: AccessGrant) -> Vec<AccessGrant> {
     current.clone()
 }
 
-/// Validates a directory named by `request_access` and returns the grant it
-/// represents. The path must exist and be a directory: bubblewrap cannot bind a
-/// missing path, and granting an ancestor would hand out more than the user approved.
-pub fn grant_directory(path: &str, write: bool) -> Result<AccessGrant, String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err("request_access: 'path' must not be empty".to_string());
-    }
-    // `canonicalize` fails for two very different reasons, and only one is the
-    // caller's mistake. Appending "Name an existing directory." to an EACCES told the
-    // model that `/root/.agents/skills` did not exist when it simply was not ours to
-    // look into, and a hint the caller cannot act on invites a doomed retry.
-    let canonical = std::fs::canonicalize(trimmed).map_err(|error| {
-        let hint = match error.kind() {
-            io::ErrorKind::PermissionDenied => {
-                "the path exists but this session cannot read it, so another argument will not help"
-            }
-            _ => "Name an existing directory.",
-        };
-        format!("request_access: '{trimmed}' cannot be granted: {error}. {hint}")
-    })?;
-    let canonical = canonical.to_string_lossy().to_string();
-    if canonical == "/" {
-        return Err(
-            "request_access: refusing to grant the whole filesystem; name the directory the work needs"
-                .to_string(),
-        );
-    }
-    if !std::path::Path::new(&canonical).is_dir() {
-        return Err(format!(
-            "request_access: '{canonical}' is not a directory; grant the directory that contains it"
-        ));
-    }
-    Ok(if write {
-        AccessGrant::write(canonical)
-    } else {
-        AccessGrant::read(canonical)
-    })
-}
-
 /// Grants ordered widest-first, so a nested grant (a read-only hole inside a writable
 /// parent) is bound later and wins. Paths that no longer exist are skipped rather than
 /// failing the whole command in bubblewrap, and a network grant is not a mount at all.
@@ -529,9 +489,9 @@ impl SandboxedCommand {
                         // Own PID namespace: `/proc` then lists only the sandbox, so the
                         // harness process's `/proc/<pid>/environ` is not readable.
                         .arg("--unshare-pid");
-                    // The network is removed unless the session approved it through
-                    // `request_access`; a namespace is created at `exec`, so there is no
-                    // per-host rule to install here.
+                    // The network is removed unless the session has an active network
+                    // grant; a namespace is created at `exec`, so there is no per-host
+                    // rule to install here.
                     if !grants.iter().any(|grant| grant.network) {
                         cmd.arg("--unshare-net");
                     }
@@ -1473,7 +1433,7 @@ const SYSTEM_LINKS: &[&str] = &["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/l
 /// `system-cmd` inspection utilities. `uname` and `df` live under the mounted `/usr`
 /// system root on supported Linux installations, so they require no custom-prefix
 /// mount. `git` is deliberately absent: it is no longer allowlisted, and an approved
-/// `git` from a custom prefix needs `request_access` like any other granted program.
+/// `git` from a custom prefix needs an explicit directory grant like any other program.
 #[cfg(target_os = "linux")]
 const ALLOWED_PROGRAMS: &[&str] = &[
     "pwd", "echo", "printf", "test", "true", "false", "head", "tail", "wc", "sort", "uniq", "cut",

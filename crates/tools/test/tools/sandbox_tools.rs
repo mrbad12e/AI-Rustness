@@ -334,11 +334,6 @@ fn the_sandbox_keeps_the_allowlisted_toolchain_usable() {
     assert!(cargo.contains("cargo"), "{cargo}");
 }
 
-#[test]
-fn request_access_is_no_longer_a_model_tool() {
-    assert!(execute_tool("request_access", &serde_json::json!({})).is_err());
-}
-
 /// The network is removed only while no grant opens it. This pins the pairing:
 /// a command built with a network grant must not carry `--unshare-net`, or the
 /// grant would be accepted, stored, displayed, and still do nothing.

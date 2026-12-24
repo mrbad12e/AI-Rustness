@@ -90,8 +90,7 @@ fn the_description_says_the_privileged_mode_runs_only_what_a_person_approved() {
 #[test]
 fn a_subagent_is_never_offered_the_tool() {
     assert!(SUBAGENT_EXCLUDED_TOOLS.contains(&"request_admin"));
-    let offered = subagent_tools_with(&["request_admin", "request_access", "bash"], &[]);
+    let offered = subagent_tools_with(&["request_admin", "bash"], &[]);
     assert!(!offered.contains(&"request_admin"));
-    assert!(!offered.contains(&"request_access"));
     assert!(offered.contains(&"bash"));
 }

@@ -88,14 +88,14 @@ fn a_repeated_denial_is_worded_differently_from_the_first() {
 }
 
 #[test]
-fn a_denied_list_dir_path_can_request_read_access_inline() {
+fn a_denied_list_dir_path_explains_access_boundary() {
     let text = crate::turn::denied_result(
         "list_dir",
         "permission denied: read /mnt/my_drive/nghia/myenv/bin",
         crate::turn::DenialCause::Path,
     );
-    assert!(text.contains("Retry this list_dir call"), "{text}");
-    assert!(text.contains("read access"), "{text}");
+    assert!(text.contains("outside the paths available"), "{text}");
+    assert!(!text.contains("Retry this list_dir call"), "{text}");
     assert!(text.contains("/mnt/my_drive/nghia/myenv/bin"), "{text}");
     // Credential paths remain denied and cannot prompt for broader access.
     let vault = crate::turn::denied_result(
@@ -103,5 +103,5 @@ fn a_denied_list_dir_path_can_request_read_access_inline() {
         "permission denied: read /home/user/.agents/credential/config.json",
         crate::turn::DenialCause::Path,
     );
-    assert!(!vault.contains("Retry this list_dir call"), "{vault}");
+    assert!(!vault.contains("outside the paths available"), "{vault}");
 }

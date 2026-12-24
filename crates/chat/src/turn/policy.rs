@@ -356,8 +356,7 @@ pub(crate) enum DenialCause<'a> {
     Tool,
     /// The tool is allowed; a program inside its command line was not.
     Programs(&'a [String]),
-    /// The tool is allowed but the path it touches is not. Unlike the other target
-    /// denials this can become allowed mid-turn through `request_access`.
+    /// The tool is allowed but the path it touches is not.
     Path,
     /// Anything else: a URL or a todo target.
     Target,
@@ -376,12 +375,9 @@ pub(crate) fn denied_result(tool_name: &str, reason: &str, cause: DenialCause<'_
     if tool_name != "bash" {
         if cause == DenialCause::Path {
             // The default profile denies absolute paths outside the launch directory and
-            // /tmp. list_dir itself can request a read-only grant; other denied paths
-            // remain denied.
+            // /tmp. No automatic access request is available for other denied paths.
             if tool_name == "list_dir" && !reason.contains("/.agents/credential") {
-                text.push_str(
-                    "\nRetry this list_dir call: it can ask the user for read access to this directory.",
-                );
+                text.push_str("\nThis directory is outside the paths available to this session.");
             }
         }
         return text;
@@ -401,9 +397,9 @@ pub(crate) fn denied_result(tool_name: &str, reason: &str, cause: DenialCause<'_
             text.push_str(&format!(
                 "\nThe shell itself is available: only these programs are denied — {} — because a \
                  built-in tool replaces each one. Use read_file, read_lines, grep, list_dir or \
-                 find_files for reading, and str_replace or write_file for editing. If the file \
-                 is outside the launch directory and /tmp, call request_access with its directory \
-                 first.",
+                 find_files for reading, and str_replace or write_file for editing. If a required \
+                 file is outside the launch directory and /tmp, ask the user to grant access to \
+                 its directory before retrying.",
                 names.join(", ")
             ));
         }

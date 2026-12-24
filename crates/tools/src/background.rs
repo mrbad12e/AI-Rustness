@@ -834,7 +834,7 @@ fn validate_workdir(workdir: &str) -> Result<String, String> {
             .any(|grant| !grant.network && grant.write && path.starts_with(&grant.path));
     if !allowed {
         return Err(format!(
-            "bash: workdir '{}' is outside the launch directory and writable grants; call request_access with write access first",
+            "bash: workdir '{}' is outside the launch directory and writable grants; ask the user for write access first",
             path.display()
         ));
     }
@@ -965,9 +965,8 @@ pub fn run_bash_in(
 ///
 /// A command allowed by policy can still fail with "No such file or directory"
 /// because bwrap replaces the home directory with a tmpfs: `~/myenv/bin/python`
-/// exists on the host but not inside the sandbox. Without this note the model
-/// reports the file as missing instead of calling `request_access` for its
-/// directory, which is the one action that makes it visible.
+/// exists on the host but not inside the sandbox. The hint tells the model to ask
+/// the user for an explicit directory grant when that path is needed.
 fn masked_path_hint(report: String, masked_home: &[String]) -> String {
     if masked_home.is_empty()
         || !(report.contains("No such file or directory") || report.contains("command not found"))
@@ -977,8 +976,8 @@ fn masked_path_hint(report: String, masked_home: &[String]) -> String {
     format!(
         "{report}\n\n[Harness hint] The sandbox hides the home directory ({}); a path that \
          exists on the host can fail with 'No such file or directory' in bash. If the path is \
-         outside the launch directory and /tmp, call request_access with its directory (and \
-         read or write access) so the user can grant it.",
+         outside the launch directory and /tmp, ask the user for a directory grant with the \
+         required read or write access.",
         masked_home.join(", ")
     )
 }
@@ -1121,8 +1120,8 @@ pub fn start_in(command: &str, log: &str, workdir: &str) -> Result<String, Strin
     if !transient.is_empty() {
         return Err(format!(
             "background_exec: these were granted for this turn only, and a background job outlives \
-			 the turn whose approval it used: {}. Ask the user for session or project access \
-			 (`request_access` with the same path), or run the command in the foreground with bash.",
+			 the turn whose approval it used: {}. Ask the user for session or project access to \
+			 the same path, or run the command in the foreground with bash.",
             transient.join(", ")
         ));
     }

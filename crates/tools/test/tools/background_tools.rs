@@ -215,7 +215,7 @@ fn background_exec_refuses_a_turn_scoped_grant() {
     .expect_err("a one-turn grant must not back a background job");
     assert!(refused.contains(outside), "{refused}");
     assert!(
-        refused.contains("request_access"),
+        refused.contains("session or project access"),
         "it must name the fix: {refused}"
     );
 
