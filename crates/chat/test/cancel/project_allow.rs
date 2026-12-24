@@ -21,6 +21,7 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     let external = std::path::PathBuf::from("/var/tmp").join(format!("chat-external-{}", std::process::id()));
     let _external_cleanup = ScratchDir(external.clone());
     std::fs::create_dir_all(&external).unwrap();
+    std::fs::write(external.join("visible.txt"), "visible").unwrap();
     let external_text = external.to_string_lossy().to_string();
     tools::sandbox::set_access_grants(Vec::new());
 
@@ -37,6 +38,15 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
         },
         {
             "id": "c2",
+            "type": "function",
+            "function": {
+                "name": "list_dir",
+                "arguments": serde_json::json!({"path": external_text})
+                .to_string()
+            }
+        },
+        {
+            "id": "c3",
             "type": "function",
             "function": {
                 "name": "list_dir",
@@ -91,7 +101,7 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     .await;
     assert_eq!(
         approver.asked, 2,
-        "both the program and list_dir should have asked"
+        "the program and first external list_dir should ask; the second list_dir in the batch should use the grant"
     );
 
     // The approval was recorded in the project's local settings file.

@@ -985,6 +985,10 @@ pub(super) async fn run_turn_inner<'a>(
                 && !is_error
                 && let Some(grant) = &access_grant
             {
+                // A project approval applies to the rest of this turn too. Install it
+                // immediately so another list_dir call in the same tool batch does not
+                // ask again (the durable project grant is loaded at the next turn start).
+                tools::sandbox::add_access_grant(grant.clone());
                 if let Err(error) =
                     permissions::record_access_grant(std::path::Path::new(&session.cwd), grant)
                 {
