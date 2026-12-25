@@ -21,7 +21,7 @@ use app::mentions::{self, expand_with_installed_agents};
 use app::models::{fetch_models_timeout, models_page};
 use app::prompt::{prompt, prompt_or_eof};
 use app::{prompt_parts, remember_active, short_session_id};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -475,6 +475,10 @@ impl<'a> ReplContext<'a> {
             // A user session has no parent and no agent persona.
             ..NewSession::default()
         })?;
+        // Only after the new session exists: a failed replacement keeps the old
+        // session and its active background jobs. The old session's jobs are stopped
+        // when the switch commits, without touching another session's entries.
+        tools::clear_background_session(&current.id);
         let options_json = new_session.options_json.clone();
         *self.options = SessionOptions::from_json(&options_json).with_retry_overrides_from_env();
         let model = new_session.model.clone();
@@ -1017,6 +1021,42 @@ pub async fn run_chat(
     api_key: &mut String,
     cfg: &AgentsConfig,
     store: &mut Store,
+    options: SessionOptions,
+    history: Vec<ChatMessage>,
+    next_seq: i64,
+    background_subagents: bool,
+) -> Result<()> {
+    // The line REPL is interactive only when stdin is a terminal; piped stdin is an
+    // unattended run and never offers background delegation even if the config enables
+    // the feature.
+    let interactive = std::io::stdin().is_terminal();
+    let mode = chat::TurnMode {
+        interactive,
+        background_subagents: interactive && background_subagents,
+    };
+    chat::with_turn_mode(
+        mode,
+        run_chat_inner(
+            client,
+            session,
+            api_key,
+            cfg,
+            store,
+            options,
+            history,
+            next_seq,
+        ),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_chat_inner(
+    client: &Client,
+    session: &Session,
+    api_key: &mut String,
+    cfg: &AgentsConfig,
+    store: &mut Store,
     mut options: SessionOptions,
     mut history: Vec<ChatMessage>,
     mut next_seq: i64,
@@ -1031,6 +1071,16 @@ pub async fn run_chat(
         if options.stream { "ON" } else { "OFF" }
     );
 
+    // A terminal line REPL wakes on job notifications inline; piped stdin is an
+    // unattended run with no listener installed. The scope is cleared on every exit
+    // path, including a failed turn, and only this session's active jobs are stopped.
+    let interactive = std::io::stdin().is_terminal();
+    if interactive {
+        tools::set_background_job_listener(Some(Arc::new(|message| {
+            println!("\n[background] {message}");
+        })));
+    }
+    let outcome: Result<()> = async {
     loop {
         // A closed stdin ends the session the same way `/quit` does. Treating
         // EOF as a blank line made scripted runs print `You:` forever.
@@ -1221,6 +1271,11 @@ pub async fn run_chat(
         )
         .await?;
     }
-
     Ok(())
+    }.await;
+    if interactive {
+        tools::set_background_job_listener(None);
+        tools::clear_background_session(&current_session.id);
+    }
+    outcome
 }

@@ -76,6 +76,90 @@ fn an_explicit_grant_snapshot_is_authoritative_over_the_ambient_registry() {
 }
 
 #[test]
+fn concurrent_turn_policies_keep_disjoint_grants_and_owners() {
+    use permissions::{AccessGrant, Action, Verdict};
+    use std::sync::{Arc, Barrier};
+
+    let base = std::path::Path::new("/var/tmp");
+    if !base.is_dir() {
+        return;
+    }
+    let tag = format!(
+        "chat-scope-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let grant_a = base.join(format!("{tag}-a"));
+    let grant_b = base.join(format!("{tag}-b"));
+    let third = base.join(format!("{tag}-third"));
+    for dir in [&grant_a, &grant_b, &third] {
+        std::fs::create_dir_all(dir).expect("create grant test dir");
+    }
+    let _cleanup_a = TempDir(grant_a.clone());
+    let _cleanup_b = TempDir(grant_b.clone());
+    let _cleanup_third = TempDir(third.clone());
+    let a = grant_a.to_string_lossy().to_string();
+    let b = grant_b.to_string_lossy().to_string();
+    let other = third.to_string_lossy().to_string();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let check = |session_id: String, own: String, other: String, third: String, barrier: Arc<Barrier>| {
+        let mut session = session_at("/var/tmp/project", "You are a test.");
+        session.id = session_id.clone();
+        session.permissions = permissions::default_session_rules(&session.cwd);
+        std::thread::spawn(move || {
+            let grants = [AccessGrant::write(&own)];
+            let policy = crate::turn::policy_for_grants(&session, &grants);
+            barrier.wait();
+            assert_eq!(
+                policy
+                    .allows(&Action::write_file(format!("{own}/x")))
+                    .unwrap(),
+                Verdict::Allowed,
+                "own grant must stay usable in {session_id}"
+            );
+            assert_eq!(
+                policy
+                    .allows(&Action::write_file(format!("{other}/x")))
+                    .unwrap(),
+                Verdict::Denied,
+                "the sibling's grant leaked into {session_id}"
+            );
+            assert_eq!(
+                policy
+                    .allows(&Action::write_file(format!("{third}/x")))
+                    .unwrap(),
+                Verdict::Denied,
+                "an unrelated path leaked into {session_id}"
+            );
+            assert!(
+                !crate::turn::list_dir_needs_access_with_grants(
+                    &session,
+                    &serde_json::json!({"path": own}),
+                    &grants
+                ),
+                "own grant should already cover list_dir"
+            );
+            assert!(
+                crate::turn::list_dir_needs_access_with_grants(
+                    &session,
+                    &serde_json::json!({"path": other}),
+                    &grants
+                ),
+                "the sibling's directory must still need access"
+            );
+        })
+    };
+    let first = check("session-a".to_string(), a.clone(), b.clone(), other.clone(), Arc::clone(&barrier));
+    let second = check("session-b".to_string(), b, a, other, Arc::clone(&barrier));
+    first.join().expect("policy thread a");
+    second.join().expect("policy thread b");
+}
+
+#[test]
 fn turn_grants_merge_session_and_project_access_by_path() {
     use permissions::AccessGrant;
 

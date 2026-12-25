@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 use todo::{TodoApi, TodoFilter, todo_api};
 
 mod admin;
+mod agent_jobs;
 mod background;
 mod context;
 mod decisions;
@@ -87,13 +88,20 @@ pub fn list_background_jobs_for(owner: &str) -> Vec<background::BackgroundJobVie
     background::list_jobs_for(owner)
 }
 pub use background::set_job_listener as set_background_job_listener;
+pub use agent_jobs::{
+    AGENT_TERMINAL_TTL, AgentCancel, AgentOutcome, AgentOutcomeKind, AgentState,
+    MAX_AGENT_JOBS_PER_OWNER, MAX_AGENT_JOBS_PROCESS, MAX_TERMINAL_AGENT_JOBS_PER_OWNER,
+    agent_cancel_requested, complete_agent_job, mark_agent_started, release_agent_reservation,
+    reserve_agent_job, update_agent_progress,
+};
 pub use decisions::with_decision_owner;
 pub use disabled::{disabled_tools, is_tool_disabled, set_disabled_tools};
 pub use memory::{set_memory_roots, set_system_memory_root};
 pub use semantic::{SemanticConfig, configure_semantic, semantic_config};
 pub use spec::{
-    SUBAGENT_EXCLUDED_TOOLS, SubagentScope, ToolSpec, subagent_tools, subagent_tools_scoped,
-    subagent_tools_with, tools,
+    BACKGROUND_SUBAGENT_TOOLS, SUBAGENT_EXCLUDED_TOOLS, SubagentScope, ToolSpec,
+    background_subagent_tools, background_subagent_tools_with, subagent_tools,
+    subagent_tools_scoped, subagent_tools_with, tools,
 };
 pub use todos::with_todo_owner;
 

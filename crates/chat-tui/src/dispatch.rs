@@ -690,8 +690,10 @@ async fn run_agent_activation(
             // transcript has to show its span again.
             chat.push_compacted_boundary();
             // An agent with a different provider/model starts a new session, which
-            // also gets its own TODO owner.
+            // also gets its own TODO owner. The session being left loses its active
+            // background jobs; the new one is not cleared.
             if chat.row().id != previous {
+                tools::clear_background_session(&previous);
                 chat.reset_session_scoped_state();
             }
             // A new session may have a different window; reseed without warning.

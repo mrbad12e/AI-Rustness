@@ -93,6 +93,26 @@ fn scoped_grants() -> Option<GrantSnapshot> {
     SCOPED_GRANTS.with(|cell| cell.borrow().clone())
 }
 
+/// The grant snapshot in force for the current call: the scoped snapshot when one
+/// is installed, otherwise the process-wide pair for compatibility callers.
+///
+/// Shell paths capture this once and pass the installed list to
+/// [`SandboxedCommand::new_with_grants`], so construction and validation use the
+/// same snapshot.
+pub fn current_grants() -> GrantSnapshot {
+    if let Some(snapshot) = scoped_grants() {
+        return snapshot;
+    }
+    let persistent = persistent_grants_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    GrantSnapshot {
+        installed: access_grants(),
+        persistent,
+    }
+}
+
 /// Replaces the process-wide grant set for direct callers. A turn no longer
 /// installs its grants here: it passes a [`GrantSnapshot`] through
 /// `tools::execute_tool_in`. Kept as the compatibility path for tests and for
@@ -1088,7 +1108,13 @@ pub fn run_command_with_timeout(
     args: &[impl AsRef<str>],
     timeout: Duration,
 ) -> io::Result<String> {
-    let cmd = SandboxedCommand::new(command, args)?;
+    let grants = current_grants().installed;
+    let cmd = SandboxedCommand::new_with_grants(
+        command,
+        args,
+        ResourceLimits::from_env(),
+        grants,
+    )?;
     cmd.with_timeout(timeout).run()
 }
 

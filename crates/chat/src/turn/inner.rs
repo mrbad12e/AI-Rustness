@@ -68,6 +68,15 @@ pub(super) async fn run_turn_inner<'a>(
     // not to the process. Capture them once for this turn and pass the snapshot to
     // the policy and to every tool call, so a concurrent turn cannot replace or
     // restore the list this one is using.
+    // One gate decides both whether this turn advertises the `background` parameter
+    // on `subagent` and whether a raw argument may use it. It is computed once from
+    // the turn mode, the root-session check and the `/init` flag.
+    let turn_mode = crate::turn_mode();
+    let background_allowed = turn_mode.interactive
+        && turn_mode.background_subagents
+        && session.parent_id.is_empty()
+        && crate::subagent::current_depth() == 0
+        && !init;
     let mut installed_grants = turn_grants(session);
     // The subset that outlives the turn: the session row and the user's project
     // approvals, but *not* a one-turn `y` answer. `background_exec` reads this to
@@ -95,6 +104,27 @@ pub(super) async fn run_turn_inner<'a>(
             {
                 offered.push(spec);
             }
+        }
+    }
+    // A turn that cannot launch a background job does not advertise the opt-in
+    // parameter either; enforcement in `delegate` uses the same `background_allowed`.
+    for spec in offered.iter_mut() {
+        if spec.name.as_ref() != SUBAGENT_TOOL {
+            continue;
+        }
+        if background_allowed {
+            spec.description = std::borrow::Cow::Owned(format!(
+                "{} When background delegation is available in this turn, set `background: true` \
+                 together with the explicit `scope: 'repo'` lane to start a read-only background \
+                 job and return a receipt at once; collect the job with background_poll.",
+                spec.description
+            ));
+        } else if let Some(props) = spec
+            .parameters
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+        {
+            props.remove("background");
         }
     }
     // The tool specs are handed to the dialect as-is; each converts them into its own
@@ -825,15 +855,26 @@ pub(super) async fn run_turn_inner<'a>(
             // The second half is the `read_image` payload, if this call produced one. A
             // tool returns a string, so the bytes travel out of band and the runner below
             // appends them as a user part: see `docs/images.md`.
-            let (result, image) = if delegated {
-                (
-                    Box::pin(delegate(
-                        client, options, session, api_key, store, observer, &args, tool_names,
-                        cancel, approval, exploring,
-                    ))
-                    .await,
-                    None,
-                )
+            let (result, image, start_gate) = if delegated {
+                match Box::pin(delegate(
+                    client,
+                    options,
+                    session,
+                    api_key,
+                    store,
+                    observer,
+                    &args,
+                    tool_names,
+                    cancel,
+                    approval,
+                    exploring,
+                    background_allowed,
+                ))
+                .await
+                {
+                    Ok(outcome) => (Ok(outcome.text), None, outcome.gate),
+                    Err(error) => (Err(error), None, None),
+                }
             } else if is_mcp {
                 // An MCP call is awaited for the same reason a delegation is:
                 // `execute_tool` is synchronous and runs on a blocking worker with no
@@ -862,6 +903,7 @@ pub(super) async fn run_turn_inner<'a>(
                             }
                         }
                     },
+                    None,
                     None,
                 )
             } else {
@@ -909,10 +951,11 @@ pub(super) async fn run_turn_inner<'a>(
                 })
                 .await
                 {
-                    Ok(pair) => pair,
-                    Err(error) => (Err(format!("tool task failed: {}", error)), None),
+                    Ok((result, image)) => (result, image, None),
+                    Err(error) => (Err(format!("tool task failed: {}", error)), None, None),
                 }
             };
+            let mut start_gate = start_gate;
             let hint = guidance.hint(&call.function.name, &args, result.as_deref());
             let is_error = result.is_err();
             let mut result_str = match result {
@@ -986,6 +1029,12 @@ pub(super) async fn run_turn_inner<'a>(
                 &NewMessage::tool(&call.id, &call.function.name, &result_str, is_error),
             )?;
             *next_seq += 1;
+            // The receipt is durable now; release the gated background worker. A
+            // failed append returned above and dropped the gate, aborting the worker
+            // and freeing its reservation.
+            if let Some(gate) = start_gate.take() {
+                gate.release();
+            }
 
             let init_error =
                 (exploring && is_error).then(|| format!("/init stopped: {result_str}"));
@@ -1060,6 +1109,12 @@ pub(super) async fn run_turn_inner<'a>(
 /// a nested request error — becomes an `Err`, which `run_turn_inner` records as an
 /// ordinary `[tool error: subagent]` row so the parent model can correct the request.
 /// Ending the parent's turn instead would lose the work already done in it.
+pub(super) struct DelegateOutcome {
+    text: String,
+    gate: Option<crate::background::BackgroundGate>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn delegate(
     client: &Client,
     options: &SessionOptions,
@@ -1072,7 +1127,8 @@ pub(super) async fn delegate(
     cancel: &CancelToken,
     approval: ApprovalFlow<'_>,
     require_findings: bool,
-) -> Result<String, String> {
+    background_allowed: bool,
+) -> Result<DelegateOutcome, String> {
     let request =
         crate::subagent::SubagentRequest::parse(args).map_err(|error| format!("{:#}", error))?;
     observer.info(&format!(
@@ -1088,6 +1144,30 @@ pub(super) async fn delegate(
             format!(": {}", request.task)
         }
     ));
+    if request.background {
+        let launch = crate::background::launch(
+            options,
+            session,
+            api_key,
+            store,
+            tool_names,
+            &request,
+            background_allowed,
+            require_findings,
+        )?;
+        observer.info(&format!(
+            "background sub-agent '{}' accepted; poll for its report",
+            if request.agent.is_empty() {
+                "sub-agent"
+            } else {
+                request.agent.as_str()
+            }
+        ));
+        return Ok(DelegateOutcome {
+            text: launch.receipt,
+            gate: Some(launch.gate),
+        });
+    }
     // `/init` grants the explorer only repository inspection tools, even if the
     // installed persona would normally be allowed to write.
     let read_only;
@@ -1126,5 +1206,8 @@ pub(super) async fn delegate(
         report.session_id,
         report.diagnostics.lines().next().unwrap_or_default(),
     ));
-    Ok(text)
+    Ok(DelegateOutcome {
+        text,
+        gate: None,
+    })
 }

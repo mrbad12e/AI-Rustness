@@ -21,6 +21,7 @@
 
 use super::*;
 
+use permissions::AccessGrant;
 use std::cell::RefCell;
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -501,7 +502,7 @@ impl Job {
     /// The one-line row the session listing prints.
     fn summary_line(&self) -> String {
         format!(
-            "- {} {} after {} — `{}` → {}\n",
+            "- {} shell {} after {} — `{}` → {}\n",
             self.id,
             self.state.label(),
             self.elapsed_label(),
@@ -511,23 +512,71 @@ impl Job {
     }
 }
 
-/// Every job this process has started, keyed by nothing but its owner field.
-struct Jobs(Vec<Job>);
+/// Every shell job this process has started, keyed by nothing but its owner field,
+/// plus the shell-start reservations that passed admission but have not spawned yet.
+struct Jobs {
+    entries: Vec<Job>,
+    pending: std::collections::HashMap<String, usize>,
+    /// Incremented when a session is cleared, so a launch admitted before the
+    /// clear cannot register its job afterwards and recreate a cleared entry.
+    generations: std::collections::HashMap<String, u64>,
+}
 
 impl Jobs {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            pending: std::collections::HashMap::new(),
+            generations: std::collections::HashMap::new(),
+        }
+    }
+
+    fn generation_for(&self, owner: &str) -> u64 {
+        self.generations.get(owner).copied().unwrap_or(0)
+    }
+
     fn push(&mut self, job: Job) {
-        self.0.push(job);
+        self.entries.push(job);
     }
 
     fn running_count(&self, owner: &str) -> usize {
-        self.0
+        self.entries
             .iter()
             .filter(|job| job.owner == owner && job.state.is_running())
             .count()
     }
 
+    fn pending_for(&self, owner: &str) -> usize {
+        self.pending.get(owner).copied().unwrap_or(0)
+    }
+
+    /// Reserves one shell slot for an owner, counting starts still waiting to spawn.
+    /// Returns the session generation that the reservation belongs to.
+    fn reserve_shell(&mut self, owner: &str) -> Result<u64, String> {
+        self.reap();
+        let running = self.running_count(owner) + self.pending_for(owner);
+        if running >= MAX_BACKGROUND_JOBS {
+            return Err(format!(
+                "background_exec: {running} background jobs already running (limit \
+				 {MAX_BACKGROUND_JOBS}). Poll one with background_poll, stop one with background_kill, \
+				 or run this one in the foreground with bash."
+            ));
+        }
+        *self.pending.entry(owner.to_string()).or_insert(0) += 1;
+        Ok(self.generation_for(owner))
+    }
+
+    fn release_pending(&mut self, owner: &str) {
+        if let Some(count) = self.pending.get_mut(owner) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.pending.remove(owner);
+            }
+        }
+    }
+
     fn for_owner(&self, owner: &str) -> Vec<&Job> {
-        self.0.iter().filter(|job| job.owner == owner).collect()
+        self.entries.iter().filter(|job| job.owner == owner).collect()
     }
 
     fn ids_for(&self, owner: &str) -> Vec<String> {
@@ -538,14 +587,14 @@ impl Jobs {
     }
 
     fn position(&self, id: &str, owner: &str) -> Option<usize> {
-        self.0
+        self.entries
             .iter()
             .position(|job| job.owner == owner && job.id == id)
     }
 
     fn get_mut(&mut self, id: &str, owner: &str) -> Option<&mut Job> {
         let index = self.position(id, owner)?;
-        self.0.get_mut(index)
+        self.entries.get_mut(index)
     }
 
     /// Adds a still-unnamed job, then gives it the id after the push.
@@ -555,12 +604,12 @@ impl Jobs {
     /// is refused (the concurrency limit), or `bg1` would go missing every time a fifth
     /// job was attempted.
     fn push_unnamed(&mut self, job: Job) {
-        self.0.push(job);
+        self.entries.push(job);
     }
 
     /// Names the job just added by `id`.
     fn name_last(&mut self, id: &str) {
-        if let Some(job) = self.0.last_mut() {
+        if let Some(job) = self.entries.last_mut() {
             job.id = id.to_string();
         }
     }
@@ -579,7 +628,7 @@ impl Jobs {
     /// here — the next poll reports it, so the final output of a job is never thrown
     /// away by the reap that noticed the exit.
     fn reap(&mut self) {
-        for job in self.0.iter_mut() {
+        for job in self.entries.iter_mut() {
             if !job.state.is_running() {
                 continue;
             }
@@ -605,12 +654,14 @@ impl Jobs {
     /// TUI's `/new` and session switch for the same reason `TodoApi::clear` is: a job
     /// started in one session must not answer a poll in another.
     fn clear_owner(&mut self, owner: &str) {
-        for job in self.0.iter_mut() {
+        *self.generations.entry(owner.to_string()).or_insert(0) += 1;
+        for job in self.entries.iter_mut() {
             if job.owner == owner && job.state.is_running() {
                 job.stop(State::Killed);
             }
         }
-        self.0.retain(|job| job.owner != owner);
+        self.entries.retain(|job| job.owner != owner);
+        self.pending.remove(owner);
     }
 }
 
@@ -628,47 +679,81 @@ pub fn set_job_listener(listener: Option<JobListener>) {
         .unwrap_or_else(|p| p.into_inner()) = listener;
 }
 
-fn notify_finished(jobs: &mut Jobs) {
+/// Marks newly terminal shell jobs as announced and returns their messages. The
+/// caller must deliver them after releasing the registry lock.
+fn pending_finished(jobs: &mut Jobs) -> Vec<String> {
     let listener = job_listener_slot()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
-    let Some(listener) = listener else {
-        return;
-    };
-    for job in &mut jobs.0 {
+    if listener.is_none() {
+        return Vec::new();
+    }
+    let mut messages = Vec::new();
+    for job in &mut jobs.entries {
         if job.notified || job.state.is_running() {
             continue;
         }
         job.notified = true;
-        let message = format!(
+        messages.push(format!(
             "Background job {} finished: {} — `{}`. Full output: {}",
             job.id,
             job.state.label(),
             job.command,
             job.log
-        );
+        ));
+    }
+    messages
+}
+
+/// True when a listener is installed, so pending notifications are only marked
+/// delivered when someone can actually receive them.
+pub(super) fn listener_installed() -> bool {
+    job_listener_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_some()
+}
+
+/// Delivers one notification to the installed listener, outside every registry lock.
+pub(super) fn emit_notification(message: String) {
+    let listener = job_listener_slot()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if let Some(listener) = listener {
         listener(message);
     }
+}
+
+/// Reaps shell and agent jobs and delivers notifications outside the locks.
+pub(super) fn reap_and_notify_all() {
+    let messages = {
+        let mut jobs = lock_jobs();
+        jobs.reap();
+        pending_finished(&mut jobs)
+    };
+    for message in messages {
+        emit_notification(message);
+    }
+    super::agent_jobs::reap_and_notify();
 }
 
 fn jobs_slot() -> &'static Mutex<Jobs> {
     static JOBS: OnceLock<Mutex<Jobs>> = OnceLock::new();
     JOBS.get_or_init(|| {
         start_completion_monitor();
-        Mutex::new(Jobs(Vec::new()))
+        Mutex::new(Jobs::new())
     })
 }
 
-fn start_completion_monitor() {
+pub(super) fn start_completion_monitor() {
     static MONITOR: OnceLock<()> = OnceLock::new();
     MONITOR.get_or_init(|| {
         std::thread::spawn(|| {
             loop {
                 std::thread::sleep(Duration::from_millis(500));
-                let mut jobs = lock_jobs();
-                jobs.reap();
-                notify_finished(&mut jobs);
+                reap_and_notify_all();
             }
         });
     });
@@ -837,7 +922,7 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn validate_workdir(workdir: &str) -> Result<String, String> {
+fn validate_workdir(workdir: &str, grants: &[AccessGrant]) -> Result<String, String> {
     let workdir = workdir.trim();
     if workdir.is_empty() {
         return Ok(String::new());
@@ -850,7 +935,6 @@ fn validate_workdir(workdir: &str) -> Result<String, String> {
             path.display()
         ));
     }
-    let grants = sandbox::access_grants();
     let launch = std::env::current_dir()
         .ok()
         .and_then(|p| p.canonicalize().ok());
@@ -875,7 +959,8 @@ pub fn run_bash_in(
     escalate_after: Option<Duration>,
     workdir: &str,
 ) -> String {
-    let workdir = match validate_workdir(workdir) {
+    let grants = sandbox::current_grants();
+    let workdir = match validate_workdir(workdir, &grants.installed) {
         Ok(path) => path,
         Err(error) => return format!("[tool error: bash] {error}"),
     };
@@ -891,7 +976,12 @@ pub fn run_bash_in(
     let _in_flight = InFlight::begin();
     let epoch = next_epoch();
     let started = Instant::now();
-    let mut sandboxed = match sandbox::SandboxedCommand::new("bash", &["-c", &command]) {
+    let mut sandboxed = match sandbox::SandboxedCommand::new_with_grants(
+        "bash",
+        &["-c", &command],
+        sandbox::ResourceLimits::from_env(),
+        grants.installed,
+    ) {
         Ok(sandboxed) => sandboxed,
         Err(error) => return format!("[tool error: bash] {error}"),
     };
@@ -967,7 +1057,7 @@ pub fn run_bash_in(
                 // The report below is about to name this file, so it has to hold what
                 // the call already collected before the model can look. Losing that
                 // would defeat the point of the replay.
-                if let Some(job) = jobs.0.last_mut() {
+                if let Some(job) = jobs.entries.last_mut() {
                     job.archive_replay();
                 }
             }
@@ -1081,7 +1171,7 @@ fn tail_chars(text: &str, max: usize) -> &str {
 }
 
 /// `1m 03s`-style elapsed time.
-fn elapsed_label(elapsed: Duration) -> String {
+pub(super) fn elapsed_label(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     if seconds < 60 {
         format!("{seconds}s")
@@ -1108,12 +1198,46 @@ pub fn start(command: &str, log: &str) -> Result<String, String> {
     start_in(command, log, "")
 }
 
+/// Holds one shell-quota slot between admission and the atomic registration of the
+/// spawned job. Dropping it without `commit` frees the slot after a failed launch.
+struct ShellReservation {
+    owner: String,
+    generation: u64,
+    committed: bool,
+}
+
+impl ShellReservation {
+    fn commit(mut self, mut job: Job) {
+        let mut jobs = lock_jobs();
+        jobs.release_pending(&self.owner);
+        if jobs.generation_for(&self.owner) == self.generation {
+            jobs.push(job);
+        } else {
+            // The session was cleared while this launch was spawning. Stop the
+            // child instead of recreating an entry for the cleared session.
+            job.stop(State::Killed);
+        }
+        self.committed = true;
+    }
+}
+
+impl Drop for ShellReservation {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut jobs = lock_jobs();
+        jobs.release_pending(&self.owner);
+    }
+}
+
 pub fn start_in(command: &str, log: &str, workdir: &str) -> Result<String, String> {
     let command = command.trim();
     if command.is_empty() {
         return Err("background_exec: 'command' must not be empty".to_string());
     }
-    let workdir = validate_workdir(workdir)?;
+    let grants = sandbox::current_grants();
+    let workdir = validate_workdir(workdir, &grants.installed)?;
     let command = if workdir.is_empty() {
         command.to_string()
     } else {
@@ -1133,11 +1257,11 @@ pub fn start_in(command: &str, log: &str, workdir: &str) -> Result<String, Strin
 
     // Only directory grants that survive this turn. A one-turn approval is enough for
     // `bash`, which finishes inside the turn, but a job keeps its mounts for as long as it runs.
-    let (installed, persistent) = sandbox::access_grants_with_persistence();
-    let transient: Vec<&str> = installed
+    let transient: Vec<&str> = grants
+        .installed
         .iter()
         .filter(|grant| !grant.network)
-        .filter(|grant| !persistent.iter().any(|kept| kept.covers(grant)))
+        .filter(|grant| !grants.persistent.iter().any(|kept| kept.covers(grant)))
         .map(|grant| grant.path.as_str())
         .collect();
     if !transient.is_empty() {
@@ -1150,27 +1274,29 @@ pub fn start_in(command: &str, log: &str, workdir: &str) -> Result<String, Strin
     }
 
     let owner = BackgroundOwnerGuard::current();
-    {
+    reap_and_notify_all();
+    let reservation = {
         let mut jobs = lock_jobs();
-        jobs.reap();
-        notify_finished(&mut jobs);
-        let running = jobs.running_count(&owner);
-        if running >= MAX_BACKGROUND_JOBS {
-            return Err(format!(
-                "background_exec: {running} background jobs already running (limit \
-				 {MAX_BACKGROUND_JOBS}). Poll one with background_poll, stop one with background_kill, \
-				 or run this one in the foreground with bash."
-            ));
+        let generation = jobs.reserve_shell(&owner)?;
+        ShellReservation {
+            owner: owner.clone(),
+            generation,
+            committed: false,
         }
-    }
+    };
 
     // Capture the command's complete output in the managed log as well as in the job's
     // bounded in-memory stream. Quote the path because callers may supply spaces or
     // shell metacharacters.
     let shell_quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
     let logged_command = format!("{{ {command}; }} >> {} 2>&1", shell_quote(log));
-    let mut sandboxed = sandbox::SandboxedCommand::new("bash", &["-c", &logged_command])
-        .map_err(|error| format!("background_exec: the sandbox is unavailable: {error}"))?;
+    let mut sandboxed = sandbox::SandboxedCommand::new_with_grants(
+        "bash",
+        &["-c", &logged_command],
+        sandbox::ResourceLimits::from_env(),
+        grants.installed,
+    )
+    .map_err(|error| format!("background_exec: the sandbox is unavailable: {error}"))?;
     if !workdir.is_empty() {
         sandboxed.set_workdir(std::path::Path::new(&workdir));
     }
@@ -1179,8 +1305,7 @@ pub fn start_in(command: &str, log: &str, workdir: &str) -> Result<String, Strin
         .map_err(|error| format!("background_exec: could not start `{command}`: {error}"))?;
 
     let id = next_id();
-    let mut jobs = lock_jobs();
-    jobs.push(Job::new(id.clone(), owner, &command, log, child));
+    reservation.commit(Job::new(id.clone(), owner, &command, log, child));
     Ok(id)
 }
 
@@ -1200,8 +1325,7 @@ pub fn started_message(id: &str, log: &str) -> String {
     )
 }
 
-fn unknown_id(tool: &str, id: &str, jobs: &Jobs, owner: &str) -> String {
-    let known = jobs.ids_for(owner);
+fn unknown_id_known(tool: &str, id: &str, known: &[String]) -> String {
     if known.is_empty() {
         format!(
             "{tool}: no job '{id}'; this session has no background jobs (call background_exec first)"
@@ -1214,9 +1338,24 @@ fn unknown_id(tool: &str, id: &str, jobs: &Jobs, owner: &str) -> String {
     }
 }
 
+fn agent_summary(row: &super::agent_jobs::AgentJobRow) -> String {
+    let steps = match row.steps {
+        Some(steps) => format!(" · {steps} tool call(s) so far"),
+        None => String::new(),
+    };
+    format!(
+        "- {} agent {} {} after {}{}\n",
+        row.id, row.label, row.status, row.age, steps
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackgroundJobView {
     pub id: String,
+    /// "shell" for `background_exec` and adopted jobs, "agent" for background subagents.
+    pub kind: String,
+    /// The command for shell jobs, or the agent persona label for agent jobs.
+    pub label: String,
     pub command: String,
     pub status: String,
     pub log: String,
@@ -1227,47 +1366,42 @@ pub fn list_jobs() -> Vec<BackgroundJobView> {
 }
 
 pub fn list_jobs_for(owner: &str) -> Vec<BackgroundJobView> {
-    let mut jobs = lock_jobs();
-    jobs.reap();
-    notify_finished(&mut jobs);
-    jobs.for_owner(owner)
-        .into_iter()
-        .map(|job| BackgroundJobView {
-            id: job.id.clone(),
-            command: job.command.clone(),
-            status: job.state.label(),
-            log: job.log.clone(),
-        })
-        .collect()
+    let (mut views, messages) = {
+        let mut jobs = lock_jobs();
+        jobs.reap();
+        let messages = pending_finished(&mut jobs);
+        let views: Vec<BackgroundJobView> = jobs
+            .for_owner(owner)
+            .into_iter()
+            .map(|job| BackgroundJobView {
+                id: job.id.clone(),
+                kind: "shell".to_string(),
+                label: job.command.clone(),
+                command: job.command.clone(),
+                status: job.state.label(),
+                log: job.log.clone(),
+            })
+            .collect();
+        (views, messages)
+    };
+    for message in messages {
+        emit_notification(message);
+    }
+    for row in super::agent_jobs::list_for(owner) {
+        views.push(BackgroundJobView {
+            id: row.id,
+            kind: "agent".to_string(),
+            label: row.label,
+            command: String::new(),
+            status: row.status,
+            log: String::new(),
+        });
+    }
+    views
 }
 
-/// Reports one job, or every job in this session when `id` is empty.
-///
-/// A poll is also what advances the job's state, so the report always reflects an exit
-/// that has already happened rather than one the next call will notice.
-pub fn poll(id: &str) -> Result<String, String> {
-    let owner = BackgroundOwnerGuard::current();
-    let id = id.trim();
-    let mut jobs = lock_jobs();
-    jobs.reap();
-    notify_finished(&mut jobs);
-
-    if id.is_empty() {
-        let visible = jobs.for_owner(&owner);
-        if visible.is_empty() {
-            return Ok("No background jobs in this session.".to_string());
-        }
-        let mut report = String::from("Background jobs in this session:\n");
-        for job in visible {
-            report.push_str(&job.summary_line());
-        }
-        return Ok(report);
-    }
-
-    let Some(job) = jobs.get_mut(id, &owner) else {
-        return Err(unknown_id("background_poll", id, &jobs, &owner));
-    };
-
+/// Formats one shell job's poll report and advances its output window.
+fn shell_poll_report(job: &mut Job) -> String {
     // Order matters. `take_replayed` first: the replay is a snapshot of what the call
     // had collected, and the reader threads have been appending to the same buffers
     // since. Then `take_output` drains those buffers, and only then is the archive share
@@ -1325,39 +1459,115 @@ pub fn poll(id: &str) -> Result<String, String> {
 			BACKGROUND_TTL.as_secs() / 60
 		));
     }
-    Ok(report)
+    report
+}
+
+/// Reports one job, or every job in this session when `id` is empty.
+///
+/// A poll is also what advances the job's state, so the report always reflects an exit
+/// that has already happened rather than one the next call will notice.
+pub fn poll(id: &str) -> Result<String, String> {
+    let owner = BackgroundOwnerGuard::current();
+    let id = id.trim();
+    let mut shell_listing: Option<Vec<String>> = None;
+    let mut shell_report: Option<String> = None;
+    let mut shell_known: Vec<String> = Vec::new();
+    {
+        let mut jobs = lock_jobs();
+        jobs.reap();
+        let messages = pending_finished(&mut jobs);
+        if id.is_empty() {
+            shell_listing = Some(
+                jobs.for_owner(&owner)
+                    .into_iter()
+                    .map(|job| job.summary_line())
+                    .collect(),
+            );
+        } else if let Some(job) = jobs.get_mut(id, &owner) {
+            shell_report = Some(shell_poll_report(job));
+        } else {
+            shell_known = jobs.ids_for(&owner);
+        }
+        drop(jobs);
+        for message in messages {
+            emit_notification(message);
+        }
+    }
+
+    if let Some(shell_lines) = shell_listing {
+        let agent_rows = super::agent_jobs::list_for(&owner);
+        if shell_lines.is_empty() && agent_rows.is_empty() {
+            return Ok("No background jobs in this session.".to_string());
+        }
+        let mut report = String::from("Background jobs in this session:\n");
+        for line in shell_lines {
+            report.push_str(&line);
+        }
+        for row in &agent_rows {
+            report.push_str(&agent_summary(row));
+        }
+        return Ok(report);
+    }
+    if let Some(report) = shell_report {
+        return Ok(report);
+    }
+    if let Some(report) = super::agent_jobs::poll_agent(&owner, id) {
+        return Ok(report);
+    }
+    shell_known.extend(super::agent_jobs::ids_for(&owner));
+    Err(unknown_id_known("background_poll", id, &shell_known))
 }
 
 /// Kills one job's process group and reports what it had produced.
 pub fn kill(id: &str) -> Result<String, String> {
     let owner = BackgroundOwnerGuard::current();
     let id = id.trim();
-    let mut jobs = lock_jobs();
-    jobs.reap();
-    notify_finished(&mut jobs);
-
-    let Some(job) = jobs.get_mut(id, &owner) else {
-        return Err(unknown_id("background_kill", id, &jobs, &owner));
-    };
-    let was_running = job.state.is_running();
-    let (stdout, stderr) = job.take_output();
-    if was_running {
-        job.stop(State::Killed);
+    let mut found: Option<String> = None;
+    let mut shell_known: Vec<String> = Vec::new();
+    {
+        let mut jobs = lock_jobs();
+        jobs.reap();
+        let messages = pending_finished(&mut jobs);
+        if let Some(job) = jobs.get_mut(id, &owner) {
+            let was_running = job.state.is_running();
+            let (stdout, stderr) = job.take_output();
+            if was_running {
+                job.stop(State::Killed);
+            }
+            let report = format!("{} {}\n", job.id, job.state.label());
+            found = Some(output_sections(report, &stdout, &stderr, "last"));
+        } else {
+            shell_known = jobs.ids_for(&owner);
+        }
+        drop(jobs);
+        for message in messages {
+            emit_notification(message);
+        }
     }
-
-    let report = format!("{} {}\n", job.id, job.state.label());
-    Ok(output_sections(report, &stdout, &stderr, "last"))
+    if let Some(report) = found {
+        return Ok(report);
+    }
+    if let Some(report) = super::agent_jobs::kill_agent(&owner, id) {
+        return Ok(report);
+    }
+    shell_known.extend(super::agent_jobs::ids_for(&owner));
+    Err(unknown_id_known("background_kill", id, &shell_known))
 }
 
 /// Drops every job belonging to a session, killing the running ones.
 pub fn clear_session(owner: &str) {
     lock_jobs().clear_owner(owner);
+    for cancel in super::agent_jobs::clear_owner(owner) {
+        cancel();
+    }
 }
 
 /// The ids this session may address, newest last. Used by the tests and by
 /// `clear_session` callers that want to report what they dropped.
 pub fn session_ids(owner: &str) -> Vec<String> {
-    lock_jobs().ids_for(owner)
+    let mut ids = lock_jobs().ids_for(owner);
+    ids.extend(super::agent_jobs::ids_for(owner));
+    ids
 }
 
 /// Which tools the shell policy treats as running a command line.

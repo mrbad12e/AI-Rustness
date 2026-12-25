@@ -259,12 +259,13 @@ complete output is captured in a managed log.
 
 ### Background jobs
 
-`bash` accepts `background: true` and returns a job ID immediately. The optional
+`bash` accepts `background: true` and returns a job ID immediately (`bgN`). The optional
 `log` argument overrides its managed `.log` path. For long commands that can overlap
 other work, `workdir` selects another existing directory; it must be inside the launch
 directory, `/tmp`, or a writable directory grant. Background jobs send a one-time
 completion notification to the TUI and retain full output in the managed log. Use
-`background_poll` (omit `id` to list jobs) or `background_kill` as needed.
+`background_poll` (omit `id` to list jobs) or `background_kill` as needed. The same
+controls also cover background sub-agent jobs (`agN`), described below.
 
 - **the child is spawned by `SandboxedCommand`**, so background execution cannot
   drift from foreground `bash`: same sandbox argv, environment allowlist, home
@@ -292,27 +293,37 @@ completion notification to the TUI and retain full output in the managed log. Us
 - **45 minutes max** (`BACKGROUND_TTL`), killed on the poll that notices it. The
   report tells the model to hand the command and the log path to the user
   instead, because a job that long is a human's decision;
-- **four concurrent** per session (`MAX_BACKGROUND_JOBS`); bwrap sets no memory
-  or CPU ceiling of its own, so a model that could start sixteen builds (as the
-  TUI's `crates/shells` allows a human to) would be a way to exhaust the machine;
+- **four concurrent shell jobs** per session (`MAX_BACKGROUND_JOBS`); bwrap sets no
+  memory or CPU ceiling of its own, so a model that could start sixteen builds (as the
+  TUI's `crates/shells` allows a human to) would be a way to exhaust the machine.
+  Background sub-agents use separate owner and process caps, so they never consume
+  shell slots;
 - **full output is managed.** `bash` accepts `background: true` and starts a job
   immediately. It creates a managed `.log` under the temp directory; `log` may
   optionally override that path. The job still has a bounded output tail for polls;
   the log holds the complete stdout/stderr stream;
-- **leader-only.** The family is in `SUBAGENT_EXCLUDED_TOOLS`: a child runs
-  inside the leader's turn and reports back when it returns, so a job it left
-  would have nobody to poll it and would still be holding the parent's grants.
-  It is in `LOCAL_TOOLS`, never `WEB_TOOLS`, so a `repo` child could not pair a
-  poll with a fetch even if the exclusion were lifted;
-- **session-scoped** by `with_background_owner` (the `with_todo_owner` shape),
-  cleared by `clear_background_session` on the TUI's `/new` and session switch.
-  One session's id is not addressable from another.
-
-`background_poll` is the clock: there is no monitor thread. `reap` runs at the
-top of every `background_*` call, so an exit is noticed by the poll that reads it
-— and the reap deliberately does not drain the buffers, so the final output is
-still reported once instead of being discarded by the call that observed the
-exit.
+- **session-owned.** Foreground children exclude the family through
+  `SUBAGENT_EXCLUDED_TOOLS`; background children get only their documented read-only
+  allowlist plus the poll/kill controls, with no launcher, so they cannot start jobs
+  or address the leader's owner-scoped jobs. It is in `LOCAL_TOOLS`, never
+  `WEB_TOOLS`, so a `repo` child could not pair a poll with a fetch;
+- **two kinds, separate quotas.** Shell jobs keep `bgN` IDs, four-running-per-session
+  cap, logs and adoption behavior. Background sub-agent jobs use `agN` IDs, cap two
+  active jobs per owner and four active agent jobs per process, keep a bounded
+  terminal report for 30 minutes (max eight terminal entries per owner), and expire
+  after 45 minutes. List rows include `kind` (`shell` or `agent`) and a label, and
+  `background_poll` by ID returns a stable bounded report without running the model
+  again;
+- **session-scoped** by `with_background_owner` (the `with_todo_owner` shape) and
+  cleared by `clear_background_session` on session reset, switch, agent replacement
+  and interactive exit. One session's id is not addressable from another; a poll or
+  kill with a foreign or unknown ID reveals nothing about the job;
+- **notifications outside the lock.** A per-side reaper notices exits and expiry on
+  every `background_*` call, and a 500 ms monitor also reaps both kinds. The reaper does
+  not drain shell buffers, so the final output is still reported once by the poll that
+  reads it. Agent cancellation callbacks and listener notifications run
+  after the registry lock is released; shell kill/clear retains its existing synchronous
+  child handling, and joins stay outside the lock.
 
 > **Not reused: `crates/shells`.** It is the right shape (`start`/`poll`/`kill`,
 > bounded tail, outlives the turn) but it is deliberately unsandboxed — "these
@@ -634,11 +645,20 @@ through `OnceLock`s set once at startup:
 | `set_memory_roots(project, home)` | `MEMORY_ROOTS` | `src/main.rs:701` | `memory_*` |
 | `set_system_memory_root(dir)` | `SYSTEM_MEMORY_ROOT` | `src/main.rs:702` | `memory_*` (machine-wide, read-only) |
 | `configure_semantic(config)` | `semantic::CONFIG` | `app::semantic::install` | `semantic_search` |
-| `sandbox::set_access_grants` / `add_access_grant` | `ACCESS_GRANTS` | `chat::run_turn` | `bash`, `request_access` (directory grants only) |
+| `sandbox::with_grant_scope` / `ToolContext` | thread-local tool context | `chat::turn` per tool call | `execute_tool_in`, `bash`, background jobs (directory grants only) |
+| `sandbox::set_access_grants` / `add_access_grant` | `ACCESS_GRANTS` | tests and direct callers | compatibility path when no scoped context is installed |
 
 Each setter returns `bool`, and **only the first call takes effect**. That is a
 feature for tests — one test cannot redirect another mid-run — and a constraint
 to remember: you cannot repoint the database or the memory roots at runtime.
+
+A turn captures its directory grants once into a `GrantSnapshot` and passes a
+`ToolContext` to `tools::execute_tool_in`, which installs the grants and the
+owner/label/note/swarm scopes for one synchronous call. An empty snapshot stays
+empty and does not fall back to the ambient registry. The scope is thread-local:
+it does not cross an `.await`, and a `spawn_blocking` worker must call
+`execute_tool_in` on its own thread to see the same context. Direct callers still
+use `execute_tool(name, args)` with the ambient registry.
 
 `knowledge_store()` opens a **fresh connection per call** rather than sharing
 one, because tools run inside `spawn_blocking` and `store::Store` is not `Sync`.
@@ -747,14 +767,18 @@ the model can act on, the way `str_replace`'s diagnoses do.
 - `crates/tools/src/{file,search,web,todos,knowledge,memory}.rs` — the tool
   families: files and `str_replace`, directory/search tools, web fetch/search,
   `todo_*`, `recall`/`note_*`, `memory_*`.
-- `crates/tools/src/sandbox.rs` — `SandboxedCommand`, `run_command`, the grant
-  registry (`set_access_grants`, `add_access_grant`, `access_grants`,
+- `crates/tools/src/sandbox.rs` — `SandboxedCommand` (`new_with_grants` for an
+  explicit snapshot), `run_command`, `GrantSnapshot` and the grant registry
+  (`with_grant_scope`, `set_access_grants`, `add_access_grant`, `access_grants`,
   `ordered_grants`), `grant_directory`, the bwrap and seatbelt profiles,
   `COMMAND_TIMEOUT`.
+- `crates/tools/src/context.rs` — `ToolContext` and `execute_tool_in`, the
+  explicit per-call grants and identity entry point.
 - `crates/tools/test/tools.rs` — unit tests. `crates/tools/tests/web_fetch.rs` —
   the HTTP integration test.
 - `crates/chat/src/turn/inner.rs` — calls `tools()` to build the request, calls
-  `execute_tool` via `spawn_blocking`, maps tool names to permission actions.
+  `execute_tool_in` via `spawn_blocking` with the turn's `ToolContext`, maps tool
+  names to permission actions.
 - `crates/permissions/src/rules/` — the rules that gate each tool (`action.rs`,
   `rule.rs`, `policy.rs`, `command.rs`, `defaults.rs`, `grant.rs`).
 - `crates/store/src/{notes,memory,dream,recall}.rs` — what the knowledge tools

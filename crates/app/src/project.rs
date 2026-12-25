@@ -150,6 +150,10 @@ pub struct ProjectConfig {
     /// endpoint URL remain in `credential/config.json`; this section never stores a key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm: Option<SwarmSetting>,
+    /// Experimental background sub-agent delegation. Off unless config sets it true;
+    /// only explicit interactive root sessions honour it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_subagents: Option<bool>,
 }
 
 /// The `[swarm]` configuration section.
@@ -533,6 +537,9 @@ impl ProjectConfig {
         }
         if !other.fallback.is_empty() {
             self.fallback = other.fallback;
+        }
+        if other.background_subagents.is_some() {
+            self.background_subagents = other.background_subagents;
         }
     }
 }

@@ -14,3 +14,4 @@ permissions = { path = "../permissions" }
 reqwest.workspace = true
 store = { path = "../store" }
 decision = { path = "../decision" }
+tools = { path = "../tools" }

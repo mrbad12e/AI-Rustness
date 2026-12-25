@@ -203,7 +203,7 @@ pub fn tools() -> &'static [ToolSpec] {
 			ToolSpec::new(
 				"subagent",
 				"Delegate one self-contained task to a sub-agent and get its report back. The sub-agent runs its own session with its own tool loop (so it can read, edit, and run commands itself) and returns only its final answer, keeping its exploration out of this conversation's context. Use it when the task means reading many files or producing a focused summary; do the work yourself when it is a single edit. Every sub-agent edit or command is checked against the rules of the agent it runs as, and a rule this session denies stays denied. `agent` is required and must name an installed agent. Use `list_subagents` to see available names. `scope` keeps lanes apart: 'repo' for code exploration, review, and edits (no web), 'web' for external research (no local files or shell), 'all' when a task genuinely needs both. Every child keeps the knowledge tools (`recall`, `note_*`, `memory_*`) and `todo_*`; notes are tagged with this delegation run, so the leader and sibling sub-agents can share findings with `note_search` scope 'run'. Sub-agents cannot delegate further, and this call waits for the report.",
-				json!({"type":"object","properties":{"task":{"type":"string","description":"The whole task as a self-contained prompt: what to find, change, or report, and what the answer should look like. The sub-agent sees none of this conversation."},"agent":{"type":"string","description":"Installed agent to run as, e.g. 'explorer'. Its system prompt is the sub-agent's instructions and its permission rules bound what it may do."},"scope":{"type":"string","enum":["all","repo","web"],"description":"Lane the child may work in. 'repo' keeps local file and shell tools and drops web; 'web' keeps web_fetch/web_search and drops local file and shell tools; 'all' (default) keeps everything. Knowledge and TODO tools are always kept."},"effort":{"type":"string","enum":["none","minimal","low","medium","high","xhigh","max","default","off"],"description":"Reasoning effort. Inherits the parent setting if omitted; use default for a model without effort support."},"model":{"type":"string","description":"Optional model override, so cheap exploration can go to a smaller model. Defaults to the agent's preferred model, then this session's model."},"provider":{"type":"string","description":"Optional saved provider to run the sub-agent on. Defaults to the agent's preferred provider, then this session's provider."}},"required":["task","agent"],"additionalProperties":false}),
+				json!({"type":"object","properties":{"task":{"type":"string","description":"The whole task as a self-contained prompt: what to find, change, or report, and what the answer should look like. The sub-agent sees none of this conversation."},"agent":{"type":"string","description":"Installed agent to run as, e.g. 'explorer'. Its system prompt is the sub-agent's instructions and its permission rules bound what it may do."},"scope":{"type":"string","enum":["all","repo","web"],"description":"Lane the child may work in. 'repo' keeps local file and shell tools and drops web; 'web' keeps web_fetch/web_search and drops local file and shell tools; 'all' (default) keeps everything. Knowledge and TODO tools are always kept."},"effort":{"type":"string","enum":["none","minimal","low","medium","high","xhigh","max","default","off"],"description":"Reasoning effort. Inherits the parent setting if omitted; use default for a model without effort support."},"model":{"type":"string","description":"Optional model override, so cheap exploration can go to a smaller model. Defaults to the agent's preferred model, then this session's model."},"provider":{"type":"string","description":"Optional saved provider to run the sub-agent on. Defaults to the agent's preferred provider, then this session's provider."},"background":{"type":"boolean","description":"When offered, true starts the delegation as a background job (requires scope 'repo') and returns a receipt instead of waiting. Must be true or false; omit for the ordinary synchronous call."}},"required":["task","agent"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"mailbox_send",
@@ -298,6 +298,50 @@ pub fn subagent_tools_with(available: &[&str], disabled: &[String]) -> Vec<&'sta
         // A child's list comes from the static spec list, not the parent's, so
         // filtering only in `run_turn` would hand it a switched-off tool.
         .filter(|name| !SUBAGENT_EXCLUDED_TOOLS.contains(name))
+        .filter(|name| !disabled.iter().any(|off| off == name))
+        .filter(|name| available.contains(name))
+        .collect()
+}
+
+/// The read-only tool allowlist a background sub-agent may use in v1.
+///
+/// Background workers run without a human watching, so they get only repository
+/// inspection and knowledge tools plus the background status controls the parent
+/// needs to poll and stop a job. Every write, edit and shell tool is excluded even
+/// when the parent has it; the background path intersects the parent's filtered
+/// tool list with this set.
+pub const BACKGROUND_SUBAGENT_TOOLS: &[&str] = &[
+    "read_file",
+    "read_lines",
+    "read_image",
+    "list_dir",
+    "find_files",
+    "grep",
+    "recall",
+    "note_add",
+    "note_search",
+    "memory_add",
+    "memory_search",
+    "semantic_search",
+    "background_poll",
+    "background_kill",
+];
+
+/// The tool set a background sub-agent may use: the parent's available tools
+/// intersected with [`BACKGROUND_SUBAGENT_TOOLS`], minus disabled tools.
+pub fn background_subagent_tools(available: &[&str]) -> Vec<&'static str> {
+    background_subagent_tools_with(available, disabled_tools())
+}
+
+/// [`background_subagent_tools`] against an explicit disable list, for tests.
+pub fn background_subagent_tools_with(
+    available: &[&str],
+    disabled: &[String],
+) -> Vec<&'static str> {
+    tools()
+        .iter()
+        .map(ToolSpec::builtin_name)
+        .filter(|name| BACKGROUND_SUBAGENT_TOOLS.contains(name))
         .filter(|name| !disabled.iter().any(|off| off == name))
         .filter(|name| available.contains(name))
         .collect()

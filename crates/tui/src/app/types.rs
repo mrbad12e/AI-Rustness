@@ -1016,6 +1016,10 @@ pub struct Picker {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedJobRow {
     pub id: String,
+    /// "shell" or "agent".
+    pub kind: String,
+    /// Command for a shell job, or persona label for an agent job.
+    pub label: String,
     pub command: String,
     pub status: String,
     pub log: String,

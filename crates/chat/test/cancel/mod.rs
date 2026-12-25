@@ -358,6 +358,7 @@ impl permissions::Approver for ProjectApprover {
     }
 }
 
+mod background;
 mod denial;
 mod dialects;
 mod init;
