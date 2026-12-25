@@ -101,7 +101,11 @@ impl App {
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Paste(text) => {
                 let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-                self.insert_str(&normalized);
+                if self.provider_model_input {
+                    self.insert_str(&normalized.replace('\n', ""));
+                } else {
+                    self.insert_str(&normalized);
+                }
                 None
             }
             _ => None,
@@ -353,6 +357,39 @@ impl App {
             };
             self.permission = None;
             return Some(Action::Permission(answer));
+        }
+        if self.provider_model_input {
+            if key.code == KeyCode::Esc {
+                self.provider_model_input = false;
+                self.clear_input();
+                return Some(Action::CancelProvider);
+            }
+            if key.code == KeyCode::Enter {
+                let text = self.input.trim().to_string();
+                if text.is_empty() {
+                    return None;
+                }
+                self.provider_model_input = false;
+                self.clear_input();
+                return Some(Action::Submit(text));
+            }
+            match key.code {
+                KeyCode::Backspace => self.backspace(),
+                KeyCode::Delete => self.delete(),
+                KeyCode::Left => self.move_left(),
+                KeyCode::Right => self.move_right(),
+                KeyCode::Home => self.move_home(),
+                KeyCode::End => self.move_end(),
+                KeyCode::Char(ch)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.insert_char(ch);
+                }
+                _ => {}
+            }
+            return None;
         }
         if self.picker.is_some() {
             return self.handle_picker_key(key);

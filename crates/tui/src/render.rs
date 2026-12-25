@@ -736,6 +736,11 @@ impl<'a> StatusBar<'a> {
     }
 
     fn overlay_hint(&self) -> Option<Cow<'_, str>> {
+        if self.app.provider_model_input() {
+            return Some(Cow::Borrowed(
+                "Model ID  ·  type literally  ·  Enter submit  ·  Esc cancel",
+            ));
+        }
         if let Some(picker) = self.app.picker() {
             return Some(Cow::Borrowed(match picker.kind {
                 PickerKind::Sessions => "Sessions  ·  ↑/↓ move  ·  Enter open  ·  Esc close",

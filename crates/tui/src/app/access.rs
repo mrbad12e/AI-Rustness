@@ -631,6 +631,18 @@ impl App {
         Some(rest)
     }
 
+    /// Sets whether the composer is collecting a literal provider model ID.
+    pub fn set_provider_model_input(&mut self, active: bool) {
+        self.provider_model_input = active;
+        self.command_dismissed = true;
+        self.mention_dismissed = true;
+    }
+
+    /// Whether the composer is collecting a literal provider model ID.
+    pub fn provider_model_input(&self) -> bool {
+        self.provider_model_input
+    }
+
     /// The filtered command list for the current input, or `None` to hide the menu.
     /// While a `/skill:` argument is being typed, the list switches to the
     /// installed skill names so the user can pick instead of typing them; after
