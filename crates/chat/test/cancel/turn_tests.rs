@@ -235,7 +235,10 @@ async fn a_failed_request_is_an_ok_turn_that_says_why() {
     let mut store = store::Store::open(&db).unwrap();
     let _cleanup = ScratchDb(db);
 
-    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    // Three attempts keep this failure-reporting regression fast; the retry policy
+    // itself owns the production default budget.
+    let mut options = SessionOptions::from_json(r#"{"stream":false}"#);
+    options.retry_attempts = 3;
     let mut session = store
         .create_session(store::NewSession {
             provider: "test",

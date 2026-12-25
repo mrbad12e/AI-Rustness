@@ -467,6 +467,118 @@ async fn a_stream_error_before_any_output_is_retried_and_the_turn_recovers() {
     assert_eq!(assistant, vec!["recovered"]);
 }
 
+/// Every throttled attempt announces itself in the one shape the user reads, and
+/// the budget outlasts a provider's minute.
+///
+/// The measured annoyance: at a per-minute request limit the harness spent its
+/// five attempts inside the same closed window and stopped, so the conversation
+/// only moved again once the user typed "continue". Twelve attempts over the 1s,
+/// 2s, 4s, 8s schedule is 71s of patience, which crosses the window; and the line
+/// the user sees is now "Retry after <s> seconds - Attempt <i> - Code <n>" rather
+/// than a wrapped failure message with an attempt fraction.
+#[tokio::test]
+async fn a_spent_rate_limit_budget_announces_every_attempt() {
+    use std::sync::atomic::Ordering;
+
+    // Forever, so the budget is what ends the turn rather than a late recovery.
+    let (base_url, hits) = serve_then_succeed(usize::MAX, Some("3"));
+
+    let db = std::env::temp_dir().join(format!(
+        "chat-retry-line-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut store = store::Store::open(&db).unwrap();
+    let _cleanup = ScratchDb(db);
+
+    // One session, and a budget small enough that the test ends within a minute;
+    // the shape of the line is what is pinned, not the size of the default budget.
+    let mut options = SessionOptions::from_json(r#"{"stream":false}"#);
+    options.retry_attempts = 3;
+    options.retry_max_wait_secs = 15;
+    let mut session = store
+        .create_session(store::NewSession {
+            provider: "test",
+            base_url: &base_url,
+            model: "test-model",
+            cwd: "/tmp",
+            system_prompt: "sys",
+            options_json: &options.to_json(),
+            context_window: 0,
+            permissions: &[],
+            ..store::NewSession::default()
+        })
+        .unwrap();
+
+    let mut history = vec![ChatMessage::new(Role::USER, "go")];
+    let mut next_seq = 1;
+    let cancel = CancelToken::default();
+    let mut observer = RecordingObserver::default();
+    let mut approver = permissions::DenyApprover;
+    let report = run_turn(
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &options,
+        &mut history,
+        &mut next_seq,
+        &mut store,
+        &mut observer,
+        &mut approver,
+        &Steering::default(),
+        &cancel,
+    )
+    .await
+    .expect("a failed request is not a turn-level error");
+
+    // Three attempts, so two waits are announced and the third failure is final.
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        3,
+        "the budget must be spent before the turn stops"
+    );
+    let retries: Vec<&String> = observer
+        .infos
+        .iter()
+        .filter(|line| line.starts_with("Retry after "))
+        .collect();
+    assert_eq!(retries.len(), 2, "{:?}", observer.infos);
+    // The provider's `Retry-After: 3` is honoured over the backoff schedule, so
+    // both lines say 3 rather than the 1s then 2s the schedule would have chosen.
+    assert_eq!(
+        *retries[0], "Retry after 3 seconds - Attempt 1 - Code 429",
+        "{:?}",
+        observer.infos
+    );
+    assert_eq!(
+        *retries[1], "Retry after 3 seconds - Attempt 2 - Code 429",
+        "{:?}",
+        observer.infos
+    );
+    assert!(report.failure.as_deref().is_some_and(|f| f.contains("429")));
+}
+
+/// The default budget has to outlast a provider's minute, or a per-minute limit
+/// still needs the user to type "continue".
+#[test]
+fn the_default_budget_outlasts_a_per_minute_limit() {
+    use chat_protocol::DEFAULT_RETRY_ATTEMPTS;
+
+    // The schedule the loop follows: base 1s, doubling to an 8s cap.
+    let total: u64 = (0..DEFAULT_RETRY_ATTEMPTS - 1)
+        .map(|attempt| crate::retry::retry_delay(attempt).as_secs())
+        .sum();
+    assert!(
+        total >= 60,
+        "the default budget waits only {total}s over {} attempts, less than the \
+         window a per-minute limit reopens on",
+        DEFAULT_RETRY_ATTEMPTS - 1
+    );
+}
+
 /// A connection reset while reading the body — before any delta — is retried.
 ///
 /// This is the other half of [`a_throttled_request_is_retried_and_the_turn_recovers`]:

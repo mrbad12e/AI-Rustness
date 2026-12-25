@@ -62,7 +62,12 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     let _db_cleanup = ScratchDb(db.clone());
     let mut store = store::Store::open(&db).unwrap();
 
-    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let mut options = SessionOptions::from_json(r#"{"stream":false}"#);
+    // `serve_one_tool_round` answers once and stops listening, so the turn's next
+    // round fails to connect — and a connection failure is retryable. A three-attempt
+    // budget keeps that genuine dead end to ~3s instead of the default budget's ~71s;
+    // the retry policy is exercised by its own tests.
+    options.retry_attempts = 3;
     // Rules the user already has: a denial for `ls` proves the file did not
     // replace the profile, it was inserted before it.
     let profile = permissions::default_session_rules(project.to_str().unwrap());

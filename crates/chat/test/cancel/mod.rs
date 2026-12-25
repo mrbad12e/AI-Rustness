@@ -101,9 +101,9 @@ impl chat_protocol::ChatObserver for CancelOnFirstTool {
 ///
 /// The body is deliberately the provider's own wording so the test can assert
 /// that the *provider's* message survives the trip into the report, not just a
-/// generic "request failed". The accept loop's deadline must comfortably
-/// outlast the retry budget (5 attempts over ~15s), or the server dies mid-retry
-/// and the test observes a connection error instead of the 429 it is about.
+/// generic "request failed". The accept loop's deadline comfortably outlasts
+/// the retry budget, while tests that only need one response use a three-attempt
+/// option override to avoid waiting through the production default.
 fn serve_rate_limit() -> String {
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -146,6 +146,8 @@ struct RecordingObserver {
     /// The advice lines. A failure the user can act on is worth more than the
     /// status code alone, so the test asserts the turn actually emitted them.
     warnings: Vec<String>,
+    /// The progress lines, where the per-attempt "Retry after …" notice lands.
+    infos: Vec<String>,
 }
 
 impl chat_protocol::ChatObserver for RecordingObserver {
@@ -155,6 +157,10 @@ impl chat_protocol::ChatObserver for RecordingObserver {
 
     fn warning(&mut self, text: &str) {
         self.warnings.push(text.to_string());
+    }
+
+    fn info(&mut self, text: &str) {
+        self.infos.push(text.to_string());
     }
 }
 

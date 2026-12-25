@@ -350,7 +350,7 @@ crashed server, and a prompt the child ignored were indistinguishable. The
 
 Note what is **not** retried: nothing after output has reached the user. A `429`,
 a `5xx`, a connection failure, and a stream that died **before its first delta**
-are retried (five attempts by default over ~15s, `Retry-After` honoured and
+are retried (twelve attempts by default over ~71s, `Retry-After` honoured and
 clamped to 15s, otherwise 1s → 2s → 4s → 8s), because those can be re-issued
 safely — but once a delta has been forwarded to the observer, a failure is
 reported instead of retried, since a second attempt would duplicate what is

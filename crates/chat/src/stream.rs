@@ -123,12 +123,17 @@ impl Attempt {
             .wait()
             .map(|wait| self.max_wait.map_or(wait, |max| wait.min(max)))
             .unwrap_or_else(|| wait_before_retry(None, number, self.max_wait));
+        // One line per attempt, in the shape the user asked for. The code is the
+        // status when the provider answered (`429` for every rate limit) and `0`
+        // when it did not — a transport failure or a stream that died has no
+        // status to report, and printing `429`-looking text there would be a lie.
         observer.info(&format!(
-            "{} — retrying in {}s (attempt {}/{})",
-            failure.message("chat request"),
+            "Retry after {} seconds - Attempt {} - Code {}",
             delay.as_secs_f32().round() as u64,
             number + 1,
-            self.budget
+            failure
+                .status()
+                .map_or(0, |status| status.as_u16())
         ));
         if wait_or_cancel(delay, cancel).await {
             return Some(Failure::cancelled());
