@@ -39,6 +39,11 @@ pub const MAX_BACKGROUND_JOBS: usize = 4;
 /// How much of each stream a poll reports. The log file holds the rest.
 const TAIL_BYTES: usize = 2_000;
 
+/// Minimum useful gap between polls of a still-running job that produced no output.
+/// Polling sooner only burns a model/tool turn; terminal state is still checked on
+/// every call, so a completed job is never hidden by this hint.
+const IDLE_POLL_HINT: Duration = Duration::from_secs(30);
+
 /// When a `bash` call that asked for more than [`ESCALATE_AFTER`] of timeout is moved
 /// to the background instead of being waited for.
 ///
@@ -277,6 +282,8 @@ struct Job {
     adopted: Option<Adoption>,
     /// Whether its terminal status has already been announced to listeners.
     notified: bool,
+    /// Consecutive polls that found a live job with no new output.
+    idle_polls: u32,
 }
 
 /// Why a bounded call stopped waiting for its command.
@@ -322,6 +329,7 @@ impl Job {
             archived: (None, None),
             adopted: None,
             notified: false,
+            idle_polls: 0,
         })
     }
 
@@ -354,6 +362,7 @@ impl Job {
             archived: (Some(archived.0), Some(archived.1)),
             adopted: Some(adopted),
             notified: false,
+            idle_polls: 0,
         })
     }
 
@@ -468,6 +477,25 @@ impl Job {
             child.kill();
         }
         self.state = state;
+    }
+
+    /// Records an empty poll and returns a small backoff hint. This is guidance,
+    /// not a lockout: a caller may poll immediately when it needs to, and every
+    /// poll still reaps the child so a completed job is reported promptly.
+    fn idle_poll_hint(&mut self, saw_nothing: bool) -> Option<String> {
+        if !self.state.is_running() || !saw_nothing {
+            self.idle_polls = 0;
+            return None;
+        }
+        self.idle_polls = self.idle_polls.saturating_add(1);
+        let wait = IDLE_POLL_HINT
+            .checked_mul(self.idle_polls.min(4))
+            .unwrap_or(IDLE_POLL_HINT);
+        Some(format!(
+            "no new output; the full log is at the path above (idle poll {}). Wait at least {}s before polling again.",
+            self.idle_polls,
+            wait.as_secs()
+        ))
     }
 
     /// The one-line row the session listing prints.
@@ -1031,7 +1059,7 @@ pub fn hand_off_message(id: &str, log: &str, logged: bool) -> String {
         "this command is STILL RUNNING as background job {id}; it was not killed and did not restart.\n\
 		 - do not run it again\n\
 		 - carry on with something else: reading files, writing code, or docs\n\
-		 - poll with background_poll {{\"id\":\"{id}\"}} every few minutes, not in a tight loop\n\
+		 - poll with background_poll {{\"id\":\"{id}\"}} after a no-output poll, wait for the suggested interval before polling again\n\
 		 {output}\n\
 		 - stop it with background_kill {{\"id\":\"{id}\"}}; it is killed after {} min by itself, \
 		 and it cannot outlive this harness",
@@ -1162,7 +1190,7 @@ pub fn started_message(id: &str, log: &str) -> String {
     format!(
         "background job {id} started; this call did not wait for it.\n\
 		 - log: {log} (complete stdout/stderr is captured here; read it with read_file)\n\
-		 - poll with background_poll {{\"id\":\"{id}\"}} every 5-10 minutes, not in a tight loop, \
+		 - poll with background_poll {{\"id\":\"{id}\"}} after a no-output poll, wait for the interval it suggests before polling again; do not poll in a tight loop, \
 		 and do other work in between\n\
 		 - it is killed after {} min; if the command needs longer, stop it and tell the user to run \
 		 it themselves\n\
@@ -1286,8 +1314,8 @@ pub fn poll(id: &str) -> Result<String, String> {
         && archived_err.trim().is_empty()
         && replayed_out.trim().is_empty()
         && replayed_err.trim().is_empty();
-    if saw_nothing && job.state.is_running() {
-        report.push_str("\n(no new output; the full log is at the path above)\n");
+    if let Some(hint) = job.idle_poll_hint(saw_nothing) {
+        report.push_str(&format!("\n({hint})\n"));
     }
     if job.state == State::Expired {
         report.push_str(&format!(

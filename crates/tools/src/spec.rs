@@ -117,7 +117,7 @@ pub fn tools() -> &'static [ToolSpec] {
 			),
 			ToolSpec::new(
 				"background_poll",
-				"Check a background job. Pass its id to get state (running / exited N / killed), elapsed time, the log path, and the output written since the last poll; omit the id to list this session's jobs. Poll every 5-10 minutes, not in a tight loop. Read the log file with read_file when you need the full output.",
+				"Check a background job. Pass its id to get state (running / exited N / killed), elapsed time, the log path, and the output written since the last poll; omit the id to list this session's jobs. For a running job with no new output, wait for the interval suggested in the result before polling again; do not poll in a tight loop. Read the log file with read_file when you need the full output.",
 				json!({"type":"object","properties":{"id":{"type":"string","description":"Job id from background_exec. Omit to list every job in this session."}},"required":[],"additionalProperties":false}),
 			),
 			ToolSpec::new(
