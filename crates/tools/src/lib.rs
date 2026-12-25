@@ -16,6 +16,7 @@ use todo::{TodoApi, TodoFilter, todo_api};
 
 mod admin;
 mod background;
+mod context;
 mod decisions;
 mod disabled;
 mod dispatch;
@@ -41,8 +42,10 @@ pub(crate) use swarm::{mailbox_recv, mailbox_send, spawn};
 pub(crate) use todos::*;
 pub(crate) use web::*;
 
+pub use context::{ToolContext, execute_tool_in};
 pub use dispatch::clip_tool_output;
 pub use dispatch::execute_tool;
+pub use sandbox::GrantSnapshot;
 pub use dispatch::render_subagent_list;
 pub use images::adapter::ImageAdapter;
 pub use images::{

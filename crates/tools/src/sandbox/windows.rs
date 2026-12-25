@@ -188,9 +188,9 @@ struct Capabilities {
 /// missing profile or an ungrantable directory refuses the command up front,
 /// the same place the other backends resolve theirs. `/doctor` shares
 /// [`availability`], which performs the same profile lookup.
-pub(super) fn prepare(project: &Path) -> io::Result<()> {
+pub(super) fn prepare(project: &Path, grants: &[AccessGrant]) -> io::Result<()> {
     profile().map_err(unsupported)?;
-    grant_paths(project, &access_grants()).map_err(unsupported)
+    grant_paths(project, grants).map_err(unsupported)
 }
 
 /// Describes the backend for `/doctor`, without touching any grant.
@@ -302,14 +302,17 @@ fn granted_paths() -> &'static Mutex<std::collections::HashSet<String>> {
 }
 
 /// Spawns a command under the AppContainer profile and a Job Object.
-pub(super) fn spawn(command: &mut Command, limits: ResourceLimits) -> io::Result<SpawnedCommand> {
+pub(super) fn spawn(
+    command: &mut Command,
+    limits: ResourceLimits,
+    grants: &[AccessGrant],
+) -> io::Result<SpawnedCommand> {
     let profile = profile().map_err(unsupported)?;
     let project = command
         .get_current_dir()
         .map(Path::to_path_buf)
         .unwrap_or(std::env::current_dir()?);
-    let grants = access_grants();
-    grant_paths(&project, &grants).map_err(unsupported)?;
+    grant_paths(&project, grants).map_err(unsupported)?;
 
     if profile.capability_sids.is_empty() {
         return Err(unsupported(

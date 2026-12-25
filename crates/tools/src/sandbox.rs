@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::io::{self, Read};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::{Path, PathBuf};
@@ -45,13 +46,62 @@ fn persistent_grants_slot() -> &'static Mutex<Vec<AccessGrant>> {
     PERSISTENT_GRANTS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// Replaces the active grant set. Called at the start of a turn so a resumed
-/// session only sees the directories recorded on its own row.
+/// The grants in force for one scoped tool call.
+///
+/// `installed` is the set of directory grants visible inside the call. `persistent`
+/// is the subset that will survive the turn, which `background_exec` checks before
+/// it starts a job whose sandbox mounts cannot be widened later.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GrantSnapshot {
+    pub installed: Vec<AccessGrant>,
+    pub persistent: Vec<AccessGrant>,
+}
+
+thread_local! {
+    /// The grant snapshot installed for the tool call on this thread, when its
+    /// caller supplied one. `None` means no scoped caller and the process-wide
+    /// registries below answer, which is the compatibility path for tests and
+    /// direct callers.
+    ///
+    /// `tools::execute_tool_in` installs it for one synchronous call. It does not
+    /// cross an `.await`, and spawned work does not inherit it: a blocking worker
+    /// must enter `execute_tool_in` on its own thread to see the same snapshot.
+    static SCOPED_GRANTS: RefCell<Option<GrantSnapshot>> = const { RefCell::new(None) };
+}
+
+/// Puts the previous scope back on the way out, including on a panic.
+struct GrantScopeGuard(Option<GrantSnapshot>);
+
+impl Drop for GrantScopeGuard {
+    fn drop(&mut self) {
+        SCOPED_GRANTS.with(|cell| *cell.borrow_mut() = self.0.take());
+    }
+}
+
+/// Runs `body` with `snapshot` as the authoritative grants for this thread.
+///
+/// An empty snapshot stays empty: it does not fall back to the process-wide
+/// registries. The previous scope is restored on return, unwind included.
+pub fn with_grant_scope<R>(snapshot: &GrantSnapshot, body: impl FnOnce() -> R) -> R {
+    let previous = SCOPED_GRANTS.with(|cell| cell.borrow_mut().replace(snapshot.clone()));
+    let _restore = GrantScopeGuard(previous);
+    body()
+}
+
+/// The snapshot installed on this thread, or `None` outside a scoped call.
+fn scoped_grants() -> Option<GrantSnapshot> {
+    SCOPED_GRANTS.with(|cell| cell.borrow().clone())
+}
+
+/// Replaces the process-wide grant set for direct callers. A turn no longer
+/// installs its grants here: it passes a [`GrantSnapshot`] through
+/// `tools::execute_tool_in`. Kept as the compatibility path for tests and for
+/// code that runs outside any tool context.
 pub fn set_access_grants(grants: Vec<AccessGrant>) {
     *lock_grants() = grants.into_iter().filter(|grant| !grant.network).collect();
 }
 
-/// Replaces the set of grants that outlive the turn. See [`PERSISTENT_GRANTS`].
+/// Replaces the process-wide persistent set. See [`PERSISTENT_GRANTS`].
 pub fn set_persistent_grants(grants: Vec<AccessGrant>) {
     *persistent_grants_slot()
         .lock()
@@ -61,6 +111,9 @@ pub fn set_persistent_grants(grants: Vec<AccessGrant>) {
 /// The grants currently installed, and the subset of them that survives the end
 /// of this turn.
 pub fn access_grants_with_persistence() -> (Vec<AccessGrant>, Vec<AccessGrant>) {
+    if let Some(snapshot) = scoped_grants() {
+        return (snapshot.installed, snapshot.persistent);
+    }
     let persistent = persistent_grants_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -68,8 +121,12 @@ pub fn access_grants_with_persistence() -> (Vec<AccessGrant>, Vec<AccessGrant>) 
     (access_grants(), persistent)
 }
 
-/// The directories currently granted, in insertion order.
+/// The directories currently granted, in insertion order. Inside a scoped call
+/// this is the scope's `installed` list, even when that list is empty.
 pub fn access_grants() -> Vec<AccessGrant> {
+    if let Some(snapshot) = scoped_grants() {
+        return snapshot.installed;
+    }
     lock_grants().clone()
 }
 
@@ -79,6 +136,22 @@ pub fn access_grants() -> Vec<AccessGrant> {
 pub fn add_access_grant(grant: AccessGrant) -> Vec<AccessGrant> {
     if grant.network {
         return access_grants();
+    }
+    let scoped = SCOPED_GRANTS.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let snapshot = cell.as_mut()?;
+        match snapshot
+            .installed
+            .iter_mut()
+            .find(|existing| existing.path == grant.path)
+        {
+            Some(existing) => existing.write |= grant.write,
+            None => snapshot.installed.push(grant.clone()),
+        }
+        Some(snapshot.installed.clone())
+    });
+    if let Some(updated) = scoped {
+        return updated;
     }
     let mut current = lock_grants();
     match current
@@ -332,6 +405,10 @@ pub struct SandboxedCommand {
     /// Runtime and socket paths hidden because they live outside `$HOME`, where the
     /// home mask cannot reach them (`/run/user/<uid>`, `/tmp/.X11-unix`).
     masked_runtime: Vec<String>,
+    /// The directory grants this command was built with. Kept so the Windows spawn
+    /// path grants the same paths that construction validated.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    grants: Vec<AccessGrant>,
 }
 
 /// Whether this host can actually run a sandboxed command, and with what.
@@ -404,6 +481,21 @@ impl SandboxedCommand {
         args: &[impl AsRef<str>],
         limits: ResourceLimits,
     ) -> io::Result<Self> {
+        let grants = access_grants();
+        Self::new_with_grants(command, args, limits, grants)
+    }
+
+    /// [`new_with_limits`](Self::new_with_limits) with an explicit grant list.
+    ///
+    /// The list is authoritative: an empty `grants` means no directory grants, not
+    /// the process-wide set. On Windows the same list is reused at spawn, so the
+    /// paths granted to the AppContainer cannot change between build and start.
+    pub fn new_with_grants(
+        command: impl AsRef<str>,
+        args: &[impl AsRef<str>],
+        limits: ResourceLimits,
+        grants: Vec<AccessGrant>,
+    ) -> io::Result<Self> {
         let command = command.as_ref();
         let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
         // `sandbox-exec` cannot apply these, so only Linux and Windows read them.
@@ -413,13 +505,12 @@ impl SandboxedCommand {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let project = std::env::current_dir()?.canonicalize()?;
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        let _ = (command, &args);
+        let _ = (command, &args, &grants);
 
         #[cfg(target_os = "macos")]
         {
             check_macos_backend_override()
                 .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-            let grants = access_grants();
             let mut cmd = Command::new("sandbox-exec");
             cmd.arg("-p")
                 .arg(seatbelt_profile(&project, &grants))
@@ -443,6 +534,7 @@ impl SandboxedCommand {
                 limits: ResourceLimits::none(),
                 masked_home: Vec::new(),
                 masked_runtime: Vec::new(),
+                grants,
             });
         }
 
@@ -452,7 +544,6 @@ impl SandboxedCommand {
             // disagree about what is protecting the command. `choose_backend`
             // fails closed: no usable backend means no command.
             let backend = choose_backend()?;
-            let grants = access_grants();
             // The ceiling is applied before the sandbox program, by the same kind
             // of external util `kill_process_group` already shells out to.
             // `prlimit` execs the next program, so the PID and the process group
@@ -553,6 +644,7 @@ impl SandboxedCommand {
                 limits,
                 masked_home,
                 masked_runtime,
+                grants,
             });
         }
 
@@ -567,7 +659,7 @@ impl SandboxedCommand {
             apply_sandbox_env_windows(&mut cmd);
             // Fail closed here, not at spawn: `/doctor` and `new` must agree
             // that the backend is usable before a turn is accepted.
-            windows::prepare(&project)?;
+            windows::prepare(&project, &grants)?;
             return Ok(Self {
                 command: cmd,
                 timeout: COMMAND_TIMEOUT,
@@ -579,6 +671,7 @@ impl SandboxedCommand {
                     .map(|home| vec![home.display().to_string()])
                     .unwrap_or_default(),
                 masked_runtime: Vec::new(),
+                grants,
             });
         }
 
@@ -718,7 +811,7 @@ impl SandboxedCommand {
         // `CreateProcessW` itself. Every other target keeps the std path.
         #[cfg(windows)]
         {
-            return windows::spawn(&mut self.command, self.limits);
+            return windows::spawn(&mut self.command, self.limits, &self.grants);
         }
         #[cfg(not(windows))]
         {

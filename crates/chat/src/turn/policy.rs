@@ -112,7 +112,17 @@ pub(crate) fn command_for_tool(tool_name: &str, args: &Value) -> Option<String> 
 /// A grant is the sandbox counterpart of a rule. Without this, a directory the user
 /// approved for `bash` would still be rejected for `write_file`, because the default
 /// profile denies every absolute write before the generic allow rules are reached.
+#[cfg(test)]
 pub(crate) fn policy_for_session(session: &Session) -> Policy {
+    policy_for_grants(session, &tools::sandbox::access_grants())
+}
+
+/// The permission policy for one session with an explicit directory grant snapshot.
+///
+/// A turn passes its own captured grants here so the policy is built from the same
+/// list the sandbox will use, not from process-wide state another turn may replace.
+/// An empty list means no grants, never a fallback to the ambient registry.
+pub(crate) fn policy_for_grants(session: &Session, grants: &[AccessGrant]) -> Policy {
     if session.permissions.is_empty() {
         return Policy::allow_all();
     }
@@ -136,7 +146,7 @@ pub(crate) fn policy_for_session(session: &Session) -> Policy {
     let vault = permissions::vault_rules();
     rules.extend(vault.read);
     rules.extend(vault.write);
-    for grant in tools::sandbox::access_grants() {
+    for grant in grants {
         let path = grant.path.trim_end_matches('/').to_string();
         rules.push(Rule::allow_read(path.clone()));
         rules.push(Rule::allow_read(format!("{path}/**")));
@@ -301,7 +311,17 @@ pub(crate) fn access_grant_for_list_dir(args: &Value) -> Option<AccessGrant> {
 /// — because that put an approval pane in front of the first `list_dir` of nearly every
 /// session, asking the user to approve reading the project they had just launched the
 /// harness in.
+#[cfg(test)]
 pub(crate) fn list_dir_needs_access(session: &Session, args: &Value) -> bool {
+    list_dir_needs_access_with_grants(session, args, &tools::sandbox::access_grants())
+}
+
+/// [`list_dir_needs_access`] against an explicit grant snapshot from the turn.
+pub(crate) fn list_dir_needs_access_with_grants(
+    session: &Session,
+    args: &Value,
+    grants: &[AccessGrant],
+) -> bool {
     let Some(grant) = access_grant_for_list_dir(args) else {
         // Not a directory that could be granted (a file, `/`, a missing path): the tool
         // reports that itself, and a prompt would ask for access that cannot help.
@@ -311,16 +331,27 @@ pub(crate) fn list_dir_needs_access(session: &Session, args: &Value) -> bool {
     if grant.path == "/tmp" || grant.path.starts_with("/tmp/") {
         return false;
     }
-    if tools::sandbox::access_grants()
-        .iter()
-        .any(|existing| existing.covers(&grant))
-    {
+    if grants.iter().any(|existing| existing.covers(&grant)) {
         return false;
     }
-    policy_for_session(session)
+    policy_for_grants(session, grants)
         .allows(&Action::read_file(&grant.path))
         .unwrap_or(Verdict::Denied)
         != Verdict::Allowed
+}
+
+/// Adds or widens `grant` in `grants`, the same merge rule the sandbox registry uses.
+pub(crate) fn widen_grant(grants: &mut Vec<AccessGrant>, grant: &AccessGrant) {
+    if grant.network {
+        return;
+    }
+    match grants
+        .iter_mut()
+        .find(|existing| existing.path == grant.path)
+    {
+        Some(existing) => existing.write |= grant.write,
+        None => grants.push(grant.clone()),
+    }
 }
 
 /// The result written for a tool call that a cancelled turn does not run.

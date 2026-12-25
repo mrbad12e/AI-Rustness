@@ -613,11 +613,9 @@ pub async fn run_subagent(
     observer.subagent_started(&info);
     let mut child_observer = DelegationObserver::new(observer, info.clone());
 
-    // The sandbox grant registry is process-wide and reset from the session row at the
-    // start of every turn, so the child's (empty) grants would wipe the parent's approved
-    // directories for the rest of the parent's turn. Save and restore around the nested
-    // run so the parent's remaining steps still see what the user approved.
-    let parent_grants = tools::sandbox::access_grants();
+    // The child's nested turn captures its own grant snapshot from its session row and
+    // passes it to each tool call, so the parent's grants stay intact without a save
+    // and restore around the await.
     let mut deny = permissions::DenyApprover;
     let counter = StepCounter {
         note_chars: if note_block.is_empty() {
@@ -655,7 +653,6 @@ pub async fn run_subagent(
         ))
     })
     .await;
-    tools::sandbox::set_access_grants(parent_grants);
     let elapsed = started.elapsed();
     let diagnostics = match outcome
         .as_ref()

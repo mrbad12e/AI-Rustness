@@ -41,6 +41,41 @@ fn a_directory_grant_lets_the_builtin_tools_use_it() {
 }
 
 #[test]
+fn an_explicit_grant_snapshot_is_authoritative_over_the_ambient_registry() {
+    use permissions::{AccessGrant, Action, Verdict};
+
+    let mut session = session_at("/var/tmp/project", "You are a test.");
+    session.permissions = permissions::default_session_rules(&session.cwd);
+    tools::sandbox::set_access_grants(vec![AccessGrant::write("/var/tmp/ambient-only")]);
+
+    let scoped = [AccessGrant::write("/var/tmp/scoped-only")];
+    let policy = crate::turn::policy_for_grants(&session, &scoped);
+    assert_eq!(
+        policy
+            .allows(&Action::write_file("/var/tmp/scoped-only/x"))
+            .unwrap(),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        policy
+            .allows(&Action::write_file("/var/tmp/ambient-only/x"))
+            .unwrap(),
+        Verdict::Denied,
+        "an ambient grant must not leak into an explicit snapshot"
+    );
+
+    // An empty snapshot stays empty rather than falling back to the ambient grant.
+    let empty = crate::turn::policy_for_grants(&session, &[]);
+    assert_eq!(
+        empty
+            .allows(&Action::write_file("/var/tmp/scoped-only/x"))
+            .unwrap(),
+        Verdict::Denied
+    );
+    tools::sandbox::set_access_grants(Vec::new());
+}
+
+#[test]
 fn turn_grants_merge_session_and_project_access_by_path() {
     use permissions::AccessGrant;
 

@@ -65,21 +65,15 @@ pub(super) async fn run_turn_inner<'a>(
     };
 
     // Directory grants belong to the session row and the user's project approvals,
-    // not to the process: reset the registry every turn so a one-turn `y` from an
-    // earlier turn (or another session) cannot linger.
-    //
-    // A nested run does this too, and `run_subagent` saves and restores the parent's
-    // set around it: without the restore, the child's list would take away
-    // directories the user approved for the parent's remaining steps.
-    tools::sandbox::set_access_grants(turn_grants(session));
+    // not to the process. Capture them once for this turn and pass the snapshot to
+    // the policy and to every tool call, so a concurrent turn cannot replace or
+    // restore the list this one is using.
+    let mut installed_grants = turn_grants(session);
     // The subset that outlives the turn: the session row and the user's project
     // approvals, but *not* a one-turn `y` answer. `background_exec` reads this to
     // refuse a job whose sandbox would keep a temporary grant alive (bwrap fixes its
     // mounts at `exec`).
-    tools::sandbox::set_persistent_grants(merge_grants(
-        &session.sandbox_grants,
-        &user_approvals(session).access,
-    ));
+    let persistent_grants = merge_grants(&session.sandbox_grants, &user_approvals(session).access);
 
     // Built once, at the turn boundary, and never rebuilt between rounds: mutating
     // the tool array mid-turn invalidates the provider's prompt cache and can make
@@ -470,8 +464,8 @@ pub(super) async fn run_turn_inner<'a>(
             // Permission check: a session with no stored rules stays unrestricted (the
             // historical behavior). Otherwise the policy is evaluated on two axes:
             // whether this tool may run, and what the call touches.
-            let list_dir_access_request =
-                tool_name == "list_dir" && list_dir_needs_access(session, &args);
+            let list_dir_access_request = tool_name == "list_dir"
+                && list_dir_needs_access_with_grants(session, &args, &installed_grants);
             let delegated = tool_name == SUBAGENT_TOOL;
             // MCP tools are the only names in the `mcp__` namespace; built-ins are all
             // bare snake_case. The alias is local only — `hub.call` looks it up and
@@ -504,7 +498,7 @@ pub(super) async fn run_turn_inner<'a>(
             };
             let command = command_for_tool(&tool_name, &args);
 
-            let policy = policy_for_session(session);
+            let policy = policy_for_grants(session, &installed_grants);
 
             let mut asked: Vec<Action> = Vec::new();
             let mut denied_programs: Vec<String> = Vec::new();
@@ -628,7 +622,7 @@ pub(super) async fn run_turn_inner<'a>(
                             rules_widened = true;
                             if list_dir_access_request {
                                 if let Some(grant) = &access_grant {
-                                    tools::sandbox::add_access_grant(grant.clone());
+                                    widen_grant(&mut installed_grants, grant);
                                 }
                             }
                             None
@@ -637,11 +631,11 @@ pub(super) async fn run_turn_inner<'a>(
                             rules_widened = true;
                             if list_dir_access_request {
                                 // The grant itself becomes the session's permission (see
-                                // `policy_for_session`), so no rule is inserted here.
+                                // `policy_for_grants`), so no rule is inserted here.
                                 // Persisting happens after the tool validates the directory.
                                 session_grant = true;
                                 if let Some(grant) = &access_grant {
-                                    tools::sandbox::add_access_grant(grant.clone());
+                                    widen_grant(&mut installed_grants, grant);
                                 }
                             } else {
                                 // Rules are first-match-wins, so a session grant has
@@ -872,7 +866,7 @@ pub(super) async fn run_turn_inner<'a>(
                 )
             } else {
                 // Run blocking tool work off the async worker so the UI can paint the
-                // request while a slow command runs. The note scope is set inside the
+                // request while a slow command runs. The context is installed inside the
                 // blocking task because that is the thread `execute_tool` runs on.
                 let name = tool_name.clone();
                 let reads_image = name == "read_image";
@@ -888,22 +882,18 @@ pub(super) async fn run_turn_inner<'a>(
                 } else {
                     with_resolved_paths(&tool_name, &args)
                 };
-                let run = note_run.clone();
-                let owner = todo_owner.clone();
-                let label = todo_label.clone();
-                let swarm = swarm_session.clone();
+                let context = tools::ToolContext {
+                    grants: tools::GrantSnapshot {
+                        installed: installed_grants.clone(),
+                        persistent: persistent_grants.clone(),
+                    },
+                    owner: Some(todo_owner.clone()),
+                    label: Some(todo_label.clone()),
+                    note_run: Some(note_run.clone()),
+                    swarm: Some(swarm_session.clone()),
+                };
                 match tokio::task::spawn_blocking(move || {
-                    let result = tools::with_background_owner(Some(&owner), || {
-                        tools::with_decision_owner(Some(&owner), Some(&label), || {
-                            tools::with_todo_owner(Some(&owner), Some(&label), || {
-                                tools::with_swarm_scope(Some(&swarm), || {
-                                    tools::with_note_scope(Some(&run), || {
-                                        execute_tool(&name, &args)
-                                    })
-                                })
-                            })
-                        })
-                    });
+                    let result = tools::execute_tool_in(&name, &args, &context);
                     // Read the bytes on the same worker that just validated the file, so
                     // the path the policy approved and the bytes attached cannot differ. A
                     // read that fails here is not a turn failure: the tool already
@@ -973,15 +963,15 @@ pub(super) async fn run_turn_inner<'a>(
             }
             // A project grant is not a session row entry: the user's approvals file is
             // the durable half, and `turn_grants` re-adds it at the start of every turn.
-            // The tool already installed it in the process registry for this turn.
             if project_grant
                 && !is_error
                 && let Some(grant) = &access_grant
             {
-                // A project approval applies to the rest of this turn too. Install it
-                // immediately so another list_dir call in the same tool batch does not
-                // ask again (the durable project grant is loaded at the next turn start).
-                tools::sandbox::add_access_grant(grant.clone());
+                // A project approval applies to the rest of this turn too. Add it to
+                // this turn's snapshot immediately so another list_dir call in the same
+                // tool batch does not ask again (the durable project grant is loaded at
+                // the next turn start).
+                widen_grant(&mut installed_grants, grant);
                 if let Err(error) =
                     permissions::record_access_grant(std::path::Path::new(&session.cwd), grant)
                 {
