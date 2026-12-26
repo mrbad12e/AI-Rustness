@@ -91,7 +91,7 @@ pub(super) async fn run_turn_inner<'a>(
     let mut offered: Vec<tools::ToolSpec> = tools()
         .iter()
         .filter(|spec| tool_names.iter().any(|n| n == spec.name.as_ref()))
-        .filter(|spec| !init || spec.name == "write_file")
+        .filter(|spec| !init || spec.name != SUBAGENT_TOOL)
         .cloned()
         .collect();
     // MCP tools are discovered at runtime, so they cannot come from the static
@@ -464,11 +464,11 @@ pub(super) async fn run_turn_inner<'a>(
             observer.tool_call(&call.function.name, &call.function.arguments);
             let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
             let tool_name = call.function.name.clone();
-            let unavailable = !exploring && !tool_names.contains(&tool_name);
-            let wrong_init_call = init
-                && !exploring
-                && (tool_name != "write_file"
-                    || args.get("path").and_then(Value::as_str) != Some("AGENTS.md")
+            let unavailable = !exploring
+                && (!tool_names.contains(&tool_name) || (init && tool_name == SUBAGENT_TOOL));
+            let init_write = init && tool_name == "write_file";
+            let wrong_init_call = init_write
+                && (args.get("path").and_then(Value::as_str) != Some("AGENTS.md")
                     || args
                         .get("content")
                         .and_then(Value::as_str)
@@ -915,7 +915,7 @@ pub(super) async fn run_turn_inner<'a>(
                 // The tool gets the same resolved path the policy just approved, so the
                 // file checked and the file opened cannot differ. Only a path argument is
                 // rewritten (see `with_resolved_paths`).
-                let args = if init {
+                let args = if init_write {
                     // Keep the literal destination: create_new refuses even a
                     // dangling symlink instead of following it to a missing target.
                     let mut args = args.clone();
@@ -1044,7 +1044,7 @@ pub(super) async fn run_turn_inner<'a>(
                 failure = Some(message);
                 break 'tool_round;
             }
-            if init && !exploring && !is_error {
+            if init_write && !is_error {
                 init_written = true;
                 observer.info("Created AGENTS.md from the explorer's findings.");
             }

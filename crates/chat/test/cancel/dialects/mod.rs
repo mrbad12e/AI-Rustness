@@ -239,6 +239,11 @@ async fn init_runs_read_only_explorer_before_prompting_the_writer() {
             ),
             reply(
                 serde_json::json!({"role":"assistant","content":null,"tool_calls":[
+                    tool("verify", "read_file", serde_json::json!({"path":"Cargo.toml"})),
+                ]}),
+            ),
+            reply(
+                serde_json::json!({"role":"assistant","content":null,"tool_calls":[
                     tool("wrong-target", "write_file", serde_json::json!({"path":"not-AGENTS.md","content":"must not write"})),
                 ]}),
             ),
@@ -273,7 +278,7 @@ async fn init_runs_read_only_explorer_before_prompting_the_writer() {
     );
 
     let captured = captured.lock().unwrap();
-    assert_eq!(captured.len(), 4);
+    assert_eq!(captured.len(), 5);
     assert_eq!(captured[0].body["model"], "explorer-model");
     let child_tools = captured[0].body["tools"].as_array().unwrap();
     assert!(
@@ -293,10 +298,29 @@ async fn init_runs_read_only_explorer_before_prompting_the_writer() {
             .contains("Verified test command: cargo test.")
     );
     let writer_tools = captured[2].body["tools"].as_array().unwrap();
-    assert_eq!(writer_tools.len(), 1);
-    assert_eq!(writer_tools[0]["function"]["name"], "write_file");
+    let mut names: Vec<_> = writer_tools
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "find_files",
+            "grep",
+            "list_dir",
+            "read_file",
+            "read_lines",
+            "write_file"
+        ]
+    );
     assert!(
         captured[3].body["messages"]
+            .to_string()
+            .contains("[package]")
+    );
+    assert!(
+        captured[4].body["messages"]
             .to_string()
             .contains("/init only permits creating AGENTS.md")
     );
