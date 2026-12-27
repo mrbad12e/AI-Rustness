@@ -1093,6 +1093,20 @@ async fn run_chat_inner(
         if user_msg.trim().is_empty() {
             continue;
         }
+        if let Some(objective) = chat::router::objective(&user_msg) {
+            if !interactive || objective.is_empty() || !current_session.parent_id.is_empty() {
+                eprintln!("Usage in an interactive root session: /goal <objective>");
+                continue;
+            }
+            if let Err(error) = chat::router::scope(run_once_with(
+                client, &mut current_session, api_key.as_str(), &options, &mut history,
+                &mut next_seq, store, objective, &mut PrintObserver::default(),
+                &mut StdinApprover, &Steering::default(), &CancelToken::default(),
+            )).await {
+                eprintln!("/goal: {error:#}");
+            }
+            continue;
+        }
         if is_command(&user_msg) {
             let mut cx =
                 commands::CommandContext::new(&mut options, store, &current_session, &history)?;

@@ -71,6 +71,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "switch sessions from this launch directory in the TUI",
     },
     CommandSpec {
+        name: "/goal",
+        arguments: "<objective>",
+        description: "route read-only tasks to local worker processes for this turn",
+    },
+    CommandSpec {
         name: "/init",
         arguments: "",
         description: "explore the repository and create AGENTS.md",

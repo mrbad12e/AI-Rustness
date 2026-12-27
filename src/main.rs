@@ -51,6 +51,17 @@ fn home_dir() -> Result<PathBuf, Box<dyn Error>> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--router-worker")) {
+        let path = PathBuf::from(env::args_os().nth(2).ok_or("missing worker database")?);
+        subagent::install();
+        let providers = config::load_config()?;
+        chat::router::worker(&path, |parent| {
+            let provider = providers.get(&parent.provider).ok_or_else(|| anyhow::anyhow!("router needs a saved provider"))?;
+            anyhow::ensure!(provider.base_url == parent.base_url, "saved provider endpoint differs from session");
+            Ok(provider.key.clone())
+        }).await?;
+        return Ok(());
+    }
     let mut cli = match parse_args() {
         Ok(cli) => cli,
         Err(error) => {

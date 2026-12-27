@@ -63,6 +63,21 @@ pub(super) async fn run_submission(
     if is_exit(&text) {
         return Ok(SubmissionResult::Quit);
     }
+    if let Some(objective) = chat::router::objective(&text) {
+        if objective.is_empty() || !chat.row().parent_id.is_empty() {
+            chat.error("Usage in a root session: /goal <objective>".to_owned());
+            return Ok(SubmissionResult::Continue);
+        }
+        let turn = run_turn(chat, state, Submission::Typed { text: objective, display: Some(&text) },
+            client, updates_tx, events, updates, context_alert);
+        return match chat::router::scope(turn).await {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                chat.error(format!("/goal: {error:#}"));
+                Ok(SubmissionResult::Continue)
+            }
+        };
+    }
     if is_command(&text) {
         return run_command(
             chat,

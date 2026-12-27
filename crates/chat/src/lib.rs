@@ -5,6 +5,7 @@
 //! not a per-request guess: a resumed session must speak the protocol it was
 //! created with.
 
+pub mod router;
 mod background;
 pub mod cache;
 mod cancel;

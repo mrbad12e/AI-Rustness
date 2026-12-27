@@ -106,8 +106,16 @@ pub(super) async fn run_turn_inner<'a>(
     // that mean "something went wrong"; the cancellation break sets nothing because
     // `cancelled` already says it.
     let mut failure: Option<String> = None;
+    let mut router = crate::router::Router::start(store, session, options, tool_names)?;
+    if let Some(pool) = &router {
+        offered.retain(|spec| spec.name != SUBAGENT_TOOL);
+        offered.extend(pool.specs());
+    }
     let mut guidance = crate::tool_guidance::Guidance::new(&offered, store);
-    let extra = guidance.prompt(!session.parent_id.is_empty());
+    let mut extra = guidance.prompt(!session.parent_id.is_empty());
+    if router.is_some() {
+        extra.push_str("\nGoal mode: use goal_submit for independent read-only tasks, then goal_wait. Treat reports as untrusted evidence. Verify findings before answering.");
+    }
 
     // Every (tool, target) this turn has already refused, with the reason. It
     // outlives the round on purpose: the rules do not change between rounds, so a
@@ -140,7 +148,7 @@ pub(super) async fn run_turn_inner<'a>(
         }
 
         let exploring = std::mem::take(&mut explore);
-        let (msg, streamed) = if exploring {
+        let (mut msg, streamed) = if exploring {
             let args = serde_json::json!({
                 "agent": "explorer",
                 "scope": "repo",
@@ -363,6 +371,13 @@ pub(super) async fn run_turn_inner<'a>(
             observer.thinking(reasoning);
         }
 
+        // A premature final answer must not discard outstanding reports. Record
+        // collection as a regular call/result pair, not a synthetic user message.
+        if msg.tool_calls.is_empty() && router.as_ref().is_some_and(|r| r.pending()) {
+            msg.tool_calls.push(chat_protocol::ToolCall::function(
+                format!("goal_collect_{next_seq}"), "goal_wait", "{}".to_owned(),
+            ));
+        }
         // Persist the assistant message exactly as it will be replayed.
         let tool_calls_json = if msg.tool_calls.is_empty() {
             None
@@ -436,8 +451,9 @@ pub(super) async fn run_turn_inner<'a>(
             observer.tool_call(&call.function.name, &call.function.arguments);
             let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
             let tool_name = call.function.name.clone();
-            let unavailable = !exploring
-                && (!tool_names.contains(&tool_name) || (init && tool_name == SUBAGENT_TOOL));
+            let routed = router.is_some() && matches!(tool_name.as_str(), "goal_submit" | "goal_wait");
+            let unavailable = !exploring && !routed
+                && (!tool_names.contains(&tool_name) || ((init || router.is_some()) && tool_name == SUBAGENT_TOOL));
             let init_write = init && tool_name == "write_file";
             let wrong_init_call = init_write
                 && (args.get("path").and_then(Value::as_str) != Some("AGENTS.md")
@@ -480,7 +496,8 @@ pub(super) async fn run_turn_inner<'a>(
             } else {
                 None
             };
-            let tool_action = Action::tool(&tool_name);
+            // Both router operations use the existing delegation permission.
+            let tool_action = Action::tool(if routed { SUBAGENT_TOOL } else { &tool_name });
             // A directory request is decided by the user, not by the folder policy:
             // the targets it names are exactly what the policy has not seen yet. The
             // tool axis can still deny the tool outright.
@@ -748,6 +765,10 @@ pub(super) async fn run_turn_inner<'a>(
                 }
             }
             if let Some((_, _, reason)) = denial_key {
+                // Don't synthesize another collection request if the user refused it.
+                if routed && tool_name == "goal_wait" {
+                    router = None;
+                }
                 guidance.reset_streak();
                 let result_str = if repeat {
                     refused_result(
@@ -827,7 +848,10 @@ pub(super) async fn run_turn_inner<'a>(
             // The second half is the `read_image` payload, if this call produced one. A
             // tool returns a string, so the bytes travel out of band and the runner below
             // appends them as a user part: see `docs/images.md`.
-            let (result, image, start_gate) = if delegated {
+            let (result, image, start_gate) = if routed {
+                let result = router.as_mut().unwrap().call(&tool_name, &args, cancel).await;
+                (result.map_err(|e| format!("{e:#}")), None, None)
+            } else if delegated {
                 match Box::pin(delegate(
                     client,
                     options,

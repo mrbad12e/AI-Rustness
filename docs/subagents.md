@@ -398,7 +398,14 @@ nested child run uses its own snapshot and cannot change the parent's grants;
 `run_subagent` no longer saves or restores the process-wide registry around the
 await.
 
-## Background sub-agents (experimental, opt-in)
+## Background sub-agents (disabled)
+
+Delegation is synchronous in every mode. The legacy `background_subagents` config
+key is parsed for compatibility but cannot enable background delegation. Stale
+requests with `background: true` fail without starting a child.
+
+<details>
+<summary>Historical experiment (no longer available)</summary>
 
 Background delegation lets the interactive root start a read-only `repo` sub-agent and
 keep working while it runs. It is **off by default**. Set `background_subagents = true`
@@ -448,6 +455,8 @@ The `background` property is advertised only when the turn's gate allows it, and
   retries with additional cost, dependent task graphs or scheduled/one-shot launches.
   See the [assessment](background-subagents-assessment.md) for the comparison with
   swarm and the unmeasured live-provider checks.
+
+</details>
 
 ## Adding to this
 
