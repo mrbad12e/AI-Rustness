@@ -248,19 +248,25 @@ impl<'a> ScheduleRun<'a> {
         let mut observer = SilentObserver;
         // An unattended run cannot answer an `ask`: fail closed.
         let mut approver = permissions::DenyApprover;
-        crate::submit_turn(
-            self.client,
-            &mut session,
-            self.api_key,
-            &chat::SessionOptions::default(),
-            &mut history,
-            &mut next_seq,
-            self.store,
-            self.schedule.task.trim(),
-            &mut observer,
-            &mut approver,
-            &chat::Steering::default(),
-            &chat::CancelToken::default(),
+        // A scheduled turn is unattended even when launched from an interactive
+        // `/schedule run`: force foreground mode so crafted model arguments cannot
+        // start background sub-agents.
+        chat::with_turn_mode(
+            chat::TurnMode::foreground(),
+            crate::submit_turn(
+                self.client,
+                &mut session,
+                self.api_key,
+                &chat::SessionOptions::default(),
+                &mut history,
+                &mut next_seq,
+                self.store,
+                self.schedule.task.trim(),
+                &mut observer,
+                &mut approver,
+                &chat::Steering::default(),
+                &chat::CancelToken::default(),
+            ),
         )
         .await
         .context("running the scheduled turn")?;

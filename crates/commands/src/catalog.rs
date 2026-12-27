@@ -68,7 +68,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/sessions",
         arguments: "",
-        description: "switch sessions in the TUI",
+        description: "switch sessions from this launch directory in the TUI",
     },
     CommandSpec {
         name: "/init",

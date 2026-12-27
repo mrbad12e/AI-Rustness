@@ -144,6 +144,61 @@ fn parse_request(raw: &[u8]) -> Captured {
 }
 
 #[tokio::test]
+async fn malformed_foreground_delegation_is_persisted_and_returned_to_the_parent() {
+    let (base_url, captured) = serve(
+        vec![
+            serde_json::json!({"choices":[{"message":{
+                "role":"assistant", "content":null, "tool_calls":[{
+                    "id":"bad-task", "type":"function",
+                    "function":{"name":"subagent", "arguments":r#"{"agent":"explorer"}"#}
+                }]
+            }}]})
+            .to_string(),
+            r#"{"choices":[{"message":{"role":"assistant","content":"Done."}}]}"#.to_string(),
+        ],
+        "application/json",
+    );
+    let (mut store, mut session, _scratch) = denial_fixture(&base_url, &[], "bad-task");
+    let mut history = vec![ChatMessage::new(Role::USER, "Delegate")];
+    let report = run_turn_with(
+        &reqwest::Client::new(),
+        &mut session,
+        "",
+        &SessionOptions::from_json(r#"{"stream":false}"#),
+        &mut history,
+        &mut 1,
+        &mut store,
+        &mut PrintObserver::default(),
+        &mut permissions::DenyApprover,
+        &["subagent".to_string()],
+        &CancelToken::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(report.failure.is_none(), "{:?}", report.failure);
+
+    let loaded = store.load_session(&session.id).unwrap();
+    let mut results = loaded.messages.iter().filter(|row| row.role == "tool");
+    let result = results.next().unwrap();
+    assert!(results.next().is_none());
+    assert_eq!(result.tool_call_id.as_deref(), Some("bad-task"));
+    let text = result.content.as_deref().unwrap();
+    assert!(text.starts_with("[tool error: subagent]"), "{text}");
+    assert!(text.contains("'task' is required"), "{text}");
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let reply = requests[1].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(reply["tool_call_id"], "bad-task");
+    assert_eq!(reply["content"], text);
+}
+
+#[tokio::test]
 async fn init_runs_read_only_explorer_before_prompting_the_writer() {
     struct ExplorerHost;
     impl SubagentHost for ExplorerHost {
@@ -184,6 +239,11 @@ async fn init_runs_read_only_explorer_before_prompting_the_writer() {
             ),
             reply(
                 serde_json::json!({"role":"assistant","content":null,"tool_calls":[
+                    tool("verify", "read_file", serde_json::json!({"path":"Cargo.toml"})),
+                ]}),
+            ),
+            reply(
+                serde_json::json!({"role":"assistant","content":null,"tool_calls":[
                     tool("wrong-target", "write_file", serde_json::json!({"path":"not-AGENTS.md","content":"must not write"})),
                 ]}),
             ),
@@ -218,7 +278,7 @@ async fn init_runs_read_only_explorer_before_prompting_the_writer() {
     );
 
     let captured = captured.lock().unwrap();
-    assert_eq!(captured.len(), 4);
+    assert_eq!(captured.len(), 5);
     assert_eq!(captured[0].body["model"], "explorer-model");
     let child_tools = captured[0].body["tools"].as_array().unwrap();
     assert!(
@@ -238,10 +298,29 @@ async fn init_runs_read_only_explorer_before_prompting_the_writer() {
             .contains("Verified test command: cargo test.")
     );
     let writer_tools = captured[2].body["tools"].as_array().unwrap();
-    assert_eq!(writer_tools.len(), 1);
-    assert_eq!(writer_tools[0]["function"]["name"], "write_file");
+    let mut names: Vec<_> = writer_tools
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "find_files",
+            "grep",
+            "list_dir",
+            "read_file",
+            "read_lines",
+            "write_file"
+        ]
+    );
     assert!(
         captured[3].body["messages"]
+            .to_string()
+            .contains("[package]")
+    );
+    assert!(
+        captured[4].body["messages"]
             .to_string()
             .contains("/init only permits creating AGENTS.md")
     );

@@ -9,6 +9,8 @@
    saved selection and interactive menus. `--choose` requests the menus. `--resume`
    loads the stored endpoint, model and dialect, then looks up the key by provider name.
    `--continue` (`-c`) selects the latest nonempty root session in this directory.
+   The TUI `/sessions` picker likewise shows only sessions created in the current
+   launch directory. `--list` and `--resume` still work across directories.
 2. **Build history.** `create_session` stores the system message at sequence zero.
    `chat::initial_history` and `history_from_session` add the live launch directory,
    machine-wide instructions from `/etc/my-harness/AGENTS.md` (or

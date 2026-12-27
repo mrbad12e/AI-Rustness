@@ -21,6 +21,7 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     let external = std::path::PathBuf::from("/var/tmp").join(format!("chat-external-{}", std::process::id()));
     let _external_cleanup = ScratchDir(external.clone());
     std::fs::create_dir_all(&external).unwrap();
+    std::fs::write(external.join("visible.txt"), "visible").unwrap();
     let external_text = external.to_string_lossy().to_string();
     tools::sandbox::set_access_grants(Vec::new());
 
@@ -43,6 +44,15 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
                 "arguments": serde_json::json!({"path": external_text})
                 .to_string()
             }
+        },
+        {
+            "id": "c3",
+            "type": "function",
+            "function": {
+                "name": "list_dir",
+                "arguments": serde_json::json!({"path": external_text})
+                .to_string()
+            }
         }
     ])
     .to_string();
@@ -52,7 +62,12 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     let _db_cleanup = ScratchDb(db.clone());
     let mut store = store::Store::open(&db).unwrap();
 
-    let options = SessionOptions::from_json(r#"{"stream":false}"#);
+    let mut options = SessionOptions::from_json(r#"{"stream":false}"#);
+    // `serve_one_tool_round` answers once and stops listening, so the turn's next
+    // round fails to connect — and a connection failure is retryable. A three-attempt
+    // budget keeps that genuine dead end to ~3s instead of the default budget's ~71s;
+    // the retry policy is exercised by its own tests.
+    options.retry_attempts = 3;
     // Rules the user already has: a denial for `ls` proves the file did not
     // replace the profile, it was inserted before it.
     let profile = permissions::default_session_rules(project.to_str().unwrap());
@@ -91,7 +106,7 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     .await;
     assert_eq!(
         approver.asked, 2,
-        "both the program and list_dir should have asked"
+        "the program and first external list_dir should ask; the second list_dir in the batch should use the grant"
     );
 
     // The approval was recorded in the project's local settings file.

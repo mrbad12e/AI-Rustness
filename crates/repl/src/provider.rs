@@ -93,9 +93,10 @@ pub(super) async fn fetch_provider_models(
     provider: &str,
     base_url: &str,
     api_key: &str,
+    dialect: chat::Dialect,
     observer: &mut dyn ChatObserver,
 ) -> Option<Vec<(String, Option<usize>)>> {
-    match fetch_models_timeout(client, base_url, api_key).await {
+    match fetch_models_timeout(client, base_url, api_key, dialect).await {
         Ok(response) if response.data.is_empty() => {
             observer.warning(&format!("Provider '{}' reports no models.", provider));
             None
@@ -139,7 +140,7 @@ pub(super) async fn handle_provider_command(
         .map(|provider| provider.dialect())
         .unwrap_or_else(|| chat::Dialect::infer(&base_url));
     let Some(models) =
-        fetch_provider_models(client, &provider, &base_url, &new_key, observer).await
+        fetch_provider_models(client, &provider, &base_url, &new_key, dialect, observer).await
     else {
         // Some gateways serve chat completions but refuse or omit `/models`
         // (a free-tier key can get `402 quota exhausted` there while chat still
@@ -275,6 +276,7 @@ pub(super) async fn list_models_command(
         &session.provider,
         &session.base_url,
         api_key,
+        chat::Dialect::parse(&session.dialect),
         observer,
     )
     .await

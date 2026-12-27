@@ -89,7 +89,7 @@ fn listing_hides_sessions_with_only_a_system_message() {
 }
 
 #[test]
-fn latest_root_session_in_filters_by_directory_children_and_empty_rows() {
+fn scoped_root_session_queries_filter_by_directory_children_and_empty_rows() {
     let mut store = Store::open_in_memory().unwrap();
     let here = new_session(&mut store, "model-a");
     store
@@ -132,6 +132,28 @@ fn latest_root_session_in_filters_by_directory_children_and_empty_rows() {
     store
         .append_message(&child.id, 1, &NewMessage::user("explore"))
         .unwrap();
+
+    // Ensure the other directory's conversation is newer regardless of clock resolution.
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET updated_at = '2100-01-01T00:00:00Z' WHERE id = ?1",
+            [&elsewhere.id],
+        )
+        .unwrap();
+    assert_eq!(store.list_root_sessions(1).unwrap()[0].id, elsewhere.id);
+
+    // Filter before applying the limit, so newer sessions elsewhere cannot crowd
+    // out the current directory's sessions. The picker also hides children and
+    // sessions with no conversation.
+    for (cwd, expected) in [("/tmp", &here.id), ("/somewhere/else", &elsewhere.id)] {
+        let sessions = store.list_root_sessions_in(cwd, 1).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(&sessions[0].id, expected);
+        assert_eq!(sessions[0].message_count, 1);
+    }
+    assert_eq!(store.list_root_sessions_in("/tmp", 10).unwrap().len(), 1);
+    assert!(store.list_root_sessions_in("/nowhere", 10).unwrap().is_empty());
 
     assert_eq!(
         store.latest_root_session_in("/tmp").unwrap().as_deref(),

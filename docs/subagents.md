@@ -350,7 +350,7 @@ crashed server, and a prompt the child ignored were indistinguishable. The
 
 Note what is **not** retried: nothing after output has reached the user. A `429`,
 a `5xx`, a connection failure, and a stream that died **before its first delta**
-are retried (five attempts by default over ~15s, `Retry-After` honoured and
+are retried (twelve attempts by default over ~71s, `Retry-After` honoured and
 clamped to 15s, otherwise 1s → 2s → 4s → 8s), because those can be re-issued
 safely — but once a delta has been forwarded to the observer, a failure is
 reported instead of retried, since a second attempt would duplicate what is
@@ -390,12 +390,64 @@ already done in it:
 
 ## Sandbox grants across the nesting
 
-`tools::sandbox`'s grant registry is process-wide and `run_turn` resets it from
-`turn_grants(session)` (the session row plus the user's project-level `access`
-entries) at the start of every turn. A nested run resets it too, so the child's
-own list would wipe the parent's approved directories for the rest of the parent's
-turn. `run_subagent` therefore saves `sandbox::access_grants()` before the
-nested run and restores it after.
+Each turn captures its directory grants from `turn_grants(session)` (the session
+row plus the user's project-level `access` entries) into a `GrantSnapshot` and
+passes it to the policy and to every tool call through `tools::execute_tool_in`.
+The scope is thread-local and installed only for one synchronous call, so a
+nested child run uses its own snapshot and cannot change the parent's grants;
+`run_subagent` no longer saves or restores the process-wide registry around the
+await.
+
+## Background sub-agents (experimental, opt-in)
+
+Background delegation lets the interactive root start a read-only `repo` sub-agent and
+keep working while it runs. It is **off by default**. Set `background_subagents = true`
+in `.agents/config.toml` (project or global; see [configuration](cost-config.md)). The
+TUI and the terminal line REPL enable it; piped input, `--prompt`, schedules and other
+unattended paths stay foreground-only, and `/init` rejects background because its
+flow requires inline findings.
+
+The model requests it with `subagent { "agent": "<name>", "task": "…", "scope": "repo", "background": true }`.
+The `background` property is advertised only when the turn's gate allows it, and
+`delegate` enforces the same gate on raw arguments. Omitting the flag or passing
+`false` keeps the normal blocking foreground path.
+
+- **Read-only allowlist.** The child gets only `read_file`, `read_lines`,
+  `read_image`, `list_dir`, `find_files`, `grep`, `recall`, `note_add`, `note_search`,
+  `memory_add`, `memory_search`, `semantic_search`, `background_poll` and
+  `background_kill`. The parent's enabled tools still filter this list. Writes, edits,
+  shell, web and `subagent` are never offered to a background child.
+- **Owned execution.** The parent reserves an `agN` job and receives a receipt as a
+  normal persisted tool result; the worker starts only after that receipt is stored.
+  The worker opens its own connection to the active file-backed database (not an
+  in-memory DB), has its own child session, sequence, history, observer and per-job
+  cancellation token, and uses a fail-closed approver. It does not copy the parent's
+  live store or sequence. A failed receipt write, database open or child step settles
+  as failed or cancelled and releases the slot; it never falls back to the default
+  database, and a store-open failure makes no provider request.
+- **Caps and lifecycle.** Active agent jobs are capped at two per owner and four per
+  process; starting, running and cancelling jobs count. Background jobs expire after
+  45 minutes and terminal reports are retained for 30 minutes, with at most eight
+  terminal entries per owner and oldest-terminal eviction. Shell jobs keep their own
+  four-job quota and `bgN` IDs.
+- **Polling and cancellation.** `background_poll` lists both kinds and returns the
+  final bounded report for an agent job by ID; repeated polls return the same report
+  and do not call the model again. `background_kill` requests cooperative cancellation:
+  the worker checks it at tool boundaries, retry waits and before provider/store work.
+  An in-flight HTTP request and a running read-only tool are not interrupted, so a job
+  can show `cancelling` (cleanup pending) until its worker ends. The terminal report is
+  written only after the child history is final. Usage is accounted once by the normal
+  turn path.
+- **Interrupts and session changes.** Interrupting the parent turn does not cancel
+  accepted background jobs. Switching, creating or replacing a session stops and
+  clears only the session being left; interactive exit clears the listener, removes the current
+  session's job entries and signals cooperative cancellation, without waiting for an
+  in-flight worker (process exit ends any still-running work). There is no restart
+  recovery: jobs do not survive the process and need no schema migration.
+- **Limits.** V1 does not run parallel writers, child shell commands, web tools,
+  retries with additional cost, dependent task graphs or scheduled/one-shot launches.
+  See the [assessment](background-subagents-assessment.md) for the comparison with
+  swarm and the unmeasured live-provider checks.
 
 ## Adding to this
 
@@ -405,10 +457,11 @@ nested run and restores it after.
 - **A new way to pick a child** (a config file, a routing table): implement
   `chat::SubagentHost` and install it with `chat::set_subagent_host`. The chat crate
   needs no change.
-- **Running several children at once** would mean `spawn_blocking`/`JoinSet` and a
-  `Store` per child (`Store` is not `Sync`). The report type and the rule bounding
-  would not change; only the runner's shape would. Nothing here assumes one child
-  except the sequential `for` loop in `run_turn`, which runs tool calls in order.
+- **Running several children in the background** uses one bounded worker thread per
+  job with its own `Store` and current-thread runtime, behind the explicit opt-in gate
+  described above. Foreground delegation still awaits each call in order. Adding
+  automatic resumption, retries with extra cost or durable jobs is separate work and
+  needs its own approval.
 
 ## Where the code lives
 

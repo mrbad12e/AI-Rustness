@@ -246,7 +246,6 @@ fn a_scope_narrows_a_subagents_tools_and_keeps_the_shared_ones() {
     assert!(repo.contains(&"todo_add"));
     // Recursion is still removed.
     assert!(!repo.contains(&"subagent"));
-    assert!(!repo.contains(&"request_access"));
     assert!(!repo.contains(&"decision_ask"));
     // Both ask tools are for a human; decision_list stays available.
     assert!(!repo.contains(&"multiple_ask"));

@@ -142,6 +142,9 @@ pub fn activate_agent(
             new_session.model,
             new_session.provider
         ));
+        // Activation replaced the session; stop the session being left's active
+        // background jobs once the replacement exists.
+        tools::clear_background_session(&current_session.id);
         *current_session = new_session;
         let (launch_dir, global_instructions, memory, handoff) = crate::prompt_parts(store);
         *history = initial_history(

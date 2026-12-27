@@ -266,7 +266,13 @@ pub(super) fn grep(
 }
 
 pub(super) fn run_output(program: &str, args: &[String]) -> io::Result<Output> {
-    let mut command = SandboxedCommand::new(program, args)?;
+    let grants = sandbox::current_grants();
+    let mut command = SandboxedCommand::new_with_grants(
+        program,
+        args,
+        sandbox::ResourceLimits::from_env(),
+        grants.installed,
+    )?;
     command.run_output()
 }
 

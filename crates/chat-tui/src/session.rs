@@ -154,6 +154,10 @@ impl ChatSession<'_> {
         self.api_key = provider.key.clone();
         self.options =
             SessionOptions::from_json(&loaded.options_json).with_retry_overrides_from_env();
+        // Leaving a session stops its active shell and agent jobs before the new
+        // session becomes current; clearing only the new id would leak the old one's
+        // jobs and touch the wrong session.
+        tools::clear_background_session(&self.session.id);
         self.history = loaded_history;
         self.next_seq = loaded_seq;
         self.session = loaded;
@@ -333,7 +337,6 @@ impl ChatSession<'_> {
         self.app.set_stream(self.options.stream);
         self.sync_effort_status();
         reset_todos_for(&self.session, &mut self.app);
-        reset_background_jobs_for(&self.session);
         // The working directory may differ between sessions, so the `@` palette's
         // file list is rebuilt rather than kept from the previous session.
         set_mention_entries(&mut self.app);
@@ -367,7 +370,7 @@ impl ChatSession<'_> {
             self.session.context_window,
         );
         let options_json = self.options.to_json();
-        self.session = self.store.create_session(store::NewSession {
+        let created = self.store.create_session(store::NewSession {
             provider: &provider,
             base_url: &base_url,
             model: &model,
@@ -380,6 +383,10 @@ impl ChatSession<'_> {
             permissions: &permissions::default_session_rules(&cwd),
             ..store::NewSession::default()
         })?;
+        // Only after the new session exists: a failed replacement keeps the old
+        // session and its jobs.
+        tools::clear_background_session(&self.session.id);
+        self.session = created;
         Ok(())
     }
 
@@ -393,6 +400,7 @@ impl ChatSession<'_> {
             &self.session.provider,
             &base_url,
             &key,
+            chat::Dialect::parse(&self.session.dialect),
             &mut self.app,
         )
         .await
@@ -540,11 +548,9 @@ impl ChatSession<'_> {
             .count()
     }
 
-    /// Drop everything scoped to the session being left: its TODO plan and its
-    /// background jobs.
+    /// Drop the session-scoped TODO view for a replacement session.
     pub(super) fn reset_session_scoped_state(&mut self) {
         reset_todos_for(&self.session, &mut self.app);
-        reset_background_jobs_for(&self.session);
     }
 
     /// Runs one turn against the live event loop, repainting and handling keys
@@ -584,13 +590,19 @@ impl ChatSession<'_> {
         .await
     }
 
-    /// Open the `/sessions` picker.
+    /// Open the `/sessions` picker for the launch directory, even if the active
+    /// conversation was explicitly resumed from a different directory.
     pub(super) fn open_session_picker(&mut self) {
-        // Only sessions the user started: sub-agent runs are evidence to resume
-        // by id, not entries in the picker.
-        match self.store.list_root_sessions(100) {
+        let cwd = match std::env::current_dir() {
+            Ok(cwd) => cwd.canonicalize().unwrap_or(cwd),
+            Err(error) => {
+                self.error(format!("Could not determine the launch directory: {error}"));
+                return;
+            }
+        };
+        match self.store.list_root_sessions_in(&cwd.to_string_lossy(), 100) {
             Ok(sessions) if sessions.is_empty() => {
-                self.info("No saved sessions yet.".to_string());
+                self.info("No saved sessions in this directory.".to_string());
             }
             Ok(sessions) => {
                 let items = sessions
@@ -685,10 +697,10 @@ pub(super) fn adopt_todos_for(session: &Session, app: &mut App) {
     reset_todos_for(session, app);
 }
 
-/// Drop the previous session's background jobs, scoped the same way as the TODO
-/// list: a transition must not leave the old session's jobs answering polls in
-/// the new one.
-pub(super) fn reset_background_jobs_for(session: &Session) {
+/// Drop a session's background jobs. Called with the id of the session being left,
+/// or the current id at app shutdown, so the cleared session's active jobs stop
+/// without touching any other session's entries.
+pub(super) fn clear_background_jobs_for(session: &Session) {
     tools::clear_background_session(&session.id);
 }
 

@@ -250,9 +250,8 @@ Read it as five groups, in evaluation order.
 `generate_image` is **asked** because it writes a file at a path the model chose.
 
 The web tools are allowed so the session can be the leader of a research
-delegation. They use the harness's own HTTP client; `bash` stays
-network-isolated unless a network grant is installed, so `curl` in the shell
-cannot reach the internet by default.
+delegation. They use the harness's own HTTP client. Shell commands also have
+network access, while command policy asks before tools such as `curl` and `wget` run.
 
 The `background_*` family is allowed because it is `bash` with a longer clock,
 not a wider view: `background_exec`'s command line goes through the same
@@ -323,14 +322,13 @@ typed.** `chat::run_turn` maps a path argument through
 tool, so the file the policy judged and the file `std::fs` opens cannot differ.
 Resolution does two things:
 
-- **`~` is expanded** to the real home directory. Nothing used to expand it, so
-  `read_file("~/.agents/x")` failed with ENOENT, the model had no sanctioned way
-  to learn home (the injected launch-directory note names only `cwd`), and a
-  guess like `/home/user` burned calls on a machine where home is
-  `/mnt/drive/user`. It was also a hole: `~/.agents/credential/config.json` does
-  not begin with `/`, so `deny_read("/**")` never matched the literal string and a
-  permissive policy allowed it. `bash` gets the expanded form too, because it
-  hands its argument straight to the kernel.
+- **A leading `~`, `$HOME` or `${HOME}`** expands to the user's home directory
+  only as a complete first path component. Other variables stay literal.
+  For example, `list_dir("$HOME/path/to/binary-folder/")` requests the same
+  read-only access as listing the absolute directory. Choose **Allow for this
+  project** to reuse the grant without editing `.agents/settings.json`.
+  This does not authorize commands. `RunCommand` still matches the command
+  spelling; use the listed absolute executable path for an absolute path rule.
 - **The path is canonicalized**, so a symlink is judged as the file it points
   at. Rules are text; `fs` follows links. `read_file("/tmp/link")` matched the
   `/tmp/**` allow while the kernel opened a file outside every root, which is
@@ -589,21 +587,20 @@ It does not poll forever, and it does not silently allow.
 ## Directory grants
 
 A grant is the sandbox counterpart of a rule: a directory plus a `write` flag.
-`write` implies read. The one pathless grant is the network, which carries
-`network: true` and an empty path.
+`write` implies read. Legacy network entries remain deserializable for compatibility,
+but are ignored because shell networking is enabled by default.
 
 ```rust
 pub struct AccessGrant {
     pub path: String,
     pub write: bool,
-    pub network: bool,   // a network grant has no path
 }
 ```
 
 ### Requesting one
 
 The model calls `request_access` with `path` and `access` (`"read"` default, or
-`"write"`), or with `network: true` and no path to ask for the network instead.
+`"write"`).
 Validation, in `sandbox::grant_directory`:
 
 | Condition | Result |
@@ -665,11 +662,9 @@ Two things, and both are needed:
    after the project bind. Grants are ordered **widest-first** (fewest `/`),
    so a narrow read-only hole inside a writable parent is bound last and wins.
    Paths that no longer exist are skipped rather than failing the whole command.
-   A network grant installs no mount: it only stops `--unshare-net` (Linux) or
-   the seatbelt `(deny network*)` (macOS) from being applied.
 2. **Policy** — `policy_for_session` prepends matching read/write rules, so the
-   built-in file tools accept the same directory. A network grant contributes
-   no rule: it changes the sandbox namespace, not the file policy.
+   built-in file tools accept the same directory. Network access is controlled by
+   the sandbox default, not by directory grants.
 
 ### `covers()`
 
@@ -687,9 +682,7 @@ write("/var/tmp/work")  covers  write("/var/tmp")                → false  (par
 The sibling case is the subtle one: `/var/tmp/workshop` starts with
 `/var/tmp/work` as a string, so the check requires the next byte to be `/`.
 
-A network grant covers only a network grant. It has no path to be a parent of,
-so it can neither narrow nor widen a directory grant — which is also why asking
-for the network twice produces one entry and one prompt.
+Legacy stored network entries are ignored; shell networking is enabled by default.
 
 ### Grants are not an allowlist
 

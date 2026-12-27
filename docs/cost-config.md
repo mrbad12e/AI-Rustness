@@ -140,7 +140,7 @@ thinking = false
 stream   = true
 tool_choice = "auto"
 
-retry_attempts        = 5
+retry_attempts        = 12
 retry_max_wait_secs   = 15
 request_timeout_secs  = 600
 

@@ -265,8 +265,10 @@ fn poll_until_settled(id: &str) -> String {
 }
 
 mod admin_tools;
+mod agent_jobs;
 mod background_tools;
 mod bash_tools;
+mod context_tools;
 mod decision_tools;
 mod descriptions;
 mod file_tools;

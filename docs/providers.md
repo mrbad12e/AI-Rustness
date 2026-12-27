@@ -365,8 +365,17 @@ endpoint the session ends up on.
 dialect directly, and its cache key includes the dialect so two protocols cannot
 collide on one entry.
 
-`/models` stays an OpenAI-compatible endpoint in all cases: it is how a provider is
-asked what it has, and a provider reached through a gateway exposes it there.
+`/models` asks `GET {base}/models` for every dialect, because each provider answers
+that path with the same `{"data":[{"id":…}]}` body (Anthropic's is at
+`https://api.anthropic.com/v1/models`). The credential headers follow the dialect,
+though: Anthropic requires `x-api-key` plus `anthropic-version`, not a bearer token,
+so `app::models` sends those for `Dialect::Anthropic` and a bearer token otherwise —
+a bearer-only request is a `401` there. `fetch_models` takes the `Dialect` for that
+reason; callers pass it from the stored session row (`Dialect::parse(&session.dialect)`)
+or the provider's configured type. Anthropic's `max_input_tokens` on each model is
+read as a context-window hint. `/models` is still optional in practice — a gateway
+may refuse it while serving chat, which is why `/provider` and `/models` fall back to
+a manually entered model ID.
 
 ---
 
@@ -416,6 +425,14 @@ stream and reassemble the deltas, because a background job has no user to retry 
 refused request. Nothing has to be configured for such a relay; it is the reason
 the one-shots are not cheaper non-streamed calls.
 
+A relay can also answer `200` with an SSE error event carrying no numeric status,
+for example `{"error":{"message":"Upstream request failed","type":"upstream_error"}}`.
+Before any delta has been forwarded the retry policy treats that like a transient
+pre-output stream failure and re-issues the request; once output has started it is
+reported as unreadable so the partial reply is never duplicated. Retrying a
+status-less error is bounded by the usual attempt budget, so a permanent failure
+still surfaces after the backoff rather than looping forever.
+
 ---
 
 ## Tests
@@ -429,7 +446,7 @@ the one-shots are not cheaper non-streamed calls.
 | `crates/app/test/config_dialect.rs` | the credential-file rules: legacy constant, explicit type, missing field, typo |
 | `crates/app/test/knowledge/schema.rs` | the dream schema's fields versus the parser that reads the reply |
 | `crates/store/test/store/migrations.rs` | an older database gains the column as `openai` |
-| `crates/chat/test/cancel/retry_tests.rs` | the retry policy end to end: a `429` recovers, a `Retry-After` past the clamp stops, a `401` is not retried, and a connection reset **before any delta** is re-issued |
+| `crates/chat/test/cancel/retry_tests.rs` | the retry policy end to end: a `429` recovers, a `Retry-After` past the clamp stops, a `401` is not retried, a connection reset **before any delta** is re-issued, and a status-less stream error before output recovers |
 
 `crates/chat/test/cancel/dialects.rs` is the one to extend when a provider misbehaves:
 it asserts on the **request the server received**, which is the only way to prove

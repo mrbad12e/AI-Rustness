@@ -12,9 +12,10 @@ pub struct PathRules {
 /// Built-in tools come first: reads and the TODO list are allowed, whole-file writes and
 /// edits ask, and the shell is gated per program — the replacements for the built-ins
 /// (`sed`, `cat`, `grep`, `find`, `ls`, ...) are denied while the basic shell commands
-/// stay usable. Builds, language runtimes (`cargo`, `rustc`, `python3`) and version
-/// control (`git`) are deliberately not allowlisted and so ask. `web_fetch`/`web_search`
-/// get network access; the shell stays network-isolated.
+/// stay usable. Dependency managers (`cargo`, `npm`, `pip`) are allowlisted so installs can
+/// run unattended; other language runtimes (`rustc`, `python3`) and version control (`git`)
+/// ask. `web_fetch`/`web_search` get network access; shell commands also have network access,
+/// while download tools ask.
 ///
 /// The launch directory and `/tmp` are part of the read/write grant, because the sandbox
 /// already makes both writable — a leading `deny_read("/**")` denied `write_file` to
@@ -41,8 +42,7 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
         //
         // `deny_read("/**")` below refuses these paths anyway; what the denies add is
         // *staying* correct, because first-match-wins means they still decide the
-        // credential after the scoped grants, the skills rule and any `request_access`
-        // approval for the home directory have widened what is allowed.
+        // credential after the scoped grants and skills rule have widened what is allowed.
         vault.read[0].clone(),
         vault.read[1].clone(),
         vault.write[0].clone(),
@@ -92,8 +92,8 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
         // the blanket `ask_tool("*")` prompt below.
         Rule::allow_tool("list_subagents"),
         // Web research is part of the leader's work: a scouter has nothing to do if the
-        // session cannot fetch a page. Only the harness's HTTP tools get this — `bash` is
-        // still sandboxed, with no network unless the session approved one.
+        // session cannot fetch a page. Shell networking is a separate sandbox capability;
+        // command policy asks before download tools run.
         Rule::allow_tool("web_fetch"),
         Rule::allow_tool("web_search"),
         // Generating writes a file at a path the model chose, so it asks: it is a
@@ -182,9 +182,19 @@ pub fn basic_command_rules() -> Vec<Rule> {
         // mixed-purpose programs such as `ip` here.
         Rule::allow_command("uname"),
         Rule::allow_command("df"),
-        // Everything else asks, and the user can approve it for the session — including
-        // `cargo`, `rustc`, `python3` and `python`: a language runtime can execute
-        // arbitrary code, so it is not part of the basic profile.
+        // Dependency managers need the sandbox network to fetch project libraries.
+        // Keep direct download clients explicit: a command that invokes curl or wget
+        // still asks the user before it can contact an arbitrary URL.
+        Rule::allow_command("cargo"),
+        Rule::allow_command("npm"),
+        Rule::allow_command("npx"),
+        Rule::allow_command("pnpm"),
+        Rule::allow_command("yarn"),
+        Rule::allow_command("pip"),
+        Rule::allow_command("pip3"),
+        // Everything else asks, and the user can approve it for the session.
+        Rule::ask_command("curl"),
+        Rule::ask_command("wget"),
         Rule::ask_command("*"),
     ]
 }

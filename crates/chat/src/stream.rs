@@ -123,12 +123,17 @@ impl Attempt {
             .wait()
             .map(|wait| self.max_wait.map_or(wait, |max| wait.min(max)))
             .unwrap_or_else(|| wait_before_retry(None, number, self.max_wait));
+        // One line per attempt, in the shape the user asked for. The code is the
+        // status when the provider answered (`429` for every rate limit) and `0`
+        // when it did not — a transport failure or a stream that died has no
+        // status to report, and printing `429`-looking text there would be a lie.
         observer.info(&format!(
-            "{} — retrying in {}s (attempt {}/{})",
-            failure.message("chat request"),
+            "Retry after {} seconds - Attempt {} - Code {}",
             delay.as_secs_f32().round() as u64,
             number + 1,
-            self.budget
+            failure
+                .status()
+                .map_or(0, |status| status.as_u16())
         ));
         if wait_or_cancel(delay, cancel).await {
             return Some(Failure::cancelled());
@@ -515,8 +520,10 @@ impl std::fmt::Display for PayloadError {
 ///
 /// `started` is the whole safety argument for retrying: an error event that arrives
 /// **before any delta** lost nothing, so a `429`/`5xx` is the same transient failure
-/// the status line would have produced; once output has been forwarded a second
-/// attempt would duplicate it, so the identical event is reported as malformed.
+/// the status line would have produced, and a status-less gateway error (for example
+/// `{"type":"upstream_error","message":"Upstream request failed"}`) is treated the
+/// same way. Once output has been forwarded a second attempt would duplicate it, so
+/// the identical event is reported as malformed.
 pub(crate) fn payload_failure(error: PayloadError, started: bool) -> Failure {
     match error {
         PayloadError::Malformed(detail) => Failure::malformed(detail),
@@ -529,6 +536,14 @@ pub(crate) fn payload_failure(error: PayloadError, started: bool) -> Failure {
                 Err(_) => Failure::malformed(format!("Stream returned an error ({code}): {body}")),
             }
         }
+        // Gateways often emit an error event with no numeric status and no accepted
+        // vocabulary. Before any delta it is safe to re-issue, and these "Upstream
+        // request failed" frames are overwhelmingly transient. Once output started,
+        // keep it malformed so the partial reply is never duplicated.
+        PayloadError::Provider {
+            status: None,
+            body,
+        } if !started => Failure::interrupted(format!("Stream returned an error: {body}"), false),
         PayloadError::Provider { status, body } => Failure::malformed(match status {
             Some(code) => format!("Stream returned an error ({code}): {body}"),
             None => format!("Stream returned an error: {body}"),

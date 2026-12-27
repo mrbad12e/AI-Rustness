@@ -65,21 +65,24 @@ pub(super) async fn run_turn_inner<'a>(
     };
 
     // Directory grants belong to the session row and the user's project approvals,
-    // not to the process: reset the registry every turn so a one-turn `y` from an
-    // earlier turn (or another session) cannot linger.
-    //
-    // A nested run does this too, and `run_subagent` saves and restores the parent's
-    // set around it: without the restore, the child's list would take away
-    // directories the user approved for the parent's remaining steps.
-    tools::sandbox::set_access_grants(turn_grants(session));
+    // not to the process. Capture them once for this turn and pass the snapshot to
+    // the policy and to every tool call, so a concurrent turn cannot replace or
+    // restore the list this one is using.
+    // One gate decides both whether this turn advertises the `background` parameter
+    // on `subagent` and whether a raw argument may use it. It is computed once from
+    // the turn mode, the root-session check and the `/init` flag.
+    let turn_mode = crate::turn_mode();
+    let background_allowed = turn_mode.interactive
+        && turn_mode.background_subagents
+        && session.parent_id.is_empty()
+        && crate::subagent::current_depth() == 0
+        && !init;
+    let mut installed_grants = turn_grants(session);
     // The subset that outlives the turn: the session row and the user's project
     // approvals, but *not* a one-turn `y` answer. `background_exec` reads this to
     // refuse a job whose sandbox would keep a temporary grant alive (bwrap fixes its
     // mounts at `exec`).
-    tools::sandbox::set_persistent_grants(merge_grants(
-        &session.sandbox_grants,
-        &user_approvals(session).access,
-    ));
+    let persistent_grants = merge_grants(&session.sandbox_grants, &user_approvals(session).access);
 
     // Built once, at the turn boundary, and never rebuilt between rounds: mutating
     // the tool array mid-turn invalidates the provider's prompt cache and can make
@@ -88,7 +91,7 @@ pub(super) async fn run_turn_inner<'a>(
     let mut offered: Vec<tools::ToolSpec> = tools()
         .iter()
         .filter(|spec| tool_names.iter().any(|n| n == spec.name.as_ref()))
-        .filter(|spec| !init || spec.name == "write_file")
+        .filter(|spec| !init || spec.name != SUBAGENT_TOOL)
         .cloned()
         .collect();
     // MCP tools are discovered at runtime, so they cannot come from the static
@@ -101,6 +104,27 @@ pub(super) async fn run_turn_inner<'a>(
             {
                 offered.push(spec);
             }
+        }
+    }
+    // A turn that cannot launch a background job does not advertise the opt-in
+    // parameter either; enforcement in `delegate` uses the same `background_allowed`.
+    for spec in offered.iter_mut() {
+        if spec.name.as_ref() != SUBAGENT_TOOL {
+            continue;
+        }
+        if background_allowed {
+            spec.description = std::borrow::Cow::Owned(format!(
+                "{} When background delegation is available in this turn, set `background: true` \
+                 together with the explicit `scope: 'repo'` lane to start a read-only background \
+                 job and return a receipt at once; collect the job with background_poll.",
+                spec.description
+            ));
+        } else if let Some(props) = spec
+            .parameters
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+        {
+            props.remove("background");
         }
     }
     // The tool specs are handed to the dialect as-is; each converts them into its own
@@ -440,11 +464,11 @@ pub(super) async fn run_turn_inner<'a>(
             observer.tool_call(&call.function.name, &call.function.arguments);
             let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
             let tool_name = call.function.name.clone();
-            let unavailable = !exploring && !tool_names.contains(&tool_name);
-            let wrong_init_call = init
-                && !exploring
-                && (tool_name != "write_file"
-                    || args.get("path").and_then(Value::as_str) != Some("AGENTS.md")
+            let unavailable = !exploring
+                && (!tool_names.contains(&tool_name) || (init && tool_name == SUBAGENT_TOOL));
+            let init_write = init && tool_name == "write_file";
+            let wrong_init_call = init_write
+                && (args.get("path").and_then(Value::as_str) != Some("AGENTS.md")
                     || args
                         .get("content")
                         .and_then(Value::as_str)
@@ -471,7 +495,7 @@ pub(super) async fn run_turn_inner<'a>(
             // historical behavior). Otherwise the policy is evaluated on two axes:
             // whether this tool may run, and what the call touches.
             let list_dir_access_request = tool_name == "list_dir"
-                && list_dir_needs_access(session, &args);
+                && list_dir_needs_access_with_grants(session, &args, &installed_grants);
             let delegated = tool_name == SUBAGENT_TOOL;
             // MCP tools are the only names in the `mcp__` namespace; built-ins are all
             // bare snake_case. The alias is local only — `hub.call` looks it up and
@@ -504,7 +528,7 @@ pub(super) async fn run_turn_inner<'a>(
             };
             let command = command_for_tool(&tool_name, &args);
 
-            let policy = policy_for_session(session);
+            let policy = policy_for_grants(session, &installed_grants);
 
             let mut asked: Vec<Action> = Vec::new();
             let mut denied_programs: Vec<String> = Vec::new();
@@ -566,7 +590,9 @@ pub(super) async fn run_turn_inner<'a>(
             };
             // When list_dir's target needs a grant, show and approve precisely the
             // read-only directory capability rather than an allow rule for the tool.
-            let display_action = access_grant.as_ref().map(|grant| Action::read_file(&grant.path));
+            let display_action = access_grant
+                .as_ref()
+                .map(|grant| Action::read_file(&grant.path));
             if list_dir_access_request && tool_verdict != Verdict::Denied {
                 verdict = Verdict::Ask;
                 asked.clear();
@@ -626,7 +652,7 @@ pub(super) async fn run_turn_inner<'a>(
                             rules_widened = true;
                             if list_dir_access_request {
                                 if let Some(grant) = &access_grant {
-                                    tools::sandbox::add_access_grant(grant.clone());
+                                    widen_grant(&mut installed_grants, grant);
                                 }
                             }
                             None
@@ -635,11 +661,11 @@ pub(super) async fn run_turn_inner<'a>(
                             rules_widened = true;
                             if list_dir_access_request {
                                 // The grant itself becomes the session's permission (see
-                                // `policy_for_session`), so no rule is inserted here.
+                                // `policy_for_grants`), so no rule is inserted here.
                                 // Persisting happens after the tool validates the directory.
                                 session_grant = true;
                                 if let Some(grant) = &access_grant {
-                                    tools::sandbox::add_access_grant(grant.clone());
+                                    widen_grant(&mut installed_grants, grant);
                                 }
                             } else {
                                 // Rules are first-match-wins, so a session grant has
@@ -829,15 +855,26 @@ pub(super) async fn run_turn_inner<'a>(
             // The second half is the `read_image` payload, if this call produced one. A
             // tool returns a string, so the bytes travel out of band and the runner below
             // appends them as a user part: see `docs/images.md`.
-            let (result, image) = if delegated {
-                (
-                    Box::pin(delegate(
-                        client, options, session, api_key, store, observer, &args, tool_names,
-                        cancel, approval, exploring,
-                    ))
-                    .await,
-                    None,
-                )
+            let (result, image, start_gate) = if delegated {
+                match Box::pin(delegate(
+                    client,
+                    options,
+                    session,
+                    api_key,
+                    store,
+                    observer,
+                    &args,
+                    tool_names,
+                    cancel,
+                    approval,
+                    exploring,
+                    background_allowed,
+                ))
+                .await
+                {
+                    Ok(outcome) => (Ok(outcome.text), None, outcome.gate),
+                    Err(error) => (Err(error), None, None),
+                }
             } else if is_mcp {
                 // An MCP call is awaited for the same reason a delegation is:
                 // `execute_tool` is synchronous and runs on a blocking worker with no
@@ -867,17 +904,18 @@ pub(super) async fn run_turn_inner<'a>(
                         }
                     },
                     None,
+                    None,
                 )
             } else {
                 // Run blocking tool work off the async worker so the UI can paint the
-                // request while a slow command runs. The note scope is set inside the
+                // request while a slow command runs. The context is installed inside the
                 // blocking task because that is the thread `execute_tool` runs on.
                 let name = tool_name.clone();
                 let reads_image = name == "read_image";
                 // The tool gets the same resolved path the policy just approved, so the
                 // file checked and the file opened cannot differ. Only a path argument is
                 // rewritten (see `with_resolved_paths`).
-                let args = if init {
+                let args = if init_write {
                     // Keep the literal destination: create_new refuses even a
                     // dangling symlink instead of following it to a missing target.
                     let mut args = args.clone();
@@ -886,22 +924,18 @@ pub(super) async fn run_turn_inner<'a>(
                 } else {
                     with_resolved_paths(&tool_name, &args)
                 };
-                let run = note_run.clone();
-                let owner = todo_owner.clone();
-                let label = todo_label.clone();
-                let swarm = swarm_session.clone();
+                let context = tools::ToolContext {
+                    grants: tools::GrantSnapshot {
+                        installed: installed_grants.clone(),
+                        persistent: persistent_grants.clone(),
+                    },
+                    owner: Some(todo_owner.clone()),
+                    label: Some(todo_label.clone()),
+                    note_run: Some(note_run.clone()),
+                    swarm: Some(swarm_session.clone()),
+                };
                 match tokio::task::spawn_blocking(move || {
-                    let result = tools::with_background_owner(Some(&owner), || {
-                        tools::with_decision_owner(Some(&owner), Some(&label), || {
-                            tools::with_todo_owner(Some(&owner), Some(&label), || {
-                                tools::with_swarm_scope(Some(&swarm), || {
-                                    tools::with_note_scope(Some(&run), || {
-                                        execute_tool(&name, &args)
-                                    })
-                                })
-                            })
-                        })
-                    });
+                    let result = tools::execute_tool_in(&name, &args, &context);
                     // Read the bytes on the same worker that just validated the file, so
                     // the path the policy approved and the bytes attached cannot differ. A
                     // read that fails here is not a turn failure: the tool already
@@ -917,10 +951,11 @@ pub(super) async fn run_turn_inner<'a>(
                 })
                 .await
                 {
-                    Ok(pair) => pair,
-                    Err(error) => (Err(format!("tool task failed: {}", error)), None),
+                    Ok((result, image)) => (result, image, None),
+                    Err(error) => (Err(format!("tool task failed: {}", error)), None, None),
                 }
             };
+            let mut start_gate = start_gate;
             let hint = guidance.hint(&call.function.name, &args, result.as_deref());
             let is_error = result.is_err();
             let mut result_str = match result {
@@ -951,24 +986,15 @@ pub(super) async fn run_turn_inner<'a>(
             if session_grant
                 && !is_error
                 && let Some(grant) = &access_grant
+                && !grant.network
             {
-                if grant.network {
-                    if !session
-                        .sandbox_grants
-                        .iter()
-                        .any(|existing| existing.network)
-                    {
-                        session.sandbox_grants.push(grant.clone());
-                    }
-                } else {
-                    match session
-                        .sandbox_grants
-                        .iter_mut()
-                        .find(|existing| existing.path == grant.path)
-                    {
-                        Some(existing) => existing.write |= grant.write,
-                        None => session.sandbox_grants.push(grant.clone()),
-                    }
+                match session
+                    .sandbox_grants
+                    .iter_mut()
+                    .find(|existing| existing.path == grant.path)
+                {
+                    Some(existing) => existing.write |= grant.write,
+                    None => session.sandbox_grants.push(grant.clone()),
                 }
                 if let Err(error) =
                     store.update_sandbox_grants(&session.id, &session.sandbox_grants)
@@ -980,11 +1006,15 @@ pub(super) async fn run_turn_inner<'a>(
             }
             // A project grant is not a session row entry: the user's approvals file is
             // the durable half, and `turn_grants` re-adds it at the start of every turn.
-            // The tool already installed it in the process registry for this turn.
             if project_grant
                 && !is_error
                 && let Some(grant) = &access_grant
             {
+                // A project approval applies to the rest of this turn too. Add it to
+                // this turn's snapshot immediately so another list_dir call in the same
+                // tool batch does not ask again (the durable project grant is loaded at
+                // the next turn start).
+                widen_grant(&mut installed_grants, grant);
                 if let Err(error) =
                     permissions::record_access_grant(std::path::Path::new(&session.cwd), grant)
                 {
@@ -999,6 +1029,12 @@ pub(super) async fn run_turn_inner<'a>(
                 &NewMessage::tool(&call.id, &call.function.name, &result_str, is_error),
             )?;
             *next_seq += 1;
+            // The receipt is durable now; release the gated background worker. A
+            // failed append returned above and dropped the gate, aborting the worker
+            // and freeing its reservation.
+            if let Some(gate) = start_gate.take() {
+                gate.release();
+            }
 
             let init_error =
                 (exploring && is_error).then(|| format!("/init stopped: {result_str}"));
@@ -1008,7 +1044,7 @@ pub(super) async fn run_turn_inner<'a>(
                 failure = Some(message);
                 break 'tool_round;
             }
-            if init && !exploring && !is_error {
+            if init_write && !is_error {
                 init_written = true;
                 observer.info("Created AGENTS.md from the explorer's findings.");
             }
@@ -1073,6 +1109,12 @@ pub(super) async fn run_turn_inner<'a>(
 /// a nested request error — becomes an `Err`, which `run_turn_inner` records as an
 /// ordinary `[tool error: subagent]` row so the parent model can correct the request.
 /// Ending the parent's turn instead would lose the work already done in it.
+pub(super) struct DelegateOutcome {
+    text: String,
+    gate: Option<crate::background::BackgroundGate>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn delegate(
     client: &Client,
     options: &SessionOptions,
@@ -1085,7 +1127,8 @@ pub(super) async fn delegate(
     cancel: &CancelToken,
     approval: ApprovalFlow<'_>,
     require_findings: bool,
-) -> Result<String, String> {
+    background_allowed: bool,
+) -> Result<DelegateOutcome, String> {
     let request =
         crate::subagent::SubagentRequest::parse(args).map_err(|error| format!("{:#}", error))?;
     observer.info(&format!(
@@ -1101,6 +1144,30 @@ pub(super) async fn delegate(
             format!(": {}", request.task)
         }
     ));
+    if request.background {
+        let launch = crate::background::launch(
+            options,
+            session,
+            api_key,
+            store,
+            tool_names,
+            &request,
+            background_allowed,
+            require_findings,
+        )?;
+        observer.info(&format!(
+            "background sub-agent '{}' accepted; poll for its report",
+            if request.agent.is_empty() {
+                "sub-agent"
+            } else {
+                request.agent.as_str()
+            }
+        ));
+        return Ok(DelegateOutcome {
+            text: launch.receipt,
+            gate: Some(launch.gate),
+        });
+    }
     // `/init` grants the explorer only repository inspection tools, even if the
     // installed persona would normally be allowed to write.
     let read_only;
@@ -1139,5 +1206,8 @@ pub(super) async fn delegate(
         report.session_id,
         report.diagnostics.lines().next().unwrap_or_default(),
     ));
-    Ok(text)
+    Ok(DelegateOutcome {
+        text,
+        gate: None,
+    })
 }

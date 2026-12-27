@@ -5,6 +5,8 @@ fn managed_jobs_are_counted_and_rendered_in_the_panel() {
     let mut app = App::new("test");
     app.apply(Update::BackgroundJobs(vec![ManagedJobRow {
         id: "job-1".into(),
+        kind: "shell".into(),
+        label: "cargo build".into(),
         command: "cargo build".into(),
         status: "running".into(),
         log: "Compiling crate".into(),
@@ -26,6 +28,8 @@ fn ctrl_d_on_a_managed_job_emits_a_kill_action() {
     app.apply(Update::Info("show panel".into()));
     app.apply(Update::BackgroundJobs(vec![ManagedJobRow {
         id: "job-2".into(),
+        kind: "shell".into(),
+        label: "cargo test".into(),
         command: "cargo test".into(),
         status: "running".into(),
         log: String::new(),

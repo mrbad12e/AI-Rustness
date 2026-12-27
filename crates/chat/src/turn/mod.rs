@@ -21,7 +21,7 @@ use permissions::{
 use reqwest::Client;
 use serde_json::Value;
 use store::{NewMessage, Session, Store};
-use tools::{execute_tool, tools};
+use tools::tools;
 
 use crate::cancel::CancelToken;
 use crate::retry::Failure;

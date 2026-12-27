@@ -238,7 +238,8 @@ async fn check_model(client: &Client, session: &Session, api_key: &str) -> Check
     if session.base_url.trim().is_empty() {
         return Check::fail("model", "the session has no provider base URL");
     }
-    match fetch_models_timeout(client, &session.base_url, api_key).await {
+    let dialect = chat::Dialect::parse(&session.dialect);
+    match fetch_models_timeout(client, &session.base_url, api_key, dialect).await {
         Ok(models) => {
             if models.data.iter().any(|item| item.id == session.model) {
                 Check::ok(

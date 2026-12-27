@@ -16,6 +16,23 @@ fn a_leading_tilde_expands_and_a_bare_one_is_the_home_directory() {
 }
 
 #[test]
+fn home_variables_expand_only_as_the_first_component() {
+    let home = crate::home_dir();
+    for prefix in ["$HOME", "${HOME}"] {
+        let path = format!("{prefix}/path/to/binary-folder/");
+        if home.is_empty() {
+            assert_eq!(expand_tilde(prefix), prefix);
+        } else {
+            assert_eq!(expand_tilde(prefix), home);
+            assert_eq!(resolve_path(&path), resolve_path("~/path/to/binary-folder"));
+        }
+    }
+    for literal in ["$HOMEWORK/bin", "dir/$HOME/bin", "$OTHER/bin", "${HOME}x"] {
+        assert_eq!(expand_tilde(literal), literal);
+    }
+}
+
+#[test]
 fn a_tilde_that_is_not_the_whole_first_component_is_left_alone() {
     // Another user's home is not ours to resolve, and `~` mid-path is a filename.
     assert_eq!(expand_tilde("~bob/x"), "~bob/x");

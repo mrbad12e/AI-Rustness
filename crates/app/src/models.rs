@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use chat::retry::{Failure, retry_after_seconds, wait_before_retry};
+use chat::{ANTHROPIC_API_VERSION, Dialect};
 
 #[derive(Deserialize)]
 pub struct ModelItem {
@@ -27,6 +28,13 @@ pub struct ModelItem {
     /// OpenRouter also exposes a provider-specific limit here.
     #[serde(default)]
     top_provider: Option<TopProvider>,
+    /// Anthropic's Models API exposes the input window here on a model object.
+    ///
+    /// Only Anthropic reports it at the top level, so it is its own field rather
+    /// than folded into the generic `max_input_tokens` lookup, where it would also
+    /// shadow a nested per-model entry that should win.
+    #[serde(default)]
+    anthropic: Option<AnthropicLimits>,
     /// Filled in from a provider's management API when its compatible
     /// `/models` response omits a limit.
     #[serde(skip)]
@@ -37,6 +45,12 @@ pub struct ModelItem {
 struct TopProvider {
     #[serde(default)]
     context_length: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicLimits {
+    #[serde(default)]
+    max_input_tokens: Option<Value>,
 }
 
 impl ModelItem {
@@ -53,6 +67,10 @@ impl ModelItem {
             .top_provider
             .as_ref()
             .and_then(|provider| provider.context_length.as_ref());
+        let anthropic = self
+            .anthropic
+            .as_ref()
+            .and_then(|limits| limits.max_input_tokens.as_ref());
         [
             self.context_length.as_ref(),
             self.context_window.as_ref(),
@@ -60,6 +78,7 @@ impl ModelItem {
             self.max_model_len.as_ref(),
             self.max_input_tokens.as_ref(),
             nested,
+            anthropic,
         ]
         .into_iter()
         .flatten()
@@ -240,10 +259,17 @@ const RETRY_MAX_WAIT: Duration = Duration::from_secs(10);
 /// retried with exponential backoff, honouring a numeric `Retry-After`. Other
 /// client errors and malformed responses are returned immediately: retrying
 /// them would only hide the real problem.
+///
+/// `dialect` selects the credential headers. Every endpoint answers `GET
+/// {base}/models` with the same `{"data":[{"id":…}]}` body (Anthropic's at
+/// `https://api.anthropic.com/v1/models`), but Anthropic authenticates with
+/// `x-api-key` plus a required `anthropic-version` header rather than a bearer
+/// token, so a bearer-only request is a 401 there.
 pub async fn fetch_models(
     client: &Client,
     base_url: &str,
     api_key: &str,
+    dialect: Dialect,
 ) -> Result<ModelsResponse, Box<dyn std::error::Error>> {
     let clean_base = base_url.trim_end_matches('/');
     let models_url = format!("{}/models", clean_base);
@@ -254,7 +280,12 @@ pub async fn fetch_models(
     for attempt in 0..MAX_ATTEMPTS {
         let mut req = client.get(&models_url);
         if !api_key.is_empty() {
-            req = req.bearer_auth(api_key);
+            req = match dialect {
+                Dialect::Anthropic => req
+                    .header("x-api-key", api_key)
+                    .header("anthropic-version", ANTHROPIC_API_VERSION),
+                _ => req.bearer_auth(api_key),
+            };
         }
 
         let response = match tokio::time::timeout(ATTEMPT_TIMEOUT, req.send()).await {
@@ -328,10 +359,11 @@ pub async fn fetch_models_timeout(
     client: &Client,
     base_url: &str,
     api_key: &str,
+    dialect: Dialect,
 ) -> Result<ModelsResponse, Box<dyn std::error::Error>> {
     match tokio::time::timeout(
         Duration::from_secs(10),
-        fetch_models(client, base_url, api_key),
+        fetch_models(client, base_url, api_key, dialect),
     )
     .await
     {

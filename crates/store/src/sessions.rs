@@ -214,7 +214,7 @@ impl Store {
     }
 
     pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>> {
-        self.list_sessions_where(limit, false)
+        self.list_sessions_where(limit, false, None)
     }
 
     /// Sessions a human started, newest first.
@@ -225,11 +225,25 @@ impl Store {
     /// (the picker would switch to a child whose parent turn is over). They stay reachable by
     /// id through `--resume`.
     pub fn list_root_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>> {
-        self.list_sessions_where(limit, true)
+        self.list_sessions_where(limit, true, None)
     }
 
-    fn list_sessions_where(&self, limit: usize, roots_only: bool) -> Result<Vec<SessionSummary>> {
-        let filter = if roots_only { "AND parent_id = ''" } else { "" };
+    /// Sessions a human started in the given canonical launch directory, newest first.
+    pub fn list_root_sessions_in(&self, cwd: &str, limit: usize) -> Result<Vec<SessionSummary>> {
+        self.list_sessions_where(limit, true, Some(cwd))
+    }
+
+    fn list_sessions_where(
+        &self,
+        limit: usize,
+        roots_only: bool,
+        cwd: Option<&str>,
+    ) -> Result<Vec<SessionSummary>> {
+        let filter = match (roots_only, cwd) {
+            (true, Some(_)) => "AND parent_id = '' AND cwd = ?2",
+            (true, None) => "AND parent_id = ''",
+            (false, _) => "",
+        };
         // Two deliberate choices, both about cost on a large database:
         //
         // 1. LIMIT applies to sessions *before* any message row is counted. The old query
@@ -260,7 +274,10 @@ impl Store {
 			 ORDER BY s.updated_at DESC, s.id DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
+        let limit = limit as i64;
+        let bindings = params![limit, cwd];
+        let bindings = if cwd.is_some() { bindings } else { &bindings[..1] };
+        let rows = stmt.query_map(bindings, |row| {
             Ok(SessionSummary {
                 id: row.get(0)?,
                 title: row.get(1)?,

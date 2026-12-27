@@ -21,9 +21,14 @@ pub(super) fn draw_shells(
                 shell_row(&shells[index])
             } else {
                 let job = &app.managed_jobs()[index - shells.len()];
+                let detail = if job.kind == "agent" {
+                    format!("agent {}", job.label)
+                } else {
+                    job.command.clone()
+                };
                 format!(
-                    "model-{}  {:<12}  {}  ·  {}",
-                    job.id, job.status, job.command, job.log
+                    "model-{}  {:<5} {:<12}  {}  ·  {}",
+                    job.id, job.kind, job.status, detail, job.log
                 )
             }
         })

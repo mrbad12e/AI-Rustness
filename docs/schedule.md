@@ -123,9 +123,10 @@ nightly                  task     propose   every  1440m  next 2026-12-08T07:25:
 - `status` is `ok`, `failed`, or `proposed`.
 - A failure is recorded **before** the error is returned, so a crashed run is never
   left looking like a run that is still going.
-- The session id is what makes an unattended run reviewable: `--resume <id>` (and the
-  TUI `/sessions` picker) opens its transcript. A scheduled run is otherwise silent —
-  nobody is watching stdout.
+- The session id is what makes an unattended run reviewable: `--resume <id>` opens
+  its transcript. You can also find it in the TUI `/sessions` picker when launched
+  from the job's working directory. A scheduled run is otherwise silent — nobody
+  is watching stdout.
 - A scheduled run is handed `handoff: ""` on purpose. An unattended job must never
   act on half-finished work described in a `HANDOFF.md`.
 
@@ -162,10 +163,10 @@ interactive prompt, and an `ask` rule fails closed (`permissions::DenyApprover`)
 
 ## Gotchas
 
-- **A scheduled job is the one path that can both read the internet and write the
-  repository.** Its own `bash` is sandboxed (no network, writes only inside the
-  project and `/tmp`), but `web_fetch`/`web_search` are not. That asymmetry is why
-  `apply` has to be asked for explicitly.
+- **A scheduled job can both read the internet and write the repository.** Its own
+  `bash` has network access and writes only inside the project and `/tmp`; it also
+  keeps the normal command policy, while `web_fetch`/`web_search` use the harness
+  network directly. `apply` still has to be asked for explicitly.
 - **A propose job ignores a rule set you give it**, and says so rather than silently
   dropping the file you just named. Rules mean nothing to a job that cannot act.
 - **A dream job ignores the mode.** The pass writes curated memory and never the

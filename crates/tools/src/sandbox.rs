@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::io::{self, Read};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::{Path, PathBuf};
@@ -45,13 +46,82 @@ fn persistent_grants_slot() -> &'static Mutex<Vec<AccessGrant>> {
     PERSISTENT_GRANTS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// Replaces the active grant set. Called at the start of a turn so a resumed
-/// session only sees the directories recorded on its own row.
-pub fn set_access_grants(grants: Vec<AccessGrant>) {
-    *lock_grants() = grants;
+/// The grants in force for one scoped tool call.
+///
+/// `installed` is the set of directory grants visible inside the call. `persistent`
+/// is the subset that will survive the turn, which `background_exec` checks before
+/// it starts a job whose sandbox mounts cannot be widened later.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GrantSnapshot {
+    pub installed: Vec<AccessGrant>,
+    pub persistent: Vec<AccessGrant>,
 }
 
-/// Replaces the set of grants that outlive the turn. See [`PERSISTENT_GRANTS`].
+thread_local! {
+    /// The grant snapshot installed for the tool call on this thread, when its
+    /// caller supplied one. `None` means no scoped caller and the process-wide
+    /// registries below answer, which is the compatibility path for tests and
+    /// direct callers.
+    ///
+    /// `tools::execute_tool_in` installs it for one synchronous call. It does not
+    /// cross an `.await`, and spawned work does not inherit it: a blocking worker
+    /// must enter `execute_tool_in` on its own thread to see the same snapshot.
+    static SCOPED_GRANTS: RefCell<Option<GrantSnapshot>> = const { RefCell::new(None) };
+}
+
+/// Puts the previous scope back on the way out, including on a panic.
+struct GrantScopeGuard(Option<GrantSnapshot>);
+
+impl Drop for GrantScopeGuard {
+    fn drop(&mut self) {
+        SCOPED_GRANTS.with(|cell| *cell.borrow_mut() = self.0.take());
+    }
+}
+
+/// Runs `body` with `snapshot` as the authoritative grants for this thread.
+///
+/// An empty snapshot stays empty: it does not fall back to the process-wide
+/// registries. The previous scope is restored on return, unwind included.
+pub fn with_grant_scope<R>(snapshot: &GrantSnapshot, body: impl FnOnce() -> R) -> R {
+    let previous = SCOPED_GRANTS.with(|cell| cell.borrow_mut().replace(snapshot.clone()));
+    let _restore = GrantScopeGuard(previous);
+    body()
+}
+
+/// The snapshot installed on this thread, or `None` outside a scoped call.
+fn scoped_grants() -> Option<GrantSnapshot> {
+    SCOPED_GRANTS.with(|cell| cell.borrow().clone())
+}
+
+/// The grant snapshot in force for the current call: the scoped snapshot when one
+/// is installed, otherwise the process-wide pair for compatibility callers.
+///
+/// Shell paths capture this once and pass the installed list to
+/// [`SandboxedCommand::new_with_grants`], so construction and validation use the
+/// same snapshot.
+pub fn current_grants() -> GrantSnapshot {
+    if let Some(snapshot) = scoped_grants() {
+        return snapshot;
+    }
+    let persistent = persistent_grants_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    GrantSnapshot {
+        installed: access_grants(),
+        persistent,
+    }
+}
+
+/// Replaces the process-wide grant set for direct callers. A turn no longer
+/// installs its grants here: it passes a [`GrantSnapshot`] through
+/// `tools::execute_tool_in`. Kept as the compatibility path for tests and for
+/// code that runs outside any tool context.
+pub fn set_access_grants(grants: Vec<AccessGrant>) {
+    *lock_grants() = grants.into_iter().filter(|grant| !grant.network).collect();
+}
+
+/// Replaces the process-wide persistent set. See [`PERSISTENT_GRANTS`].
 pub fn set_persistent_grants(grants: Vec<AccessGrant>) {
     *persistent_grants_slot()
         .lock()
@@ -61,6 +131,9 @@ pub fn set_persistent_grants(grants: Vec<AccessGrant>) {
 /// The grants currently installed, and the subset of them that survives the end
 /// of this turn.
 pub fn access_grants_with_persistence() -> (Vec<AccessGrant>, Vec<AccessGrant>) {
+    if let Some(snapshot) = scoped_grants() {
+        return (snapshot.installed, snapshot.persistent);
+    }
     let persistent = persistent_grants_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -68,21 +141,39 @@ pub fn access_grants_with_persistence() -> (Vec<AccessGrant>, Vec<AccessGrant>) 
     (access_grants(), persistent)
 }
 
-/// The directories currently granted, in insertion order.
+/// The directories currently granted, in insertion order. Inside a scoped call
+/// this is the scope's `installed` list, even when that list is empty.
 pub fn access_grants() -> Vec<AccessGrant> {
+    if let Some(snapshot) = scoped_grants() {
+        return snapshot.installed;
+    }
     lock_grants().clone()
 }
 
-/// Adds a grant, widening an existing entry for the same path instead of
-/// duplicating it. Returns the resulting set.
+/// Adds a directory grant, widening an existing entry for the same path instead of
+/// duplicating it. Network grants are ignored because sandbox networking is enabled
+/// by default. Returns the resulting set.
 pub fn add_access_grant(grant: AccessGrant) -> Vec<AccessGrant> {
-    let mut current = lock_grants();
     if grant.network {
-        if !current.iter().any(|existing| existing.network) {
-            current.push(grant);
-        }
-        return current.clone();
+        return access_grants();
     }
+    let scoped = SCOPED_GRANTS.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let snapshot = cell.as_mut()?;
+        match snapshot
+            .installed
+            .iter_mut()
+            .find(|existing| existing.path == grant.path)
+        {
+            Some(existing) => existing.write |= grant.write,
+            None => snapshot.installed.push(grant.clone()),
+        }
+        Some(snapshot.installed.clone())
+    });
+    if let Some(updated) = scoped {
+        return updated;
+    }
+    let mut current = lock_grants();
     match current
         .iter_mut()
         .find(|existing| existing.path == grant.path)
@@ -93,49 +184,9 @@ pub fn add_access_grant(grant: AccessGrant) -> Vec<AccessGrant> {
     current.clone()
 }
 
-/// Validates a directory named by `request_access` and returns the grant it
-/// represents. The path must exist and be a directory: bubblewrap cannot bind a
-/// missing path, and granting an ancestor would hand out more than the user approved.
-pub fn grant_directory(path: &str, write: bool) -> Result<AccessGrant, String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err("request_access: 'path' must not be empty".to_string());
-    }
-    // `canonicalize` fails for two very different reasons, and only one is the
-    // caller's mistake. Appending "Name an existing directory." to an EACCES told the
-    // model that `/root/.agents/skills` did not exist when it simply was not ours to
-    // look into, and a hint the caller cannot act on invites a doomed retry.
-    let canonical = std::fs::canonicalize(trimmed).map_err(|error| {
-        let hint = match error.kind() {
-            io::ErrorKind::PermissionDenied => {
-                "the path exists but this session cannot read it, so another argument will not help"
-            }
-            _ => "Name an existing directory.",
-        };
-        format!("request_access: '{trimmed}' cannot be granted: {error}. {hint}")
-    })?;
-    let canonical = canonical.to_string_lossy().to_string();
-    if canonical == "/" {
-        return Err(
-            "request_access: refusing to grant the whole filesystem; name the directory the work needs"
-                .to_string(),
-        );
-    }
-    if !std::path::Path::new(&canonical).is_dir() {
-        return Err(format!(
-            "request_access: '{canonical}' is not a directory; grant the directory that contains it"
-        ));
-    }
-    Ok(if write {
-        AccessGrant::write(canonical)
-    } else {
-        AccessGrant::read(canonical)
-    })
-}
-
 /// Grants ordered widest-first, so a nested grant (a read-only hole inside a writable
 /// parent) is bound later and wins. Paths that no longer exist are skipped rather than
-/// failing the whole command in bubblewrap, and a network grant is not a mount at all.
+/// failing the whole command in bubblewrap.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn ordered_grants(grants: &[AccessGrant]) -> Vec<AccessGrant> {
     let mut ordered: Vec<AccessGrant> = grants
@@ -374,6 +425,10 @@ pub struct SandboxedCommand {
     /// Runtime and socket paths hidden because they live outside `$HOME`, where the
     /// home mask cannot reach them (`/run/user/<uid>`, `/tmp/.X11-unix`).
     masked_runtime: Vec<String>,
+    /// The directory grants this command was built with. Kept so the Windows spawn
+    /// path grants the same paths that construction validated.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    grants: Vec<AccessGrant>,
 }
 
 /// Whether this host can actually run a sandboxed command, and with what.
@@ -397,8 +452,7 @@ pub fn availability() -> Result<String, String> {
                 path.display()
             ),
             Backend::Landlock { abi } => format!(
-                "landlock (ABI {abi}) is available; network denied for TCP, no PID namespace; \
-                 {limits_line}"
+                "landlock (ABI {abi}) is available; network enabled, no PID namespace; {limits_line}"
             ),
         })
     }
@@ -447,6 +501,21 @@ impl SandboxedCommand {
         args: &[impl AsRef<str>],
         limits: ResourceLimits,
     ) -> io::Result<Self> {
+        let grants = access_grants();
+        Self::new_with_grants(command, args, limits, grants)
+    }
+
+    /// [`new_with_limits`](Self::new_with_limits) with an explicit grant list.
+    ///
+    /// The list is authoritative: an empty `grants` means no directory grants, not
+    /// the process-wide set. On Windows the same list is reused at spawn, so the
+    /// paths granted to the AppContainer cannot change between build and start.
+    pub fn new_with_grants(
+        command: impl AsRef<str>,
+        args: &[impl AsRef<str>],
+        limits: ResourceLimits,
+        grants: Vec<AccessGrant>,
+    ) -> io::Result<Self> {
         let command = command.as_ref();
         let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
         // `sandbox-exec` cannot apply these, so only Linux and Windows read them.
@@ -456,13 +525,12 @@ impl SandboxedCommand {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let project = std::env::current_dir()?.canonicalize()?;
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        let _ = (command, &args);
+        let _ = (command, &args, &grants);
 
         #[cfg(target_os = "macos")]
         {
             check_macos_backend_override()
                 .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-            let grants = access_grants();
             let mut cmd = Command::new("sandbox-exec");
             cmd.arg("-p")
                 .arg(seatbelt_profile(&project, &grants))
@@ -486,6 +554,7 @@ impl SandboxedCommand {
                 limits: ResourceLimits::none(),
                 masked_home: Vec::new(),
                 masked_runtime: Vec::new(),
+                grants,
             });
         }
 
@@ -495,7 +564,6 @@ impl SandboxedCommand {
             // disagree about what is protecting the command. `choose_backend`
             // fails closed: no usable backend means no command.
             let backend = choose_backend()?;
-            let grants = access_grants();
             // The ceiling is applied before the sandbox program, by the same kind
             // of external util `kill_process_group` already shells out to.
             // `prlimit` execs the next program, so the PID and the process group
@@ -529,12 +597,9 @@ impl SandboxedCommand {
                         // Own PID namespace: `/proc` then lists only the sandbox, so the
                         // harness process's `/proc/<pid>/environ` is not readable.
                         .arg("--unshare-pid");
-                    // The network is removed unless the session approved it through
-                    // `request_access`; a namespace is created at `exec`, so there is no
-                    // per-host rule to install here.
-                    if !grants.iter().any(|grant| grant.network) {
-                        cmd.arg("--unshare-net");
-                    }
+                    // Keep the host network namespace so approved package managers and
+                    // download tools can fetch dependencies. Command policy still asks
+                    // before running tools such as curl and wget.
                     cmd.arg("--tmpfs").arg("/");
                     bind_system_roots(&mut cmd);
                     cmd.args(["--dev", "/dev"])
@@ -561,9 +626,8 @@ impl SandboxedCommand {
                     // ssh-agent and session bus); `/tmp` is bound, so the X11 socket
                     // directory needs an explicit mask.
                     let masked_runtime = mask_runtime_sockets(&mut cmd);
-                    // Session grants, applied after the root, the project bind and the
-                    // home mask, so they overlay all of them. A network grant has no
-                    // mount and was handled above.
+                    // Directory grants, applied after the root, project bind and home
+                    // mask, so they overlay all of them.
                     for grant in ordered_grants(&grants) {
                         cmd.arg(if grant.write { "--bind" } else { "--ro-bind" })
                             .arg(&grant.path)
@@ -587,12 +651,7 @@ impl SandboxedCommand {
                         use std::os::unix::process::CommandExt;
                         cmd.process_group(0);
                     }
-                    let ruleset = landlock_ruleset(
-                        &project,
-                        &grants,
-                        grants.iter().any(|grant| grant.network),
-                        *abi,
-                    )?;
+                    let ruleset = landlock_ruleset(&project, &grants, *abi)?;
                     // Fails closed: a restriction that does not apply aborts the
                     // exec, so the command never starts unconfined.
                     attach_landlock(&mut cmd, ruleset);
@@ -605,6 +664,7 @@ impl SandboxedCommand {
                 limits,
                 masked_home,
                 masked_runtime,
+                grants,
             });
         }
 
@@ -619,7 +679,7 @@ impl SandboxedCommand {
             apply_sandbox_env_windows(&mut cmd);
             // Fail closed here, not at spawn: `/doctor` and `new` must agree
             // that the backend is usable before a turn is accepted.
-            windows::prepare(&project)?;
+            windows::prepare(&project, &grants)?;
             return Ok(Self {
                 command: cmd,
                 timeout: COMMAND_TIMEOUT,
@@ -631,6 +691,7 @@ impl SandboxedCommand {
                     .map(|home| vec![home.display().to_string()])
                     .unwrap_or_default(),
                 masked_runtime: Vec::new(),
+                grants,
             });
         }
 
@@ -770,7 +831,7 @@ impl SandboxedCommand {
         // `CreateProcessW` itself. Every other target keeps the std path.
         #[cfg(windows)]
         {
-            return windows::spawn(&mut self.command, self.limits);
+            return windows::spawn(&mut self.command, self.limits, &self.grants);
         }
         #[cfg(not(windows))]
         {
@@ -902,7 +963,8 @@ fn read_in_background(
 /// `std::process::Command`: an AppContainer token is a process attribute and
 /// `CommandExt::raw_attribute` is still unstable, so `sandbox/windows.rs` calls
 /// `CreateProcessW` and owns raw handles instead.
-pub struct ChildProcess {    #[cfg(not(windows))]
+pub struct ChildProcess {
+    #[cfg(not(windows))]
     inner: Child,
     #[cfg(windows)]
     inner: windows::WinChild,
@@ -1046,7 +1108,13 @@ pub fn run_command_with_timeout(
     args: &[impl AsRef<str>],
     timeout: Duration,
 ) -> io::Result<String> {
-    let cmd = SandboxedCommand::new(command, args)?;
+    let grants = current_grants().installed;
+    let cmd = SandboxedCommand::new_with_grants(
+        command,
+        args,
+        ResourceLimits::from_env(),
+        grants,
+    )?;
     cmd.with_timeout(timeout).run()
 }
 
@@ -1063,14 +1131,9 @@ fn seatbelt_profile(project: &Path, grants: &[AccessGrant]) -> String {
             escape_seatbelt(Path::new(&grant.path))
         ));
     }
-    // Same rule as `--unshare-net`: the network is denied unless the session
-    // asked for it. The profile is `(deny default)`, so no line means denied,
-    // but the explicit deny keeps the intent readable in the profile text.
-    if grants.iter().any(|grant| grant.network) {
-        profile.push_str("(allow network*)\n");
-    } else {
-        profile.push_str("(deny network*)\n");
-    }
+    // Networking is available inside the sandbox. Command policy separately asks
+    // before running download tools such as curl and wget.
+    profile.push_str("(allow network*)\n");
     profile
 }
 
@@ -1146,7 +1209,7 @@ pub(crate) enum Backend {
     /// `bwrap`: namespaces, a whitelist mount root and a PID namespace.
     Bwrap(PathBuf),
     /// Landlock: unprivileged, self-imposed rules with no namespace. `abi` is the
-    /// kernel's Landlock level, used only for the report and the network gate.
+    /// kernel's Landlock level, used in the availability report.
     Landlock { abi: i32 },
 }
 
@@ -1184,13 +1247,12 @@ pub(crate) fn resolve_backend(
         "auto" => bwrap.map(Backend::Bwrap).ok_or_else(bwrap_missing),
         "bwrap" => bwrap.map(Backend::Bwrap).ok_or_else(bwrap_missing),
         "landlock" => match landlock {
-            Some(abi) if abi >= 4 => Ok(Backend::Landlock { abi }),
+            Some(abi) if abi >= 1 => Ok(Backend::Landlock { abi }),
             Some(abi) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
                     "sandbox unavailable: {BACKEND_ENV}=landlock was requested, but this kernel's Landlock \
-					 ABI {abi} cannot confine the network (ABI 4, Linux 6.7, is the minimum), so the \
-					 command was not run; install bubblewrap or update the kernel"
+					 ABI {abi} is unsupported, so the command was not run; install bubblewrap or update the kernel"
                 ),
             )),
             None => Err(io::Error::new(
@@ -1214,8 +1276,7 @@ fn bwrap_missing() -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
         "sandbox unavailable: bubblewrap (bwrap) is not installed, so the command was not run; \
-		 install bubblewrap, or set HARNESS_SANDBOX_BACKEND=landlock on a kernel with Landlock ABI 4 \
-		 or newer",
+		 install bubblewrap, or set HARNESS_SANDBOX_BACKEND=landlock on a kernel with Landlock support",
     )
 }
 
@@ -1244,9 +1305,8 @@ fn check_macos_backend_override() -> Result<(), String> {
 /// `landlock` crate deliberately hides the number: there, behaviour is driven by
 /// the access rights a caller requests, not by a version, because rules that
 /// differ between kernels are how a sandbox becomes unpredictable. Here the
-/// number is used for the `/doctor` line and for the network gate (network rules
-/// do not exist before ABI 4), while every rule itself is expressed through the
-/// crate.
+/// number is used for the `/doctor` line, while every rule itself is expressed
+/// through the crate.
 #[cfg(target_os = "linux")]
 fn landlock_abi() -> Option<i32> {
     const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
@@ -1273,30 +1333,20 @@ fn landlock_abi() -> Option<i32> {
 fn landlock_ruleset(
     project: &Path,
     grants: &[AccessGrant],
-    network_allowed: bool,
     abi: i32,
 ) -> io::Result<landlock::RulesetCreated> {
-    use landlock::{
-        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr,
-    };
+    use landlock::{ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr};
 
     let abi = ABI::from(abi);
     let read = AccessFs::from_read(abi);
     let all = AccessFs::from_all(abi);
 
-    let mut ruleset = Ruleset::default()
+    let ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         // Handle every right this ABI defines, so nothing is left outside the
         // ruleset and therefore unconfined.
         .handle_access(all)
         .map_err(landlock_error)?;
-    if !network_allowed {
-        // A handled right with no rule is a denial. Network rights start at ABI 4,
-        // which `choose_backend` has already required.
-        ruleset = ruleset
-            .handle_access(AccessNet::from_all(ABI::V4))
-            .map_err(landlock_error)?;
-    }
     let mut ruleset = ruleset.create().map_err(landlock_error)?;
 
     // The system tree, read and execute only — the same skeleton bwrap mounts
@@ -1473,7 +1523,7 @@ const SYSTEM_LINKS: &[&str] = &["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/l
 /// `system-cmd` inspection utilities. `uname` and `df` live under the mounted `/usr`
 /// system root on supported Linux installations, so they require no custom-prefix
 /// mount. `git` is deliberately absent: it is no longer allowlisted, and an approved
-/// `git` from a custom prefix needs `request_access` like any other granted program.
+/// `git` from a custom prefix needs an explicit directory grant like any other program.
 #[cfg(target_os = "linux")]
 const ALLOWED_PROGRAMS: &[&str] = &[
     "pwd", "echo", "printf", "test", "true", "false", "head", "tail", "wc", "sort", "uniq", "cut",

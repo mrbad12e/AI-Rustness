@@ -168,6 +168,9 @@ pub struct SubagentRequest {
     /// A per-call override; `default` and `off` explicitly clear the inherited level, so
     /// keep the parsed spelling rather than collapsing it to an enum.
     pub effort: Option<String>,
+    /// Explicit opt-in for a background job. Absent or false keeps the ordinary
+    /// synchronous delegation path. A non-boolean value is a parse error.
+    pub background: bool,
 }
 
 impl SubagentRequest {
@@ -207,6 +210,11 @@ impl SubagentRequest {
             })?,
             None => tools::SubagentScope::All,
         };
+        let background = match args.get("background") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => anyhow::bail!("subagent: 'background' must be true or false"),
+        };
         Ok(Self {
             task,
             agent,
@@ -225,6 +233,7 @@ impl SubagentRequest {
                     Ok::<_, anyhow::Error>(level.to_owned())
                 })
                 .transpose()?,
+            background,
         })
     }
 }
@@ -467,25 +476,58 @@ impl SubagentReport {
     }
 }
 
-/// Runs one delegation and returns its report.
+/// Everything validated and resolved before a child session exists.
 ///
-/// `parent_api_key` is the key the parent's turn authenticated with, which a child on the
-/// same provider reuses (the store holds no keys). The child is a real session row,
-/// created here so it survives the turn: the parent model only sees the report, but the
-/// full transcript stays readable with `--resume`.
+/// Foreground delegation prepares and runs in one call. Background delegation
+/// prepares on the parent turn, reserves a job, and hands this owned value to a
+/// worker thread behind a start gate. No references into the parent turn live
+/// here. Deliberately no `Debug`: `api_key` and `prompt` must not be logged.
+pub(crate) struct PreparedDelegation {
+    pub(crate) target: SubagentTarget,
+    pub(crate) parent_id: String,
+    pub(crate) cwd: String,
+    pub(crate) run_id: String,
+    pub(crate) tool_names: Vec<&'static str>,
+    pub(crate) options: SessionOptions,
+    pub(crate) note_block: String,
+    pub(crate) prompt: String,
+    pub(crate) api_key: String,
+    pub(crate) task: String,
+}
+
+fn root_run_id(parent: &Session) -> String {
+    if parent.parent_id.is_empty() {
+        parent.id.clone()
+    } else {
+        parent.parent_id.clone()
+    }
+}
+
+fn normalize_task(task: &str) -> String {
+    task.split(char::is_whitespace)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Validates a delegation once and builds the owned inputs a child needs.
+///
+/// `background` selects the final read-only allowlist for a background worker;
+/// foreground delegation keeps the existing lane-scoped list. Validation includes
+/// depth, the installed host and its target, the filtered tool list, options and
+/// prompt construction, but does not create a session or call a provider.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_subagent(
-    client: &reqwest::Client,
+pub(crate) fn prepare_delegation(
     parent_options: &SessionOptions,
-    store: &mut Store,
     parent: &Session,
     parent_api_key: &str,
     parent_tools: &[String],
     request: &SubagentRequest,
-    observer: &mut dyn ChatObserver,
-    approval: ApprovalFlow<'_>,
-    cancel: &CancelToken,
-) -> Result<SubagentReport> {
+    run_id: String,
+    established: &[NoteDigest],
+    established_total: usize,
+    background: bool,
+) -> Result<PreparedDelegation> {
     let depth = current_depth();
     if depth >= MAX_SUBAGENT_DEPTH {
         anyhow::bail!(
@@ -499,13 +541,15 @@ pub async fn run_subagent(
         .context("resolving the sub-agent")?;
 
     // The tool list is computed from what the parent actually had, minus the excluded
-    // tools, then narrowed to the requested lane: the child cannot gain a capability by
-    // being delegated to, and a web researcher is not handed the repository.
-    //
-    // Both forms are kept (`subagent_tools_scoped` needs `&str`, `run_turn_with` wants
-    // owned `String`s) so neither borrows from a temporary.
+    // tools, then narrowed to the requested lane (or, for background work, to the
+    // conservative read-only allowlist): the child cannot gain a capability by being
+    // delegated to, and a web researcher is not handed the repository.
     let refs: Vec<&str> = parent_tools.iter().map(String::as_str).collect();
-    let tool_names = tools::subagent_tools_scoped(&refs, request.scope);
+    let tool_names = if background {
+        tools::background_subagent_tools(&refs)
+    } else {
+        tools::subagent_tools_scoped(&refs, request.scope)
+    };
     if tool_names.is_empty() {
         anyhow::bail!(
             "subagent: this session has no tools a sub-agent could use in the '{}' lane, so the \
@@ -514,23 +558,7 @@ pub async fn run_subagent(
         );
     }
 
-    // What this delegation tree has already recorded, so the child does not re-derive
-    // it. The run id is the *root* session id (the same rule `run_turn_inner` uses for
-    // `note_run`), read before the child is created so the digest can go into its prompt.
-    let run_id = if parent.parent_id.is_empty() {
-        parent.id.clone()
-    } else {
-        parent.parent_id.clone()
-    };
-    let established_hits = store
-        .notes_in_run(&run_id, RUN_NOTES_PROBE)
-        .unwrap_or_default();
-    // The probe may return one more than the digest renders; that is how the child is
-    // told (in `render_run_notes`) that its brief was clipped.
-    let established_total = established_hits.len();
-    let established: Vec<NoteDigest> = digests(&established_hits);
-
-    let note_block = render_run_notes(&established, established_total);
+    let note_block = render_run_notes(established, established_total);
     let prompt = compose_subagent_prompt(parent, &target, &tool_names, request, &note_block);
     let mut options = request.child_options(parent_options)?;
     // The agent definition may set thinking and effort. An explicit effort in the
@@ -549,6 +577,126 @@ pub async fn run_subagent(
     } else {
         parent.cwd.clone()
     };
+    // A same-provider child borrows the parent's key: the host has no access to
+    // it (keys live in the config file, and this one may have been supplied on the
+    // command line or belong to a provider that is no longer saved).
+    let api_key = if target.api_key.is_empty() {
+        parent_api_key.to_string()
+    } else {
+        target.api_key.clone()
+    };
+    Ok(PreparedDelegation {
+        target,
+        parent_id: parent.id.clone(),
+        cwd,
+        run_id,
+        tool_names,
+        options,
+        note_block,
+        prompt,
+        api_key,
+        task: normalize_task(&request.task),
+    })
+}
+
+/// Reads the root run's note snapshot from the parent store, then prepares.
+pub(crate) fn prepare_delegation_from_store(
+    parent_options: &SessionOptions,
+    store: &Store,
+    parent: &Session,
+    parent_api_key: &str,
+    parent_tools: &[String],
+    request: &SubagentRequest,
+    background: bool,
+) -> Result<PreparedDelegation> {
+    let run_id = root_run_id(parent);
+    let established_hits = store
+        .notes_in_run(&run_id, RUN_NOTES_PROBE)
+        .unwrap_or_default();
+    // The probe may return one more than the digest renders; that is how the child is
+    // told (in `render_run_notes`) that its brief was clipped.
+    let established_total = established_hits.len();
+    let established: Vec<NoteDigest> = digests(&established_hits);
+    prepare_delegation(
+        parent_options,
+        parent,
+        parent_api_key,
+        parent_tools,
+        request,
+        run_id,
+        &established,
+        established_total,
+        background,
+    )
+}
+
+/// Runs one foreground delegation and returns its report.
+///
+/// `parent_api_key` is the key the parent's turn authenticated with, which a child on the
+/// same provider reuses (the store holds no keys). The child is a real session row,
+/// created here so it survives the turn: the parent model only sees the report, but the
+/// full transcript stays readable with `--resume`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_subagent(
+    client: &reqwest::Client,
+    parent_options: &SessionOptions,
+    store: &mut Store,
+    parent: &Session,
+    parent_api_key: &str,
+    parent_tools: &[String],
+    request: &SubagentRequest,
+    observer: &mut dyn ChatObserver,
+    approval: ApprovalFlow<'_>,
+    cancel: &CancelToken,
+) -> Result<SubagentReport> {
+    let prepared = prepare_delegation_from_store(
+        parent_options,
+        store,
+        parent,
+        parent_api_key,
+        parent_tools,
+        request,
+        false,
+    )?;
+    run_prepared(
+        client,
+        prepared,
+        store,
+        observer,
+        approval,
+        cancel,
+        &mut |_| {},
+    )
+    .await
+}
+
+/// Runs one prepared delegation in the given store and returns its report.
+///
+/// Foreground callers create the session in the parent's store. A background
+/// worker passes its own store connection and uses `on_session` to publish the new
+/// child session id before the child turn starts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_prepared(
+    client: &reqwest::Client,
+    prepared: PreparedDelegation,
+    store: &mut Store,
+    observer: &mut dyn ChatObserver,
+    approval: ApprovalFlow<'_>,
+    cancel: &CancelToken,
+    on_session: &mut dyn FnMut(&str),
+) -> Result<SubagentReport> {
+    let PreparedDelegation {
+        target,
+        parent_id,
+        cwd,
+        run_id,
+        tool_names,
+        options,
+        note_block,
+        prompt,
+        api_key,
+        task,
+    } = prepared;
     let mut session = store
         .create_session(NewSession {
             provider: &target.provider,
@@ -565,10 +713,11 @@ pub async fn run_subagent(
             // to `chat::run_turn`; a delegation that means to restrict must put
             // its rules on the session, not merely hold them here.
             permissions: &target.permissions,
-            parent_id: &parent.id,
+            parent_id: &parent_id,
             agent: &target.agent,
         })
         .context("creating the sub-agent's session")?;
+    on_session(&session.id);
 
     let mut history = crate::initial_history(
         &session,
@@ -585,24 +734,10 @@ pub async fn run_subagent(
             handoff: "",
         },
     );
-    // A same-provider child borrows the parent's key: the host has no access to
-    // it (keys live in the config file, and this one may have been supplied on the
-    // command line or belong to a provider that is no longer saved).
-    let api_key = if target.api_key.is_empty() {
-        parent_api_key
-    } else {
-        target.api_key.as_str()
-    };
     let mut next_seq = 1;
 
     // Child-scoped identity: the observer owns exactly one `SubagentInfo` for
     // this run. Emit the start even if the nested run then fails.
-    let task: String = request
-        .task
-        .split(char::is_whitespace)
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
     let info = SubagentInfo {
         id: session.id.clone(),
         agent: target.agent.clone(),
@@ -613,11 +748,9 @@ pub async fn run_subagent(
     observer.subagent_started(&info);
     let mut child_observer = DelegationObserver::new(observer, info.clone());
 
-    // The sandbox grant registry is process-wide and reset from the session row at the
-    // start of every turn, so the child's (empty) grants would wipe the parent's approved
-    // directories for the rest of the parent's turn. Save and restore around the nested
-    // run so the parent's remaining steps still see what the user approved.
-    let parent_grants = tools::sandbox::access_grants();
+    // The child's nested turn captures its own grant snapshot from its session row and
+    // passes it to each tool call, so the parent's grants stay intact without a save
+    // and restore around the await.
     let mut deny = permissions::DenyApprover;
     let counter = StepCounter {
         note_chars: if note_block.is_empty() {
@@ -642,7 +775,7 @@ pub async fn run_subagent(
         Box::pin(run_turn_with(
             client,
             &mut session,
-            api_key,
+            &api_key,
             &options,
             &mut history,
             &mut next_seq,
@@ -655,7 +788,6 @@ pub async fn run_subagent(
         ))
     })
     .await;
-    tools::sandbox::set_access_grants(parent_grants);
     let elapsed = started.elapsed();
     let diagnostics = match outcome
         .as_ref()

@@ -282,6 +282,28 @@ pub async fn run_chat(
     options: SessionOptions,
     history: Vec<ChatMessage>,
     next_seq: i64,
+    background_subagents: bool,
+) -> Result<()> {
+    let mode = chat::TurnMode::interactive().with_background_subagents(background_subagents);
+    chat::with_turn_mode(
+        mode,
+        run_chat_inner(
+            client, session, api_key, cfg, store, options, history, next_seq,
+        ),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_chat_inner(
+    client: &Client,
+    session: &Session,
+    api_key: &str,
+    cfg: &AgentsConfig,
+    store: &mut Store,
+    options: SessionOptions,
+    history: Vec<ChatMessage>,
+    next_seq: i64,
 ) -> Result<()> {
     let session = session.clone();
     let api_key = api_key.to_string();
@@ -311,12 +333,14 @@ pub async fn run_chat(
     let mut state = LoopState::default();
     let mut context_alert = context::ContextAlert::default();
 
+    // Everything after the listener and session exist runs inside one async block so
+    // every exit path (including startup failure and quit/error) unregisters the
+    // listener and clears this session's active jobs in one place.
+    let outcome: Result<()> = async {
     if chat
         .auto_compact_on_threshold(client, &updates_tx, &events, &updates, &mut context_alert)
         .await?
     {
-        tools::set_background_job_listener(None);
-        tools::clear_background_session(&chat.row().id);
         return Ok(());
     }
 
@@ -501,6 +525,8 @@ pub async fn run_chat(
             .into_iter()
             .map(|job| tui::ManagedJobRow {
                 id: job.id,
+                kind: job.kind,
+                label: job.label,
                 command: job.command,
                 status: job.status,
                 log: job.log,
@@ -523,10 +549,12 @@ pub async fn run_chat(
         }
         tokio::time::sleep(Duration::from_millis(33)).await;
     }
+    Ok(())
+    }.await;
 
     tools::set_background_job_listener(None);
-    tools::clear_background_session(&chat.row().id);
-    Ok(())
+    session::clear_background_jobs_for(chat.row());
+    outcome
 }
 /// Builds the `/`-command and `@`-mention palettes from installed commands,
 /// skills and agents.

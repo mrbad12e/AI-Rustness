@@ -112,7 +112,17 @@ pub(crate) fn command_for_tool(tool_name: &str, args: &Value) -> Option<String> 
 /// A grant is the sandbox counterpart of a rule. Without this, a directory the user
 /// approved for `bash` would still be rejected for `write_file`, because the default
 /// profile denies every absolute write before the generic allow rules are reached.
+#[cfg(test)]
 pub(crate) fn policy_for_session(session: &Session) -> Policy {
+    policy_for_grants(session, &tools::sandbox::access_grants())
+}
+
+/// The permission policy for one session with an explicit directory grant snapshot.
+///
+/// A turn passes its own captured grants here so the policy is built from the same
+/// list the sandbox will use, not from process-wide state another turn may replace.
+/// An empty list means no grants, never a fallback to the ambient registry.
+pub(crate) fn policy_for_grants(session: &Session, grants: &[AccessGrant]) -> Policy {
     if session.permissions.is_empty() {
         return Policy::allow_all();
     }
@@ -136,12 +146,7 @@ pub(crate) fn policy_for_session(session: &Session) -> Policy {
     let vault = permissions::vault_rules();
     rules.extend(vault.read);
     rules.extend(vault.write);
-    for grant in tools::sandbox::access_grants() {
-        // A network grant is not a path: it changes the sandbox namespace, not the file
-        // policy, so it contributes no rule here.
-        if grant.network {
-            continue;
-        }
+    for grant in grants {
         let path = grant.path.trim_end_matches('/').to_string();
         rules.push(Rule::allow_read(path.clone()));
         rules.push(Rule::allow_read(format!("{path}/**")));
@@ -227,8 +232,12 @@ pub(crate) fn turn_grants(session: &Session) -> Vec<AccessGrant> {
 
 /// Merges two grant lists by path, widening `write` and preserving order.
 pub(crate) fn merge_grants(session: &[AccessGrant], project: &[AccessGrant]) -> Vec<AccessGrant> {
-    let mut grants = session.to_vec();
-    for grant in project {
+    let mut grants: Vec<AccessGrant> = session
+        .iter()
+        .filter(|grant| !grant.network)
+        .cloned()
+        .collect();
+    for grant in project.iter().filter(|grant| !grant.network) {
         match grants
             .iter_mut()
             .find(|existing| existing.path == grant.path)
@@ -285,7 +294,7 @@ fn settings_cache() -> &'static Mutex<HashMap<String, Arc<CachedSettings>>> {
 /// `list_dir` to report rather than prompting the user for impossible access.
 pub(crate) fn access_grant_for_list_dir(args: &Value) -> Option<AccessGrant> {
     let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-    let canonical = std::fs::canonicalize(path).ok()?;
+    let canonical = std::fs::canonicalize(permissions::expand_tilde(path)).ok()?;
     if canonical == std::path::Path::new("/") || !canonical.is_dir() {
         return None;
     }
@@ -302,7 +311,17 @@ pub(crate) fn access_grant_for_list_dir(args: &Value) -> Option<AccessGrant> {
 /// — because that put an approval pane in front of the first `list_dir` of nearly every
 /// session, asking the user to approve reading the project they had just launched the
 /// harness in.
+#[cfg(test)]
 pub(crate) fn list_dir_needs_access(session: &Session, args: &Value) -> bool {
+    list_dir_needs_access_with_grants(session, args, &tools::sandbox::access_grants())
+}
+
+/// [`list_dir_needs_access`] against an explicit grant snapshot from the turn.
+pub(crate) fn list_dir_needs_access_with_grants(
+    session: &Session,
+    args: &Value,
+    grants: &[AccessGrant],
+) -> bool {
     let Some(grant) = access_grant_for_list_dir(args) else {
         // Not a directory that could be granted (a file, `/`, a missing path): the tool
         // reports that itself, and a prompt would ask for access that cannot help.
@@ -312,16 +331,27 @@ pub(crate) fn list_dir_needs_access(session: &Session, args: &Value) -> bool {
     if grant.path == "/tmp" || grant.path.starts_with("/tmp/") {
         return false;
     }
-    if tools::sandbox::access_grants()
-        .iter()
-        .any(|existing| existing.covers(&grant))
-    {
+    if grants.iter().any(|existing| existing.covers(&grant)) {
         return false;
     }
-    policy_for_session(session)
+    policy_for_grants(session, grants)
         .allows(&Action::read_file(&grant.path))
         .unwrap_or(Verdict::Denied)
         != Verdict::Allowed
+}
+
+/// Adds or widens `grant` in `grants`, the same merge rule the sandbox registry uses.
+pub(crate) fn widen_grant(grants: &mut Vec<AccessGrant>, grant: &AccessGrant) {
+    if grant.network {
+        return;
+    }
+    match grants
+        .iter_mut()
+        .find(|existing| existing.path == grant.path)
+    {
+        Some(existing) => existing.write |= grant.write,
+        None => grants.push(grant.clone()),
+    }
 }
 
 /// The result written for a tool call that a cancelled turn does not run.
@@ -356,8 +386,7 @@ pub(crate) enum DenialCause<'a> {
     Tool,
     /// The tool is allowed; a program inside its command line was not.
     Programs(&'a [String]),
-    /// The tool is allowed but the path it touches is not. Unlike the other target
-    /// denials this can become allowed mid-turn through `request_access`.
+    /// The tool is allowed but the path it touches is not.
     Path,
     /// Anything else: a URL or a todo target.
     Target,
@@ -376,12 +405,9 @@ pub(crate) fn denied_result(tool_name: &str, reason: &str, cause: DenialCause<'_
     if tool_name != "bash" {
         if cause == DenialCause::Path {
             // The default profile denies absolute paths outside the launch directory and
-            // /tmp. list_dir itself can request a read-only grant; other denied paths
-            // remain denied.
+            // /tmp. No automatic access request is available for other denied paths.
             if tool_name == "list_dir" && !reason.contains("/.agents/credential") {
-                text.push_str(
-                    "\nRetry this list_dir call: it can ask the user for read access to this directory.",
-                );
+                text.push_str("\nThis directory is outside the paths available to this session.");
             }
         }
         return text;
@@ -401,9 +427,9 @@ pub(crate) fn denied_result(tool_name: &str, reason: &str, cause: DenialCause<'_
             text.push_str(&format!(
                 "\nThe shell itself is available: only these programs are denied — {} — because a \
                  built-in tool replaces each one. Use read_file, read_lines, grep, list_dir or \
-                 find_files for reading, and str_replace or write_file for editing. If the file \
-                 is outside the launch directory and /tmp, call request_access with its directory \
-                 first.",
+                 find_files for reading, and str_replace or write_file for editing. If a required \
+                 file is outside the launch directory and /tmp, ask the user to grant access to \
+                 its directory before retrying.",
                 names.join(", ")
             ));
         }

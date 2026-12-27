@@ -141,6 +141,7 @@ async fn fetches_management_limits_when_compatible_list_omits_them() {
         &client,
         &format!("http://{}/compatible-mode/v1", address),
         "",
+        Dialect::OpenAi,
     )
     .await
     .unwrap();
@@ -287,10 +288,72 @@ async fn retries_transient_statuses_then_succeeds() {
     });
 
     let client = reqwest::Client::new();
-    let models = fetch_models(&client, &format!("http://{}/v1", address), "")
-        .await
-        .unwrap();
+    let models = fetch_models(
+        &client,
+        &format!("http://{}/v1", address),
+        "",
+        Dialect::OpenAi,
+    )
+    .await
+    .unwrap();
     assert_eq!(models.data[0].id, "retry-model");
     assert_eq!(requests.load(Ordering::SeqCst), 3);
     server.join().unwrap();
+}
+
+/// The Models API is `GET {base}/models` for every dialect, but Anthropic
+/// authenticates with `x-api-key` + `anthropic-version`, not a bearer token, so a
+/// bearer-only request is a 401 there. Pins the headers the server receives and
+/// that the nested `max_input_tokens` becomes a context window.
+#[tokio::test]
+async fn anthropic_models_send_api_key_and_version_and_read_the_window() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(String::new()));
+    let sink = captured.clone();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buffer = [0u8; 4096];
+        let read = stream.read(&mut buffer).unwrap();
+        *sink.lock().unwrap() = String::from_utf8_lossy(&buffer[..read]).to_string();
+        let body = r#"{"data":[{"id":"claude-x","max_input_tokens":200000}],"has_more":false}"#;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+    });
+
+    let client = reqwest::Client::new();
+    let models = fetch_models(
+        &client,
+        &format!("http://{}/v1", address),
+        "sk-ant-test",
+        Dialect::Anthropic,
+    )
+    .await
+    .unwrap();
+    server.join().unwrap();
+
+    let request = captured.lock().unwrap().clone();
+    assert!(request.starts_with("GET /v1/models "), "request: {request}");
+    assert!(
+        request.contains("x-api-key: sk-ant-test"),
+        "request: {request}"
+    );
+    assert!(
+        request.contains("anthropic-version: 2023-06-01"),
+        "request: {request}"
+    );
+    assert!(
+        !request.contains("authorization:"),
+        "Anthropic must not get a bearer token: {request}"
+    );
+    assert_eq!(models.data[0].id, "claude-x");
+    assert_eq!(models.data[0].context_window(), Some(200_000));
 }

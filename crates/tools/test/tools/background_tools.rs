@@ -215,7 +215,7 @@ fn background_exec_refuses_a_turn_scoped_grant() {
     .expect_err("a one-turn grant must not back a background job");
     assert!(refused.contains(outside), "{refused}");
     assert!(
-        refused.contains("request_access"),
+        refused.contains("session or project access"),
         "it must name the fix: {refused}"
     );
 
@@ -458,10 +458,11 @@ fn a_handed_off_command_keeps_running_after_the_waiting_call_returns() {
     clear_background_session("");
     let dir = temp_dir("bg-keeps-running");
     let marker = dir.join("late.txt");
-    let report = crate::background::run_bash(
+    let report = crate::background::run_bash_in(
         &format!("sleep 4; echo late > {0}", marker.display()),
         std::time::Instant::now() + std::time::Duration::from_secs(60),
         Some(std::time::Duration::from_millis(300)),
+        "",
     );
     assert!(report.contains("STILL RUNNING"), "{report}");
     let id = report
@@ -504,10 +505,11 @@ fn a_request_aimed_at_one_wait_does_not_move_a_later_one() {
     // The first call really runs, on another thread, because the asking happens in
     // the middle of it — the situation a keystroke arrives in.
     let first = std::thread::spawn(|| {
-        crate::background::run_bash(
+        crate::background::run_bash_in(
             "sleep 5",
             std::time::Instant::now() + std::time::Duration::from_secs(60),
             None,
+            "",
         )
     });
     // Long enough for the wait to have begun: the request is only deliverable
@@ -522,10 +524,11 @@ fn a_request_aimed_at_one_wait_does_not_move_a_later_one() {
 
     // Whatever the first call left behind — its own in-flight count is dropped only
     // after it has reported — the next one must run to completion.
-    let second = crate::background::run_bash(
+    let second = crate::background::run_bash_in(
         &format!("echo ran > {0}", marker.display()),
         std::time::Instant::now() + std::time::Duration::from_secs(60),
         None,
+        "",
     );
     assert!(
         !second.contains("STILL RUNNING"),
@@ -566,10 +569,11 @@ fn an_adopted_command_writes_the_log_its_report_names() {
     let command = "for i in 1 2 3 4 5 6 7 8; do echo line-$i; sleep 0.25; done";
 
     clear_background_session("");
-    let report = crate::background::run_bash(
+    let report = crate::background::run_bash_in(
         command,
         std::time::Instant::now() + std::time::Duration::from_secs(60),
         Some(std::time::Duration::from_millis(600)),
+        "",
     );
     assert!(report.contains("STILL RUNNING"), "{report}");
     let id = report

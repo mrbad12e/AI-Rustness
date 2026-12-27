@@ -147,6 +147,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // has to be in place before the first turn builds its tool list, and the rest of
     // it (prices, model preference, retry budgets) is read where it is needed.
     let project_config = install_project_config();
+    let background_subagents = project_config.config.background_subagents.unwrap_or(false);
+    if background_subagents {
+        eprintln!(
+            "config: experimental background sub-agents are enabled for interactive root sessions"
+        );
+    }
     install_swarm_decision(&project_config.config);
     // Built *after* the config, because the identity it carries is part of it:
     // `chat::http` installs the `User-Agent` above, and a client built before that
@@ -336,6 +342,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         options,
                         history,
                         next_seq,
+                        background_subagents,
                     )
                     .await?;
                 } else {
@@ -348,6 +355,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         options,
                         history,
                         next_seq,
+                        background_subagents,
                     )
                     .await?;
                 }
@@ -473,6 +481,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     options,
                     history,
                     next_seq,
+                    background_subagents,
                 )
                 .await?;
             } else {
@@ -485,6 +494,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     options,
                     history,
                     next_seq,
+                    background_subagents,
                 )
                 .await?;
             }

@@ -73,7 +73,8 @@ pub enum Failure {
     /// status to report and nothing to retry.
     Malformed { detail: String },
     /// The body stopped mid-reply: a dropped connection, a chunk with no terminator,
-    /// or a failure while reading one.
+    /// a failure while reading one, or a provider stream error without a numeric
+    /// status before any output.
     ///
     /// Retrying is safe in principle — the bytes were fine, the connection was not —
     /// so `received_output` is the whole rule: with nothing shown the reply can be

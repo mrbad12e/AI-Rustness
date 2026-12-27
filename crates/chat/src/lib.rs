@@ -5,6 +5,7 @@
 //! not a per-request guess: a resumed session must speak the protocol it was
 //! created with.
 
+mod background;
 pub mod cache;
 mod cancel;
 mod complete;
@@ -20,7 +21,61 @@ pub mod subagent;
 mod tool_guidance;
 mod turn;
 
+/// Runtime mode for one turn. Front ends set it with [`with_turn_mode`]; anything
+/// that does not set it gets the foreground default (no background delegation).
+///
+/// This is a task-local compatibility boundary: it is scoped to one future on the
+/// calling task, propagates across its awaits, and is not inherited by `std::thread`
+/// workers (which do not launch subagents). Callers must not install a process-wide
+/// grant, owner or mode to stand in for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TurnMode {
+    /// The turn comes from an interactive root front end (TUI or terminal line REPL).
+    pub interactive: bool,
+    /// The experimental background delegation feature is enabled by project config.
+    pub background_subagents: bool,
+}
+
+impl TurnMode {
+    /// Unattended, foreground-only mode: piped, one-shot, scheduled and worker turns.
+    pub const fn foreground() -> Self {
+        Self {
+            interactive: false,
+            background_subagents: false,
+        }
+    }
+
+    /// Interactive mode with background delegation still disabled.
+    pub const fn interactive() -> Self {
+        Self {
+            interactive: true,
+            background_subagents: false,
+        }
+    }
+
+    /// Enables or disables the background-subagent feature gate for this turn.
+    pub const fn with_background_subagents(mut self, enabled: bool) -> Self {
+        self.background_subagents = enabled;
+        self
+    }
+}
+
+tokio::task_local! {
+    static TURN_MODE: TurnMode;
+}
+
+/// Runs `future` with an explicit turn mode for the calling task.
+pub async fn with_turn_mode<F: std::future::Future>(mode: TurnMode, future: F) -> F::Output {
+    TURN_MODE.scope(mode, future).await
+}
+
+/// The turn mode in force on this task; defaults to [`TurnMode::foreground`].
+pub fn turn_mode() -> TurnMode {
+    TURN_MODE.try_with(|mode| *mode).unwrap_or_default()
+}
+
 pub use cancel::CancelToken;
+pub use dialect::anthropic::API_VERSION as ANTHROPIC_API_VERSION;
 pub use chat_protocol::{
     ChatMessage, ChatObserver, Dialect, FunctionCall, ResponseFormat, Role, SessionOptions,
     SubagentEvent, SubagentInfo, ThinkingKwargs, TokenUsage, ToolCall, UsageTotals,
@@ -129,8 +184,9 @@ pub fn system_prompt() -> String {
         plan and does not appear in your list. You are the curator: promote stable findings with \
         `memory_add` yourself; children should write notes.\n\n\
         The `web_fetch` and `web_search` tools reach the internet directly. Use them for \
-        upstream documentation, release notes, issue threads, and external research; the shell \
-        is network-isolated, so `curl` in `bash` will not work.",
+        upstream documentation, release notes, issue threads, and external research; shell \
+        commands also have network access, while command policy asks before tools such as \
+        `curl` and `wget` run.",
     )
 }
 

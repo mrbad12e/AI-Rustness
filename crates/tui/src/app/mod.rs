@@ -88,6 +88,8 @@ pub struct App {
     decision_ticks: std::collections::BTreeSet<usize>,
     tick: u64,
     picker: Option<Picker>,
+    /// The composer is collecting a model id for `/provider`.
+    provider_model_input: bool,
     /// Commands available to the input autocomplete, set by the binary.
     commands: Vec<CommandEntry>,
     /// Verbs each command accepts, so the palette can complete past the name.
@@ -163,6 +165,7 @@ impl App {
             decision_ticks: std::collections::BTreeSet::new(),
             tick: 0,
             picker: None,
+            provider_model_input: false,
             commands: Vec::new(),
             subcommands: Vec::new(),
             skills: Vec::new(),

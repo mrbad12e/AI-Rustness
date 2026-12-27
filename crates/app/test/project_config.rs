@@ -560,3 +560,28 @@ fn fallback_entry_serializes_without_optional_model() {
     // The model field is skipped when None.
     assert!(!toml_str.contains("model"));
 }
+
+#[test]
+fn background_subagents_is_an_opt_in_gate_defaulting_off() {
+    let project = scratch("bg-default");
+    let home = scratch("bg-default-home");
+    let loaded = load(&project, Some(&home));
+    assert_eq!(loaded.config.background_subagents, None);
+    assert!(!loaded.config.background_subagents.unwrap_or(false));
+
+    let enabled = write_project("bg-enabled", "background_subagents = true\n");
+    let loaded = load(&enabled, None);
+    assert_eq!(loaded.config.background_subagents, Some(true));
+
+    // A project can turn the global opt-in back off.
+    let dir = scratch("bg-overlay");
+    write_global(&dir, "background_subagents = true\n");
+    std::fs::create_dir_all(dir.join("project/.agents")).unwrap();
+    std::fs::write(
+        dir.join("project/.agents/config.toml"),
+        "background_subagents = false\n",
+    )
+    .unwrap();
+    let loaded = load(&dir.join("project"), Some(&dir));
+    assert_eq!(loaded.config.background_subagents, Some(false));
+}

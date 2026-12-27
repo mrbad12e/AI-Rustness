@@ -10,14 +10,16 @@ pub const DEFAULT_TOOL_CHOICE: &str = "auto";
 
 /// How many times one model request is attempted before the turn gives up.
 ///
-/// Five, not three: on a free NIM tier three attempts at a 250 ms base all landed
-/// inside one 750 ms window, and at 40 RPM that window resets once per 1.5 s, so
-/// every attempt was billed to the same budget. The backoff in `chat::retry`
-/// spreads five attempts over ~15 s, enough to cross a window boundary.
-pub const DEFAULT_RETRY_ATTEMPTS: usize = 5;
+/// Twelve, because the budget has to outlast a provider's *minute*: a free tier
+/// that allows N requests per minute reopens its window once per 60 s, and the
+/// backoff in `chat::retry` (1s, 2s, 4s, then 8s) spends 71 s over eleven waits —
+/// the smallest budget that crosses a window boundary instead of spending itself
+/// inside one. Five attempts landed in the same window and the turn stopped,
+/// leaving the user to type "continue" to keep the conversation going.
+pub const DEFAULT_RETRY_ATTEMPTS: usize = 12;
 
 /// More attempts than this is not a retry budget, it is a hung turn.
-pub const MAX_RETRY_ATTEMPTS: usize = 10;
+pub const MAX_RETRY_ATTEMPTS: usize = DEFAULT_RETRY_ATTEMPTS;
 
 /// The longest single wait a provider's `Retry-After` may impose, in seconds.
 ///

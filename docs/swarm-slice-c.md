@@ -301,9 +301,8 @@ t5 verify    exclusive, repo_readonly  nvidia        depends_on [t1,t2,t3,t4]
 
 - **env allowlist unchanged**: cleared, then `SANDBOX_ENV` + `LC_*`. A builder never sees a
   provider key; the coordinator makes every request.
-- **no network** unless the run is web-capable: `cargo` fetches need network, so a build in
-  a sandbox uses a vendored/offline `target` or the task declares `web` — a decision per
-  plan, not per command.
+- **network is available in the sandbox**: dependency managers can fetch packages, while
+  command policy still asks before direct download clients such as `curl` and `wget`.
 - **`CARGO_TARGET_DIR`** per attempt is *not* set. One `target/` plus the exclusive marker
   is the cheaper answer for the same reason worktrees are deferred: duplication costs disk
   and hides the serialization that is real anyway.
@@ -382,7 +381,7 @@ Static, in the one pass that already collects every fault:
 one docs worker, one exclusive verify task — asserting the wall-clock overlap of t1–t3,
 that t4 started after all three, that no two attempts overlapped t5, and that a worker's
 second task reused its session (one session id, two attempts). This is the test that says
-the slice works, and it runs with no network.
+the slice works, and it does not depend on external network calls.
 
 **Ignored/live:** the same scenario against real providers, keeping the model-admission
 rule from [`swarm.md`](swarm.md): a worker model is admitted only after a one-line probe

@@ -127,7 +127,7 @@ impl ChatSession<'_> {
         match flow {
             ProviderFlow::ChooseProvider(providers) => {
                 if selected == NEW_PROVIDER {
-                    self.info("Provider name (press Esc to cancel):".to_string());
+                    self.info("Provider name (type 'cancel' to abort):".to_string());
                     Ok(Some(ProviderFlow::AddName))
                 } else if let Some(index) = providers.iter().position(|(name, ..)| name == selected)
                 {
@@ -178,7 +178,9 @@ impl ChatSession<'_> {
     ) -> Result<Option<ProviderFlow>> {
         let text = input.trim();
 
-        if text.eq_ignore_ascii_case("cancel") || text == "/cancel" {
+        if !matches!(&flow, ProviderFlow::EnterModel { .. })
+            && (text.eq_ignore_ascii_case("cancel") || text == "/cancel")
+        {
             self.info("Provider selection cancelled.".to_string());
             return Ok(None);
         }
@@ -343,15 +345,16 @@ pub(super) async fn fetch_models_flow(
     dialect: chat::Dialect,
     app: &mut App,
 ) -> Result<Option<ProviderFlow>> {
-    match fetch_models_timeout(client, base_url, api_key).await {
+    match fetch_models_timeout(client, base_url, api_key, dialect).await {
         Ok(response) if response.data.is_empty() => {
             app.apply(Update::Warning(format!(
                 "Provider '{}' reports no models.",
                 provider
             )));
             app.apply(Update::Info(
-                "Enter a model ID manually (type 'cancel' to abort):".to_string(),
+                "Enter a model ID (Enter to submit, Esc to cancel):".to_string(),
             ));
+            app.set_provider_model_input(true);
             Ok(Some(ProviderFlow::EnterModel {
                 provider: provider.to_string(),
                 base_url: base_url.to_string(),
@@ -387,8 +390,9 @@ pub(super) async fn fetch_models_flow(
                 provider, error
             )));
             app.apply(Update::Info(
-                "Enter a model ID manually (type 'cancel' to abort):".to_string(),
+                "Enter a model ID (Enter to submit, Esc to cancel):".to_string(),
             ));
+            app.set_provider_model_input(true);
             Ok(Some(ProviderFlow::EnterModel {
                 provider: provider.to_string(),
                 base_url: base_url.to_string(),
@@ -407,9 +411,10 @@ pub(super) async fn show_models_picker(
     provider: &str,
     base_url: &str,
     api_key: &str,
+    dialect: chat::Dialect,
     app: &mut App,
 ) -> Vec<(String, Option<usize>)> {
-    match fetch_models_timeout(client, base_url, api_key).await {
+    match fetch_models_timeout(client, base_url, api_key, dialect).await {
         Ok(response) if response.data.is_empty() => {
             app.apply(Update::Warning(format!(
                 "Provider '{}' reports no models.",
