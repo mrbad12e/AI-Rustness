@@ -590,13 +590,19 @@ impl ChatSession<'_> {
         .await
     }
 
-    /// Open the `/sessions` picker.
+    /// Open the `/sessions` picker for the launch directory, even if the active
+    /// conversation was explicitly resumed from a different directory.
     pub(super) fn open_session_picker(&mut self) {
-        // Only sessions the user started: sub-agent runs are evidence to resume
-        // by id, not entries in the picker.
-        match self.store.list_root_sessions(100) {
+        let cwd = match std::env::current_dir() {
+            Ok(cwd) => cwd.canonicalize().unwrap_or(cwd),
+            Err(error) => {
+                self.error(format!("Could not determine the launch directory: {error}"));
+                return;
+            }
+        };
+        match self.store.list_root_sessions_in(&cwd.to_string_lossy(), 100) {
             Ok(sessions) if sessions.is_empty() => {
-                self.info("No saved sessions yet.".to_string());
+                self.info("No saved sessions in this directory.".to_string());
             }
             Ok(sessions) => {
                 let items = sessions
