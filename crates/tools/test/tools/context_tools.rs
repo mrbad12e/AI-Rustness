@@ -237,9 +237,7 @@ fn tool_dispatch_uses_the_scoped_grants_not_the_ambient_registry() {
     let workdir = dir.to_string_lossy().to_string();
     let args = serde_json::json!({
         "command": "true",
-        "background": true,
         "workdir": workdir,
-        "log": "bad",
     });
     sandbox::set_access_grants(Vec::new());
     sandbox::set_persistent_grants(Vec::new());
@@ -249,23 +247,20 @@ fn tool_dispatch_uses_the_scoped_grants_not_the_ambient_registry() {
     let empty = ToolContext::default();
     let ambient = permissions::AccessGrant::write(&workdir);
     sandbox::set_access_grants(vec![ambient.clone()]);
-    let refused = execute_tool_in("bash", &args, &empty).expect_err("workdir outside grants");
+    let refused = execute_tool_in("bash", &args, &empty).expect("foreground report");
     assert!(
         refused.contains("outside the launch directory and writable grants"),
         "{refused}"
     );
 
-    // The scoped grant passes workdir validation and reaches the log check.
+    // The scoped grant passes workdir validation.
     let scoped = ToolContext::new(sandbox::GrantSnapshot {
         installed: vec![ambient.clone()],
         persistent: vec![ambient],
     });
     sandbox::set_access_grants(Vec::new());
-    let past_workdir = execute_tool_in("bash", &args, &scoped).expect_err("invalid log");
-    assert!(
-        past_workdir.contains("must end in .log or .txt"),
-        "{past_workdir}"
-    );
+    let past_workdir = execute_tool_in("bash", &args, &scoped).expect("scoped workdir");
+    assert!(!past_workdir.contains("outside the launch directory"), "{past_workdir}");
 
     sandbox::set_access_grants(Vec::new());
     sandbox::set_persistent_grants(Vec::new());

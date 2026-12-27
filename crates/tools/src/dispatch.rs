@@ -173,44 +173,23 @@ fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
         "bash" => {
             let command = args.text("command")?;
             let query = args.text_or("query", "");
-            // OpenCode-style explicit background execution; the legacy Ctrl-B and
-            // long-timeout hand-off paths still apply when this is omitted.
-            let workdir = args.text_or("workdir", "");
-            if args.flag("background") {
-                let log = args.text_or("log", "");
-                let log = if log.trim().is_empty() {
-                    background::managed_log_path()
-                } else {
-                    log.to_string()
-                };
-                background::start_in(command, &log, workdir)
-                    .map(|id| background::started_message(&id, &log))?
-            } else {
-                // The model decides per call, and `command_timeout` keeps the value
-                // bounded so a typo cannot stall a turn for hours.
-                let timeout = sandbox::command_timeout(args.positive("timeout_secs"));
-                // A long timeout announces an expected slow call, and waiting would
-                // leave the user no escape but Ctrl-C, so past `ESCALATE_AFTER` the
-                // command becomes a job. A default call is expected to finish and is
-                // waited for, with Ctrl-B as the explicit way out.
-                let escalate = background::escalation(args.positive("timeout_secs"));
-                let report = background::run_bash_in(
-                    command,
-                    std::time::Instant::now() + timeout,
-                    escalate,
-                    workdir,
-                );
-                filter_bash_output(&report, query)
+            if args.value.get("background").is_some_and(|flag| flag.as_bool() != Some(false))
+                || args.value.get("log").is_some()
+            {
+                return Err("bash: background jobs are disabled; use foreground Bash".to_string().into());
             }
+            let timeout = sandbox::command_timeout(args.positive("timeout_secs"));
+            let report = background::run_bash_in(
+                command,
+                std::time::Instant::now() + timeout,
+                None,
+                args.text_or("workdir", ""),
+            );
+            filter_bash_output(&report, query)
         }
-        "background_exec" => {
-            let command = args.text("command")?;
-            let log = args.text("log")?;
-            background::start(command, log)
-                .map(|id| background::started_message(&id, log.trim()))?
+        "background_exec" | "background_poll" | "background_kill" => {
+            return Err(format!("{name}: background tools are disabled").into());
         }
-        "background_poll" => background::poll(args.text_or("id", ""))?,
-        "background_kill" => background::kill(args.text("id")?)?,
         // Answered by the session's turn loop, which owns the approver and the audit
         // log. Refused here too: the dispatcher is public, and "the caller never does
         // that" is not a boundary.

@@ -68,15 +68,8 @@ pub(super) async fn run_turn_inner<'a>(
     // not to the process. Capture them once for this turn and pass the snapshot to
     // the policy and to every tool call, so a concurrent turn cannot replace or
     // restore the list this one is using.
-    // One gate decides both whether this turn advertises the `background` parameter
-    // on `subagent` and whether a raw argument may use it. It is computed once from
-    // the turn mode, the root-session check and the `/init` flag.
-    let turn_mode = crate::turn_mode();
-    let background_allowed = turn_mode.interactive
-        && turn_mode.background_subagents
-        && session.parent_id.is_empty()
-        && crate::subagent::current_depth() == 0
-        && !init;
+    // A stale tool call must not launch a worker, even in an interactive turn.
+    let background_allowed = false;
     let mut installed_grants = turn_grants(session);
     // The subset that outlives the turn: the session row and the user's project
     // approvals, but *not* a one-turn `y` answer. `background_exec` reads this to
@@ -104,27 +97,6 @@ pub(super) async fn run_turn_inner<'a>(
             {
                 offered.push(spec);
             }
-        }
-    }
-    // A turn that cannot launch a background job does not advertise the opt-in
-    // parameter either; enforcement in `delegate` uses the same `background_allowed`.
-    for spec in offered.iter_mut() {
-        if spec.name.as_ref() != SUBAGENT_TOOL {
-            continue;
-        }
-        if background_allowed {
-            spec.description = std::borrow::Cow::Owned(format!(
-                "{} When background delegation is available in this turn, set `background: true` \
-                 together with the explicit `scope: 'repo'` lane to start a read-only background \
-                 job and return a receipt at once; collect the job with background_poll.",
-                spec.description
-            ));
-        } else if let Some(props) = spec
-            .parameters
-            .get_mut("properties")
-            .and_then(Value::as_object_mut)
-        {
-            props.remove("background");
         }
     }
     // The tool specs are handed to the dialect as-is; each converts them into its own

@@ -1134,26 +1134,13 @@ fn finished_report(output: Output) -> String {
 /// otherwise its next move is to call `bash` again and start the command twice.
 pub fn hand_off_message(id: &str, log: &str, logged: bool) -> String {
     let output = if logged {
-        format!(
-            "- the output printed before the hand-off is in the first poll's `before hand-off` \
-			 section; everything the job prints is also appended to {log} as it is produced, so \
-			 `read_file` that path once the job is done instead of re-running it"
-        )
+        format!("Use read_file to inspect output from before hand-off and subsequent output in {log}")
     } else {
-        format!(
-            "- the output printed before the hand-off is in the first poll's `before hand-off` \
-			 section; {log} could not be opened, so poll before the tail is lost"
-        )
+        format!("The log {log} could not be opened. Ask the user for the result.")
     };
     format!(
-        "this command is STILL RUNNING as background job {id}; it was not killed and did not restart.\n\
-		 - do not run it again\n\
-		 - carry on with something else: reading files, writing code, or docs\n\
-		 - poll with background_poll {{\"id\":\"{id}\"}} after a no-output poll, wait for the suggested interval before polling again\n\
-		 {output}\n\
-		 - stop it with background_kill {{\"id\":\"{id}\"}}; it is killed after {} min by itself, \
-		 and it cannot outlive this harness",
-        BACKGROUND_TTL.as_secs() / 60
+        "The user moved this command to background job {id} and it is STILL RUNNING; do not run it again. \
+         The user controls the job in the TUI. {output}"
     )
 }
 

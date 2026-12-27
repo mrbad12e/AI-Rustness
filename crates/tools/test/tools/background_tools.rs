@@ -1,13 +1,31 @@
 use super::*;
 
-/// The unified bash interface accepts OpenCode-style `background: true` and
-/// creates the full-output log itself.
+// Exercise the internal job registry independently of model-facing dispatch.
+fn run_registry_call(name: &str, args: &serde_json::Value) -> Result<String, String> {
+    use crate::background;
+    let id = args["id"].as_str().unwrap_or_default();
+    match name {
+        "background_poll" => return background::poll(id),
+        "background_kill" => return background::kill(id),
+        "bash" if args.get("background").is_none() => return execute_tool(name, args),
+        _ => {}
+    }
+    let log = match args["log"].as_str() {
+        Some(path) => path.to_owned(),
+        None if name == "bash" => background::managed_log_path(),
+        None => return Err("missing log".to_string()),
+    };
+    let command = args["command"].as_str().unwrap();
+    let id = background::start_in(command, &log, args["workdir"].as_str().unwrap_or_default())?;
+    Ok(background::started_message(&id, &log))
+}
+
 #[test]
-fn bash_background_flag_starts_a_managed_logged_job() {
+fn registry_creates_a_managed_logged_job() {
     let _guard = background_guard();
     clear_background_session("");
     let started = with_background_owner(None, || {
-        execute_tool(
+        run_registry_call(
             "bash",
             &serde_json::json!({
                 "command": "echo managed-output",
@@ -35,7 +53,7 @@ fn bash_workdir_is_used_for_foreground_and_background_commands() {
     let _guard = background_guard();
     let workdir = temp_dir("bash-workdir");
     let workdir = workdir.to_str().expect("utf-8 path");
-    let output = execute_tool(
+    let output = run_registry_call(
         "bash",
         &serde_json::json!({
             "command": "pwd",
@@ -47,7 +65,7 @@ fn bash_workdir_is_used_for_foreground_and_background_commands() {
 
     clear_background_session("");
     let started = with_background_owner(None, || {
-        execute_tool(
+        run_registry_call(
             "bash",
             &serde_json::json!({
                 "command": "pwd",
@@ -71,7 +89,7 @@ fn completion_listener_is_notified_once_after_job_exit() {
     })));
     clear_background_session("");
     let started = with_background_owner(None, || {
-        execute_tool(
+        run_registry_call(
             "bash",
             &serde_json::json!({
                 "command": "echo done",
@@ -107,7 +125,7 @@ fn background_exec_does_not_leak_the_harness_environment() {
     // SAFETY-adjacent: setting a variable only this test reads.
     unsafe { std::env::set_var(secret, "hunter2") };
     let started = with_background_owner(None, || {
-        execute_tool(
+        run_registry_call(
             "background_exec",
             &serde_json::json!({
                 "command": format!(
@@ -147,7 +165,7 @@ fn background_kill_stops_a_running_job() {
 
     clear_background_session("");
     let started = with_background_owner(None, || {
-        execute_tool(
+        run_registry_call(
             "background_exec",
             &serde_json::json!({ "command": "sleep 60", "log": log }),
         )
@@ -155,12 +173,12 @@ fn background_kill_stops_a_running_job() {
     .expect("start");
     let id = id_from_started(&started);
 
-    let report = execute_tool("background_kill", &serde_json::json!({ "id": id }))
+    let report = run_registry_call("background_kill", &serde_json::json!({ "id": id }))
         .expect("background_kill should succeed");
     assert!(report.contains("killed"), "{report}");
 
     // A second poll must not report it as running again.
-    let after = execute_tool("background_poll", &serde_json::json!({ "id": id })).expect("poll");
+    let after = run_registry_call("background_poll", &serde_json::json!({ "id": id })).expect("poll");
     assert!(after.contains("killed"), "{after}");
     clear_background_session("");
 }
@@ -171,13 +189,13 @@ fn background_kill_stops_a_running_job() {
 fn background_exec_requires_a_log_path() {
     let _guard = background_guard();
     assert!(
-        execute_tool(
+        run_registry_call(
             "background_exec",
             &serde_json::json!({ "command": "echo hi" })
         )
         .is_err()
     );
-    let wrong = execute_tool(
+    let wrong = run_registry_call(
         "background_exec",
         &serde_json::json!({ "command": "echo hi", "log": "/tmp/x.out" }),
     )
@@ -204,7 +222,7 @@ fn background_exec_refuses_a_turn_scoped_grant() {
     sandbox::set_access_grants(vec![grant.clone()]);
     sandbox::set_persistent_grants(Vec::new());
     let refused = with_background_owner(None, || {
-        execute_tool(
+        run_registry_call(
             "background_exec",
             &serde_json::json!({
                 "command": "echo hi",
@@ -223,7 +241,7 @@ fn background_exec_refuses_a_turn_scoped_grant() {
     sandbox::set_persistent_grants(vec![grant]);
     let dir_log = dir.join("ok.log");
     let started = with_background_owner(None, || {
-        execute_tool(
+        run_registry_call(
             "background_exec",
             &serde_json::json!({
                 "command": "echo ok",
@@ -251,7 +269,7 @@ fn background_jobs_are_session_scoped() {
     clear_background_session("session-a");
     clear_background_session("session-b");
     let started = with_background_owner(Some("session-a"), || {
-        execute_tool(
+        run_registry_call(
             "background_exec",
             &serde_json::json!({ "command": "sleep 60", "log": log }),
         )
@@ -261,12 +279,12 @@ fn background_jobs_are_session_scoped() {
 
     // The other session cannot see or kill it.
     let other = with_background_owner(Some("session-b"), || {
-        execute_tool("background_poll", &serde_json::json!({ "id": id }))
+        run_registry_call("background_poll", &serde_json::json!({ "id": id }))
     })
     .expect_err("another session must not address this job");
     assert!(other.contains("no job"), "{other}");
     assert!(
-        with_background_owner(Some("session-b"), || execute_tool(
+        with_background_owner(Some("session-b"), || run_registry_call(
             "background_kill",
             &serde_json::json!({ "id": id })
         ))
@@ -300,7 +318,7 @@ fn bash_timeout_reports_stdout_and_the_recovery() {
         "stdout was dropped: {message}"
     );
     assert!(message.contains("err-line"), "{message}");
-    assert!(message.contains("background_exec"), "{message}");
+    assert!(message.contains("timeout_secs"), "{message}");
 }
 
 /// `background_exec` is checked on the command axis exactly like `bash`, so a
@@ -316,59 +334,26 @@ fn background_exec_is_inspected_as_a_command_by_the_shell_policy() {
     }
 }
 
-/// The feature has to be reachable: three specs registered, the ids wired into
-/// `bash`'s description, and the family kept away from sub-agents.
 #[test]
-fn background_tools_are_registered_and_leader_only() {
+fn agent_background_tools_are_absent_and_stale_calls_are_refused() {
     for name in ["background_exec", "background_poll", "background_kill"] {
-        let spec = tools()
-            .iter()
-            .find(|spec| spec.name == name)
-            .unwrap_or_else(|| panic!("{name} must be registered"));
-        // The description is where the model learns the log, the poll cadence and
-        // the limit, so a silent schema would make the feature unusable.
-        assert!(
-            spec.description.contains("background"),
-            "{name}: {}",
-            spec.description
-        );
-        assert!(
-            SubagentScope::Repo.keeps(&name),
-            "{name} belongs to the repo lane"
-        );
-        assert!(
-            !SubagentScope::Web.keeps(&name),
-            "{name} must not be in the web lane"
-        );
-        assert!(
-            SUBAGENT_EXCLUDED_TOOLS.contains(&name),
-            "{name} is leader-only"
-        );
-        assert!(
-            !subagent_tools(&[name]).contains(&name),
-            "{name} leaked to a child"
-        );
+        assert!(!tools().iter().any(|spec| spec.name == name));
+        assert!(!subagent_tools(&[name]).contains(&name));
+        let args = serde_json::json!({"command":"true", "log":"/tmp/disabled.log", "id":"bg1"});
+        assert!(execute_tool(name, &args).unwrap_err().contains("disabled"));
     }
-    let exec = tools()
-        .iter()
-        .find(|spec| spec.name == "background_exec")
-        .expect("registered");
-    let required = exec.parameters["required"]
-        .as_array()
-        .expect("required list")
-        .iter()
-        .filter_map(|value| value.as_str())
-        .collect::<Vec<_>>();
-    assert!(required.contains(&"command"), "{required:?}");
-    assert!(required.contains(&"log"), "{required:?}");
-    // The 45 minute limit and the log are stated in the description, not only in
-    // the result, because a model decides whether to use the tool from this text.
-    assert!(
-        exec.description.contains("45 minutes"),
-        "{}",
-        exec.description
-    );
-    assert!(exec.description.contains(".log"), "{}", exec.description);
+    for name in ["bash", "subagent"] {
+        let spec = tools().iter().find(|spec| spec.name == name).unwrap();
+        assert!(spec.parameters["properties"].get("background").is_none());
+        assert!(spec.parameters["properties"].get("log").is_none());
+    }
+    for args in [
+        serde_json::json!({"command":"true", "background":true}),
+        serde_json::json!({"command":"true", "background":"true"}),
+        serde_json::json!({"command":"true", "log":"/tmp/disabled.log"}),
+    ] {
+        assert!(execute_tool("bash", &args).unwrap_err().contains("disabled"));
+    }
 }
 
 /// Escalation is the one path that moves a command without anybody pressing a
@@ -484,7 +469,7 @@ fn a_handed_off_command_keeps_running_after_the_waiting_call_returns() {
         "the handed-off command was killed instead of being kept: {report}"
     );
     let report =
-        execute_tool("background_poll", &serde_json::json!({"id": id})).expect("background_poll");
+        run_registry_call("background_poll", &serde_json::json!({"id": id})).expect("background_poll");
     assert!(report.contains("exited 0"), "{report}");
     clear_background_session("");
 }
@@ -551,7 +536,7 @@ fn the_hand_off_report_names_the_job_the_log_and_both_output_windows() {
     // The three things a model needs or it will re-run the command.
     assert!(requested.contains("do not run it again"), "{requested}");
     assert!(requested.contains("/tmp/example.log"), "{requested}");
-    assert!(requested.contains("background_poll"), "{requested}");
+    assert!(!requested.contains("background_poll"), "{requested}");
     assert!(requested.contains("before hand-off"), "{requested}");
     assert!(requested.contains("read_file"), "{requested}");
 }
@@ -601,7 +586,7 @@ fn an_adopted_command_writes_the_log_its_report_names() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let mut polls = String::new();
     loop {
-        let report = execute_tool("background_poll", &serde_json::json!({"id": id}))
+        let report = run_registry_call("background_poll", &serde_json::json!({"id": id}))
             .expect("background_poll");
         let settled = report.contains("exited") || report.contains("killed");
         polls.push_str(&report);

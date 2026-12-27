@@ -872,8 +872,7 @@ impl SandboxedCommand {
         let mut message = format!(
             "command timed out after {} and was killed. Nothing started by this call survives it: \
              re-run a resumable command (`rsync --partial`, `cp -u`, `cargo build`) with a larger \
-             timeout_secs (max 3600), or bound each call with its own `timeout` and poll. For work \
-             whose duration you cannot estimate, use background_exec.",
+             timeout_secs (max 3600), or split the work into smaller calls.",
             describe_timeout(self.timeout)
         );
         push_tail(&mut message, "stdout", stdout);

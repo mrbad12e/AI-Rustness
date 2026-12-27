@@ -96,9 +96,7 @@ pub(crate) fn launch(
     }
     if !background_allowed {
         return Err(
-            "subagent: `background: true` is not available in this turn (it needs an interactive \
-             root session with background sub-agent delegation enabled). Run the delegation in \
-             the foreground without `background`."
+            "subagent: background delegation is disabled. Omit `background` to wait for the report."
                 .to_string(),
         );
     }
@@ -110,9 +108,7 @@ pub(crate) fn launch(
         || crate::subagent::current_depth() != 0
     {
         return Err(
-            "subagent: `background: true` is not available in this turn (it needs an interactive \
-             root session with background sub-agent delegation enabled). Run the delegation in \
-             the foreground without `background`."
+            "subagent: background delegation is disabled. Omit `background` to wait for the report."
                 .to_string(),
         );
     }

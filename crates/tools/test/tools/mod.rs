@@ -249,7 +249,7 @@ fn poll_until_settled(id: &str) -> String {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let mut last = String::new();
     while std::time::Instant::now() < deadline {
-        match execute_tool("background_poll", &serde_json::json!({"id": id})) {
+        match crate::background::poll(id) {
             Ok(report) => {
                 let settled = report.contains("exited") || report.contains("killed");
                 last = report;

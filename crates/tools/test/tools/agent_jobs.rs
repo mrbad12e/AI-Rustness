@@ -14,27 +14,12 @@ fn unique_owner(tag: &str) -> String {
     )
 }
 
-fn ctx(owner: &str) -> ToolContext {
-    ToolContext {
-        owner: Some(owner.to_string()),
-        ..ToolContext::default()
-    }
-}
-
 fn poll_as(owner: &str, id: &str) -> Result<String, String> {
-    execute_tool_in(
-        "background_poll",
-        &serde_json::json!({ "id": id }),
-        &ctx(owner),
-    )
+    with_background_owner(Some(owner), || crate::background::poll(id))
 }
 
 fn kill_as(owner: &str, id: &str) -> Result<String, String> {
-    execute_tool_in(
-        "background_kill",
-        &serde_json::json!({ "id": id }),
-        &ctx(owner),
-    )
+    with_background_owner(Some(owner), || crate::background::kill(id))
 }
 
 fn cancel_flag() -> (AgentCancel, Arc<std::sync::atomic::AtomicBool>) {
@@ -289,7 +274,7 @@ fn clearing_an_owner_cancels_hides_and_keeps_other_owners() {
     assert!(poll_as(&owner, &a).unwrap_err().contains("no job"));
     assert!(kill_as(&owner, &a).unwrap_err().contains("no job"));
     assert!(
-        execute_tool_in("background_poll", &serde_json::json!({}), &ctx(&owner))
+        poll_as(&owner, "")
             .expect("list")
             .contains("No background jobs")
     );
@@ -333,13 +318,9 @@ fn shell_listing_carries_kind_and_stays_separate_from_agent_quotas() {
     let owner = unique_owner("shell-list");
     let other = unique_owner("shell-list-other");
     let log = scratch.join("shell.log").to_string_lossy().to_string();
-    let started = execute_tool_in(
-        "background_exec",
-        &serde_json::json!({ "command": "echo shell-listing-output", "log": log }),
-        &ctx(&owner),
-    )
-    .expect("start shell");
-    let shell_id = id_from_started(&started);
+    let shell_id = with_background_owner(Some(&owner), || {
+        crate::background::start("echo shell-listing-output", &log)
+    }).expect("start shell");
     assert!(shell_id.starts_with("bg"), "{shell_id}");
 
     // Agent slots are separate from the shell job quota.
@@ -349,15 +330,11 @@ fn shell_listing_carries_kind_and_stays_separate_from_agent_quotas() {
     let _ = reserve_agent_job(&owner, "explorer", Arc::clone(&cancel))
         .expect_err("owner agent cap");
     let log_again = scratch.join("shell2.log").to_string_lossy().to_string();
-    let started_again = execute_tool_in(
-        "background_exec",
-        &serde_json::json!({ "command": "echo second", "log": log_again }),
-        &ctx(&owner),
-    )
-    .expect("shell quota stays separate from agent cap");
-    let shell_two = id_from_started(&started_again);
+    let shell_two = with_background_owner(Some(&owner), || {
+        crate::background::start("echo second", &log_again)
+    }).expect("shell quota stays separate from agent cap");
 
-    let listing = execute_tool_in("background_poll", &serde_json::json!({}), &ctx(&owner))
+    let listing = poll_as(&owner, "")
         .expect("list shell and agent jobs");
     assert!(listing.contains("shell"), "{listing}");
     assert!(listing.contains("agent explorer"), "{listing}");
@@ -373,12 +350,7 @@ fn shell_listing_carries_kind_and_stays_separate_from_agent_quotas() {
     for id in [&shell_id, &shell_two] {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
-            let report = execute_tool_in(
-                "background_poll",
-                &serde_json::json!({ "id": id }),
-                &ctx(&owner),
-            )
-            .expect("poll shell");
+            let report = poll_as(&owner, id).expect("poll shell");
             if report.contains("exited") || report.contains("killed") {
                 break;
             }

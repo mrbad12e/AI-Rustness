@@ -150,8 +150,7 @@ pub struct ProjectConfig {
     /// endpoint URL remain in `credential/config.json`; this section never stores a key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm: Option<SwarmSetting>,
-    /// Experimental background sub-agent delegation. Off unless config sets it true;
-    /// only explicit interactive root sessions honour it.
+    /// Legacy config key, retained for compatibility. Agent delegation is synchronous.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_subagents: Option<bool>,
 }
