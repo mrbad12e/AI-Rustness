@@ -294,7 +294,7 @@ fn settings_cache() -> &'static Mutex<HashMap<String, Arc<CachedSettings>>> {
 /// `list_dir` to report rather than prompting the user for impossible access.
 pub(crate) fn access_grant_for_list_dir(args: &Value) -> Option<AccessGrant> {
     let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-    let canonical = std::fs::canonicalize(path).ok()?;
+    let canonical = std::fs::canonicalize(permissions::expand_tilde(path)).ok()?;
     if canonical == std::path::Path::new("/") || !canonical.is_dir() {
         return None;
     }

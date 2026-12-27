@@ -123,9 +123,10 @@ nightly                  task     propose   every  1440m  next 2026-12-08T07:25:
 - `status` is `ok`, `failed`, or `proposed`.
 - A failure is recorded **before** the error is returned, so a crashed run is never
   left looking like a run that is still going.
-- The session id is what makes an unattended run reviewable: `--resume <id>` (and the
-  TUI `/sessions` picker) opens its transcript. A scheduled run is otherwise silent —
-  nobody is watching stdout.
+- The session id is what makes an unattended run reviewable: `--resume <id>` opens
+  its transcript. You can also find it in the TUI `/sessions` picker when launched
+  from the job's working directory. A scheduled run is otherwise silent — nobody
+  is watching stdout.
 - A scheduled run is handed `handoff: ""` on purpose. An unattended job must never
   act on half-finished work described in a `HANDOFF.md`.
 

@@ -52,24 +52,14 @@ impl std::fmt::Display for PathTarget {
     }
 }
 
-/// Expands a leading `~` and folds `.`/`..`, without touching the filesystem.
-///
-/// Only a leading `~` is special, and only as a whole first component: `~` and `~/x`
-/// expand, while `~bob/x` is left alone because the harness has no business reading
-/// another user's home. A `~` anywhere else is an ordinary filename character.
-///
-/// An unknown home directory leaves `~` in place rather than guessing, which keeps the
-/// result the honest failure it is today instead of a path that silently points somewhere
-/// wrong.
+/// Expands a home shorthand and folds `.`/`..`, without touching the filesystem.
+/// Only a whole first component is special. Other variables, `~bob`, and paths
+/// with an unknown home are left literal; this is not shell interpolation.
 pub fn expand_tilde(path: &str) -> String {
     let trimmed = path.trim();
     let home = super::defaults::home_dir();
-
-    let expanded = if home.is_empty() {
-        trimmed.to_string()
-    } else if trimmed == "~" {
-        home
-    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+    let (first, rest) = trimmed.split_once('/').unwrap_or((trimmed, ""));
+    let expanded = if !home.is_empty() && matches!(first, "~" | "$HOME" | "${HOME}") {
         format!("{}/{}", home.trim_end_matches('/'), rest)
     } else {
         trimmed.to_string()

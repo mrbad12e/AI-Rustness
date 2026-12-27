@@ -322,14 +322,13 @@ typed.** `chat::run_turn` maps a path argument through
 tool, so the file the policy judged and the file `std::fs` opens cannot differ.
 Resolution does two things:
 
-- **`~` is expanded** to the real home directory. Nothing used to expand it, so
-  `read_file("~/.agents/x")` failed with ENOENT, the model had no sanctioned way
-  to learn home (the injected launch-directory note names only `cwd`), and a
-  guess like `/home/user` burned calls on a machine where home is
-  `/mnt/drive/user`. It was also a hole: `~/.agents/credential/config.json` does
-  not begin with `/`, so `deny_read("/**")` never matched the literal string and a
-  permissive policy allowed it. `bash` gets the expanded form too, because it
-  hands its argument straight to the kernel.
+- **A leading `~`, `$HOME` or `${HOME}`** expands to the user's home directory
+  only as a complete first path component. Other variables stay literal.
+  For example, `list_dir("$HOME/path/to/binary-folder/")` requests the same
+  read-only access as listing the absolute directory. Choose **Allow for this
+  project** to reuse the grant without editing `.agents/settings.json`.
+  This does not authorize commands. `RunCommand` still matches the command
+  spelling; use the listed absolute executable path for an absolute path rule.
 - **The path is canonicalized**, so a symlink is judged as the file it points
   at. Rules are text; `fs` follows links. `read_file("/tmp/link")` matched the
   `/tmp/**` allow while the kernel opened a file outside every root, which is

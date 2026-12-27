@@ -200,6 +200,26 @@ fn an_unrestricted_list_dir_can_request_read_access_inline() {
 }
 
 #[test]
+fn list_dir_home_aliases_request_the_directory_that_will_be_listed() {
+    let Ok(home) = std::fs::canonicalize(permissions::home_dir()) else {
+        return;
+    };
+    if home.parent().is_none() {
+        return;
+    }
+    for path in ["~/", "$HOME/", "${HOME}/"] {
+        let args = serde_json::json!({ "path": path });
+        let grant = crate::turn::access_grant_for_list_dir(&args).unwrap();
+        assert_eq!(
+            grant,
+            permissions::AccessGrant::read(home.to_string_lossy().to_string())
+        );
+        let resolved = crate::turn::with_resolved_paths("list_dir", &args);
+        assert_eq!(resolved["path"], grant.path);
+    }
+}
+
+#[test]
 fn listing_the_launch_directory_does_not_prompt() {
     use crate::turn::list_dir_needs_access;
     use permissions::AccessGrant;
