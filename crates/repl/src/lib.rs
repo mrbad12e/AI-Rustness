@@ -1072,7 +1072,7 @@ async fn run_chat_inner(
     loop {
         // A closed stdin ends the session the same way `/quit` does. Treating
         // EOF as a blank line made scripted runs print `You:` forever.
-        let Some(mut user_msg) = prompt_or_eof("\nYou: ")? else {
+        let Some(user_msg) = prompt_or_eof("\nYou: ")? else {
             break;
         };
         if is_exit(&user_msg) {

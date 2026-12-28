@@ -1,8 +1,5 @@
 use std::path::PathBuf;
 
-use agents::AgentStore;
-use app::config::load_config;
-
 fn home_dir() -> Option<PathBuf> {
     crate::home_dir().ok()
 }

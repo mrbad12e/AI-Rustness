@@ -43,6 +43,7 @@ const TAIL_BYTES: usize = 2_000;
 /// Minimum useful gap between polls of a still-running job that produced no output.
 /// Polling sooner only burns a model/tool turn; terminal state is still checked on
 /// every call, so a completed job is never hidden by this hint.
+#[cfg(test)]
 const IDLE_POLL_HINT: Duration = Duration::from_secs(30);
 
 /// When a `bash` call that asked for more than [`ESCALATE_AFTER`] of timeout is moved
@@ -70,6 +71,7 @@ pub fn escalation(requested_secs: Option<usize>) -> Option<Duration> {
 
 /// The only extensions a job's log may use. Requiring one keeps the output somewhere
 /// durable instead of only in the pipe buffers this module drains.
+#[cfg(test)]
 const LOG_EXTENSIONS: &[&str] = &["log", "txt"];
 
 thread_local! {
@@ -278,12 +280,15 @@ struct Job {
     /// command writes its own log (`background_exec`), which has no thread.
     ///
     /// Adopted jobs only: their output would otherwise be visible solely in the log.
+    #[cfg(test)]
     archived: (Option<Archive>, Option<Archive>),
     /// Why the job moved to the background, when it did not start there.
+    #[cfg(test)]
     adopted: Option<Adoption>,
     /// Whether its terminal status has already been announced to listeners.
     notified: bool,
     /// Consecutive polls that found a live job with no new output.
+    #[cfg(test)]
     idle_polls: u32,
 }
 
@@ -311,6 +316,7 @@ impl Adoption {
 }
 
 impl Job {
+    #[cfg(test)]
     fn new(
         id: String,
         owner: String,
@@ -348,8 +354,8 @@ impl Job {
         started: Instant,
         stdout: Arc<Mutex<Vec<u8>>>,
         stderr: Arc<Mutex<Vec<u8>>>,
-        archived: (Archive, Archive),
-        adopted: Adoption,
+        #[cfg(test)] archived: (Archive, Archive),
+        #[cfg(test)] adopted: Adoption,
     ) -> Self {
         Self::with_details(Self {
             id,
@@ -360,9 +366,12 @@ impl Job {
             started,
             state: State::Running,
             replayed: (Some(stdout), Some(stderr)),
+            #[cfg(test)]
             archived: (Some(archived.0), Some(archived.1)),
+            #[cfg(test)]
             adopted: Some(adopted),
             notified: false,
+            #[cfg(test)]
             idle_polls: 0,
         })
     }
@@ -378,6 +387,7 @@ impl Job {
         job
     }
 
+    #[cfg(test)]
     fn elapsed_label(&self) -> String {
         elapsed_label(self.started.elapsed())
     }
@@ -399,6 +409,7 @@ impl Job {
     ///
     /// Read *after* [`take_output`](Self::take_output), which drains the buffers the
     /// thread copies from.
+    #[cfg(test)]
     fn take_archived(&mut self) -> (String, String) {
         let take = |slot: &mut Option<Archive>| {
             slot.as_mut()
@@ -423,6 +434,7 @@ impl Job {
     /// previous order) moved the whole window into "since last poll" and left the
     /// `before hand-off` section always empty. Hence: snapshot the replay *first*,
     /// render it *last*.
+    #[cfg(test)]
     fn take_replayed(&mut self) -> (String, String) {
         let take = |slot: &mut Option<Arc<Mutex<Vec<u8>>>>| {
             slot.take()
@@ -445,6 +457,7 @@ impl Job {
     /// a model polls the archive thread may already have drained them into the log and
     /// the `Vec`s are empty. That is not a loss — the bytes are on disk — but it must
     /// not be reported as "no output".
+    #[cfg(test)]
     fn replay_or_log_note(&self, replayed: &(String, String)) -> String {
         if !replayed.0.trim().is_empty() || !replayed.1.trim().is_empty() {
             return String::new();
@@ -483,6 +496,7 @@ impl Job {
     /// Records an empty poll and returns a small backoff hint. This is guidance,
     /// not a lockout: a caller may poll immediately when it needs to, and every
     /// poll still reaps the child so a completed job is reported promptly.
+    #[cfg(test)]
     fn idle_poll_hint(&mut self, saw_nothing: bool) -> Option<String> {
         if !self.state.is_running() || !saw_nothing {
             self.idle_polls = 0;
@@ -500,6 +514,7 @@ impl Job {
     }
 
     /// The one-line row the session listing prints.
+    #[cfg(test)]
     fn summary_line(&self) -> String {
         format!(
             "- {} shell {} after {} — `{}` → {}\n",
@@ -516,9 +531,11 @@ impl Job {
 /// plus the shell-start reservations that passed admission but have not spawned yet.
 struct Jobs {
     entries: Vec<Job>,
+    #[cfg(test)]
     pending: std::collections::HashMap<String, usize>,
     /// Incremented when a session is cleared, so a launch admitted before the
     /// clear cannot register its job afterwards and recreate a cleared entry.
+    #[cfg(test)]
     generations: std::collections::HashMap<String, u64>,
 }
 
@@ -526,11 +543,16 @@ impl Jobs {
     fn new() -> Self {
         Self {
             entries: Vec::new(),
+            #[cfg(test)]
             pending: std::collections::HashMap::new(),
+            #[cfg(test)]
             generations: std::collections::HashMap::new(),
         }
     }
+}
 
+#[cfg(test)]
+impl Jobs {
     fn generation_for(&self, owner: &str) -> u64 {
         self.generations.get(owner).copied().unwrap_or(0)
     }
@@ -574,7 +596,9 @@ impl Jobs {
             }
         }
     }
+}
 
+impl Jobs {
     fn for_owner(&self, owner: &str) -> Vec<&Job> {
         self.entries.iter().filter(|job| job.owner == owner).collect()
     }
@@ -654,14 +678,17 @@ impl Jobs {
     /// TUI's `/new` and session switch for the same reason `TodoApi::clear` is: a job
     /// started in one session must not answer a poll in another.
     fn clear_owner(&mut self, owner: &str) {
-        *self.generations.entry(owner.to_string()).or_insert(0) += 1;
+        #[cfg(test)]
+        {
+            *self.generations.entry(owner.to_string()).or_insert(0) += 1;
+            self.pending.remove(owner);
+        }
         for job in self.entries.iter_mut() {
             if job.owner == owner && job.state.is_running() {
                 job.stop(State::Killed);
             }
         }
         self.entries.retain(|job| job.owner != owner);
-        self.pending.remove(owner);
     }
 }
 
@@ -783,6 +810,7 @@ fn process_tag() -> u32 {
     *TAG.get_or_init(std::process::id)
 }
 
+#[cfg(test)]
 fn is_log_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     LOG_EXTENSIONS
@@ -791,6 +819,7 @@ fn is_log_path(path: &str) -> bool {
 }
 
 /// Managed `.log` path for an explicitly backgrounded command.
+#[cfg(test)]
 pub fn managed_log_path() -> String {
     static NEXT_MANAGED_LOG: AtomicUsize = AtomicUsize::new(1);
     let id = NEXT_MANAGED_LOG.fetch_add(1, Ordering::Relaxed);
@@ -867,24 +896,20 @@ fn spawn_archiver(
         .ok()?;
     let out_share: Archive = Arc::new(Mutex::new(Vec::new()));
     let err_share: Archive = Arc::new(Mutex::new(Vec::new()));
-    let (path, out_copy, err_copy) = (
-        log.to_string(),
-        Arc::clone(&out_share),
-        Arc::clone(&err_share),
-    );
+    let path = log.to_string();
+    #[cfg(test)]
+    let (out_copy, err_copy) = (Arc::clone(&out_share), Arc::clone(&err_share));
     std::thread::spawn(move || {
         loop {
             let mut drained = (String::new(), String::new());
-            for (index, (buffer, share)) in [(&stdout, &out_copy), (&stderr, &err_copy)]
-                .into_iter()
-                .enumerate()
-            {
+            for (index, buffer) in [&stdout, &stderr].into_iter().enumerate() {
                 if let Ok(mut bytes) = buffer.lock()
                     && !bytes.is_empty()
                 {
                     let taken = std::mem::take(&mut *bytes);
                     let text = String::from_utf8_lossy(&taken).to_string();
-                    if let Ok(mut pending) = share.lock() {
+                    #[cfg(test)]
+                    if let Ok(mut pending) = [&out_copy, &err_copy][index].lock() {
                         pending.extend_from_slice(&taken);
                     }
                     if index == 0 {
@@ -1036,6 +1061,7 @@ pub fn run_bash_in(
                 Arc::clone(&stderr),
                 Arc::clone(&readers),
             );
+            #[cfg(test)]
             let (out_share, err_share) = archived.clone().unwrap_or_default();
             {
                 let mut jobs = lock_jobs();
@@ -1048,7 +1074,9 @@ pub fn run_bash_in(
                     started,
                     stdout,
                     stderr,
+                    #[cfg(test)]
                     (out_share, err_share),
+                    #[cfg(test)]
                     reason,
                 ));
                 // The id is what `name_last` needed; formatting it from the same
@@ -1181,18 +1209,21 @@ fn output_sections(mut report: String, stdout: &str, stderr: &str, label: &str) 
 }
 
 /// Starts `command` in the background and returns the id.
+#[cfg(test)]
 pub fn start(command: &str, log: &str) -> Result<String, String> {
     start_in(command, log, "")
 }
 
 /// Holds one shell-quota slot between admission and the atomic registration of the
 /// spawned job. Dropping it without `commit` frees the slot after a failed launch.
+#[cfg(test)]
 struct ShellReservation {
     owner: String,
     generation: u64,
     committed: bool,
 }
 
+#[cfg(test)]
 impl ShellReservation {
     fn commit(mut self, mut job: Job) {
         let mut jobs = lock_jobs();
@@ -1208,6 +1239,7 @@ impl ShellReservation {
     }
 }
 
+#[cfg(test)]
 impl Drop for ShellReservation {
     fn drop(&mut self) {
         if self.committed {
@@ -1218,6 +1250,7 @@ impl Drop for ShellReservation {
     }
 }
 
+#[cfg(test)]
 pub fn start_in(command: &str, log: &str, workdir: &str) -> Result<String, String> {
     let command = command.trim();
     if command.is_empty() {
@@ -1298,6 +1331,7 @@ pub fn start_in(command: &str, log: &str, workdir: &str) -> Result<String, Strin
 
 /// What `background_exec` tells the model. It is written for the moment of use:
 /// the id, the log, how often to poll, and the limit.
+#[cfg(test)]
 pub fn started_message(id: &str, log: &str) -> String {
     format!(
         "background job {id} started; this call did not wait for it.\n\
@@ -1325,6 +1359,7 @@ fn unknown_id_known(tool: &str, id: &str, known: &[String]) -> String {
     }
 }
 
+#[cfg(test)]
 fn agent_summary(row: &super::agent_jobs::AgentJobRow) -> String {
     let steps = match row.steps {
         Some(steps) => format!(" · {steps} tool call(s) so far"),
@@ -1388,6 +1423,7 @@ pub fn list_jobs_for(owner: &str) -> Vec<BackgroundJobView> {
 }
 
 /// Formats one shell job's poll report and advances its output window.
+#[cfg(test)]
 fn shell_poll_report(job: &mut Job) -> String {
     // Order matters. `take_replayed` first: the replay is a snapshot of what the call
     // had collected, and the reader threads have been appending to the same buffers
@@ -1453,6 +1489,7 @@ fn shell_poll_report(job: &mut Job) -> String {
 ///
 /// A poll is also what advances the job's state, so the report always reflects an exit
 /// that has already happened rather than one the next call will notice.
+#[cfg(test)]
 pub fn poll(id: &str) -> Result<String, String> {
     let owner = BackgroundOwnerGuard::current();
     let id = id.trim();

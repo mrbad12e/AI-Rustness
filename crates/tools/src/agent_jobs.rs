@@ -489,6 +489,7 @@ pub fn complete_agent_job(owner: &str, id: &str, outcome: AgentOutcome) {
 
 /// Polls one agent job for its owner. `None` means unknown, foreign or expired,
 /// which the caller reports the same way as any missing job.
+#[cfg(test)]
 pub(super) fn poll_agent(owner: &str, id: &str) -> Option<String> {
     let (cancels, messages) = {
         let mut agents = lock_agents();
@@ -595,7 +596,9 @@ pub(super) fn list_for(owner: &str) -> Vec<AgentJobRow> {
                 id: job.id.clone(),
                 label: job.label.clone(),
                 status: job.state.label().to_string(),
+                #[cfg(test)]
                 age: job.elapsed_label(),
+                #[cfg(test)]
                 steps: job.steps,
             })
             .collect();
@@ -612,7 +615,9 @@ pub(super) struct AgentJobRow {
     pub id: String,
     pub label: String,
     pub status: String,
+    #[cfg(test)]
     pub age: String,
+    #[cfg(test)]
     pub steps: Option<usize>,
 }
 
