@@ -230,38 +230,20 @@ fn wait_for_pending(owner: &str) -> bool {
     false
 }
 
-/// Background jobs share the process-wide registry, so a test that starts one
-/// must not overlap another that starts, polls, or clears: an unrelated
-/// `clear_background_session` would otherwise kill a job mid-assertion.
-/// Job ids come from one process-wide counter, and these tests run in parallel,
-/// so the id is parsed from the result rather than assumed to be `bg1`.
-fn id_from_started(started: &str) -> String {
-    started
-        .split_whitespace()
-        .find(|word| word.starts_with("bg") && word.chars().skip(2).all(|c| c.is_ascii_digit()))
-        .expect("the started message names the id")
-        .to_string()
-}
-
-/// Polls until the job stops running, so a test never depends on how fast the
-/// machine is. Returns the last report.
-fn poll_until_settled(id: &str) -> String {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let mut last = String::new();
-    while std::time::Instant::now() < deadline {
-        match crate::background::poll(id) {
-            Ok(report) => {
-                let settled = report.contains("exited") || report.contains("killed");
-                last = report;
-                if settled {
-                    return last;
-                }
-            }
-            Err(error) => panic!("background_poll failed: {error}"),
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    panic!("job {id} did not settle within 20s; last report: {last}");
+fn hand_off_shell(owner: &str, command: &str, workdir: &str) -> BackgroundJobView {
+    let report = with_background_owner(Some(owner), || {
+        background::run_bash_in(
+            command,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            Some(std::time::Duration::ZERO),
+            workdir,
+        )
+    });
+    assert!(report.contains("STILL RUNNING"), "{report}");
+    list_background_jobs_for(owner)
+        .into_iter()
+        .find(|row| row.kind == "shell" && report.contains(&row.log))
+        .expect("handed-off shell in session listing")
 }
 
 mod admin_tools;

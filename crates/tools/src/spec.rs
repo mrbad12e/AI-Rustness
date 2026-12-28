@@ -107,7 +107,7 @@ pub fn tools() -> &'static [ToolSpec] {
 			),
 			ToolSpec::new(
 				"bash",
-				"Run foreground builds, tests, git and pipelines. Each call waits for completion in a fresh shell with stdin closed. Use workdir to change directory for this call only. Use dedicated file tools for reading and editing. Write access is limited to the launch directory and /tmp unless granted. Use query to filter output by case-insensitive substring. For long commands, set timeout_secs or split the work into smaller calls.",
+				"Run foreground builds, tests, git and pipelines. Each call waits for completion in a fresh shell with stdin closed. Use workdir for this call only; cd does not persist between calls. Use dedicated file tools for reading and editing. Write access is limited to the launch directory and /tmp unless granted. Use query to filter output by case-insensitive substring. For long commands, set timeout_secs or split the work into smaller calls.",
 				json!({"type":"object","properties":{"command":{"type":"string","description":"Command line passed to bash -c."},"query":{"type":"string","description":"Optional case-insensitive substring filter for completed foreground output."},"timeout_secs":{"type":"integer","description":"Seconds this command may run before it is killed. Defaults to 300; clamped to 1..=3600."},"workdir":{"type":"string","description":"Working directory for this command, relative to the launch directory or absolute."}},"required":["command"],"additionalProperties":false}),
 			),
 			ToolSpec::new(

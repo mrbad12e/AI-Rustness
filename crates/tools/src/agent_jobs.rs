@@ -1,9 +1,9 @@
 //! Agent jobs: a delegated sub-agent run that outlives the tool call that started it.
 //!
 //! The registry keeps only the small metadata the parent model can read: id, owner,
-//! persona label, state, age, bounded progress and the terminal report. It never
+//! persona label, state, age and the terminal report. It never
 //! holds provider requests, secrets or child reasoning, and it does not run a chat
-//! turn: the caller supplies a cancellation callback and publishes progress and the
+//! turn: the caller supplies a cancellation callback and publishes the
 //! terminal outcome through explicit owner/id calls.
 //!
 //! Owner is always an explicit argument to worker-originated updates ("owner/id
@@ -22,7 +22,7 @@ pub const MAX_AGENT_JOBS_PER_OWNER: usize = 2;
 /// Active agent jobs allowed in the whole process. Shell jobs keep their own cap.
 pub const MAX_AGENT_JOBS_PROCESS: usize = 4;
 
-/// How long a terminal agent result stays readable by `background_poll`.
+/// How long the registry retains a terminal agent result.
 pub const AGENT_TERMINAL_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Terminal agent results kept per owner; the oldest terminal entry is evicted
@@ -36,7 +36,7 @@ const AGENT_REPORT_MAX_CHARS: usize = 16_000;
 /// Callback the worker registers so a kill, session clear or TTL request can stop it.
 pub type AgentCancel = Arc<dyn Fn() + Send + Sync>;
 
-/// What `background_poll` reports for an agent job.
+/// Lifecycle state shown in the job listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentState {
     Starting,
@@ -93,9 +93,8 @@ struct AgentJob {
     label: String,
     state: AgentState,
     started: Instant,
-    steps: Option<usize>,
     child_session_id: String,
-    /// Report rendered once at completion; repeated polls return this string.
+    /// Report rendered once at completion; repeated stop requests return it unchanged.
     terminal_report: String,
     cancel: Option<AgentCancel>,
     cancel_requested: bool,
@@ -278,12 +277,11 @@ fn pending_messages(agents: &mut AgentJobs) -> Vec<String> {
         }
         job.notified = true;
         messages.push(format!(
-            "Background agent job {} ({}) {} after {}. Poll with background_poll {{\"id\":\"{}\"}} for the report.",
+            "Background agent job {} ({}) {} after {}.",
             job.id,
             job.label,
             job.state.label(),
             job.elapsed_label(),
-            job.id
         ));
     }
     messages
@@ -330,8 +328,7 @@ pub fn reserve_agent_job(owner: &str, label: &str, cancel: AgentCancel) -> Resul
             signal(cancels);
             return Err(format!(
                 "background subagent: this session already has {owner_active} active agent job(s) \
-                 (limit {MAX_AGENT_JOBS_PER_OWNER}). Poll them with background_poll, stop one with \
-                 background_kill, or run this delegation in the foreground without `background`."
+                 (limit {MAX_AGENT_JOBS_PER_OWNER}). Wait for a job to finish or run in the foreground."
             ));
         }
         let total_active = agents.active_total();
@@ -340,9 +337,7 @@ pub fn reserve_agent_job(owner: &str, label: &str, cancel: AgentCancel) -> Resul
             signal(cancels);
             return Err(format!(
                 "background subagent: {total_active} agent job(s) are already active in this \
-                 process (limit {MAX_AGENT_JOBS_PROCESS}). Poll existing jobs with background_poll, \
-                 stop one with background_kill, or run this delegation in the foreground without \
-                 `background`."
+                 process (limit {MAX_AGENT_JOBS_PROCESS}). Wait for a job to finish or run in the foreground."
             ));
         }
         id = next_agent_id();
@@ -352,7 +347,6 @@ pub fn reserve_agent_job(owner: &str, label: &str, cancel: AgentCancel) -> Resul
             label,
             state: AgentState::Starting,
             started: now,
-            steps: None,
             child_session_id: String::new(),
             terminal_report: String::new(),
             cancel: Some(cancel),
@@ -385,16 +379,6 @@ pub fn mark_agent_started(owner: &str, id: &str, child_session_id: &str) {
             job.state = AgentState::Running;
         }
         job.child_session_id = child_session_id.to_string();
-    }
-}
-
-/// Publishes the bounded step count so a poll of an active job can show progress.
-pub fn update_agent_progress(owner: &str, id: &str, steps: usize) {
-    let mut agents = lock_agents();
-    if let Some(job) = agents.find_mut(owner, id)
-        && job.state.is_active()
-    {
-        job.steps = Some(steps.min(1_000_000));
     }
 }
 
@@ -487,57 +471,6 @@ pub fn complete_agent_job(owner: &str, id: &str, outcome: AgentOutcome) {
     }
 }
 
-/// Polls one agent job for its owner. `None` means unknown, foreign or expired,
-/// which the caller reports the same way as any missing job.
-#[cfg(test)]
-pub(super) fn poll_agent(owner: &str, id: &str) -> Option<String> {
-    let (cancels, messages) = {
-        let mut agents = lock_agents();
-        let now = Instant::now();
-        let cancels = reap_locked(&mut agents, now);
-        let messages = pending_messages(&mut agents);
-        let report = agents.find_mut(owner, id).map(|job| {
-            if job.state.is_active() {
-                let session = if job.child_session_id.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · child session {}", job.child_session_id)
-                };
-                let progress = match job.steps {
-                    Some(steps) => format!(" · {steps} tool call(s) so far"),
-                    None => String::new(),
-                };
-                let hint = if job.state == AgentState::Cancelling {
-                    " · waiting for the worker to stop; poll again".to_string()
-                } else if job.state == AgentState::Starting {
-                    " · waiting for the worker to start; poll again".to_string()
-                } else {
-                    " · poll again after doing other work".to_string()
-                };
-                format!(
-                    "{} agent {} {} after {}{}{}{}",
-                    job.id,
-                    job.label,
-                    job.state.label(),
-                    job.elapsed_label(),
-                    session,
-                    progress,
-                    hint
-                )
-            } else {
-                job.terminal_report.clone()
-            }
-        });
-        (cancels, (messages, report))
-    };
-    let (messages, report) = messages;
-    signal(cancels);
-    for message in messages {
-        emit_notification(message);
-    }
-    report
-}
-
 /// Kills one agent job for its owner. Returns `None` for an unknown, foreign,
 /// expired or cleared job.
 pub(super) fn kill_agent(owner: &str, id: &str) -> Option<String> {
@@ -552,11 +485,10 @@ pub(super) fn kill_agent(owner: &str, id: &str) -> Option<String> {
             }
             if job.state == AgentState::Cancelling || job.cancel_requested {
                 return format!(
-                    "{} agent {} cancelling after {} · cleanup pending; call background_poll {{\"id\":\"{}\"}} to see when it stops",
+                    "{} agent {} cancelling after {} · cleanup pending",
                     job.id,
                     job.label,
                     job.elapsed_label(),
-                    job.id
                 );
             }
             job.state = AgentState::Cancelling;
@@ -566,11 +498,10 @@ pub(super) fn kill_agent(owner: &str, id: &str) -> Option<String> {
                 cancels.push(Arc::clone(cancel));
             }
             format!(
-                "{} agent {} cancelling after {} · cancellation requested; call background_poll {{\"id\":\"{}\"}} to see when it stops",
+                "{} agent {} cancelling after {} · cancellation requested",
                 job.id,
                 job.label,
                 job.elapsed_label(),
-                job.id
             )
         });
         (cancels, messages, report)
@@ -596,10 +527,6 @@ pub(super) fn list_for(owner: &str) -> Vec<AgentJobRow> {
                 id: job.id.clone(),
                 label: job.label.clone(),
                 status: job.state.label().to_string(),
-                #[cfg(test)]
-                age: job.elapsed_label(),
-                #[cfg(test)]
-                steps: job.steps,
             })
             .collect();
         (cancels, messages, rows)
@@ -615,10 +542,6 @@ pub(super) struct AgentJobRow {
     pub id: String,
     pub label: String,
     pub status: String,
-    #[cfg(test)]
-    pub age: String,
-    #[cfg(test)]
-    pub steps: Option<usize>,
 }
 
 /// Test-only age controls for TTL and terminal-retention checks without sleeping.

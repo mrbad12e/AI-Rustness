@@ -1013,16 +1013,6 @@ impl SpawnedCommand {
     pub fn kill(&mut self) {
         self.child.kill_tree();
     }
-
-    /// Waits at most `DRAIN_GRACE` for the reader threads, then hands back what
-    /// each stream captured so far. Taking is destructive: the caller polls a
-    /// job, so the next call reports only what was written since this one.
-    pub fn take_output(&mut self) -> (String, String) {
-        drain(&self.readers);
-        let stdout = String::from_utf8_lossy(&take_buffer(&self.stdout)).to_string();
-        let stderr = String::from_utf8_lossy(&take_buffer(&self.stderr)).to_string();
-        (stdout, stderr)
-    }
 }
 
 /// Waits briefly for the reader threads. A backgrounded writer that inherited
