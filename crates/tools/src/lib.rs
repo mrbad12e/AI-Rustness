@@ -28,7 +28,6 @@ mod memory;
 mod search;
 mod semantic;
 mod spec;
-mod swarm;
 mod todos;
 mod web;
 
@@ -39,7 +38,6 @@ pub(crate) use memory::*;
 pub(crate) use search::*;
 pub(crate) use semantic::*;
 pub(crate) use spec::*;
-pub(crate) use swarm::{mailbox_recv, mailbox_send, spawn};
 pub(crate) use todos::*;
 pub(crate) use web::*;
 
@@ -54,8 +52,6 @@ pub use images::{
 };
 pub(crate) use images::{generate_image, read_image};
 pub use knowledge::{set_knowledge_db, with_note_scope};
-pub use spec::{WORKER_EXCLUDED_TOOLS, worker_tools};
-pub use swarm::{SwarmSession, current_swarm_scope, with_swarm_scope};
 
 pub fn empty_search(name: &str, body: &str) -> bool {
     match name {

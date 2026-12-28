@@ -279,7 +279,5 @@ mod sandbox_tools;
 mod semantic_tools;
 mod str_replace_tools;
 mod subagent_tools;
-#[path = "swarm_tools.rs"]
-mod swarm_tools;
 mod todo_tools;
 mod web_tools;

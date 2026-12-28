@@ -40,30 +40,6 @@ pub fn expand_with_installed_agents(text: &str, base: &Path) -> Expanded {
     expand_mentions_with(text, base, &installed_agents_for(base))
 }
 
-/// The installed orchestrator persona addressed by the reserved `@swarm-god`
-/// mention.
-pub const SWARM_GOD_AGENT: &str = "swarm-god";
-
-/// If `text` starts with a leading `@swarm-god` mention, returns the goal text
-/// after it (trimmed). Returns `None` when the text does not start with
-/// `@swarm-god`. A reserved mention without a goal returns `Some("")`.
-///
-/// Called before generic `@`-expansion so `@swarm-god` never lands in the
-/// agent-attachment path: it is its own entry point, and the installed
-/// `swarm-god` persona is activated as the session's main agent rather than
-/// delegated to as a child (a child could not delegate further).
-pub fn swarm_god_goal(text: &str) -> Option<String> {
-    let rest = text.trim_start();
-    let rest = rest.strip_prefix("@swarm-god")?;
-    // A bare `@swarm-god-other` is a different agent name, not this entry point:
-    // after `@swarm-god` there must be whitespace (the goal separator) or end.
-    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    // Reserve the bare mention too; callers can report a missing goal locally.
-    Some(rest.trim().to_string())
-}
-
 /// Loads the agents a mention may point at. Ordering is the store's (most
 /// recently updated first), which is also the order the TUI palette shows.
 pub fn installed_agents() -> Vec<AgentInfo> {

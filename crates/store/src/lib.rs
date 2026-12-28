@@ -32,9 +32,6 @@ mod notes;
 mod recall;
 mod schedule;
 mod sessions;
-mod swarm;
-mod swarm_decision;
-mod swarm_work;
 mod usage;
 pub mod vector;
 
@@ -61,11 +58,6 @@ pub use notes::{NOTE_MAX_CHARS, Note, NoteHit};
 pub use recall::RecallHit;
 pub use schedule::{Kind, Mode, NewSchedule, Run, Schedule, validate_rules};
 pub use sessions::{LoadedSession, NewSession, Session, SessionSummary};
-pub use swarm::{SqliteMailbox, SwarmEvent, SwarmMessage, SwarmRun, SwarmStatus};
-pub use swarm_decision::{SwarmDecision, SwarmEvidence};
-pub use swarm_work::{
-    AttemptStatus, NewSwarmTask, SwarmAttempt, SwarmTask, SwarmWorker, TaskStatus, WorkerStatus,
-};
 pub use usage::{RequestKind, UsageEvent, UsageReport};
 
 #[cfg(test)]
@@ -86,10 +78,6 @@ mod dream_tests;
 #[cfg(test)]
 #[path = "../test/schedule.rs"]
 mod schedule_tests;
-
-#[cfg(test)]
-#[path = "../test/swarm.rs"]
-mod swarm_tests;
 
 #[cfg(test)]
 #[path = "../test/embeddings/mod.rs"]

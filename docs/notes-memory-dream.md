@@ -181,7 +181,7 @@ model can tell an administrator's fact from one the user recorded.
 
 `/etc/my-harness/AGENTS.md` is injected into every session's system prompt by
 `app::prompt_parts_for`, the same way memory is rebuilt on each history build.
-Sub-agents, swarm workers, and unattended schedules receive it too; project
+Sub-agents and unattended schedules receive it too; project
 memory and `HANDOFF.md` remain scoped to their directory. It is instructions,
 unlike memory (which is framed as data), so use it for administrator policy such
 as "use the memory tools before searching files". Missing or unreadable files

@@ -44,14 +44,6 @@ pub(super) async fn run_turn_inner<'a>(
         session.parent_id.clone()
     };
 
-    // The swarm run channel resolves its run from this session, so the session is
-    // what travels — never a run id. That is why a model cannot address a foreign run.
-    let swarm_session = tools::SwarmSession {
-        session_id: session.id.clone(),
-        parent_id: session.parent_id.clone(),
-        agent: session.agent.clone(),
-    };
-
     // TODO items belong to the session whose turn created them, not to the whole
     // delegation tree: sharing one list made the pane unreadable and let either side
     // toggle the other's items. The label is display-only.
@@ -928,7 +920,6 @@ pub(super) async fn run_turn_inner<'a>(
                     owner: Some(todo_owner.clone()),
                     label: Some(todo_label.clone()),
                     note_run: Some(note_run.clone()),
-                    swarm: Some(swarm_session.clone()),
                 };
                 match tokio::task::spawn_blocking(move || {
                     let result = tools::execute_tool_in(&name, &args, &context);

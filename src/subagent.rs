@@ -90,7 +90,7 @@ impl HarnessSubagentHost {
 
 /// The rules a child runs under: the agent's own, bounded by the parent's.
 ///
-/// Lives in `permissions` because a sub-agent and a swarm worker both need the same
+/// Lives in `permissions` because sub-agents need the same
 /// composition, and two copies would be two policies. Re-exported here so the
 /// delegation host's call site and its tests keep one name.
 pub use permissions::bounded_rules;

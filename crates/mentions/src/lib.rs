@@ -1,7 +1,7 @@
 //! `@`-mentions in user prompts: finding, suggesting, and expanding them.
 //!
 //! Kinds: file (`@src/main.rs`), directory (`@src`), agent (`@reviewer`), MCP
-//! server (`@mcp:fs`) and skill (`@skill:swarm`). Expansion happens once, before
+//! server (`@mcp:fs`) and skill (`@skill:review`). Expansion happens once, before
 //! the message is sent, so a resumed session replays what the model saw.
 //!
 //! - `expand`: a mention becomes a `<file>`/`<directory>`/`<agent>` block.

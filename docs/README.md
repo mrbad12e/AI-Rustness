@@ -32,12 +32,6 @@
 
 ## Implementation status and design notes
 
-See [Swarm status](swarm.md) for what runs today and the [swarm roadmap](../plans/README.md)
-for upcoming work. The following documents
-explain design choices; they are not command references:
+The following documents explain design choices; they are not command references:
 
-- [Swarm decision engine](../plans/04-swarm-decision-engine.md) — proposed review loop, evidence handoff and rollout
-- [Swarm architecture](swarm-architecture.md) — proposed coordinator, monitor and lifecycle
-- [Internal ACP and mailbox](mailbox-acp.md) — protocol design and delivery model
-- [Swarm workers (Slice C)](swarm-slice-c.md) — original plan and implementation differences
 - [Command packs](tool-packs.md) — rationale and proposed groupings for shell commands

@@ -159,11 +159,7 @@ pub(crate) fn policy_for_grants(session: &Session, grants: &[AccessGrant]) -> Po
     //    catch-all rules. This lets project denies narrow policy without allowing
     //    grants to reopen the protected credential directory.
     rules.extend(project_settings(session).rules());
-    // A worker's attempt is its entire allowance: project approvals must not precede
-    // its tool deny or restore grants from a different session.
-    if !session.agent.starts_with("swarm-worker:") {
-        rules.extend(project_approvals(session));
-    }
+    rules.extend(project_approvals(session));
     // 4. The profile itself.
     rules.extend(session.permissions.iter().cloned());
     Policy::new().with_rules(rules)
@@ -212,9 +208,6 @@ struct CachedSettings {
 
 /// The user's recorded approvals for this session's project directory.
 pub(crate) fn user_approvals(session: &Session) -> permissions::Settings {
-    if session.agent.starts_with("swarm-worker:") {
-        return permissions::Settings::default();
-    }
     settings_for(&session.cwd).1
 }
 

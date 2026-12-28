@@ -659,7 +659,7 @@ to remember: you cannot repoint the database or the memory roots at runtime.
 
 A turn captures its directory grants once into a `GrantSnapshot` and passes a
 `ToolContext` to `tools::execute_tool_in`, which installs the grants and the
-owner/label/note/swarm scopes for one synchronous call. An empty snapshot stays
+owner/label/note scopes for one synchronous call. An empty snapshot stays
 empty and does not fall back to the ambient registry. The scope is thread-local:
 it does not cross an `.await`, and a `spawn_blocking` worker must call
 `execute_tool_in` on its own thread to see the same context. Direct callers still

@@ -28,8 +28,7 @@ pub struct PathRules {
 /// grant sits between the vault deny and `deny_read("/**")`.
 ///
 /// `chat::run_turn` hands the policy the *resolved* path (see [`resolve_path`]), not the
-/// raw one. The shell axis is [`basic_command_rules`], shared with a swarm worker's
-/// compiled rules so an unattended task and an interactive session cannot drift.
+/// raw one. The shell axis is [`basic_command_rules`].
 pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
     // Skills are instructions rather than project files, so they sit outside the launch
     // directory and are granted before the blanket `/**` deny below. Read only.
@@ -124,7 +123,7 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
     rules
 }
 
-/// The shell command list the default profile and a swarm worker share.
+/// The shell command list used by the default profile.
 ///
 /// The replacement programs are denied, the basic shell commands are allowed, and
 /// everything else asks. A worker has no approver, so an `ask` is a refusal there; the

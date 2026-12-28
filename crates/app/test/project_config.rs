@@ -1,10 +1,7 @@
 //! Tests for `.agents/config.toml` (project and global).
 
 use crate::cost::{Price, PriceTable};
-use crate::project::{
-    CONFIG_FILE, FallbackEntry, PermissionRule, ProjectConfig, SwarmDecisionSetting,
-    context_windows, load, permission_rules,
-};
+use crate::project::{CONFIG_FILE, FallbackEntry, PermissionRule, ProjectConfig, context_windows, load, permission_rules};
 use std::path::{Path, PathBuf};
 
 /// A temp directory that removes itself, including when a test panics.
@@ -449,44 +446,6 @@ fn a_crossing_threshold_pair_is_repaired_rather_than_used() {
     assert_eq!(repaired.critical_percent, 90);
     // Zero would summarize the very message the model is answering.
     assert_eq!(repaired.keep_recent, 1);
-}
-
-#[test]
-fn swarm_decision_settings_load_overlay_and_validate_endpoint_pair() {
-    let home = scratch("swarm-home");
-    write_global(
-        &home,
-        "[swarm.decision]\nprovider = \"nvidia\"\nmodel = \"nvidia/nemotron-3.5-decision-8b\"\nmax_rounds = 12\n",
-    );
-    let project = write_project(
-        "swarm-project",
-        "[swarm.decision]\neffort = \"high\"\nmax_replans = 1\n",
-    );
-    let decision = load(&project, Some(&home))
-        .config
-        .swarm
-        .unwrap()
-        .decision
-        .unwrap();
-    assert_eq!(decision.provider.as_deref(), Some("nvidia"));
-    assert_eq!(
-        decision.model.as_deref(),
-        Some("nvidia/nemotron-3.5-decision-8b")
-    );
-    assert_eq!(decision.max_rounds, Some(12));
-    assert_eq!(decision.max_replans, Some(1));
-    assert_eq!(decision.effort, Some(chat_protocol::ThinkingEffort::High));
-    decision.validate().unwrap();
-
-    let incomplete: SwarmDecisionSetting = toml::from_str("provider = \"nvidia\"").unwrap();
-    assert!(incomplete.validate().is_err());
-    let zero: SwarmDecisionSetting = toml::from_str("max_rounds = 0").unwrap();
-    assert!(zero.validate().is_err());
-    let decisions: SwarmDecisionSetting = toml::from_str("wire = \"decisions\"").unwrap();
-    assert_eq!(decisions.wire.as_deref(), Some("decisions"));
-    decisions.validate().unwrap();
-    let bad_wire: SwarmDecisionSetting = toml::from_str("wire = \"grpc\"").unwrap();
-    assert!(bad_wire.validate().is_err());
 }
 
 #[test]

@@ -25,12 +25,6 @@ pub enum RequestKind {
     Memorize,
     /// One scheduled job's model request.
     Schedule,
-    /// An orchestrator request inside a swarm run.
-    ///
-    /// Separate from [`Self::Other`] because the swarm's own review question is whether
-    /// orchestrator and worker requests are counted once: an orchestrator request is attributed
-    /// to the *orchestrator session* with this kind, so `/cost` shows it in the breakdown.
-    Swarm,
     /// Anything else: an agent's generated system prompt, a handoff.
     Other,
 }
@@ -43,7 +37,6 @@ impl RequestKind {
             Self::Dream => "dream",
             Self::Memorize => "memorize",
             Self::Schedule => "schedule",
-            Self::Swarm => "swarm",
             Self::Other => "other",
         }
     }
@@ -59,7 +52,6 @@ impl RequestKind {
             "dream" => Self::Dream,
             "memorize" => Self::Memorize,
             "schedule" => Self::Schedule,
-            "swarm" => Self::Swarm,
             _ => Self::Other,
         }
     }

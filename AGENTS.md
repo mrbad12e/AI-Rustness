@@ -42,7 +42,6 @@ sends one turn without reading stdin. Unlike the offline suite, these runs can c
 | Tool schemas, execution, sandbox, MCP client | `crates/tools`, `crates/mcp` |
 | Policy, approvals and access grants | `crates/permissions` |
 | SQLite, migrations and file-backed memory | `crates/store` |
-| Swarm plans, scheduling, workers, recovery | `crates/swarm` (library; see [status](docs/swarm.md)) |
 | User background shells, decision prompts, TODO lists | `crates/shells`, `crates/decision`, `crates/todo` |
 
 Keep HTTP and async execution out of the parser, storage, protocol and rendering layers.

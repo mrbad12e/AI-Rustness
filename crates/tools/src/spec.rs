@@ -191,21 +191,6 @@ pub fn tools() -> &'static [ToolSpec] {
 				json!({"type":"object","properties":{"task":{"type":"string","description":"The whole task as a self-contained prompt: what to find, change, or report, and what the answer should look like. The sub-agent sees none of this conversation."},"agent":{"type":"string","description":"Installed agent to run as, e.g. 'explorer'. Its system prompt is the sub-agent's instructions and its permission rules bound what it may do."},"scope":{"type":"string","enum":["all","repo","web"],"description":"Lane the child may work in. 'repo' keeps local file and shell tools and drops web; 'web' keeps web_fetch/web_search and drops local file and shell tools; 'all' (default) keeps everything. Knowledge and TODO tools are always kept."},"effort":{"type":"string","enum":["none","minimal","low","medium","high","xhigh","max","default","off"],"description":"Reasoning effort. Inherits the parent setting if omitted; use default for a model without effort support."},"model":{"type":"string","description":"Optional model override, so cheap exploration can go to a smaller model. Defaults to the agent's preferred model, then this session's model."},"provider":{"type":"string","description":"Optional saved provider to run the sub-agent on. Defaults to the agent's preferred provider, then this session's provider."}},"required":["task","agent"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
-				"mailbox_send",
-				"Post a message into this swarm run's mailbox. A worker reports findings this way: the orchestrator reads them between tasks, so a report reaches the run even when the worker's final answer is short. Address the orchestrator (the default) or another worker by role name — a peer will only see it if it is told to read its mailbox, which v1 workers never are, so treat `to` as a note-to-file for the leader. `kind` says what it is: 'report' (default for a finding), 'status', 'question', 'checkpoint' or 'note'. Use `note_add` instead when the next task should find it by search: notes are the shared bus, the mailbox is the run's log.",
-				json!({"type":"object","properties":{"body":{"type":"string","description":"The message. A report should stand alone: what you found, where, and what it means."},"subject":{"type":"string","description":"One line naming the message, shown before the body."},"kind":{"type":"string","enum":["report","status","question","checkpoint","note"],"description":"What kind of message this is. Defaults to report."},"to":{"type":"string","description":"Recipient: 'orchestrator' (default) or a worker's role name."}},"required":["body"],"additionalProperties":false}),
-			),
-			ToolSpec::new(
-				"mailbox_recv",
-				"Read the messages waiting in this run's mailbox, oldest first, and advance your read position past them. Each call returns only what arrived since the last one, so a message you have seen is not shown again. Use it after spawning tasks to collect worker reports and to see which tasks have reported. Workers do not have this tool.",
-				json!({"type":"object","properties":{"limit":{"type":"integer","description":"Maximum messages to return. Defaults to 20, capped at 50."}},"additionalProperties":false}),
-			),
-			ToolSpec::new(
-				"spawn",
-				"Ask this swarm run for a worker that runs one role's tasks. It only records the request: the run's scheduler creates the worker's session and starts its tasks, so a `spawn` call never assigns work or changes a task's status. Calling it twice for one role returns the same worker. A worker takes at most one task at a time, so two parallel tasks for a role need two roles. Workers report with `mailbox_send`; read their reports with `mailbox_recv`.",
-				json!({"type":"object","properties":{"role":{"type":"string","description":"The role this worker runs, 1-32 characters (letters, digits, '-', '_'), e.g. 'builder' or 'docs-writer'. Tasks whose `role` matches go to this worker."},"agent":{"type":"string","description":"Optional installed agent whose persona and rules bound the worker."},"provider":{"type":"string","description":"Optional saved provider for this worker. Defaults to the orchestrator's provider."},"model":{"type":"string","description":"Optional model id. Defaults to the orchestrator's model."}},"required":["role"],"additionalProperties":false}),
-			),
-			ToolSpec::new(
 				"decision_ask",
 				"Ask the user to choose between options mid-turn and wait for the answer. Use it for a genuine fork where the user's preference decides — not for questions you can answer yourself. `options` needs 2 to 8 non-empty strings, `question` names the fork, and `context` is optional extra detail. Interactive prompts wait without a time limit. In a non-interactive run (`--prompt`, a schedule, a sub-agent) no human is waiting, so it returns a fail-open line telling you to pick the most reasonable option yourself and continue.",
 				json!({"type":"object","properties":{"question":{"type":"string","description":"The question the user should answer, naming the fork."},"options":{"type":"array","items":{"type":"string"},"description":"2 to 8 options to choose between, numbered 1-N."},"context":{"type":"string","description":"Optional extra detail the user should know before choosing."}},"required":["question","options"],"additionalProperties":false}),
@@ -247,24 +232,6 @@ pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
     "background_poll",
     "background_kill",
 ];
-
-/// Tools a **swarm worker** never gets, laid over [`subagent_tools`].
-///
-/// A worker is one attempt of one task: handed its task as the prompt, it runs and
-/// returns. It keeps `mailbox_send` and loses `mailbox_recv` (a worker that could
-/// read would read its peers' mail), `spawn` (a run has one orchestrator), and the
-/// family [`SUBAGENT_EXCLUDED_TOOLS`] already removes.
-pub const WORKER_EXCLUDED_TOOLS: &[&str] = &["mailbox_recv", "spawn", "swarm_propose_plan"];
-
-/// The tool set a worker attempt may use: the same spec list as `subagent_tools`, so
-/// a new tool is inherited (and `disabled_tools` still applies) without a second
-/// registration.
-pub fn worker_tools(available: &[&str]) -> Vec<&'static str> {
-    subagent_tools(available)
-        .into_iter()
-        .filter(|name| !WORKER_EXCLUDED_TOOLS.contains(name))
-        .collect()
-}
 
 /// The tool set a sub-agent run may use: the built-in list minus
 /// [`SUBAGENT_EXCLUDED_TOOLS`], the project's disabled tools, and anything the parent

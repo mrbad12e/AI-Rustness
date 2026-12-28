@@ -56,10 +56,6 @@ use turn_decision::StdinDecisionResponder;
 pub use turn_images::{PendingImage, load_pending_images, read_pending_images};
 pub use usage::record_usage;
 
-#[cfg(test)]
-#[path = "../test/agent_activation.rs"]
-mod agent_activation_tests;
-
 /// The skill invocation in a one-line prompt, or `None` when the prompt is
 /// ordinary text.
 ///
@@ -106,14 +102,6 @@ pub async fn run_once(
     store: &mut Store,
     text: &str,
 ) -> Result<()> {
-    // `--prompt` cannot activate the swarm-god persona and drive its delegation
-    // interactively. Refuse locally instead of letting generic `@agent` expansion
-    // run the orchestrator as a child that cannot delegate.
-    if mentions::swarm_god_goal(text).is_some() {
-        eprintln!("`@swarm-god` refused: --prompt is unattended; use the interactive session.");
-        return Ok(());
-    }
-
     // `--prompt` never reads stdin, so an `ask` verdict fails closed here, and
     // `decision_ask` must fail *open*: with no responder and no listener
     // installed the process is not interactive, so the tool returns its
@@ -1238,32 +1226,6 @@ async fn run_chat_inner(
                 }
             }
             continue;
-        }
-
-        // A leading `@swarm-god` addresses the orchestrator persona itself:
-        // activate it as the session's main agent so it has `subagent`, then
-        // send only the goal. Generic `@agent` expansion would run it as a child
-        // with no `subagent` tool.
-        if let Some(goal) = mentions::swarm_god_goal(&user_msg) {
-            if goal.is_empty() {
-                eprintln!("Usage: @swarm-god <goal>");
-                continue;
-            }
-            let activated = activate_agent(
-                app::mentions::SWARM_GOD_AGENT,
-                &mut current_session,
-                &mut history,
-                &mut next_seq,
-                api_key,
-                &options,
-                cfg,
-                store,
-                &mut PrintObserver::default(),
-            )?;
-            if !activated {
-                continue;
-            }
-            user_msg = goal;
         }
 
         let mut approver = StdinApprover;
