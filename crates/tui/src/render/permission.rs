@@ -107,9 +107,9 @@ impl PermissionPrompt {
     /// outranks both. It is the line that says allowing this call reaches
     /// further than the command being read, so covering it up to make room for
     /// more of the command would invert the point of asking.
-    fn lines(&self, width: usize, rows: usize) -> Vec<Line> {
+    fn lines(&self, width: usize, rows: usize) -> (Vec<Line>, bool) {
         if rows == 0 {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let width = width.max(1);
         let mut header = self.wrap(self.header(), width);
@@ -120,6 +120,30 @@ impl PermissionPrompt {
             .unwrap_or_default();
 
         let mut budget = rows.saturating_sub(2);
+        let cache = self
+            .cache
+            .map(|text| {
+                text.lines()
+                    .enumerate()
+                    .flat_map(|(index, line)| {
+                        self.wrap(
+                            (
+                                line.into(),
+                                Style {
+                                    bold: index == 0,
+                                    ..Style::fg(Color::Yellow)
+                                },
+                            ),
+                            width,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let show_cache = !cache.is_empty() && cache.len() + warning.len() <= budget;
+        if show_cache {
+            budget -= cache.len();
+        }
         let warn_n = warning.len().min(budget);
         budget -= warn_n;
         let tail_n = header.len().min(budget);
@@ -130,9 +154,12 @@ impl PermissionPrompt {
         lines.extend(header.drain(..tail_n));
         lines.extend(warning.into_iter().take(warn_n));
         lines.extend(grant.into_iter().take(grant_n));
+        if show_cache {
+            lines.extend(cache);
+        }
         lines.push(self.keys(width));
         lines.truncate(rows);
-        lines
+        (lines, show_cache)
     }
 
     /// Wraps an optional logical line, keeping `None` as "there is nothing to
@@ -145,7 +172,7 @@ impl PermissionPrompt {
     /// the space the draw uses and the transcript shrinks instead of being
     /// painted over.
     pub(super) fn height(&self, width: usize) -> usize {
-        self.lines(width, usize::MAX).len()
+        self.lines(width, usize::MAX).0.len()
     }
 
     /// Draws the band from row `top`, one wrapped line per row, within `rows`.
@@ -159,13 +186,16 @@ impl PermissionPrompt {
         if rows == 0 {
             return Ok(());
         }
-        for (row, (mut text, mut style)) in self.lines(width, rows).into_iter().enumerate() {
+        self.cache_visible.set(false);
+        let (lines, visible) = self.lines(width, rows);
+        for (row, (mut text, mut style)) in lines.into_iter().enumerate() {
             // Fill the entire band in terminal cells, including wide file names.
             style.bg.get_or_insert(Color::AnsiValue(235));
             let padding = width.saturating_sub(super::text_width(&text));
             text.push_str(&" ".repeat(padding));
             draw_spans(out, top + row, width.max(1), &[Span::new(text, style)])?;
         }
+        self.cache_visible.set(visible);
         Ok(())
     }
 }

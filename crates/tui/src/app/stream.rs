@@ -246,7 +246,13 @@ impl App {
                 summary,
                 grant,
                 warning,
-            } => self.show_permission_wide(tool, summary, grant, warning),
+                cache,
+            } => {
+                self.show_permission_wide(tool, summary, grant, warning);
+                if let Some(prompt) = &mut self.permission {
+                    prompt.cache = cache;
+                }
+            }
             Update::AdminRequest {
                 operation,
                 target,

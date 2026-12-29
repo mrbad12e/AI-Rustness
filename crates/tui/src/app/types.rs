@@ -1118,6 +1118,7 @@ pub enum Update {
         summary: String,
         /// What "allow for this session" grants, which can differ from `summary`.
         grant: String,
+        cache: Option<&'static str>,
         /// Set when allowing would hand over arbitrary code execution.
         warning: String,
     },
@@ -1141,6 +1142,8 @@ pub enum Update {
 /// An `ask` permission prompt waiting for a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionPrompt {
+    pub(crate) cache_visible: std::cell::Cell<bool>,
+    pub cache: Option<&'static str>,
     pub tool: String,
     pub summary: String,
     pub grant: String,

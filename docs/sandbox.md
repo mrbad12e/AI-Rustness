@@ -158,6 +158,33 @@ for a toolchain installed under a custom prefix, which reads
 allow-list (a custom `git`, `bun`, `java`, `node`, `pip`) are not bound — grant their
 directory with `request_access` if a task needs them.
 
+## Tectonic cache reuse (Linux Bubblewrap)
+
+When Bash asks to run `tectonic` (including an absolute path) and the standard
+`~/.cache/tectonic` directory exists, **c** in the TUI or line REPL allows
+that command once and remembers cache reuse across **all projects**. The
+normal answers do not opt in. The cache action is shown in bold on its own line,
+with a separate cross-project sharing disclosure; `c` is enabled only when that
+complete disclosure is visible. This is not a program allowance: future commands
+still follow ordinary policy. Already allowed programs do not trigger a prompt.
+Custom cache locations and symlinked cache directories are not supported.
+
+Bubblewrap mounts only this cache over the temporary home. OverlayFS reads the
+host files and stores new files, copies of changed files and deletion markers
+under `~/.agents/tectonic-overlay/upper`. Those changes can shadow future host
+updates. Do not update the host cache while the overlay is mounted. A second
+simultaneous harness mount reports busy; retry after the first command exits.
+Bubblewrap must support `--overlay` and the kernel and backing filesystem must
+permit the mount. A mount failure does not fall back to a writable host bind.
+
+**Trust boundary:** the selector looks for a program named `tectonic`, not a
+verified executable. The entire matching Bash call, including children and
+background jobs, can read these files and change the shared overlay. Only opt in
+if all projects that can run such calls can trust each other's cache writes.
+To revoke, remove the empty `~/.agents/tectonic-overlay/approved` directory
+from your own terminal. To also discard the private changes, remove the entire
+`~/.agents/tectonic-overlay` directory while no cache jobs are running.
+
 ## The Landlock backend (opt-in)
 
 Landlock is an unprivileged Linux LSM: a process restricts *itself*, and every

@@ -347,8 +347,11 @@ impl App {
             }
             return Some(Action::Admin(reply));
         }
-        if self.permission.is_some() {
+        if let Some(prompt) = &self.permission {
             let answer = match key.code {
+                KeyCode::Char('c') if prompt.cache_visible.get() && key.modifiers.is_empty() => {
+                    Approval::OnceWithCache
+                }
                 KeyCode::Char('y') | KeyCode::Char('Y') => Approval::Once,
                 KeyCode::Char('a') | KeyCode::Char('A') => Approval::Session,
                 KeyCode::Char('p') | KeyCode::Char('P') => Approval::Project,

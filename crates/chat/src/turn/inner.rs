@@ -628,8 +628,18 @@ pub(super) async fn run_turn_inner<'a>(
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     };
+                    let answer = if answer == Some(Approval::OnceWithCache) {
+                        if let Err(error) = tools::sandbox::cache::approve(&request) {
+                            observer.warning(&format!("could not enable Tectonic cache: {error}"));
+                            Some(Approval::Deny)
+                        } else {
+                            Some(Approval::Once)
+                        }
+                    } else {
+                        answer
+                    };
                     match answer {
-                        Some(Approval::Once) => {
+                        Some(Approval::Once | Approval::OnceWithCache) => {
                             rules_widened = true;
                             if list_dir_access_request {
                                 if let Some(grant) = &access_grant {

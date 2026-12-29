@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub mod cache;
+
 use permissions::AccessGrant;
 
 #[cfg(windows)]
@@ -413,6 +415,8 @@ fn parse_u64(value: Option<&str>) -> Option<u64> {
 /// when no backend can confine the command, so a value of this type always represents a
 /// command a real sandbox built.
 pub struct SandboxedCommand {
+    #[cfg(target_os = "linux")]
+    cache_lock: Option<std::fs::File>,
     command: Command,
     timeout: Duration,
     /// The ceilings this command was built with; empty when none are enforced.
@@ -586,6 +590,7 @@ impl SandboxedCommand {
             // granted interpreter can read every inherited variable, so only
             // the allowlist reaches the command.
             apply_sandbox_env(&mut cmd);
+            let mut cache_lock = None;
             let (masked_home, masked_runtime) = match &backend {
                 Backend::Bwrap(_) => {
                     // A whitelist root, not `--ro-bind / /`: the old read-only root left
@@ -633,6 +638,9 @@ impl SandboxedCommand {
                             .arg(&grant.path)
                             .arg(&grant.path);
                     }
+                    if let ("bash", ["-c", line]) = (command, args.as_slice()) {
+                        cache_lock = cache::mount(&mut cmd, line, &project, &grants)?;
+                    }
                     cmd.arg("--chdir")
                         .arg(&project)
                         .arg("--")
@@ -664,6 +672,7 @@ impl SandboxedCommand {
                 limits,
                 masked_home,
                 masked_runtime,
+                cache_lock,
                 grants,
             });
         }
@@ -854,7 +863,11 @@ impl SandboxedCommand {
                 read_in_background(pipe, Arc::clone(&stderr), Arc::clone(&readers));
             }
             Ok(SpawnedCommand {
-                child: ChildProcess { inner: child },
+                child: ChildProcess {
+                    inner: child,
+                    #[cfg(target_os = "linux")]
+                    _cache_lock: self.cache_lock.take(),
+                },
                 stdout,
                 stderr,
                 readers,
@@ -963,6 +976,9 @@ fn read_in_background(
 /// `CommandExt::raw_attribute` is still unstable, so `sandbox/windows.rs` calls
 /// `CreateProcessW` and owns raw handles instead.
 pub struct ChildProcess {
+    // Follows the live child through a background hand-off.
+    #[cfg(target_os = "linux")]
+    _cache_lock: Option<std::fs::File>,
     #[cfg(not(windows))]
     inner: Child,
     #[cfg(windows)]

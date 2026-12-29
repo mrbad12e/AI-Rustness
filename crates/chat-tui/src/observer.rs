@@ -274,6 +274,7 @@ impl permissions::Approver for TuiApprover {
                 tool: question.0,
                 summary: question.1,
                 grant: request.grant_summary(),
+                cache: tools::sandbox::cache::offer(request),
                 warning: request.warning().unwrap_or_default(),
             });
         }
