@@ -679,7 +679,7 @@ fn handle_rewind(
         Ok(()) => {
             // The old transcript no longer matches the history, so wipe it and
             // seed the restored messages from scratch.
-            chat.reseed_screen();
+            chat.reseed_after_rewind();
             // A rewind may have kept the compaction (it only clears the summary
             // when it goes back past the boundary), so re-derive the boundary row
             // for the span that still stands.

@@ -416,6 +416,15 @@ impl ChatSession<'_> {
         seed_history(&mut self.app, &self.history);
     }
 
+    /// Rebuilds the visible transcript after a rewind without resetting session UI state.
+    pub(super) fn reseed_after_rewind(&mut self) {
+        self.app.focus_main();
+        self.app.transcript_entries_mut().clear();
+        seed_history(&mut self.app, &self.history);
+        self.app
+            .set_todos(Todos::from_json(&todo::todo_api().snapshot_json()).unwrap_or_default());
+    }
+
     /// Repaints the screen immediately, so a step that blocks the event loop on
     /// the network shows the busy marker rather than a frozen screen.
     pub(super) fn repaint(&mut self) -> std::io::Result<()> {
@@ -600,7 +609,10 @@ impl ChatSession<'_> {
                 return;
             }
         };
-        match self.store.list_root_sessions_in(&cwd.to_string_lossy(), 100) {
+        match self
+            .store
+            .list_root_sessions_in(&cwd.to_string_lossy(), 100)
+        {
             Ok(sessions) if sessions.is_empty() => {
                 self.info("No saved sessions in this directory.".to_string());
             }
