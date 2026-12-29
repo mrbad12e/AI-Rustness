@@ -76,9 +76,7 @@ pub(crate) fn plan(request: Request<'_>) -> Result<Box<dyn Plan>, Failure> {
     {
         body.insert("reasoning".into(), json!({ "effort": effort }));
     }
-    // Sent only when a caller asked for a ceiling (a swarm attempt), because providers
-    // disagree about whether this field is supported and a default here would change
-    // every turn's behaviour.
+    // Sent only when a caller asked for a ceiling; a default here would change every turn's behaviour.
     if let Some(cap) = request.max_output_tokens {
         body.insert("max_output_tokens".into(), json!(cap));
     }

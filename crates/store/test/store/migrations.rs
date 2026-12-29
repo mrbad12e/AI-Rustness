@@ -55,16 +55,6 @@ fn an_older_database_gains_the_dialect_column_as_openai() {
 				 -- Migration 17's tables have to go too, for the same reason.
 				 -- Migration 19's tables too: a rollback that leaves them behind makes the
 				 -- re-apply fail on a table that already exists.
-				 DROP TABLE IF EXISTS swarm_decisions;
-				 DROP TABLE IF EXISTS swarm_evidence;
-				 DROP TABLE IF EXISTS swarm_provider_slots;
-				 DROP TABLE IF EXISTS swarm_attempts;
-				 DROP TABLE IF EXISTS swarm_tasks;
-				 DROP TABLE IF EXISTS swarm_workers;
-				 DROP TABLE IF EXISTS swarm_mailbox_cursors;
-				 DROP TABLE IF EXISTS swarm_messages;
-				 DROP TABLE IF EXISTS swarm_events;
-				 DROP TABLE IF EXISTS swarm_runs;
 				 ALTER TABLE sessions DROP COLUMN dialect;
 				 PRAGMA user_version = 12;",
             )

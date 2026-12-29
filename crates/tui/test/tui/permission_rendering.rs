@@ -30,6 +30,63 @@ fn row_of(screen: &str, needle: &str) -> usize {
 }
 
 #[test]
+fn cache_approval_requires_an_offer() {
+    let mut app = App::new("t");
+    app.show_permission("bash", "command cargo test");
+    assert_eq!(app.handle_key(key(KeyCode::Char('c'))), None);
+    app.apply(Update::Permission {
+        tool: "bash".into(),
+        summary: "command tectonic main.tex".into(),
+        grant: String::new(),
+        warning: String::new(),
+        cache: Some("[c] remember cache across projects"),
+    });
+    assert_eq!(app.handle_key(key(KeyCode::Char('c'))), None);
+    assert!(draw_screen(&mut app, 80, 24).contains("[c] remember cache"));
+    assert_eq!(
+        app.handle_key(key(KeyCode::Char('c'))),
+        Some(Action::Permission(permissions::Approval::OnceWithCache))
+    );
+}
+
+#[test]
+fn cache_action_is_bold_and_separate_from_its_disclosure() {
+    let mut app = App::new("t");
+    app.apply(Update::Permission {
+        tool: "bash".into(),
+        summary: "command tectonic main.tex".into(),
+        grant: String::new(),
+        warning: String::new(),
+        cache: Some("[c] allow once + reuse Tectonic cache\n    ALL projects: Bash calls naming tectonic share cache reads + overlay writes."),
+    });
+    for width in [60, 80, 100] {
+        let screen = draw_screen(&mut app, width, 24);
+        assert!(
+            screen.contains("\x1b[1m[c] allow once + reuse Tectonic cache"),
+            "{screen}"
+        );
+        assert!(row_of(&screen, "ALL projects:") > row_of(&screen, "[c] allow once"));
+        assert!(row_of(&screen, "[n] deny") > row_of(&screen, "ALL projects:"));
+    }
+}
+
+#[test]
+fn cache_action_stays_disabled_when_disclosure_does_not_fit() {
+    let mut app = App::new("t");
+    app.apply(Update::Permission {
+        tool: "bash".into(),
+        summary: "command tectonic main.tex".into(),
+        grant: String::new(),
+        warning: String::new(),
+        cache: Some("[c] allow once + reuse Tectonic cache\n    ALL projects: Bash calls naming tectonic share cache reads + overlay writes."),
+    });
+    draw_screen(&mut app, 80, 24);
+    let screen = draw_screen(&mut app, 30, 6);
+    assert!(!screen.contains("[c] allow once"), "{screen}");
+    assert_eq!(app.handle_key(key(KeyCode::Char('c'))), None);
+}
+
+#[test]
 fn edit_permission_has_a_highlighted_header_and_bold_actions() {
     let mut app = App::new("t");
     app.show_permission("str_replace", "src/main.rs");

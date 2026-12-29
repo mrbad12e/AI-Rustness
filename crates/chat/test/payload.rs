@@ -72,7 +72,6 @@ fn a_client_error_event_is_permanent() {
     assert!(!failure.is_retryable());
 }
 
-
 #[test]
 fn a_status_less_streamed_error_before_any_delta_is_retryable() {
     let failure = payload_failure(

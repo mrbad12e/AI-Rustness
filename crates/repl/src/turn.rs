@@ -31,6 +31,10 @@ impl Approver for StdinApprover {
         if let Some(warning) = request.warning() {
             println!("  warning: {warning}");
         }
+        let cache = tools::sandbox::cache::offer(request);
+        if let Some(text) = cache {
+            println!("  {text}");
+        }
         print!(
             "  [y] allow once   [a] allow for this session   [p] allow for this project   [n] deny: "
         );
@@ -40,6 +44,7 @@ impl Approver for StdinApprover {
             return Some(Approval::Deny);
         }
         Some(match answer.trim().to_ascii_lowercase().as_str() {
+            "c" if cache.is_some() => Approval::OnceWithCache,
             "y" | "yes" => Approval::Once,
             "a" | "always" => Approval::Session,
             "p" | "project" => Approval::Project,

@@ -16,7 +16,7 @@ persona, change permissions, or persist another copy of the guide on resume.
 An empty keyword search can suggest `semantic_search` once per corpus per turn,
 only if a current vector from the configured source exists. Run-scoped note
 searches never suggest a broader search. A grep miss can suggest `find_files`;
-a shell timeout can suggest background work, never an automatic retry. Hints
+a shell timeout can suggest smaller steps, never an automatic retry. Hints
 are part of the ordinary tool result, visible on replay. No extra model or
 embedding call is made to choose them.
 
@@ -249,15 +249,18 @@ sandbox described below:
 - **stdin closed**, so a tool can never consume the harness's terminal input;
 - output clipped at 40k chars.
 
-The `bash` description is written for the model and carries most of the
-operational advice: `cd` does not persist between calls, redirect both streams
-for a backgrounded child, use the file tools for files.
+Each `bash` call uses a fresh shell. `workdir` applies only to that call. A timeout
+reports the tail of stdout and stderr and suggests recovery steps.
 
-A command killed by its own timeout reports the last 2 000 chars of **stdout and
-stderr** and names recovery. Background jobs run in the same sandbox; their
-complete output is captured in a managed log.
+### Foreground-only agent tools
 
-### Background jobs
+Agents cannot launch, poll or stop managed jobs. The registry omits `background_exec`,
+`background_poll` and `background_kill`; dispatch also rejects old calls. `bash` waits
+for completion or timeout even for explicit long timeouts. `subagent` waits for the
+report. Neither accepts `background: true`. User-operated TUI shells are separate.
+
+<details>
+<summary>Historical background job design (not available to agents)</summary>
 
 `bash` accepts `background: true` and returns a job ID immediately (`bgN`). The optional
 `log` argument overrides its managed `.log` path. For long commands that can overlap
@@ -330,6 +333,8 @@ controls also cover background sub-agent jobs (`agN`), described below.
 > are the user's own commands" — so a model tool built on it would hand a job
 > every credential bwrap hides. The poll/tail *code* is the pattern; `start()` is
 > the trap.
+
+</details>
 
 ### Directory grants
 
@@ -654,7 +659,7 @@ to remember: you cannot repoint the database or the memory roots at runtime.
 
 A turn captures its directory grants once into a `GrantSnapshot` and passes a
 `ToolContext` to `tools::execute_tool_in`, which installs the grants and the
-owner/label/note/swarm scopes for one synchronous call. An empty snapshot stays
+owner/label/note scopes for one synchronous call. An empty snapshot stays
 empty and does not fall back to the ambient registry. The scope is thread-local:
 it does not cross an `.await`, and a `spawn_blocking` worker must call
 `execute_tool_in` on its own thread to see the same context. Direct callers still

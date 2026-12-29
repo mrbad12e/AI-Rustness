@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub mod cache;
+
 use permissions::AccessGrant;
 
 #[cfg(windows)]
@@ -413,6 +415,8 @@ fn parse_u64(value: Option<&str>) -> Option<u64> {
 /// when no backend can confine the command, so a value of this type always represents a
 /// command a real sandbox built.
 pub struct SandboxedCommand {
+    #[cfg(target_os = "linux")]
+    cache_lock: Option<std::fs::File>,
     command: Command,
     timeout: Duration,
     /// The ceilings this command was built with; empty when none are enforced.
@@ -586,6 +590,7 @@ impl SandboxedCommand {
             // granted interpreter can read every inherited variable, so only
             // the allowlist reaches the command.
             apply_sandbox_env(&mut cmd);
+            let mut cache_lock = None;
             let (masked_home, masked_runtime) = match &backend {
                 Backend::Bwrap(_) => {
                     // A whitelist root, not `--ro-bind / /`: the old read-only root left
@@ -633,6 +638,9 @@ impl SandboxedCommand {
                             .arg(&grant.path)
                             .arg(&grant.path);
                     }
+                    if let ("bash", ["-c", line]) = (command, args.as_slice()) {
+                        cache_lock = cache::mount(&mut cmd, line, &project, &grants)?;
+                    }
                     cmd.arg("--chdir")
                         .arg(&project)
                         .arg("--")
@@ -664,6 +672,7 @@ impl SandboxedCommand {
                 limits,
                 masked_home,
                 masked_runtime,
+                cache_lock,
                 grants,
             });
         }
@@ -854,7 +863,11 @@ impl SandboxedCommand {
                 read_in_background(pipe, Arc::clone(&stderr), Arc::clone(&readers));
             }
             Ok(SpawnedCommand {
-                child: ChildProcess { inner: child },
+                child: ChildProcess {
+                    inner: child,
+                    #[cfg(target_os = "linux")]
+                    _cache_lock: self.cache_lock.take(),
+                },
                 stdout,
                 stderr,
                 readers,
@@ -872,8 +885,7 @@ impl SandboxedCommand {
         let mut message = format!(
             "command timed out after {} and was killed. Nothing started by this call survives it: \
              re-run a resumable command (`rsync --partial`, `cp -u`, `cargo build`) with a larger \
-             timeout_secs (max 3600), or bound each call with its own `timeout` and poll. For work \
-             whose duration you cannot estimate, use background_exec.",
+             timeout_secs (max 3600), or split the work into smaller calls.",
             describe_timeout(self.timeout)
         );
         push_tail(&mut message, "stdout", stdout);
@@ -964,6 +976,9 @@ fn read_in_background(
 /// `CommandExt::raw_attribute` is still unstable, so `sandbox/windows.rs` calls
 /// `CreateProcessW` and owns raw handles instead.
 pub struct ChildProcess {
+    // Follows the live child through a background hand-off.
+    #[cfg(target_os = "linux")]
+    _cache_lock: Option<std::fs::File>,
     #[cfg(not(windows))]
     inner: Child,
     #[cfg(windows)]
@@ -1013,16 +1028,6 @@ impl SpawnedCommand {
     /// Kills the whole process tree and reaps the shell.
     pub fn kill(&mut self) {
         self.child.kill_tree();
-    }
-
-    /// Waits at most `DRAIN_GRACE` for the reader threads, then hands back what
-    /// each stream captured so far. Taking is destructive: the caller polls a
-    /// job, so the next call reports only what was written since this one.
-    pub fn take_output(&mut self) -> (String, String) {
-        drain(&self.readers);
-        let stdout = String::from_utf8_lossy(&take_buffer(&self.stdout)).to_string();
-        let stderr = String::from_utf8_lossy(&take_buffer(&self.stderr)).to_string();
-        (stdout, stderr)
     }
 }
 
@@ -1109,12 +1114,7 @@ pub fn run_command_with_timeout(
     timeout: Duration,
 ) -> io::Result<String> {
     let grants = current_grants().installed;
-    let cmd = SandboxedCommand::new_with_grants(
-        command,
-        args,
-        ResourceLimits::from_env(),
-        grants,
-    )?;
+    let cmd = SandboxedCommand::new_with_grants(command, args, ResourceLimits::from_env(), grants)?;
     cmd.with_timeout(timeout).run()
 }
 

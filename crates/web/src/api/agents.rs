@@ -31,6 +31,8 @@ pub(crate) struct AgentInput {
     #[serde(default)]
     provider: Option<String>,
     #[serde(default)]
+    fallbacks: Option<Vec<agents::AgentFallback>>,
+    #[serde(default)]
     permissions: Vec<Rule>,
     #[serde(default)]
     thinking: Option<bool>,
@@ -124,6 +126,7 @@ pub(crate) async fn put_one(
         system_prompt: input.system_prompt,
         model: input.model,
         provider: input.provider,
+        fallbacks: input.fallbacks,
         description: input.description,
         permissions: input.permissions,
         thinking: input.thinking,

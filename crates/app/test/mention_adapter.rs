@@ -343,30 +343,3 @@ fn manifest_deny_survives_the_prepend_in_first_match_position() {
     );
     let _ = BTreeMap::<String, String>::new();
 }
-
-/// `@swarm-god` at the start of a line yields its goal, and a leading
-/// `@swarm-god` never collides with an installed `swarm-god` agent — it is its
-/// own entry point.
-#[test]
-fn swarm_god_goal_parses_leading_mention() {
-    assert_eq!(
-        swarm_god_goal("@swarm-god Review src/ for regressions"),
-        Some("Review src/ for regressions".to_string())
-    );
-    assert_eq!(
-        swarm_god_goal("@swarm-god   spaced goal"),
-        Some("spaced goal".to_string())
-    );
-}
-
-#[test]
-fn swarm_god_goal_reserves_empty_but_not_unrelated_mentions() {
-    // Not at the start: plain `@swarm-god` in the middle is not an entry point.
-    assert_eq!(swarm_god_goal("review @swarm-god something"), None);
-    // Empty goal is refused locally.
-    assert_eq!(swarm_god_goal("@swarm-god").as_deref(), Some(""));
-    assert_eq!(swarm_god_goal("@swarm-god   ").as_deref(), Some(""));
-    // Other agent mentions are untouched.
-    assert_eq!(swarm_god_goal("@reviewer check this"), None);
-    assert_eq!(swarm_god_goal("@swarm-god-other something"), None);
-}

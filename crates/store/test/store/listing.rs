@@ -153,7 +153,12 @@ fn scoped_root_session_queries_filter_by_directory_children_and_empty_rows() {
         assert_eq!(sessions[0].message_count, 1);
     }
     assert_eq!(store.list_root_sessions_in("/tmp", 10).unwrap().len(), 1);
-    assert!(store.list_root_sessions_in("/nowhere", 10).unwrap().is_empty());
+    assert!(
+        store
+            .list_root_sessions_in("/nowhere", 10)
+            .unwrap()
+            .is_empty()
+    );
 
     assert_eq!(
         store.latest_root_session_in("/tmp").unwrap().as_deref(),

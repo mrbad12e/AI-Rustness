@@ -63,7 +63,8 @@ pub trait ChatObserver: Send {
 /// An observer owns exactly one per run, so a child-scoped observer never mixes
 /// events from two different delegations.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SubagentInfo {    pub id: String,
+pub struct SubagentInfo {
+    pub id: String,
     pub agent: String,
     pub provider: String,
     pub model: String,

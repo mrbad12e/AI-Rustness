@@ -76,6 +76,8 @@ pub struct SubagentTarget {
     /// local server, or a provider whose key the host could not read).
     pub api_key: String,
     pub model: String,
+    /// Per-agent fallback chain; None inherits process-wide fallbacks.
+    pub fallbacks: Option<Vec<crate::FallbackTarget>>,
     /// The wire format the child's provider speaks.
     ///
     /// Carried rather than inherited: a child on a *different* provider must speak that
@@ -492,6 +494,7 @@ pub(crate) struct PreparedDelegation {
     pub(crate) note_block: String,
     pub(crate) prompt: String,
     pub(crate) api_key: String,
+    pub(crate) fallbacks: Option<Vec<crate::FallbackTarget>>,
     pub(crate) task: String,
 }
 
@@ -585,6 +588,7 @@ pub(crate) fn prepare_delegation(
     } else {
         target.api_key.clone()
     };
+    let fallbacks = target.fallbacks.clone();
     Ok(PreparedDelegation {
         target,
         parent_id: parent.id.clone(),
@@ -595,6 +599,7 @@ pub(crate) fn prepare_delegation(
         note_block,
         prompt,
         api_key,
+        fallbacks,
         task: normalize_task(&request.task),
     })
 }
@@ -695,6 +700,7 @@ pub(crate) async fn run_prepared(
         note_block,
         prompt,
         api_key,
+        fallbacks,
         task,
     } = prepared;
     let mut session = store
@@ -785,6 +791,7 @@ pub(crate) async fn run_prepared(
             &child_names,
             cancel,
             Some(counter),
+            fallbacks.as_deref(),
         ))
     })
     .await;

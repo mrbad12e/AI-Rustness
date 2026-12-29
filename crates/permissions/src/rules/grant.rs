@@ -93,6 +93,8 @@ impl AccessGrant {
 pub enum Approval {
     /// Allow this call only.
     Once,
+    /// Allow once and remember the offered Tectonic cache across projects.
+    OnceWithCache,
     /// Allow this action for the rest of the session.
     Session,
     /// Allow this action for every session started in this directory, by recording it in

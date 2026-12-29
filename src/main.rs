@@ -9,9 +9,7 @@ mod target;
 use cli::{Cli, parse_args, usage};
 use schedule_cli::{create_schedule, find_schedule, print_schedules, run_due_schedules};
 use sessions_cli::print_sessions;
-use startup::{
-    install_mcp, install_project_config, install_swarm_decision, install_swarm_worker_host,
-};
+use startup::{install_mcp, install_project_config};
 use target::{choose_new_target, install_fallbacks};
 
 use std::env;
@@ -51,6 +49,23 @@ fn home_dir() -> Result<PathBuf, Box<dyn Error>> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--router-worker")) {
+        let path = PathBuf::from(env::args_os().nth(2).ok_or("missing worker database")?);
+        subagent::install();
+        let providers = config::load_config()?;
+        chat::router::worker(&path, |parent| {
+            let provider = providers
+                .get(&parent.provider)
+                .ok_or_else(|| anyhow::anyhow!("router needs a saved provider"))?;
+            anyhow::ensure!(
+                provider.base_url == parent.base_url,
+                "saved provider endpoint differs from session"
+            );
+            Ok(provider.key.clone())
+        })
+        .await?;
+        return Ok(());
+    }
     let mut cli = match parse_args() {
         Ok(cli) => cli,
         Err(error) => {
@@ -80,15 +95,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let db_path = database_path(&cli)?;
     let mut store = Store::open(&db_path)?;
-    // `--prompt` is unattended: `@swarm-god` activates the orchestrator persona
-    // for an interactive session, so refuse locally before any provider or
-    // credential is touched.
-    if let Some(text) = &cli.prompt {
-        if app::mentions::swarm_god_goal(text).is_some() {
-            eprintln!("`@swarm-god` refused: --prompt is unattended; use the interactive session.");
-            process::exit(2);
-        }
-    }
     // `--continue` names no id: it means "the newest conversation started here".
     // Resolved against the canonical working directory, the same spelling
     // `create_session` stores, so a resumed session only matches when the tools
@@ -118,10 +124,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // Delegation needs the provider table and the agent directory, neither of
     // which the chat crate owns. Installed before any turn can ask for it.
     subagent::install();
-    // A swarm worker pins to the root provider/model: the host resolves saved
-    // credentials so no key is written into the ledger. First call wins, like
-    // every other process-wide handle.
-    install_swarm_worker_host();
     // Older versions kept `config.json` and `active.json` directly in
     // `~/.agents`. Move them into `credential/` before anything reads them, so an
     // upgrade does not look like "the harness forgot my API key". Best effort:
@@ -153,7 +155,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "config: experimental background sub-agents are enabled for interactive root sessions"
         );
     }
-    install_swarm_decision(&project_config.config);
     // Built *after* the config, because the identity it carries is part of it:
     // `chat::http` installs the `User-Agent` above, and a client built before that
     // would go out with the default for the whole run.

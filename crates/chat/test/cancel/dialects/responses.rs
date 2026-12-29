@@ -100,4 +100,3 @@ async fn a_streamed_responses_turn_reassembles_text_and_a_tool_call() {
         "the streamed text must be kept: {messages:?}"
     );
 }
-

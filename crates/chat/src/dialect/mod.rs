@@ -47,7 +47,6 @@ pub(crate) struct Request<'a> {
     /// `max_tokens` for this request, when the caller needs an output ceiling.
     ///
     /// `None` for every ordinary turn, so an interactive reply is not truncated. A
-    /// swarm attempt sets it, to make a looping worker's ceiling failure visible.
     pub max_output_tokens: Option<u32>,
 }
 

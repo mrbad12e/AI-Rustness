@@ -107,23 +107,8 @@ pub fn tools() -> &'static [ToolSpec] {
 			),
 			ToolSpec::new(
 				"bash",
-				"Use for foreground builds, tests, git and pipelines when the next step needs their result. Set `query` to return only output lines containing a case-insensitive substring (foreground calls only); this is useful for filtering build output without a shell search program. Set `background: true` to start a managed background job that returns immediately; completion and output are available via background_poll. Prefer background for long jobs that can overlap other work. Run in the launch working directory. Each call starts a fresh shell, so a `cd` does not persist to the next bash call and the file tools never see it; change directory inside the same command (`cd sub && cargo test`) instead of relying on state. Use the dedicated file tools for reading and editing. Write access is limited to the launch directory and /tmp; ask the user to grant write access before using another directory. Commands are killed after 5 minutes by default; pass timeout_secs (1-3600) for a long test run, and the timeout applies only to this call. Put a long command's progress somewhere durable (`cmd 2>&1 | tee /tmp/x.log`) because on a timeout only the last 2000 chars of stderr are reported. stdin is closed. A process started here does not survive the call, so for a job of unknown duration use background: true instead. If a command backgrounds work anyway, redirect both streams (`cmd >/tmp/log 2>&1 &`) so the result is not delayed by the open pipe.",
-				json!({"type":"object","properties":{"command":{"type":"string","description":"Command line passed to bash -c."},"query":{"type":"string","description":"Optional case-insensitive substring filter for completed foreground output."},"timeout_secs":{"type":"integer","description":"Seconds this command may run before it is killed. Defaults to 300; clamped to 1..=3600."},"background":{"type":"boolean","description":"Start without waiting and return a job id; completion is available via background_poll."},"workdir":{"type":"string","description":"Working directory for this command, relative to the launch directory or absolute."},"log":{"type":"string","description":"Optional full-output log path for background execution; defaults to a managed temporary log."}},"required":["command"],"additionalProperties":false}),
-			),
-			ToolSpec::new(
-				"background_exec",
-				"Prefer for long or unpredictable jobs (full test sweeps, bulk copies) while independent work continues. Redirect output to the .log/.txt path in `log` (e.g. `cmd >> /tmp/job.log 2>&1`); only the last 2000 chars per stream are reported. Check the job ID with background_poll before reporting completion; avoid busy polling. Same sandbox as bash, persistent grants only, no one-turn approvals. Jobs stop on harness exit or after 45 minutes. If the limit is reached, give the user the command and log path.",
-				json!({"type":"object","properties":{"command":{"type":"string","description":"Command line passed to bash -c. Redirect its output into the log path."},"log":{"type":"string","description":"Where the command writes its output; must end in .log or .txt, e.g. /tmp/copy.log"}},"required":["command","log"],"additionalProperties":false}),
-			),
-			ToolSpec::new(
-				"background_poll",
-				"Check a background job. Pass its id to get state (running / exited N / killed), elapsed time, the log path, and the output written since the last poll; omit the id to list this session's jobs. For a running job with no new output, wait for the interval suggested in the result before polling again; do not poll in a tight loop. Read the log file with read_file when you need the full output.",
-				json!({"type":"object","properties":{"id":{"type":"string","description":"Job id from background_exec. Omit to list every job in this session."}},"required":[],"additionalProperties":false}),
-			),
-			ToolSpec::new(
-				"background_kill",
-				"Stop a background job by id, killing its whole process group, and report the output it had produced. Use it when the job is no longer wanted or cannot finish inside the 45 minute limit.",
-				json!({"type":"object","properties":{"id":{"type":"string","description":"Job id from background_exec."}},"required":["id"],"additionalProperties":false}),
+				"Run foreground builds, tests, git and pipelines. Each call waits for completion in a fresh shell with stdin closed. Use workdir for this call only; cd does not persist between calls. Use dedicated file tools for reading and editing. Write access is limited to the launch directory and /tmp unless granted. Use query to filter output by case-insensitive substring. For long commands, set timeout_secs or split the work into smaller calls.",
+				json!({"type":"object","properties":{"command":{"type":"string","description":"Command line passed to bash -c."},"query":{"type":"string","description":"Optional case-insensitive substring filter for completed foreground output."},"timeout_secs":{"type":"integer","description":"Seconds this command may run before it is killed. Defaults to 300; clamped to 1..=3600."},"workdir":{"type":"string","description":"Working directory for this command, relative to the launch directory or absolute."}},"required":["command"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"request_admin",
@@ -203,22 +188,7 @@ pub fn tools() -> &'static [ToolSpec] {
 			ToolSpec::new(
 				"subagent",
 				"Delegate one self-contained task to a sub-agent and get its report back. The sub-agent runs its own session with its own tool loop (so it can read, edit, and run commands itself) and returns only its final answer, keeping its exploration out of this conversation's context. Use it when the task means reading many files or producing a focused summary; do the work yourself when it is a single edit. Every sub-agent edit or command is checked against the rules of the agent it runs as, and a rule this session denies stays denied. `agent` is required and must name an installed agent. Use `list_subagents` to see available names. `scope` keeps lanes apart: 'repo' for code exploration, review, and edits (no web), 'web' for external research (no local files or shell), 'all' when a task genuinely needs both. Every child keeps the knowledge tools (`recall`, `note_*`, `memory_*`) and `todo_*`; notes are tagged with this delegation run, so the leader and sibling sub-agents can share findings with `note_search` scope 'run'. Sub-agents cannot delegate further, and this call waits for the report.",
-				json!({"type":"object","properties":{"task":{"type":"string","description":"The whole task as a self-contained prompt: what to find, change, or report, and what the answer should look like. The sub-agent sees none of this conversation."},"agent":{"type":"string","description":"Installed agent to run as, e.g. 'explorer'. Its system prompt is the sub-agent's instructions and its permission rules bound what it may do."},"scope":{"type":"string","enum":["all","repo","web"],"description":"Lane the child may work in. 'repo' keeps local file and shell tools and drops web; 'web' keeps web_fetch/web_search and drops local file and shell tools; 'all' (default) keeps everything. Knowledge and TODO tools are always kept."},"effort":{"type":"string","enum":["none","minimal","low","medium","high","xhigh","max","default","off"],"description":"Reasoning effort. Inherits the parent setting if omitted; use default for a model without effort support."},"model":{"type":"string","description":"Optional model override, so cheap exploration can go to a smaller model. Defaults to the agent's preferred model, then this session's model."},"provider":{"type":"string","description":"Optional saved provider to run the sub-agent on. Defaults to the agent's preferred provider, then this session's provider."},"background":{"type":"boolean","description":"When offered, true starts the delegation as a background job (requires scope 'repo') and returns a receipt instead of waiting. Must be true or false; omit for the ordinary synchronous call."}},"required":["task","agent"],"additionalProperties":false}),
-			),
-			ToolSpec::new(
-				"mailbox_send",
-				"Post a message into this swarm run's mailbox. A worker reports findings this way: the orchestrator reads them between tasks, so a report reaches the run even when the worker's final answer is short. Address the orchestrator (the default) or another worker by role name — a peer will only see it if it is told to read its mailbox, which v1 workers never are, so treat `to` as a note-to-file for the leader. `kind` says what it is: 'report' (default for a finding), 'status', 'question', 'checkpoint' or 'note'. Use `note_add` instead when the next task should find it by search: notes are the shared bus, the mailbox is the run's log.",
-				json!({"type":"object","properties":{"body":{"type":"string","description":"The message. A report should stand alone: what you found, where, and what it means."},"subject":{"type":"string","description":"One line naming the message, shown before the body."},"kind":{"type":"string","enum":["report","status","question","checkpoint","note"],"description":"What kind of message this is. Defaults to report."},"to":{"type":"string","description":"Recipient: 'orchestrator' (default) or a worker's role name."}},"required":["body"],"additionalProperties":false}),
-			),
-			ToolSpec::new(
-				"mailbox_recv",
-				"Read the messages waiting in this run's mailbox, oldest first, and advance your read position past them. Each call returns only what arrived since the last one, so a message you have seen is not shown again. Use it after spawning tasks to collect worker reports and to see which tasks have reported. Workers do not have this tool.",
-				json!({"type":"object","properties":{"limit":{"type":"integer","description":"Maximum messages to return. Defaults to 20, capped at 50."}},"additionalProperties":false}),
-			),
-			ToolSpec::new(
-				"spawn",
-				"Ask this swarm run for a worker that runs one role's tasks. It only records the request: the run's scheduler creates the worker's session and starts its tasks, so a `spawn` call never assigns work or changes a task's status. Calling it twice for one role returns the same worker. A worker takes at most one task at a time, so two parallel tasks for a role need two roles. Workers report with `mailbox_send`; read their reports with `mailbox_recv`.",
-				json!({"type":"object","properties":{"role":{"type":"string","description":"The role this worker runs, 1-32 characters (letters, digits, '-', '_'), e.g. 'builder' or 'docs-writer'. Tasks whose `role` matches go to this worker."},"agent":{"type":"string","description":"Optional installed agent whose persona and rules bound the worker."},"provider":{"type":"string","description":"Optional saved provider for this worker. Defaults to the orchestrator's provider."},"model":{"type":"string","description":"Optional model id. Defaults to the orchestrator's model."}},"required":["role"],"additionalProperties":false}),
+				json!({"type":"object","properties":{"task":{"type":"string","description":"The whole task as a self-contained prompt: what to find, change, or report, and what the answer should look like. The sub-agent sees none of this conversation."},"agent":{"type":"string","description":"Installed agent to run as, e.g. 'explorer'. Its system prompt is the sub-agent's instructions and its permission rules bound what it may do."},"scope":{"type":"string","enum":["all","repo","web"],"description":"Lane the child may work in. 'repo' keeps local file and shell tools and drops web; 'web' keeps web_fetch/web_search and drops local file and shell tools; 'all' (default) keeps everything. Knowledge and TODO tools are always kept."},"effort":{"type":"string","enum":["none","minimal","low","medium","high","xhigh","max","default","off"],"description":"Reasoning effort. Inherits the parent setting if omitted; use default for a model without effort support."},"model":{"type":"string","description":"Optional model override, so cheap exploration can go to a smaller model. Defaults to the agent's preferred model, then this session's model."},"provider":{"type":"string","description":"Optional saved provider to run the sub-agent on. Defaults to the agent's preferred provider, then this session's provider."}},"required":["task","agent"],"additionalProperties":false}),
 			),
 			ToolSpec::new(
 				"decision_ask",
@@ -262,24 +232,6 @@ pub const SUBAGENT_EXCLUDED_TOOLS: &[&str] = &[
     "background_poll",
     "background_kill",
 ];
-
-/// Tools a **swarm worker** never gets, laid over [`subagent_tools`].
-///
-/// A worker is one attempt of one task: handed its task as the prompt, it runs and
-/// returns. It keeps `mailbox_send` and loses `mailbox_recv` (a worker that could
-/// read would read its peers' mail), `spawn` (a run has one orchestrator), and the
-/// family [`SUBAGENT_EXCLUDED_TOOLS`] already removes.
-pub const WORKER_EXCLUDED_TOOLS: &[&str] = &["mailbox_recv", "spawn", "swarm_propose_plan"];
-
-/// The tool set a worker attempt may use: the same spec list as `subagent_tools`, so
-/// a new tool is inherited (and `disabled_tools` still applies) without a second
-/// registration.
-pub fn worker_tools(available: &[&str]) -> Vec<&'static str> {
-    subagent_tools(available)
-        .into_iter()
-        .filter(|name| !WORKER_EXCLUDED_TOOLS.contains(name))
-        .collect()
-}
 
 /// The tool set a sub-agent run may use: the built-in list minus
 /// [`SUBAGENT_EXCLUDED_TOOLS`], the project's disabled tools, and anything the parent

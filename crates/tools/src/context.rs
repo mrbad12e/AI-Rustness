@@ -5,7 +5,6 @@ use crate::decisions::with_decision_owner;
 use crate::dispatch::execute_tool;
 use crate::knowledge::with_note_scope;
 use crate::sandbox::{GrantSnapshot, with_grant_scope};
-use crate::swarm::{SwarmSession, with_swarm_scope};
 use crate::todos::with_todo_owner;
 
 /// Explicit inputs for one tool call: the grants and the identity it runs under.
@@ -23,8 +22,6 @@ pub struct ToolContext {
     pub label: Option<String>,
     /// Root session id that scopes shared notes. Not the job owner.
     pub note_run: Option<String>,
-    /// Session that resolves swarm run-channel calls.
-    pub swarm: Option<SwarmSession>,
 }
 
 impl ToolContext {
@@ -53,11 +50,7 @@ pub fn execute_tool_in(name: &str, args: &Value, context: &ToolContext) -> Resul
         with_background_owner(context.owner.as_deref(), || {
             with_decision_owner(context.owner.as_deref(), context.label.as_deref(), || {
                 with_todo_owner(context.owner.as_deref(), context.label.as_deref(), || {
-                    with_swarm_scope(context.swarm.as_ref(), || {
-                        with_note_scope(context.note_run.as_deref(), || {
-                            execute_tool(name, args)
-                        })
-                    })
+                    with_note_scope(context.note_run.as_deref(), || execute_tool(name, args))
                 })
             })
         })

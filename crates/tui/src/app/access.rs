@@ -542,6 +542,8 @@ impl App {
             tool: tool.into(),
             summary: summary.into(),
             grant: grant.into(),
+            cache_visible: std::cell::Cell::new(false),
+            cache: None,
             warning: warning.into(),
         });
     }

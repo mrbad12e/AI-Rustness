@@ -294,9 +294,6 @@ impl<'a> ScheduleRun<'a> {
         let mut session_id: Option<String> = None;
         let result = match self.schedule.kind {
             Kind::Dream => self.run_dream_job(&mut session_id).await,
-            Kind::Task if app::mentions::swarm_god_goal(&self.schedule.task).is_some() => Err(
-                anyhow::anyhow!("`@swarm-god` requires an interactive session"),
-            ),
             Kind::Task => match self.schedule.mode {
                 Mode::Propose => self.propose(&mut session_id).await,
                 Mode::Apply => self.apply(&mut session_id).await,

@@ -446,6 +446,10 @@ async fn agent_thinking_effort_and_permissions_round_trip() {
         "system_prompt": "think",
         "thinking": false,
         "effort": "high",
+        "fallbacks": [
+            {"provider": "openai", "model": "gpt-test"},
+            {"provider": "anthropic", "model": "claude-test"}
+        ],
         "permissions": [
             {"kind": "ReadFile", "pattern": "/**", "allow": true},
             {"kind": "RunCommand", "pattern": "cargo *", "allow": "ask"}
@@ -462,6 +466,8 @@ async fn agent_thinking_effort_and_permissions_round_trip() {
     let saved: serde_json::Value = saved.json().await.expect("json");
     assert_eq!(saved["thinking"], false);
     assert_eq!(saved["effort"], "high");
+    assert_eq!(saved["fallbacks"][0]["provider"], "openai");
+    assert_eq!(saved["fallbacks"][1]["model"], "claude-test");
     assert_eq!(saved["permissions"][0]["kind"], "ReadFile");
     assert_eq!(saved["permissions"][0]["allow"], true);
     assert_eq!(saved["permissions"][1]["allow"], "ask");

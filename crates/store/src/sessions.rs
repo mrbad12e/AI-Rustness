@@ -276,7 +276,11 @@ impl Store {
         let mut stmt = self.conn.prepare(&sql)?;
         let limit = limit as i64;
         let bindings = params![limit, cwd];
-        let bindings = if cwd.is_some() { bindings } else { &bindings[..1] };
+        let bindings = if cwd.is_some() {
+            bindings
+        } else {
+            &bindings[..1]
+        };
         let rows = stmt.query_map(bindings, |row| {
             Ok(SessionSummary {
                 id: row.get(0)?,

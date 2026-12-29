@@ -48,11 +48,10 @@ differences when changing the use-case seams:
 | Entry point | Current shared operation | Intentional difference |
 | --- | --- | --- |
 | Interactive line REPL | `repl::run_chat` → `ReplContext::submit` → `submit_turn` → `chat::run_turn` | Stdin approver, stdout observer, interactive decision responder and line-command loop. |
-| One-shot `--prompt` | `repl::run_once` → `run_once_report` / `submit_turn` → `chat::run_turn` | `DenyApprover`, no decision responder/listener, plain-output observer; refuses `@swarm-god`. Only the documented one-line `/skill:<name> <task>` spelling is interpreted as a skill. |
+| One-shot `--prompt` | `repl::run_once` → `run_once_report` / `submit_turn` → `chat::run_turn` | `DenyApprover`, no decision responder/listener, plain-output observer. Only the documented one-line `/skill:<name> <task>` spelling is interpreted as a skill. |
 | TUI typed turns | `chat-tui` turn adapter → `repl::run_once_with` → `run_once_report` / `submit_turn` → `chat::run_turn` | UI observer and interactive TUI approver/responder; steering, cancellation, screen updates and auto-compaction belong to the TUI loop. |
 | Scheduled apply job | `repl::schedule::ScheduleRun::apply` → `repl::submit_turn` → `chat::run_turn` | Silent observer and deny-on-ask approver; the job's explicit stored permissions are attached to its session. Propose jobs instead use a tool-less completion request and cannot apply changes. |
 | Child turn | `chat::subagent`/turn delegation path → shared chat turn machinery | Child permissions are bounded by parent authority and child tool availability; child reporting is adapted to its parent tool result. |
-| Swarm worker | `swarm` worker host invokes its configured turn runner | Worker-specific budgets, ledger and host policy remain separate; audit the installed host before changing its runtime contract. |
 
 These are current code-path mappings, not a claim that all setup is already a single
 application use case. In particular, session/provider resolution and construction

@@ -420,7 +420,7 @@ which no schema or other field fallback can recognise.
 
 Every request the harness sends is streamed, including the **one-shots** —
 `/compact`, `/dream`, `/memorize`, a scheduled `propose` run, an agent's generated
-system prompt and a swarm plan. `complete` and `complete_responses` ask for a
+system prompt and a structured plan. `complete` and `complete_responses` ask for a
 stream and reassemble the deltas, because a background job has no user to retry a
 refused request. Nothing has to be configured for such a relay; it is the reason
 the one-shots are not cheaper non-streamed calls.

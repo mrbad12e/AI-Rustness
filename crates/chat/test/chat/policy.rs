@@ -218,9 +218,8 @@ fn default_session_policy_permits_builtins_and_gates_shell() {
         );
     }
 
-    // Basic shell tooling still runs; builds, language runtimes and version
-    // control ask first.
-    for command in ["echo hi", "uname -a"] {
+    // Basic commands and Cargo are allowed; runtimes and version control ask.
+    for command in ["echo hi", "uname -a", "cargo test", "cargo build"] {
         let command = command_for_tool("bash", &json!({"command": command})).unwrap();
         assert_eq!(
             policy.allows_bash(&command).unwrap().verdict,
@@ -228,13 +227,7 @@ fn default_session_policy_permits_builtins_and_gates_shell() {
             "{command} should be allowed"
         );
     }
-    for command in [
-        "cargo test",
-        "cargo build",
-        "rustc --version",
-        "python3 script.py",
-        "git status",
-    ] {
+    for command in ["rustc --version", "python3 script.py", "git status"] {
         let command = command_for_tool("bash", &json!({"command": command})).unwrap();
         assert_eq!(
             policy.allows_bash(&command).unwrap().verdict,

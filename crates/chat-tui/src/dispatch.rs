@@ -63,6 +63,32 @@ pub(super) async fn run_submission(
     if is_exit(&text) {
         return Ok(SubmissionResult::Quit);
     }
+    if let Some(objective) = chat::router::objective(&text) {
+        if objective.is_empty() || !chat.row().parent_id.is_empty() {
+            chat.error("Usage in a root session: /goal <objective>".to_owned());
+            return Ok(SubmissionResult::Continue);
+        }
+        let turn = run_turn(
+            chat,
+            state,
+            Submission::Typed {
+                text: objective,
+                display: Some(&text),
+            },
+            client,
+            updates_tx,
+            events,
+            updates,
+            context_alert,
+        );
+        return match chat::router::scope(turn).await {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                chat.error(format!("/goal: {error:#}"));
+                Ok(SubmissionResult::Continue)
+            }
+        };
+    }
     if is_command(&text) {
         return run_command(
             chat,
@@ -77,24 +103,6 @@ pub(super) async fn run_submission(
         )
         .await;
     }
-
-    // A leading `@swarm-god` addresses the orchestrator persona itself: activate
-    // it as this session's main agent so it has `subagent`, then send only the
-    // goal as the turn. Generic `@agent` expansion would instead run it as a
-    // child, where it has no `subagent` tool and ends up doing the exploration
-    // itself.
-    let text = if let Some(goal) = app::mentions::swarm_god_goal(&text) {
-        if goal.is_empty() {
-            chat.error("Usage: @swarm-god <goal>".to_string());
-            return Ok(SubmissionResult::Continue);
-        }
-        if !run_agent_activation(chat, cfg, app::mentions::SWARM_GOD_AGENT, updates_tx).await {
-            return Ok(SubmissionResult::Continue);
-        }
-        goal
-    } else {
-        text
-    };
 
     // Text queued after this submission was collected (for example by a steer
     // whose turn had already ended) still belongs to this turn.
@@ -647,8 +655,6 @@ async fn run_clear_command(
 
 /// Applies an activated agent to the current session and reseeds the screen.
 ///
-/// Returns whether the agent was applied, so an entry point such as `@swarm-god`
-/// can stop locally instead of running the goal under the previous prompt.
 async fn run_agent_activation(
     chat: &mut ChatSession<'_>,
     cfg: &AgentsConfig,

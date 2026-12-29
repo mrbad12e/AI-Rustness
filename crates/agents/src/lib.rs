@@ -6,9 +6,11 @@
 //! HTTP, SQLite, or the TUI.
 
 mod agent;
+mod fallback;
 mod store;
 
 pub use agent::{Agent, AgentScope, validate_name};
+pub use fallback::AgentFallback;
 pub use store::{AgentStore, agent_dir};
 
 #[cfg(test)]

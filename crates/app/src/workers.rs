@@ -1,6 +1,6 @@
-//! The worker roster: which provider and model pairs a swarm plan may name.
+//! The worker roster: which provider and model pairs a router task may name.
 //!
-//! A swarm plan chooses a model per task, so the planner needs to know what this
+//! A router task chooses a model per task, so the planner needs to know what this
 //! machine can actually run. The harness does not fetch every provider's `/models`
 //! at planning time — that is a network round trip per provider before any work
 //! starts, and a provider that does not answer would remove itself from the list.
@@ -34,7 +34,7 @@ use std::path::PathBuf;
 /// The file name, under `.agents/`.
 pub const FILE: &str = "workers.json";
 
-/// The use case swarm workers read: every worker is a text turn.
+/// The use case router workers read: every worker is a text turn.
 pub const TEXT: &str = "text";
 
 /// Use case → provider → model ids.

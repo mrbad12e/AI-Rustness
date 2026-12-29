@@ -28,7 +28,6 @@ mod memory;
 mod search;
 mod semantic;
 mod spec;
-mod swarm;
 mod todos;
 mod web;
 
@@ -39,14 +38,12 @@ pub(crate) use memory::*;
 pub(crate) use search::*;
 pub(crate) use semantic::*;
 pub(crate) use spec::*;
-pub(crate) use swarm::{mailbox_recv, mailbox_send, spawn};
 pub(crate) use todos::*;
 pub(crate) use web::*;
 
 pub use context::{ToolContext, execute_tool_in};
 pub use dispatch::clip_tool_output;
 pub use dispatch::execute_tool;
-pub use sandbox::GrantSnapshot;
 pub use dispatch::render_subagent_list;
 pub use images::adapter::ImageAdapter;
 pub use images::{
@@ -54,8 +51,7 @@ pub use images::{
 };
 pub(crate) use images::{generate_image, read_image};
 pub use knowledge::{set_knowledge_db, with_note_scope};
-pub use spec::{WORKER_EXCLUDED_TOOLS, worker_tools};
-pub use swarm::{SwarmSession, current_swarm_scope, with_swarm_scope};
+pub use sandbox::GrantSnapshot;
 
 pub fn empty_search(name: &str, body: &str) -> bool {
     match name {
@@ -76,7 +72,7 @@ pub use admin::{
     run_os_plan, set_admin_settings,
 };
 pub use background::{
-    BACKGROUND_TTL, BackgroundJobView, ESCALATE_AFTER, MAX_BACKGROUND_JOBS, clear_hand_off_request,
+    BACKGROUND_TTL, BackgroundJobView, ESCALATE_AFTER, clear_hand_off_request,
     clear_session as clear_background_session, escalation, hand_off_pending,
     list_jobs as list_background_jobs, request_hand_off, session_ids as background_session_ids,
     with_background_owner,
@@ -87,13 +83,13 @@ pub fn kill_background_job(id: &str) -> Result<String, String> {
 pub fn list_background_jobs_for(owner: &str) -> Vec<background::BackgroundJobView> {
     background::list_jobs_for(owner)
 }
-pub use background::set_job_listener as set_background_job_listener;
 pub use agent_jobs::{
     AGENT_TERMINAL_TTL, AgentCancel, AgentOutcome, AgentOutcomeKind, AgentState,
     MAX_AGENT_JOBS_PER_OWNER, MAX_AGENT_JOBS_PROCESS, MAX_TERMINAL_AGENT_JOBS_PER_OWNER,
     agent_cancel_requested, complete_agent_job, mark_agent_started, release_agent_reservation,
-    reserve_agent_job, update_agent_progress,
+    reserve_agent_job,
 };
+pub use background::set_job_listener as set_background_job_listener;
 pub use decisions::with_decision_owner;
 pub use disabled::{disabled_tools, is_tool_disabled, set_disabled_tools};
 pub use memory::{set_memory_roots, set_system_memory_root};

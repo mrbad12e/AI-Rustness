@@ -74,9 +74,8 @@ pub struct SessionOptions {
     pub request_timeout_secs: u64,
     /// An output ceiling for this session's requests, when one is needed.
     ///
-    /// Not persisted either: a swarm attempt sets it so a looping worker stops at a
-    /// number the coordinator can see, instead of at the provider's own ceiling
-    /// minutes later.
+    /// Not persisted either: a caller may set it so a looping turn stops at a
+    /// visible ceiling instead of at the provider's own ceiling.
     #[serde(skip, default)]
     pub max_output_tokens: Option<u32>,
 }

@@ -23,7 +23,11 @@ pub(super) fn read_file(path: &str, start: usize, end: Option<usize>) -> Result<
     check_file_size(path, "read_file")?;
     let content = fs::read_to_string(path).map_err(|e| format!("read_file({}): {}", path, e))?;
     let total = content.split_inclusive('\n').count();
-    let total = if total == 0 && !content.is_empty() { 1 } else { total };
+    let total = if total == 0 && !content.is_empty() {
+        1
+    } else {
+        total
+    };
     if total == 0 {
         return Ok(format!("{}: (empty)", path));
     }

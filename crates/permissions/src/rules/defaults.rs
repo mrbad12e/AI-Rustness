@@ -28,8 +28,7 @@ pub struct PathRules {
 /// grant sits between the vault deny and `deny_read("/**")`.
 ///
 /// `chat::run_turn` hands the policy the *resolved* path (see [`resolve_path`]), not the
-/// raw one. The shell axis is [`basic_command_rules`], shared with a swarm worker's
-/// compiled rules so an unattended task and an interactive session cannot drift.
+/// raw one. The shell axis is [`basic_command_rules`].
 pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
     // Skills are instructions rather than project files, so they sit outside the launch
     // directory and are granted before the blanket `/**` deny below. Read only.
@@ -59,13 +58,6 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
         Rule::ask_tool("str_replace"),
         Rule::ask_tool("write_file"),
         Rule::allow_tool("bash"),
-        // Background jobs are `bash` with a longer clock, not a new capability: the same
-        // command axis inspects the job and the child spawns through the same sandbox.
-        // Asking first would mean a `--prompt` run could never use them, since it has no
-        // approver and fails closed.
-        Rule::allow_tool("background_exec"),
-        Rule::allow_tool("background_poll"),
-        Rule::allow_tool("background_kill"),
         Rule::allow_tool("todo_add"),
         Rule::allow_tool("todo_list"),
         Rule::allow_tool("todo_toggle"),
@@ -131,7 +123,7 @@ pub fn default_session_rules(cwd: &str) -> Vec<Rule> {
     rules
 }
 
-/// The shell command list the default profile and a swarm worker share.
+/// The shell command list used by the default profile.
 ///
 /// The replacement programs are denied, the basic shell commands are allowed, and
 /// everything else asks. A worker has no approver, so an `ask` is a refusal there; the

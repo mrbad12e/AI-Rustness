@@ -1,9 +1,7 @@
 //! One rule set bounded by another: the composition a delegated child runs under.
 //!
-//! Two callers need it and neither may invent its own: a sub-agent names a persona, and a
-//! swarm worker names the agent its task carries. Both add an installed profile's rules to
-//! a session that is already restricted, and both must do it without letting the profile
-//! widen the session that delegated the work.
+//! A sub-agent adds an installed profile's rules to a session that is already restricted,
+//! without letting the profile widen the session that delegated the work.
 
 use super::{
     Action, ActionKind, Decision, Policy, Rule, Verdict, home_dir, scoped_path_rules,

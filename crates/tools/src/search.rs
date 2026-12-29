@@ -91,7 +91,10 @@ impl Listing {
         }
         let mut out: String = self.rows.iter().map(EntryRow::line).collect();
         if self.truncated {
-            out.push_str(&format!("... more entries exist; showing the first {}\n", self.max_results));
+            out.push_str(&format!(
+                "... more entries exist; showing the first {}\n",
+                self.max_results
+            ));
         }
         out
     }
@@ -300,7 +303,12 @@ impl Matches {
             Some(0) => {
                 // Keep one extra match so truncation is accurate without building a
                 // clipped string for every match in a large result.
-                let mut lines: Vec<String> = self.stdout.lines().take(max_results + 1).map(clip_match_line).collect();
+                let mut lines: Vec<String> = self
+                    .stdout
+                    .lines()
+                    .take(max_results + 1)
+                    .map(clip_match_line)
+                    .collect();
                 let truncated = lines.len() > max_results;
                 lines.truncate(max_results);
                 let mut result = lines.join("\n");

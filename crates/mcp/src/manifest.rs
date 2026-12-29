@@ -154,7 +154,8 @@ pub fn remove_manifest(mcp_dir: &Path, name: &str) -> Result<PathBuf, String> {
 /// * `number`: must parse as an `f64`.
 /// * `is_secret` and value starts with `{` or `[`: parse as JSON and report a
 ///   malformed-JSON secret precisely.
-pub fn validate_env_value(name: &str, value: &str, format: &str) -> Result<(), String> {    if value.trim().is_empty() {
+pub fn validate_env_value(name: &str, value: &str, format: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
         return Err(format!(
             "environment variable '{name}' is required and must not be blank"
         ));

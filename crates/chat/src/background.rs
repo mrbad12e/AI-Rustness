@@ -96,9 +96,7 @@ pub(crate) fn launch(
     }
     if !background_allowed {
         return Err(
-            "subagent: `background: true` is not available in this turn (it needs an interactive \
-             root session with background sub-agent delegation enabled). Run the delegation in \
-             the foreground without `background`."
+            "subagent: background delegation is disabled. Omit `background` to wait for the report."
                 .to_string(),
         );
     }
@@ -110,9 +108,7 @@ pub(crate) fn launch(
         || crate::subagent::current_depth() != 0
     {
         return Err(
-            "subagent: `background: true` is not available in this turn (it needs an interactive \
-             root session with background sub-agent delegation enabled). Run the delegation in \
-             the foreground without `background`."
+            "subagent: background delegation is disabled. Omit `background` to wait for the report."
                 .to_string(),
         );
     }
@@ -212,9 +208,7 @@ pub(crate) fn launch(
     let receipt = format!(
         "background job {job_id} accepted: agent '{label}' is starting in the read-only 'repo' lane.\n\
          - This is a receipt, not findings: the sub-agent has not produced a report yet.\n\
-         - Poll with background_poll {{\"id\":\"{job_id}\"}} for state, progress and the final report.\n\
-         - Stop it with background_kill {{\"id\":\"{job_id}\"}}.\n\
-         - Its final report stays readable in this session while retained; poll by id."
+         - The user can view or stop the job in the TUI."
     );
     Ok(BackgroundLaunch {
         receipt,
@@ -321,15 +315,12 @@ fn worker_run(
                 ));
             }
         };
-        let mut observer = WorkerObserver {
-            owner: owner.to_string(),
-            job_id: job_id.to_string(),
-            steps: 0,
-        };
+        let mut observer = WorkerObserver;
         // Fail closed: a background worker has no human to ask, so any permission rule
         // that would need approval is denied.
         let mut deny = permissions::DenyApprover;
-        let mut on_session = |session_id: &str| tools::mark_agent_started(owner, job_id, session_id);
+        let mut on_session =
+            |session_id: &str| tools::mark_agent_started(owner, job_id, session_id);
         let result = run_prepared(
             &client,
             prepared,
@@ -389,17 +380,7 @@ fn classify_outcome(
     }
 }
 
-/// Counts completed tool calls for the bounded active-job progress snapshot without
-/// touching the parent turn's observer or UI.
-struct WorkerObserver {
-    owner: String,
-    job_id: String,
-    steps: usize,
-}
+/// Keep worker events separate from the parent turn's observer and UI.
+struct WorkerObserver;
 
-impl ChatObserver for WorkerObserver {
-    fn tool_result(&mut self, _name: &str, _text: &str, _is_error: bool) {
-        self.steps = self.steps.saturating_add(1);
-        tools::update_agent_progress(&self.owner, &self.job_id, self.steps);
-    }
-}
+impl ChatObserver for WorkerObserver {}

@@ -97,7 +97,9 @@ impl SkillInfo {
         }
         out.push_str("</skill>\n\nTask:\n");
         out.push_str(task.trim());
-        let directory = Path::new(&self.path).parent().unwrap_or_else(|| Path::new(&self.path));
+        let directory = Path::new(&self.path)
+            .parent()
+            .unwrap_or_else(|| Path::new(&self.path));
         out.push_str(&format!(
             "\n\nThe skill's directory is `{}`; read files beside it with `read_file` if the \
              instructions refer to them. If the task needs no work beyond answering, answer it \
@@ -306,16 +308,26 @@ pub fn expand_mentions_all(
             if seen.insert(format!("skill:{name}")) {
                 let matches = match_skill_names(&skill_names, name);
                 if matches.len() == 1 {
-                    let skill = skills.iter().find(|skill| skill.name == matches[0]).unwrap();
+                    let skill = skills
+                        .iter()
+                        .find(|skill| skill.name == matches[0])
+                        .unwrap();
                     if !invoked.iter().any(|known| known.name == skill.name) {
                         invoked.push(skill.clone());
                     }
                     expanded = expanded.replacen(&mention.raw, "", 1);
                 } else {
                     let error = if matches.is_empty() {
-                        format!("no skill named '{name}'; see {}/<name>/SKILL.md or run /skill list", skill_directory_hint())
+                        format!(
+                            "no skill named '{name}'; see {}/<name>/SKILL.md or run /skill list",
+                            skill_directory_hint()
+                        )
                     } else {
-                        format!("'{name}' matches {} skills: {}. Use the full name.", matches.len(), matches.join(", "))
+                        format!(
+                            "'{name}' matches {} skills: {}. Use the full name.",
+                            matches.len(),
+                            matches.join(", ")
+                        )
                     };
                     warnings.push(error.clone());
                     skill_errors.push(error);
@@ -358,7 +370,8 @@ pub fn expand_mentions_all(
     }
 
     if invoked.len() > 1 {
-        skill_errors.push("Only one skill may run per turn; invoke skills in separate turns.".to_string());
+        skill_errors
+            .push("Only one skill may run per turn; invoke skills in separate turns.".to_string());
     }
     Expanded {
         text: expanded,
@@ -387,13 +400,19 @@ pub fn match_skill_names(names: &[String], skill: &str) -> Vec<String> {
     if names.iter().any(|name| name == skill) {
         return vec![skill.to_string()];
     }
-    let prefix: Vec<String> = names.iter()
+    let prefix: Vec<String> = names
+        .iter()
         .filter(|name| name.to_ascii_lowercase().starts_with(&needle))
-        .cloned().collect();
-    if !prefix.is_empty() { return prefix; }
-    names.iter()
+        .cloned()
+        .collect();
+    if !prefix.is_empty() {
+        return prefix;
+    }
+    names
+        .iter()
         .filter(|name| name.to_ascii_lowercase().contains(&needle))
-        .cloned().collect()
+        .cloned()
+        .collect()
 }
 
 /// The skill name in a `skill:<name>` target, under the same rules as

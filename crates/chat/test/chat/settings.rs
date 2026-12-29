@@ -50,15 +50,14 @@ fn project_settings_deny_ask_and_allow_are_applied_in_order() {
         policy.allows(&Action::run_command("bun")).unwrap(),
         Verdict::Ask
     );
-    // And the profile still works: `echo` stays allowed, while `cargo` and `git`
-    // fall through to the profile's `ask_command("*")` catch-all.
+    // Cargo is an allowed dependency manager; git still requires approval.
     assert_eq!(
         policy.allows(&Action::run_command("echo")).unwrap(),
         Verdict::Allowed
     );
     assert_eq!(
         policy.allows(&Action::run_command("cargo")).unwrap(),
-        Verdict::Ask
+        Verdict::Allowed
     );
     assert_eq!(
         policy.allows(&Action::run_command("git")).unwrap(),

@@ -85,6 +85,14 @@ So "send cheap exploration to a small model on another provider" is
 `subagent { task, agent: "explorer", provider: "local", model: "qwen3-4b" }`, and it
 needs no new agent file.
 
+Agents can also declare an ordered `fallbacks` list of provider/model pairs in their
+JSON definition. On retryable request failures, the child switches targets in order
+while preserving its session and tool history. An absent `fallbacks` field inherits
+the process-wide `[[fallback]]` entries from `.agents/config.toml`; an explicit empty
+list disables fallback for that agent. Provider credentials and protocol dialects are
+resolved from the saved provider configuration. The web dashboard exposes these
+ordered alternatives in the agent editor.
+
 The **host** is a trait (`chat::SubagentHost`) implemented in the binary, because the
 decision needs things `crates/chat` deliberately does not own: the provider table in
 `~/.agents/config.json`, the agent files in `~/.agents/agents/`, and API keys. The
@@ -398,7 +406,14 @@ nested child run uses its own snapshot and cannot change the parent's grants;
 `run_subagent` no longer saves or restores the process-wide registry around the
 await.
 
-## Background sub-agents (experimental, opt-in)
+## Background sub-agents (disabled)
+
+Delegation is synchronous in every mode. The legacy `background_subagents` config
+key is parsed for compatibility but cannot enable background delegation. Stale
+requests with `background: true` fail without starting a child.
+
+<details>
+<summary>Historical experiment (no longer available)</summary>
 
 Background delegation lets the interactive root start a read-only `repo` sub-agent and
 keep working while it runs. It is **off by default**. Set `background_subagents = true`
@@ -448,6 +463,8 @@ The `background` property is advertised only when the turn's gate allows it, and
   retries with additional cost, dependent task graphs or scheduled/one-shot launches.
   See the [assessment](background-subagents-assessment.md) for the comparison with
   swarm and the unmeasured live-provider checks.
+
+</details>
 
 ## Adding to this
 

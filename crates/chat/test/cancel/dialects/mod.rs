@@ -173,6 +173,7 @@ async fn malformed_foreground_delegation_is_persisted_and_returned_to_the_parent
         &["subagent".to_string()],
         &CancelToken::default(),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -214,6 +215,7 @@ async fn init_runs_read_only_explorer_before_prompting_the_writer() {
                 base_url: parent.base_url.clone(),
                 api_key: String::new(),
                 model: "explorer-model".to_owned(),
+                fallbacks: None,
                 dialect: Dialect::OpenAi,
                 agent: request.agent.clone(),
                 system_prompt: "Explore the repository.".to_owned(),
@@ -396,8 +398,8 @@ async fn turn(
     (report, loaded.messages)
 }
 
-mod openai;
 mod anthropic_gemini;
-mod responses;
 mod endpoints;
 mod oneshot;
+mod openai;
+mod responses;

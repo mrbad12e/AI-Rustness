@@ -1,7 +1,7 @@
 //! `@`-mentions in user prompts: finding, suggesting, and expanding them.
 //!
 //! Kinds: file (`@src/main.rs`), directory (`@src`), agent (`@reviewer`), MCP
-//! server (`@mcp:fs`) and skill (`@skill:swarm`). Expansion happens once, before
+//! server (`@mcp:fs`) and skill (`@skill:review`). Expansion happens once, before
 //! the message is sent, so a resumed session replays what the model saw.
 //!
 //! - `expand`: a mention becomes a `<file>`/`<directory>`/`<agent>` block.
@@ -16,9 +16,8 @@ mod walk;
 
 pub use expand::{
     AgentInfo, Expanded, ImageRef, MAX_IMAGE_BYTES, McpInfo, SkillInfo, ToolInfo, WorkflowInfo,
-    match_skill_names,
     expand_mentions, expand_mentions_all, expand_mentions_full, expand_mentions_in,
-    expand_mentions_with, is_mention_start,
+    expand_mentions_with, is_mention_start, match_skill_names,
 };
 pub use suggest::{MentionEntry, MentionKind, SUGGESTION_LIMIT, score, suggest};
 pub use token::{Mention, MentionQuery, mention_at, parse_mentions};

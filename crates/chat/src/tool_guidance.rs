@@ -107,9 +107,6 @@ impl<'a> Guidance<'a> {
         if !self.ready.is_empty() {
             lines.push(format!("If wording differs, try semantic_search for indexed knowledge (kind: {}), not source code or run-scoped searches.", self.ready.join(", ")));
         }
-        if self.names.contains("bash") && self.names.contains("background_poll") {
-            lines.push("For long jobs that can overlap other work, call bash with background:true. It returns a job id; check background_poll before reporting completion.".into());
-        }
         if !child && self.names.contains("subagent") {
             lines.push("Use subagent for independent investigations; verify reports against current sources.".into());
         }
@@ -166,11 +163,9 @@ impl<'a> Guidance<'a> {
         }
         if name == "bash"
             && result.is_err_and(|e| e.starts_with("command timed out after"))
-            && self.names.contains("background_exec")
-            && self.names.contains("background_poll")
-            && self.suggested.insert("background")
+            && self.suggested.insert("timeout")
         {
-            return Some("Check for partial effects before retrying. For a safe long retry with other work pending, consider background_exec and background_poll.".into());
+            return Some("Check for partial effects before retrying. Split long commands into smaller steps or increase timeout_secs.".into());
         }
         if !miss {
             return None;

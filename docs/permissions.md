@@ -510,7 +510,7 @@ pub trait Approver: Send {
 | --- | --- | --- |
 | `Once` | `y` | this call only, nothing stored |
 | `Session` | `a` | allow rule prepended to the session's rules **and persisted** |
-| `Deny` | `n` / Esc | the call fails with a denial message |
+| `Deny` | `n` / Esc | the call fails with a denial message and the current turn stops |
 
 ### What "session" actually grants
 

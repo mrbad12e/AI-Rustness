@@ -106,54 +106,61 @@ fn concurrent_turn_policies_keep_disjoint_grants_and_owners() {
     let other = third.to_string_lossy().to_string();
 
     let barrier = Arc::new(Barrier::new(2));
-    let check = |session_id: String, own: String, other: String, third: String, barrier: Arc<Barrier>| {
-        let mut session = session_at("/var/tmp/project", "You are a test.");
-        session.id = session_id.clone();
-        session.permissions = permissions::default_session_rules(&session.cwd);
-        std::thread::spawn(move || {
-            let grants = [AccessGrant::write(&own)];
-            let policy = crate::turn::policy_for_grants(&session, &grants);
-            barrier.wait();
-            assert_eq!(
-                policy
-                    .allows(&Action::write_file(format!("{own}/x")))
-                    .unwrap(),
-                Verdict::Allowed,
-                "own grant must stay usable in {session_id}"
-            );
-            assert_eq!(
-                policy
-                    .allows(&Action::write_file(format!("{other}/x")))
-                    .unwrap(),
-                Verdict::Denied,
-                "the sibling's grant leaked into {session_id}"
-            );
-            assert_eq!(
-                policy
-                    .allows(&Action::write_file(format!("{third}/x")))
-                    .unwrap(),
-                Verdict::Denied,
-                "an unrelated path leaked into {session_id}"
-            );
-            assert!(
-                !crate::turn::list_dir_needs_access_with_grants(
-                    &session,
-                    &serde_json::json!({"path": own}),
-                    &grants
-                ),
-                "own grant should already cover list_dir"
-            );
-            assert!(
-                crate::turn::list_dir_needs_access_with_grants(
-                    &session,
-                    &serde_json::json!({"path": other}),
-                    &grants
-                ),
-                "the sibling's directory must still need access"
-            );
-        })
-    };
-    let first = check("session-a".to_string(), a.clone(), b.clone(), other.clone(), Arc::clone(&barrier));
+    let check =
+        |session_id: String, own: String, other: String, third: String, barrier: Arc<Barrier>| {
+            let mut session = session_at("/var/tmp/project", "You are a test.");
+            session.id = session_id.clone();
+            session.permissions = permissions::default_session_rules(&session.cwd);
+            std::thread::spawn(move || {
+                let grants = [AccessGrant::write(&own)];
+                let policy = crate::turn::policy_for_grants(&session, &grants);
+                barrier.wait();
+                assert_eq!(
+                    policy
+                        .allows(&Action::write_file(format!("{own}/x")))
+                        .unwrap(),
+                    Verdict::Allowed,
+                    "own grant must stay usable in {session_id}"
+                );
+                assert_eq!(
+                    policy
+                        .allows(&Action::write_file(format!("{other}/x")))
+                        .unwrap(),
+                    Verdict::Denied,
+                    "the sibling's grant leaked into {session_id}"
+                );
+                assert_eq!(
+                    policy
+                        .allows(&Action::write_file(format!("{third}/x")))
+                        .unwrap(),
+                    Verdict::Denied,
+                    "an unrelated path leaked into {session_id}"
+                );
+                assert!(
+                    !crate::turn::list_dir_needs_access_with_grants(
+                        &session,
+                        &serde_json::json!({"path": own}),
+                        &grants
+                    ),
+                    "own grant should already cover list_dir"
+                );
+                assert!(
+                    crate::turn::list_dir_needs_access_with_grants(
+                        &session,
+                        &serde_json::json!({"path": other}),
+                        &grants
+                    ),
+                    "the sibling's directory must still need access"
+                );
+            })
+        };
+    let first = check(
+        "session-a".to_string(),
+        a.clone(),
+        b.clone(),
+        other.clone(),
+        Arc::clone(&barrier),
+    );
     let second = check("session-b".to_string(), b, a, other, Arc::clone(&barrier));
     first.join().expect("policy thread a");
     second.join().expect("policy thread b");
@@ -192,7 +199,10 @@ fn an_unrestricted_list_dir_can_request_read_access_inline() {
     let session = session_at("/var/tmp/project", "You are a test.");
     assert!(session.permissions.is_empty());
     let policy = crate::turn::policy_for_session(&session);
-    assert_eq!(policy.allows(&Action::tool("list_dir")).unwrap(), Verdict::Allowed);
+    assert_eq!(
+        policy.allows(&Action::tool("list_dir")).unwrap(),
+        Verdict::Allowed
+    );
     assert_eq!(
         crate::turn::access_grant_for_list_dir(&serde_json::json!({"path": "/"})),
         None

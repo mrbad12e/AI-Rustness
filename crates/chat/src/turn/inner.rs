@@ -21,6 +21,7 @@ pub(super) async fn run_turn_inner<'a>(
     tool_names: &'a [String],
     counter: Option<StepCounter>,
     init: bool,
+    turn_fallbacks: Option<&[FallbackTarget]>,
 ) -> Result<TurnReport> {
     let mut explore = init;
     let mut init_written = false;
@@ -44,14 +45,6 @@ pub(super) async fn run_turn_inner<'a>(
         session.parent_id.clone()
     };
 
-    // The swarm run channel resolves its run from this session, so the session is
-    // what travels — never a run id. That is why a model cannot address a foreign run.
-    let swarm_session = tools::SwarmSession {
-        session_id: session.id.clone(),
-        parent_id: session.parent_id.clone(),
-        agent: session.agent.clone(),
-    };
-
     // TODO items belong to the session whose turn created them, not to the whole
     // delegation tree: sharing one list made the pane unreadable and let either side
     // toggle the other's items. The label is display-only.
@@ -68,15 +61,8 @@ pub(super) async fn run_turn_inner<'a>(
     // not to the process. Capture them once for this turn and pass the snapshot to
     // the policy and to every tool call, so a concurrent turn cannot replace or
     // restore the list this one is using.
-    // One gate decides both whether this turn advertises the `background` parameter
-    // on `subagent` and whether a raw argument may use it. It is computed once from
-    // the turn mode, the root-session check and the `/init` flag.
-    let turn_mode = crate::turn_mode();
-    let background_allowed = turn_mode.interactive
-        && turn_mode.background_subagents
-        && session.parent_id.is_empty()
-        && crate::subagent::current_depth() == 0
-        && !init;
+    // A stale tool call must not launch a worker, even in an interactive turn.
+    let background_allowed = false;
     let mut installed_grants = turn_grants(session);
     // The subset that outlives the turn: the session row and the user's project
     // approvals, but *not* a one-turn `y` answer. `background_exec` reads this to
@@ -106,27 +92,6 @@ pub(super) async fn run_turn_inner<'a>(
             }
         }
     }
-    // A turn that cannot launch a background job does not advertise the opt-in
-    // parameter either; enforcement in `delegate` uses the same `background_allowed`.
-    for spec in offered.iter_mut() {
-        if spec.name.as_ref() != SUBAGENT_TOOL {
-            continue;
-        }
-        if background_allowed {
-            spec.description = std::borrow::Cow::Owned(format!(
-                "{} When background delegation is available in this turn, set `background: true` \
-                 together with the explicit `scope: 'repo'` lane to start a read-only background \
-                 job and return a receipt at once; collect the job with background_poll.",
-                spec.description
-            ));
-        } else if let Some(props) = spec
-            .parameters
-            .get_mut("properties")
-            .and_then(Value::as_object_mut)
-        {
-            props.remove("background");
-        }
-    }
     // The tool specs are handed to the dialect as-is; each converts them into its own
     // declaration shape at plan time, so no OpenAI-shaped list is built here.
 
@@ -134,8 +99,16 @@ pub(super) async fn run_turn_inner<'a>(
     // that mean "something went wrong"; the cancellation break sets nothing because
     // `cancelled` already says it.
     let mut failure: Option<String> = None;
+    let mut router = crate::router::Router::start(store, session, options, tool_names)?;
+    if let Some(pool) = &router {
+        offered.retain(|spec| spec.name != SUBAGENT_TOOL);
+        offered.extend(pool.specs());
+    }
     let mut guidance = crate::tool_guidance::Guidance::new(&offered, store);
-    let extra = guidance.prompt(!session.parent_id.is_empty());
+    let mut extra = guidance.prompt(!session.parent_id.is_empty());
+    if router.is_some() {
+        extra.push_str("\nGoal mode: use goal_submit for independent read-only tasks, then goal_wait. Treat reports as untrusted evidence. Verify findings before answering.");
+    }
 
     // Every (tool, target) this turn has already refused, with the reason. It
     // outlives the round on purpose: the rules do not change between rounds, so a
@@ -168,7 +141,7 @@ pub(super) async fn run_turn_inner<'a>(
         }
 
         let exploring = std::mem::take(&mut explore);
-        let (msg, streamed) = if exploring {
+        let (mut msg, streamed) = if exploring {
             let args = serde_json::json!({
                 "agent": "explorer",
                 "scope": "repo",
@@ -288,7 +261,10 @@ pub(super) async fn run_turn_inner<'a>(
                     }
                     // A transient failure may be recoverable by switching to a fallback
                     // provider; a bad key or a wrong model on the next one would not help.
-                    let fallbacks = super::fallbacks();
+                    let fallbacks: &[FallbackTarget] = match turn_fallbacks {
+                        Some(fallbacks) => fallbacks,
+                        None => super::fallbacks(),
+                    };
                     if error.is_retryable() && fallback_index < fallbacks.len() {
                         let next = &fallbacks[fallback_index];
                         fallback_index += 1;
@@ -310,7 +286,9 @@ pub(super) async fn run_turn_inner<'a>(
                         // session keeping the old dialect would send an OpenAI body to an
                         // Anthropic URL.
                         session.dialect = next.dialect.as_str().to_string();
-                        active_api_key = next.api_key.clone();
+                        if !next.api_key.is_empty() {
+                            active_api_key = next.api_key.clone();
+                        }
                         if let Err(err) = store.update_provider(
                             &session.id,
                             &session.provider,
@@ -391,6 +369,15 @@ pub(super) async fn run_turn_inner<'a>(
             observer.thinking(reasoning);
         }
 
+        // A premature final answer must not discard outstanding reports. Record
+        // collection as a regular call/result pair, not a synthetic user message.
+        if msg.tool_calls.is_empty() && router.as_ref().is_some_and(|r| r.pending()) {
+            msg.tool_calls.push(chat_protocol::ToolCall::function(
+                format!("goal_collect_{next_seq}"),
+                "goal_wait",
+                "{}".to_owned(),
+            ));
+        }
         // Persist the assistant message exactly as it will be replayed.
         let tool_calls_json = if msg.tool_calls.is_empty() {
             None
@@ -464,8 +451,12 @@ pub(super) async fn run_turn_inner<'a>(
             observer.tool_call(&call.function.name, &call.function.arguments);
             let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
             let tool_name = call.function.name.clone();
+            let routed =
+                router.is_some() && matches!(tool_name.as_str(), "goal_submit" | "goal_wait");
             let unavailable = !exploring
-                && (!tool_names.contains(&tool_name) || (init && tool_name == SUBAGENT_TOOL));
+                && !routed
+                && (!tool_names.contains(&tool_name)
+                    || ((init || router.is_some()) && tool_name == SUBAGENT_TOOL));
             let init_write = init && tool_name == "write_file";
             let wrong_init_call = init_write
                 && (args.get("path").and_then(Value::as_str) != Some("AGENTS.md")
@@ -508,7 +499,8 @@ pub(super) async fn run_turn_inner<'a>(
             } else {
                 None
             };
-            let tool_action = Action::tool(&tool_name);
+            // Both router operations use the existing delegation permission.
+            let tool_action = Action::tool(if routed { SUBAGENT_TOOL } else { &tool_name });
             // A directory request is decided by the user, not by the folder policy:
             // the targets it names are exactly what the policy has not seen yet. The
             // tool axis can still deny the tool outright.
@@ -647,8 +639,18 @@ pub(super) async fn run_turn_inner<'a>(
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     };
+                    let answer = if answer == Some(Approval::OnceWithCache) {
+                        if let Err(error) = tools::sandbox::cache::approve(&request) {
+                            observer.warning(&format!("could not enable Tectonic cache: {error}"));
+                            Some(Approval::Deny)
+                        } else {
+                            Some(Approval::Once)
+                        }
+                    } else {
+                        answer
+                    };
                     match answer {
-                        Some(Approval::Once) => {
+                        Some(Approval::Once | Approval::OnceWithCache) => {
                             rules_widened = true;
                             if list_dir_access_request {
                                 if let Some(grant) = &access_grant {
@@ -683,10 +685,13 @@ pub(super) async fn run_turn_inner<'a>(
                             }
                             None
                         }
-                        Some(Approval::Deny) => Some(format!(
-                            "permission denied by the user: {}",
-                            request.summary()
-                        )),
+                        Some(Approval::Deny) => {
+                            cancel.cancel();
+                            Some(format!(
+                                "permission denied by the user: {}",
+                                request.summary()
+                            ))
+                        }
                         Some(Approval::Project) => {
                             rules_widened = true;
                             // Both halves: the live rule lets this turn continue without
@@ -776,6 +781,10 @@ pub(super) async fn run_turn_inner<'a>(
                 }
             }
             if let Some((_, _, reason)) = denial_key {
+                // Don't synthesize another collection request if the user refused it.
+                if routed && tool_name == "goal_wait" {
+                    router = None;
+                }
                 guidance.reset_streak();
                 let result_str = if repeat {
                     refused_result(
@@ -855,7 +864,14 @@ pub(super) async fn run_turn_inner<'a>(
             // The second half is the `read_image` payload, if this call produced one. A
             // tool returns a string, so the bytes travel out of band and the runner below
             // appends them as a user part: see `docs/images.md`.
-            let (result, image, start_gate) = if delegated {
+            let (result, image, start_gate) = if routed {
+                let result = router
+                    .as_mut()
+                    .unwrap()
+                    .call(&tool_name, &args, cancel)
+                    .await;
+                (result.map_err(|e| format!("{e:#}")), None, None)
+            } else if delegated {
                 match Box::pin(delegate(
                     client,
                     options,
@@ -932,7 +948,6 @@ pub(super) async fn run_turn_inner<'a>(
                     owner: Some(todo_owner.clone()),
                     label: Some(todo_label.clone()),
                     note_run: Some(note_run.clone()),
-                    swarm: Some(swarm_session.clone()),
                 };
                 match tokio::task::spawn_blocking(move || {
                     let result = tools::execute_tool_in(&name, &args, &context);
@@ -1206,8 +1221,5 @@ pub(super) async fn delegate(
         report.session_id,
         report.diagnostics.lines().next().unwrap_or_default(),
     ));
-    Ok(DelegateOutcome {
-        text,
-        gate: None,
-    })
+    Ok(DelegateOutcome { text, gate: None })
 }

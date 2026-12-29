@@ -248,6 +248,46 @@ function setAgentMode(name) {
   $("delete-agent").hidden = !name;
 }
 
+function collectFallbacks() {
+  if ($("agent-inherit-fallbacks").checked) return null;
+  return [...$("agent-fallbacks").children].map((row) => ({
+    provider: row.querySelector("select").value.trim(),
+    model: row.querySelector("input").value.trim(),
+  }));
+}
+
+function renderFallbacks(entries = []) {
+  const list = $("agent-fallbacks");
+  list.textContent = "";
+  for (const entry of entries) {
+    const row = document.createElement("div");
+    row.className = "field-inline";
+    const provider = document.createElement("select");
+    provider.setAttribute("aria-label", "Fallback provider");
+    const current = entry.provider || "";
+    for (const name of [current, ...providers.map((item) => item.name)].filter((value, index, all) => value && all.indexOf(value) === index)) {
+      const option = document.createElement("option");
+      option.value = name;
+      option.textContent = name;
+      provider.appendChild(option);
+    }
+    provider.value = current;
+    const model = document.createElement("input");
+    model.type = "text";
+    model.placeholder = "Model ID";
+    model.setAttribute("aria-label", "Fallback model");
+    model.value = entry.model || "";
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "Remove";
+    remove.addEventListener("click", () => row.remove());
+    row.append(provider, model, remove);
+    list.appendChild(row);
+  }
+  list.hidden = $("agent-inherit-fallbacks").checked;
+  $("agent-add-fallback").hidden = $("agent-inherit-fallbacks").checked;
+}
+
 function collectAgent() {
   const thinkingRaw = $("agent-thinking").value;
   const { rules } = collectRules("agent-rules");
@@ -256,6 +296,7 @@ function collectAgent() {
     description: $("agent-description").value,
     model: (modelValue || "").trim() || null,
     provider: $("agent-provider").value.trim() || null,
+    fallbacks: collectFallbacks(),
     system_prompt: $("agent-system-prompt").value,
     thinking: thinkingRaw === "" ? null : thinkingRaw === "true",
     effort: $("agent-effort").value || null,
@@ -285,6 +326,8 @@ async function applyAgent(agent, mySeq) {
   const form = $("agent-form");
   form.reset();
   fillRules("agent-rules", agent.permissions || [], false);
+  $("agent-inherit-fallbacks").checked = agent.fallbacks == null;
+  renderFallbacks(agent.fallbacks || []);
   $("agent-name").value = agent.name;
   $("agent-description").value = agent.description || "";
   renderProviderOptions(agent.provider || "");
@@ -377,6 +420,10 @@ async function saveAgent(event) {
   }
   const { blanks } = collectRules("agent-rules");
   for (const blank of blanks) errors.push(blank);
+  const fallbackEntries = collectFallbacks();
+  if (fallbackEntries && fallbackEntries.some((entry) => !entry.provider || !entry.model)) {
+    errors.push({ field: $("agent-fallbacks"), message: "Choose a provider and enter a model for each fallback." });
+  }
   if (errors.length) {
     reportFormErrors(form, errors, "Check the form to save this agent.");
     return;
@@ -543,6 +590,13 @@ export function init(handlers) {
   initErrorClearing(form);
   form.addEventListener("submit", saveAgent);
   $("delete-agent").addEventListener("click", deleteAgent);
+  $("agent-inherit-fallbacks").addEventListener("change", () => renderFallbacks([...$("agent-fallbacks").children].map((row) => ({provider: row.querySelector("select").value, model: row.querySelector("input").value}))));
+  $("agent-add-fallback").addEventListener("click", () => {
+    const entries = [...$("agent-fallbacks").children].map((row) => ({provider: row.querySelector("select").value, model: row.querySelector("input").value}));
+    entries.push({provider: providers[0]?.name || "", model: ""});
+    renderFallbacks(entries);
+    $("agent-fallbacks").lastElementChild?.querySelector("input").focus();
+  });
   $("agent-provider").addEventListener("change", () => {
     updateModelChoices("", undefined);
   });
