@@ -674,10 +674,13 @@ pub(super) async fn run_turn_inner<'a>(
                             }
                             None
                         }
-                        Some(Approval::Deny) => Some(format!(
-                            "permission denied by the user: {}",
-                            request.summary()
-                        )),
+                        Some(Approval::Deny) => {
+                            cancel.cancel();
+                            Some(format!(
+                                "permission denied by the user: {}",
+                                request.summary()
+                            ))
+                        },
                         Some(Approval::Project) => {
                             rules_widened = true;
                             // Both halves: the live rule lets this turn continue without
