@@ -5,7 +5,10 @@ use chat_protocol::{ChatMessage, Role, SessionOptions};
 
 #[tokio::test]
 async fn background_delegation_is_rejected_even_with_legacy_opt_in() {
-    for mode in [TurnMode::default(), TurnMode::interactive().with_background_subagents(true)] {
+    for mode in [
+        TurnMode::default(),
+        TurnMode::interactive().with_background_subagents(true),
+    ] {
         let (url, _) = serve_denied_twice_then_ok(
             "subagent",
             r#"{"agent":"explorer","task":"Inspect files","scope":"repo","background":true}"#,
@@ -29,13 +32,23 @@ async fn background_delegation_is_rejected_even_with_legacy_opt_in() {
                 &names,
                 &CancelToken::default(),
                 None,
+                None,
             ),
         )
         .await
         .expect("parent turn");
-        let rows = store.load_session(&session.id).expect("load session").messages;
-        assert!(rows.iter().any(|row| row.role == "tool"
-            && row.content.as_deref().unwrap_or_default().contains("background delegation is disabled")));
+        let rows = store
+            .load_session(&session.id)
+            .expect("load session")
+            .messages;
+        assert!(rows.iter().any(|row| {
+            row.role == "tool"
+                && row
+                    .content
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("background delegation is disabled")
+        }));
         assert!(tools::list_background_jobs_for(&session.id).is_empty());
     }
 }

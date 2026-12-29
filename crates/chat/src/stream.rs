@@ -131,9 +131,7 @@ impl Attempt {
             "Retry after {} seconds - Attempt {} - Code {}",
             delay.as_secs_f32().round() as u64,
             number + 1,
-            failure
-                .status()
-                .map_or(0, |status| status.as_u16())
+            failure.status().map_or(0, |status| status.as_u16())
         ));
         if wait_or_cancel(delay, cancel).await {
             return Some(Failure::cancelled());
@@ -540,10 +538,9 @@ pub(crate) fn payload_failure(error: PayloadError, started: bool) -> Failure {
         // vocabulary. Before any delta it is safe to re-issue, and these "Upstream
         // request failed" frames are overwhelmingly transient. Once output started,
         // keep it malformed so the partial reply is never duplicated.
-        PayloadError::Provider {
-            status: None,
-            body,
-        } if !started => Failure::interrupted(format!("Stream returned an error: {body}"), false),
+        PayloadError::Provider { status: None, body } if !started => {
+            Failure::interrupted(format!("Stream returned an error: {body}"), false)
+        }
         PayloadError::Provider { status, body } => Failure::malformed(match status {
             Some(code) => format!("Stream returned an error ({code}): {body}"),
             None => format!("Stream returned an error: {body}"),

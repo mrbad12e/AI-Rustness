@@ -337,220 +337,223 @@ async fn run_chat_inner(
     // every exit path (including startup failure and quit/error) unregisters the
     // listener and clears this session's active jobs in one place.
     let outcome: Result<()> = async {
-    if chat
-        .auto_compact_on_threshold(client, &updates_tx, &events, &updates, &mut context_alert)
-        .await?
-    {
-        return Ok(());
-    }
-
-    let mut dirty = true;
-    loop {
-        let mut polled = poll_ui(&events, &updates, chat.app(), Some(&state.steering));
-        if polled.quit {
-            break;
-        }
-        dirty |= polled.changed;
-
-        if let Some(text) = polled.copy.take() {
-            if let Err(error) = chat.terminal().copy_text(&text) {
-                chat.warning(format!("Could not copy selection: {error}"));
-            }
-            dirty = true;
-        }
-
-        if let Some(text) =
-            state.prefill_drained(std::mem::take(&mut polled.steer_drained), chat.app())
-        {
-            state.steer_queue.push(text);
-        }
-
-        if polled.interrupt {
-            chat.app().apply(Update::Busy(false));
-            chat.info("Interrupted.");
-            dirty = true;
-        }
-
-        if let Some(id) = polled.kill_managed_job.take() {
-            match tools::with_background_owner(Some(&chat.row().id), || {
-                tools::kill_background_job(&id)
-            }) {
-                Ok(message) => chat.info(message),
-                Err(error) => chat.warning(error),
-            }
-            dirty = true;
-        }
-
-        if polled.background {
-            // Only reachable out of a turn, which is the one case where there is
-            // no `bash` call to move. Saying so beats swallowing the key: the user
-            // pressed something and deserves to know why nothing happened.
-            chat.info("Ctrl-B backgrounds a running bash call; nothing is running right now.");
-            dirty = true;
-        }
-
-        if let Some(index) = polled.toggle_collapse {
-            chat.app().toggle_collapse(index);
-            dirty = true;
-        }
-
-        if let Some(target) = polled.pick_session.take() {
-            dirty |= handle_session_pick(
-                &mut chat,
-                target,
-                client,
-                &updates_tx,
-                &events,
-                &updates,
-                &mut context_alert,
-            )
-            .await?;
-        }
-
-        if let Some(provider) = polled.pick_provider.take() {
-            if let Some(flow) = state.provider_flow.take() {
-                state.provider_flow = chat
-                    .advance_provider_picker(flow, &provider, client)
-                    .await?;
-                dirty = true;
-            }
-        }
-
-        if let Some(model) = polled.pick_provider_model.take() {
-            if let Some(flow) = state.provider_flow.take() {
-                let previous_window = chat.row().context_window;
-                state.provider_flow = chat.advance_provider_picker(flow, &model, client).await?;
-                if chat.row().context_window != previous_window {
-                    context_alert = context::ContextAlert::default();
-                }
-                dirty = true;
-            }
-        }
-
-        if polled.cancel_provider {
-            state.provider_flow = None;
-            chat.info("Provider selection cancelled.");
-            dirty = true;
-        }
-
-        if let Some(model) = polled.pick_model.take() {
-            dirty |= handle_model_pick(&mut chat, model, &state.models_list, &mut context_alert);
-            state.models_list.clear();
-        }
-
-        if let Some(effort) = polled.pick_effort.take() {
-            dirty |= handle_effort_pick(&mut chat, effort);
-        }
-
-        if let Some(seq) = polled.rewind.take() {
-            dirty |= handle_rewind(&mut chat, seq, &mut context_alert);
-        }
-
-        if let Some(scope) = polled.pick_skill_scope.take() {
-            if let Some(name) = state.pending_skill_add.take() {
-                let scope = if scope == commands::SkillScope::Global {
-                    "global"
-                } else {
-                    "project"
-                };
-                create_skill(&mut chat, &name, scope, &reader);
-                dirty = true;
-            }
-        }
-
-        if let Some((name, scope)) = state.pending_skill_edit.take() {
-            run_editor(&name, scope, &mut chat, &reader);
-            dirty = true;
-        }
-
-        if let Some(workflow) = state.pending_workflow_edit.take() {
-            run_workflow_editor(workflow, &mut chat, &reader);
-            dirty = true;
-        }
-
-        if let Some(text) = state.take_submission(chat.app(), &polled) {
-            if chat.app().busy() {
-                if state.steer_while_busy(&text, chat.app()) {
-                    break;
-                }
-                dirty = true;
-                continue;
-            }
-            match run_submission(
-                &mut chat,
-                &mut state,
-                text,
-                client,
-                cfg,
-                &updates_tx,
-                &events,
-                &updates,
-                &mut context_alert,
-            )
+        if chat
+            .auto_compact_on_threshold(client, &updates_tx, &events, &updates, &mut context_alert)
             .await?
-            {
-                SubmissionResult::Continue => dirty = true,
-                SubmissionResult::Quit => break,
-            }
+        {
+            return Ok(());
         }
 
-        if polled.agent_form_done {
-            // Save on the Done key press, so the confirmation is visible before
-            // the form goes away.
-            if let Some(agent) = chat.app().take_agent_form() {
-                match agent_store_save(&agent) {
-                    Ok(()) => chat.info(format!(
-                        "Agent '{}' created with {} permission rule(s).",
-                        agent.name,
-                        agent.permissions.len()
-                    )),
-                    Err(error) => chat.error(format!(
-                        "Could not save agent '{}': {:#}",
-                        agent.name, error
-                    )),
+        let mut dirty = true;
+        loop {
+            let mut polled = poll_ui(&events, &updates, chat.app(), Some(&state.steering));
+            if polled.quit {
+                break;
+            }
+            dirty |= polled.changed;
+
+            if let Some(text) = polled.copy.take() {
+                if let Err(error) = chat.terminal().copy_text(&text) {
+                    chat.warning(format!("Could not copy selection: {error}"));
+                }
+                dirty = true;
+            }
+
+            if let Some(text) =
+                state.prefill_drained(std::mem::take(&mut polled.steer_drained), chat.app())
+            {
+                state.steer_queue.push(text);
+            }
+
+            if polled.interrupt {
+                chat.app().apply(Update::Busy(false));
+                chat.info("Interrupted.");
+                dirty = true;
+            }
+
+            if let Some(id) = polled.kill_managed_job.take() {
+                match tools::with_background_owner(Some(&chat.row().id), || {
+                    tools::kill_background_job(&id)
+                }) {
+                    Ok(message) => chat.info(message),
+                    Err(error) => chat.warning(error),
+                }
+                dirty = true;
+            }
+
+            if polled.background {
+                // Only reachable out of a turn, which is the one case where there is
+                // no `bash` call to move. Saying so beats swallowing the key: the user
+                // pressed something and deserves to know why nothing happened.
+                chat.info("Ctrl-B backgrounds a running bash call; nothing is running right now.");
+                dirty = true;
+            }
+
+            if let Some(index) = polled.toggle_collapse {
+                chat.app().toggle_collapse(index);
+                dirty = true;
+            }
+
+            if let Some(target) = polled.pick_session.take() {
+                dirty |= handle_session_pick(
+                    &mut chat,
+                    target,
+                    client,
+                    &updates_tx,
+                    &events,
+                    &updates,
+                    &mut context_alert,
+                )
+                .await?;
+            }
+
+            if let Some(provider) = polled.pick_provider.take() {
+                if let Some(flow) = state.provider_flow.take() {
+                    state.provider_flow = chat
+                        .advance_provider_picker(flow, &provider, client)
+                        .await?;
+                    dirty = true;
                 }
             }
-            dirty = true;
-        }
 
-        {
-            let (session, api_key) = (chat.row().clone(), chat.key().to_string());
+            if let Some(model) = polled.pick_provider_model.take() {
+                if let Some(flow) = state.provider_flow.take() {
+                    let previous_window = chat.row().context_window;
+                    state.provider_flow =
+                        chat.advance_provider_picker(flow, &model, client).await?;
+                    if chat.row().context_window != previous_window {
+                        context_alert = context::ContextAlert::default();
+                    }
+                    dirty = true;
+                }
+            }
+
+            if polled.cancel_provider {
+                state.provider_flow = None;
+                chat.info("Provider selection cancelled.");
+                dirty = true;
+            }
+
+            if let Some(model) = polled.pick_model.take() {
+                dirty |=
+                    handle_model_pick(&mut chat, model, &state.models_list, &mut context_alert);
+                state.models_list.clear();
+            }
+
+            if let Some(effort) = polled.pick_effort.take() {
+                dirty |= handle_effort_pick(&mut chat, effort);
+            }
+
+            if let Some(seq) = polled.rewind.take() {
+                dirty |= handle_rewind(&mut chat, seq, &mut context_alert);
+            }
+
+            if let Some(scope) = polled.pick_skill_scope.take() {
+                if let Some(name) = state.pending_skill_add.take() {
+                    let scope = if scope == commands::SkillScope::Global {
+                        "global"
+                    } else {
+                        "project"
+                    };
+                    create_skill(&mut chat, &name, scope, &reader);
+                    dirty = true;
+                }
+            }
+
+            if let Some((name, scope)) = state.pending_skill_edit.take() {
+                run_editor(&name, scope, &mut chat, &reader);
+                dirty = true;
+            }
+
+            if let Some(workflow) = state.pending_workflow_edit.take() {
+                run_workflow_editor(workflow, &mut chat, &reader);
+                dirty = true;
+            }
+
+            if let Some(text) = state.take_submission(chat.app(), &polled) {
+                if chat.app().busy() {
+                    if state.steer_while_busy(&text, chat.app()) {
+                        break;
+                    }
+                    dirty = true;
+                    continue;
+                }
+                match run_submission(
+                    &mut chat,
+                    &mut state,
+                    text,
+                    client,
+                    cfg,
+                    &updates_tx,
+                    &events,
+                    &updates,
+                    &mut context_alert,
+                )
+                .await?
+                {
+                    SubmissionResult::Continue => dirty = true,
+                    SubmissionResult::Quit => break,
+                }
+            }
+
+            if polled.agent_form_done {
+                // Save on the Done key press, so the confirmation is visible before
+                // the form goes away.
+                if let Some(agent) = chat.app().take_agent_form() {
+                    match agent_store_save(&agent) {
+                        Ok(()) => chat.info(format!(
+                            "Agent '{}' created with {} permission rule(s).",
+                            agent.name,
+                            agent.permissions.len()
+                        )),
+                        Err(error) => chat.error(format!(
+                            "Could not save agent '{}': {:#}",
+                            agent.name, error
+                        )),
+                    }
+                }
+                dirty = true;
+            }
+
+            {
+                let (session, api_key) = (chat.row().clone(), chat.key().to_string());
+                let app = chat.app();
+                dirty |= state.pump_generation(client, &session, api_key, app);
+            }
+
+            // A background shell finishes without any chat update, so the loop has to
+            // poll for it; `tick` reports whether reaping one changed the screen.
+            let model_jobs: Vec<_> = tools::list_background_jobs_for(&chat.row().id)
+                .into_iter()
+                .map(|job| tui::ManagedJobRow {
+                    id: job.id,
+                    kind: job.kind,
+                    label: job.label,
+                    command: job.command,
+                    status: job.status,
+                    log: job.log,
+                })
+                .collect();
             let app = chat.app();
-            dirty |= state.pump_generation(client, &session, api_key, app);
-        }
+            app.apply(Update::BackgroundJobs(model_jobs));
+            dirty |= app.tick();
 
-        // A background shell finishes without any chat update, so the loop has to
-        // poll for it; `tick` reports whether reaping one changed the screen.
-        let model_jobs: Vec<_> = tools::list_background_jobs_for(&chat.row().id)
-            .into_iter()
-            .map(|job| tui::ManagedJobRow {
-                id: job.id,
-                kind: job.kind,
-                label: job.label,
-                command: job.command,
-                status: job.status,
-                log: job.log,
-            })
-            .collect();
-        let app = chat.app();
-        app.apply(Update::BackgroundJobs(model_jobs));
-        dirty |= app.tick();
+            // Only the open shells panel needs periodic repaints: a running job
+            // can append output without sending an update. The shell count, form
+            // edits and form generation results are already covered above.
+            if chat.app().shell_picker().is_some() && chat.app().running_shells() > 0 {
+                dirty = true;
+            }
 
-        // Only the open shells panel needs periodic repaints: a running job
-        // can append output without sending an update. The shell count, form
-        // edits and form generation results are already covered above.
-        if chat.app().shell_picker().is_some() && chat.app().running_shells() > 0 {
-            dirty = true;
+            if dirty {
+                chat.repaint()?;
+                dirty = false;
+            }
+            tokio::time::sleep(Duration::from_millis(33)).await;
         }
-
-        if dirty {
-            chat.repaint()?;
-            dirty = false;
-        }
-        tokio::time::sleep(Duration::from_millis(33)).await;
+        Ok(())
     }
-    Ok(())
-    }.await;
+    .await;
 
     tools::set_background_job_listener(None);
     session::clear_background_jobs_for(chat.row());

@@ -85,6 +85,14 @@ So "send cheap exploration to a small model on another provider" is
 `subagent { task, agent: "explorer", provider: "local", model: "qwen3-4b" }`, and it
 needs no new agent file.
 
+Agents can also declare an ordered `fallbacks` list of provider/model pairs in their
+JSON definition. On retryable request failures, the child switches targets in order
+while preserving its session and tool history. An absent `fallbacks` field inherits
+the process-wide `[[fallback]]` entries from `.agents/config.toml`; an explicit empty
+list disables fallback for that agent. Provider credentials and protocol dialects are
+resolved from the saved provider configuration. The web dashboard exposes these
+ordered alternatives in the agent editor.
+
 The **host** is a trait (`chat::SubagentHost`) implemented in the binary, because the
 decision needs things `crates/chat` deliberately does not own: the provider table in
 `~/.agents/config.json`, the agent files in `~/.agents/agents/`, and API keys. The

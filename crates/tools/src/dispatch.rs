@@ -173,10 +173,15 @@ fn run_tool(name: &str, args: &Args) -> Result<String, ToolOutput> {
         "bash" => {
             let command = args.text("command")?;
             let query = args.text_or("query", "");
-            if args.value.get("background").is_some_and(|flag| flag.as_bool() != Some(false))
+            if args
+                .value
+                .get("background")
+                .is_some_and(|flag| flag.as_bool() != Some(false))
                 || args.value.get("log").is_some()
             {
-                return Err("bash: background jobs are disabled; use foreground Bash".to_string().into());
+                return Err("bash: background jobs are disabled; use foreground Bash"
+                    .to_string()
+                    .into());
             }
             let timeout = sandbox::command_timeout(args.positive("timeout_secs"));
             let report = background::run_bash_in(

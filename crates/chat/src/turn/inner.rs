@@ -21,6 +21,7 @@ pub(super) async fn run_turn_inner<'a>(
     tool_names: &'a [String],
     counter: Option<StepCounter>,
     init: bool,
+    turn_fallbacks: Option<&[FallbackTarget]>,
 ) -> Result<TurnReport> {
     let mut explore = init;
     let mut init_written = false;
@@ -260,7 +261,10 @@ pub(super) async fn run_turn_inner<'a>(
                     }
                     // A transient failure may be recoverable by switching to a fallback
                     // provider; a bad key or a wrong model on the next one would not help.
-                    let fallbacks = super::fallbacks();
+                    let fallbacks: &[FallbackTarget] = match turn_fallbacks {
+                        Some(fallbacks) => fallbacks,
+                        None => super::fallbacks(),
+                    };
                     if error.is_retryable() && fallback_index < fallbacks.len() {
                         let next = &fallbacks[fallback_index];
                         fallback_index += 1;
@@ -282,7 +286,9 @@ pub(super) async fn run_turn_inner<'a>(
                         // session keeping the old dialect would send an OpenAI body to an
                         // Anthropic URL.
                         session.dialect = next.dialect.as_str().to_string();
-                        active_api_key = next.api_key.clone();
+                        if !next.api_key.is_empty() {
+                            active_api_key = next.api_key.clone();
+                        }
                         if let Err(err) = store.update_provider(
                             &session.id,
                             &session.provider,
@@ -367,7 +373,9 @@ pub(super) async fn run_turn_inner<'a>(
         // collection as a regular call/result pair, not a synthetic user message.
         if msg.tool_calls.is_empty() && router.as_ref().is_some_and(|r| r.pending()) {
             msg.tool_calls.push(chat_protocol::ToolCall::function(
-                format!("goal_collect_{next_seq}"), "goal_wait", "{}".to_owned(),
+                format!("goal_collect_{next_seq}"),
+                "goal_wait",
+                "{}".to_owned(),
             ));
         }
         // Persist the assistant message exactly as it will be replayed.
@@ -443,9 +451,12 @@ pub(super) async fn run_turn_inner<'a>(
             observer.tool_call(&call.function.name, &call.function.arguments);
             let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
             let tool_name = call.function.name.clone();
-            let routed = router.is_some() && matches!(tool_name.as_str(), "goal_submit" | "goal_wait");
-            let unavailable = !exploring && !routed
-                && (!tool_names.contains(&tool_name) || ((init || router.is_some()) && tool_name == SUBAGENT_TOOL));
+            let routed =
+                router.is_some() && matches!(tool_name.as_str(), "goal_submit" | "goal_wait");
+            let unavailable = !exploring
+                && !routed
+                && (!tool_names.contains(&tool_name)
+                    || ((init || router.is_some()) && tool_name == SUBAGENT_TOOL));
             let init_write = init && tool_name == "write_file";
             let wrong_init_call = init_write
                 && (args.get("path").and_then(Value::as_str) != Some("AGENTS.md")
@@ -680,7 +691,7 @@ pub(super) async fn run_turn_inner<'a>(
                                 "permission denied by the user: {}",
                                 request.summary()
                             ))
-                        },
+                        }
                         Some(Approval::Project) => {
                             rules_widened = true;
                             // Both halves: the live rule lets this turn continue without
@@ -854,7 +865,11 @@ pub(super) async fn run_turn_inner<'a>(
             // tool returns a string, so the bytes travel out of band and the runner below
             // appends them as a user part: see `docs/images.md`.
             let (result, image, start_gate) = if routed {
-                let result = router.as_mut().unwrap().call(&tool_name, &args, cancel).await;
+                let result = router
+                    .as_mut()
+                    .unwrap()
+                    .call(&tool_name, &args, cancel)
+                    .await;
                 (result.map_err(|e| format!("{e:#}")), None, None)
             } else if delegated {
                 match Box::pin(delegate(
@@ -1206,8 +1221,5 @@ pub(super) async fn delegate(
         report.session_id,
         report.diagnostics.lines().next().unwrap_or_default(),
     ));
-    Ok(DelegateOutcome {
-        text,
-        gate: None,
-    })
+    Ok(DelegateOutcome { text, gate: None })
 }

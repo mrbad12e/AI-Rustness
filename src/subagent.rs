@@ -129,6 +129,47 @@ impl SubagentHost for HarnessSubagentHost {
                 .unwrap_or_default()
         };
         let model = self.model(request, &agent, parent);
+        let fallbacks = agent.fallbacks.as_ref().map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    let (base_url, api_key, dialect) = if entry.provider == parent.provider {
+                        (
+                            parent.base_url.clone(),
+                            String::new(),
+                            chat::Dialect::parse(&parent.dialect),
+                        )
+                    } else {
+                        let Some(provider) = self.config.get(&entry.provider) else {
+                            eprintln!(
+                                "subagent '{}': fallback provider '{}' is not configured; skipped",
+                                agent.name, entry.provider
+                            );
+                            return None;
+                        };
+                        (
+                            provider.base_url.clone(),
+                            provider.key.clone(),
+                            provider.dialect(),
+                        )
+                    };
+                    if entry.provider.trim().is_empty() || entry.model.trim().is_empty() {
+                        eprintln!(
+                            "subagent '{}': fallback provider/model must not be empty; skipped",
+                            agent.name
+                        );
+                        return None;
+                    }
+                    Some(chat::FallbackTarget {
+                        provider: entry.provider.clone(),
+                        base_url,
+                        model: entry.model.clone(),
+                        api_key,
+                        dialect,
+                    })
+                })
+                .collect()
+        });
         let permissions = bounded_rules(&parent.permissions, &agent.permissions, &parent.cwd);
 
         Ok(SubagentTarget {
@@ -136,6 +177,7 @@ impl SubagentHost for HarnessSubagentHost {
             base_url,
             api_key,
             model,
+            fallbacks,
             dialect,
             agent: agent.name,
             system_prompt: agent.system_prompt,

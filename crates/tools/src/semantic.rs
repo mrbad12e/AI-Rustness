@@ -101,7 +101,8 @@ struct EmbeddingDatum {
 /// Blocking because `execute_tool` is: it runs inside `spawn_blocking`, so a
 /// `reqwest::blocking` call is the right shape and an async one would need a runtime
 /// this crate deliberately does not depend on.
-fn embed_one(config: &SemanticConfig, text: &str) -> Result<Vec<f32>, String> {    let url = format!("{}/embeddings", config.base_url.trim_end_matches('/'));
+fn embed_one(config: &SemanticConfig, text: &str) -> Result<Vec<f32>, String> {
+    let url = format!("{}/embeddings", config.base_url.trim_end_matches('/'));
     let body = EmbeddingRequest {
         model: &config.model,
         input: &[text.to_string()],

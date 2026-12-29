@@ -54,10 +54,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         subagent::install();
         let providers = config::load_config()?;
         chat::router::worker(&path, |parent| {
-            let provider = providers.get(&parent.provider).ok_or_else(|| anyhow::anyhow!("router needs a saved provider"))?;
-            anyhow::ensure!(provider.base_url == parent.base_url, "saved provider endpoint differs from session");
+            let provider = providers
+                .get(&parent.provider)
+                .ok_or_else(|| anyhow::anyhow!("router needs a saved provider"))?;
+            anyhow::ensure!(
+                provider.base_url == parent.base_url,
+                "saved provider endpoint differs from session"
+            );
             Ok(provider.key.clone())
-        }).await?;
+        })
+        .await?;
         return Ok(());
     }
     let mut cli = match parse_args() {

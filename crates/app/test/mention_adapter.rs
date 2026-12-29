@@ -343,4 +343,3 @@ fn manifest_deny_survives_the_prepend_in_first_match_position() {
     );
     let _ = BTreeMap::<String, String>::new();
 }
-

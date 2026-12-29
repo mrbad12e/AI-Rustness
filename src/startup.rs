@@ -136,4 +136,3 @@ fn install_image_provider(config: &app::project::ProjectConfig) {
         setting.provider, setting.model, setting.size
     );
 }
-

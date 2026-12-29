@@ -117,7 +117,8 @@ mod tests {
 
     /// Cache key includes format name, schema, and strictness.
     #[test]
-    fn the_cache_key_covers_the_schema_and_the_strictness() {        let schema = json!({"type": "object"});
+    fn the_cache_key_covers_the_schema_and_the_strictness() {
+        let schema = json!({"type": "object"});
         let other = json!({"type": "array"});
         let strict = ResponseFormat::new("verdicts", schema.clone());
         assert_ne!(

@@ -18,7 +18,8 @@ async fn answering_allow_for_this_project_writes_the_setting_and_stops_asking() 
     // A directory outside the launch directory, requested through the same
     // "allow for this project" answer. The grant has no `Rule` representation,
     // so it exercises the `access` field in project settings.
-    let external = std::path::PathBuf::from("/var/tmp").join(format!("chat-external-{}", std::process::id()));
+    let external =
+        std::path::PathBuf::from("/var/tmp").join(format!("chat-external-{}", std::process::id()));
     let _external_cleanup = ScratchDir(external.clone());
     std::fs::create_dir_all(&external).unwrap();
     std::fs::write(external.join("visible.txt"), "visible").unwrap();

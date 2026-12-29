@@ -78,6 +78,7 @@ async fn batched_reads_keep_order_and_check_each_target() {
         &["read_file".into()],
         &CancelToken::default(),
         Some(crate::subagent::StepCounter::default()),
+        None,
     )
     .await
     .unwrap();
@@ -124,4 +125,3 @@ async fn batched_reads_keep_order_and_check_each_target() {
 }
 
 // ---------------------------------------------------------------- Anthropic
-

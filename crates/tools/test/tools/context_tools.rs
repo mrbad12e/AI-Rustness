@@ -8,9 +8,13 @@ fn an_empty_scoped_grant_snapshot_hides_ambient_grants() {
     sandbox::set_persistent_grants(vec![ambient]);
 
     let snapshot = sandbox::GrantSnapshot::default();
-    let (installed, (scoped_installed, scoped_persistent)) = sandbox::with_grant_scope(&snapshot, || {
-        (sandbox::access_grants(), sandbox::access_grants_with_persistence())
-    });
+    let (installed, (scoped_installed, scoped_persistent)) =
+        sandbox::with_grant_scope(&snapshot, || {
+            (
+                sandbox::access_grants(),
+                sandbox::access_grants_with_persistence(),
+            )
+        });
     assert!(installed.is_empty(), "{installed:?}");
     assert!(scoped_installed.is_empty(), "{scoped_installed:?}");
     assert!(scoped_persistent.is_empty(), "{scoped_persistent:?}");
@@ -84,7 +88,14 @@ fn concurrent_scopes_build_commands_with_disjoint_grants_and_keep_ambient_out() 
     if !base.is_dir() {
         return;
     }
-    let tag = format!("my-rust-harness-scope-{}-{}", process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let tag = format!(
+        "my-rust-harness-scope-{}-{}",
+        process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
     let own_a = base.join(format!("{tag}-a"));
     let own_b = base.join(format!("{tag}-b"));
     let ambient = base.join(format!("{tag}-ambient"));
@@ -157,11 +168,26 @@ fn concurrent_scopes_build_commands_with_disjoint_grants_and_keep_ambient_out() 
     let _ = first.join().expect("thread a");
     let _ = second.join().expect("thread b");
 
-    assert!(own_a.join("ok").exists(), "thread a could not write its own grant");
-    assert!(own_b.join("ok").exists(), "thread b could not write its own grant");
-    assert!(!own_a.join("cross").exists(), "thread b wrote into thread a's grant");
-    assert!(!own_b.join("cross").exists(), "thread a wrote into thread b's grant");
-    assert!(!ambient.join("ambient").exists(), "a scoped command used ambient grants");
+    assert!(
+        own_a.join("ok").exists(),
+        "thread a could not write its own grant"
+    );
+    assert!(
+        own_b.join("ok").exists(),
+        "thread b could not write its own grant"
+    );
+    assert!(
+        !own_a.join("cross").exists(),
+        "thread b wrote into thread a's grant"
+    );
+    assert!(
+        !own_b.join("cross").exists(),
+        "thread a wrote into thread b's grant"
+    );
+    assert!(
+        !ambient.join("ambient").exists(),
+        "a scoped command used ambient grants"
+    );
 
     sandbox::set_access_grants(Vec::new());
     sandbox::set_persistent_grants(Vec::new());
@@ -171,7 +197,14 @@ fn concurrent_scopes_build_commands_with_disjoint_grants_and_keep_ambient_out() 
 fn concurrent_scoped_identities_do_not_cross_todo_ownership() {
     use std::sync::{Arc, Barrier};
 
-    let tag = format!("owner-{}-{}", process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let tag = format!(
+        "owner-{}-{}",
+        process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
     let owner_a = format!("{tag}-a");
     let owner_b = format!("{tag}-b");
     let title_a = format!("scoped todo {tag} a");
@@ -200,16 +233,8 @@ fn concurrent_scoped_identities_do_not_cross_todo_ownership() {
     assert!(!listed_a.contains(&title_b), "{listed_a}");
     assert!(listed_b.contains(&title_b), "{listed_b}");
     assert!(!listed_b.contains(&title_a), "{listed_b}");
-    let _ = execute_tool_in(
-        "todo_clear",
-        &serde_json::json!({}),
-        &ctx_a,
-    );
-    let _ = execute_tool_in(
-        "todo_clear",
-        &serde_json::json!({}),
-        &ctx_b,
-    );
+    let _ = execute_tool_in("todo_clear", &serde_json::json!({}), &ctx_a);
+    let _ = execute_tool_in("todo_clear", &serde_json::json!({}), &ctx_b);
 }
 
 #[test]
@@ -260,7 +285,10 @@ fn tool_dispatch_uses_the_scoped_grants_not_the_ambient_registry() {
     });
     sandbox::set_access_grants(Vec::new());
     let past_workdir = execute_tool_in("bash", &args, &scoped).expect("scoped workdir");
-    assert!(!past_workdir.contains("outside the launch directory"), "{past_workdir}");
+    assert!(
+        !past_workdir.contains("outside the launch directory"),
+        "{past_workdir}"
+    );
 
     sandbox::set_access_grants(Vec::new());
     sandbox::set_persistent_grants(Vec::new());

@@ -335,7 +335,6 @@ fn serve_reset_before_any_delta(
     (format!("http://{address}"), hits)
 }
 
-
 /// Serves an OpenAI SSE stream whose first `fails` replies are a status-less
 /// provider error event, then one good streamed reply.
 ///
@@ -360,8 +359,7 @@ fn serve_stream_error_then_succeed(
     let address = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&hits);
-    let upstream_error =
-        "data: {\"error\":{\"message\":\"Upstream request failed\",\"type\":\"upstream_error\"}}\n\n";
+    let upstream_error = "data: {\"error\":{\"message\":\"Upstream request failed\",\"type\":\"upstream_error\"}}\n\n";
     let recovered = concat!(
         "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\n",
         "data: [DONE]\n\n"

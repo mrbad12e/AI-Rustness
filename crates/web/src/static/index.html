@@ -72,6 +72,13 @@
           </div>
           <p id="agent-model-hint" class="hint">Models are discovered from the selected provider. A saved model that is not currently listed stays available.</p>
         </div>
+        <fieldset class="field">
+          <legend>Fallbacks</legend>
+          <label><input id="agent-inherit-fallbacks" type="checkbox" checked> Inherit global fallback list</label>
+          <div id="agent-fallbacks" class="stack"></div>
+          <button id="agent-add-fallback" type="button">Add fallback</button>
+          <p class="hint">Ordered alternatives used after retryable provider failures.</p>
+        </fieldset>
         <div class="field">
           <label for="agent-system-prompt">System prompt</label>
           <textarea id="agent-system-prompt" name="system_prompt" rows="8"></textarea>

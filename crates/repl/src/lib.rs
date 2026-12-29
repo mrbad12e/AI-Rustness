@@ -1025,14 +1025,7 @@ pub async fn run_chat(
     chat::with_turn_mode(
         mode,
         run_chat_inner(
-            client,
-            session,
-            api_key,
-            cfg,
-            store,
-            options,
-            history,
-            next_seq,
+            client, session, api_key, cfg, store, options, history, next_seq,
         ),
     )
     .await

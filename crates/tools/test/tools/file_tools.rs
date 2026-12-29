@@ -91,7 +91,11 @@ fn read_file_clips_a_line_larger_than_the_whole_budget() {
 
     let result = read_file(path.to_str().expect("utf-8 path"), 1, None).expect("read");
     assert!(result.contains("(line 1 is clipped)"), "{}", result);
-    assert!(result.contains("distinctive substring with grep"), "{}", result);
+    assert!(
+        result.contains("distinctive substring with grep"),
+        "{}",
+        result
+    );
     assert!(result.chars().count() <= READ_MAX_CHARS + 500);
 }
 

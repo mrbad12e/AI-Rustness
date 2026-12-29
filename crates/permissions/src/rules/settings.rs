@@ -116,9 +116,21 @@ impl Settings {
 
     fn from_document(document: &Document) -> Self {
         Self {
-            deny: document.deny.iter().map(|spec| spec.with(Decision::Deny)).collect(),
-            ask: document.ask.iter().map(|spec| spec.with(Decision::Ask)).collect(),
-            allow: document.allow.iter().map(|spec| spec.with(Decision::Allow)).collect(),
+            deny: document
+                .deny
+                .iter()
+                .map(|spec| spec.with(Decision::Deny))
+                .collect(),
+            ask: document
+                .ask
+                .iter()
+                .map(|spec| spec.with(Decision::Ask))
+                .collect(),
+            allow: document
+                .allow
+                .iter()
+                .map(|spec| spec.with(Decision::Allow))
+                .collect(),
             access: document.access.clone(),
             warnings: Vec::new(),
         }
@@ -137,7 +149,11 @@ impl Document {
     }
 
     fn merge_access(&mut self, grant: &AccessGrant) {
-        match self.access.iter_mut().find(|existing| existing.path == grant.path) {
+        match self
+            .access
+            .iter_mut()
+            .find(|existing| existing.path == grant.path)
+        {
             Some(existing) => existing.write |= grant.write,
             None => self.access.push(grant.clone()),
         }

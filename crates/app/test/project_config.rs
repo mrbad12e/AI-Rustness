@@ -1,7 +1,10 @@
 //! Tests for `.agents/config.toml` (project and global).
 
 use crate::cost::{Price, PriceTable};
-use crate::project::{CONFIG_FILE, FallbackEntry, PermissionRule, ProjectConfig, context_windows, load, permission_rules};
+use crate::project::{
+    CONFIG_FILE, FallbackEntry, PermissionRule, ProjectConfig, context_windows, load,
+    permission_rules,
+};
 use std::path::{Path, PathBuf};
 
 /// A temp directory that removes itself, including when a test panics.

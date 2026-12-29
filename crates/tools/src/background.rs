@@ -332,7 +332,10 @@ impl Jobs {
 
 impl Jobs {
     fn for_owner(&self, owner: &str) -> Vec<&Job> {
-        self.entries.iter().filter(|job| job.owner == owner).collect()
+        self.entries
+            .iter()
+            .filter(|job| job.owner == owner)
+            .collect()
     }
 
     fn ids_for(&self, owner: &str) -> Vec<String> {
@@ -523,7 +526,11 @@ fn spawn_archiver(
     stderr: Arc<Mutex<Vec<u8>>>,
     readers: Arc<AtomicUsize>,
 ) -> bool {
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(log).ok();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .ok();
     let logged = file.is_some();
     let mut drain = move || {
         // Check EOF before draining: a reader can append its last bytes and exit
@@ -541,10 +548,12 @@ fn spawn_archiver(
         finished
     };
     if !drain() {
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(200));
-            if drain() {
-                break;
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                if drain() {
+                    break;
+                }
             }
         });
     }
@@ -661,7 +670,12 @@ pub fn run_bash_in(
             let log = job_log_path(&id);
             let logged = spawn_archiver(&log, stdout, stderr, readers);
             lock_jobs().entries.push(Job::adopted(
-                id.clone(), BackgroundOwnerGuard::current(), command.trim(), &log, child, started,
+                id.clone(),
+                BackgroundOwnerGuard::current(),
+                command.trim(),
+                &log,
+                child,
+                started,
             ));
             let mut report = format!(
                 "[tool result: bash] {}\n{}",
@@ -736,7 +750,9 @@ fn finished_report(output: Output) -> String {
 /// otherwise its next move is to call `bash` again and start the command twice.
 pub fn hand_off_message(id: &str, log: &str, logged: bool) -> String {
     let output = if logged {
-        format!("Use read_file to inspect output from before hand-off and subsequent output in {log}")
+        format!(
+            "Use read_file to inspect output from before hand-off and subsequent output in {log}"
+        )
     } else {
         format!("The log {log} could not be opened. Ask the user for the result.")
     };
@@ -770,9 +786,7 @@ fn output_sections(mut report: String, stdout: &str, stderr: &str, label: &str) 
 
 fn unknown_id_known(tool: &str, id: &str, known: &[String]) -> String {
     if known.is_empty() {
-        format!(
-            "{tool}: no job '{id}'; this session has no background jobs"
-        )
+        format!("{tool}: no job '{id}'; this session has no background jobs")
     } else {
         format!(
             "{tool}: no job '{id}' in this session; known ids: {}",

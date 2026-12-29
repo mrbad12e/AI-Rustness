@@ -1114,12 +1114,7 @@ pub fn run_command_with_timeout(
     timeout: Duration,
 ) -> io::Result<String> {
     let grants = current_grants().installed;
-    let cmd = SandboxedCommand::new_with_grants(
-        command,
-        args,
-        ResourceLimits::from_env(),
-        grants,
-    )?;
+    let cmd = SandboxedCommand::new_with_grants(command, args, ResourceLimits::from_env(), grants)?;
     cmd.with_timeout(timeout).run()
 }
 

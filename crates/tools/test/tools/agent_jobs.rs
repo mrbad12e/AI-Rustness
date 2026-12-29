@@ -77,7 +77,11 @@ fn agent_job_lifecycle_kill_and_stable_terminal_result() {
             .contains("no job")
     );
     // Cancellation requested before completion wins over a later success report.
-    complete_agent_job(&owner, &kill_id, outcome(AgentOutcomeKind::Completed, "late success"));
+    complete_agent_job(
+        &owner,
+        &kill_id,
+        outcome(AgentOutcomeKind::Completed, "late success"),
+    );
     let cancelled = kill_as(&owner, &kill_id).expect("stop cancelled");
     assert!(cancelled.contains("cancelled"), "{cancelled}");
     assert!(
@@ -89,14 +93,22 @@ fn agent_job_lifecycle_kill_and_stable_terminal_result() {
         cancelled,
         "killing a terminal job reports its existing outcome"
     );
-    complete_agent_job(&owner, &kill_id, outcome(AgentOutcomeKind::Failed, "duplicate"));
+    complete_agent_job(
+        &owner,
+        &kill_id,
+        outcome(AgentOutcomeKind::Failed, "duplicate"),
+    );
     assert_eq!(
         kill_as(&owner, &kill_id).expect("stop after duplicate"),
         cancelled,
         "duplicate terminal update must be ignored"
     );
 
-    complete_agent_job(&owner, &id, outcome(AgentOutcomeKind::Completed, "verified answer"));
+    complete_agent_job(
+        &owner,
+        &id,
+        outcome(AgentOutcomeKind::Completed, "verified answer"),
+    );
     let done = kill_as(&owner, &id).expect("stop terminal");
     assert!(done.contains("completed"), "{done}");
     assert!(done.contains("verified answer"), "{done}");
@@ -135,9 +147,21 @@ fn agent_quotas_count_reservations_and_release_failed_launches() {
     assert!(process_refused.contains("foreground"), "{process_refused}");
 
     complete_agent_job(&owner, &first, outcome(AgentOutcomeKind::Completed, "one"));
-    complete_agent_job(&owner, &replacement, outcome(AgentOutcomeKind::Completed, "two"));
-    complete_agent_job(&owner_b, &third, outcome(AgentOutcomeKind::Completed, "three"));
-    complete_agent_job(&owner_b, &fourth, outcome(AgentOutcomeKind::Completed, "four"));
+    complete_agent_job(
+        &owner,
+        &replacement,
+        outcome(AgentOutcomeKind::Completed, "two"),
+    );
+    complete_agent_job(
+        &owner_b,
+        &third,
+        outcome(AgentOutcomeKind::Completed, "three"),
+    );
+    complete_agent_job(
+        &owner_b,
+        &fourth,
+        outcome(AgentOutcomeKind::Completed, "four"),
+    );
     clear_background_session(&owner);
     clear_background_session(&owner_b);
     clear_background_session(&owner_c);
@@ -160,7 +184,11 @@ fn agent_terminal_notifications_ttl_and_eviction() {
     {
         let captured = messages.lock().unwrap();
         assert_eq!(captured.len(), 1, "{captured:?}");
-        assert!(captured[0].contains("Background agent job"), "{:?}", captured[0]);
+        assert!(
+            captured[0].contains("Background agent job"),
+            "{:?}",
+            captured[0]
+        );
         assert!(captured[0].contains(&id), "{:?}", captured[0]);
         assert!(captured[0].contains("completed"), "{:?}", captured[0]);
     }
@@ -175,28 +203,50 @@ fn agent_terminal_notifications_ttl_and_eviction() {
     let (expire_cancel, expired) = cancel_flag();
     let expiring = reserve_agent_job(&owner, "reviewer", expire_cancel).expect("reserve expiring");
     mark_agent_started(&owner, &expiring, "child-2");
-    crate::agent_jobs::test_backdate_started(&owner, &expiring, BACKGROUND_TTL + Duration::from_secs(1));
+    crate::agent_jobs::test_backdate_started(
+        &owner,
+        &expiring,
+        BACKGROUND_TTL + Duration::from_secs(1),
+    );
     let rows = list_background_jobs_for(&owner);
-    let row = rows.iter().find(|row| row.id == expiring).expect("expiring visible");
+    let row = rows
+        .iter()
+        .find(|row| row.id == expiring)
+        .expect("expiring visible");
     assert_eq!(row.status, "cancelling");
     assert!(expired.load(std::sync::atomic::Ordering::SeqCst));
-    complete_agent_job(&owner, &expiring, outcome(AgentOutcomeKind::Completed, "too late"));
+    complete_agent_job(
+        &owner,
+        &expiring,
+        outcome(AgentOutcomeKind::Completed, "too late"),
+    );
     let expired_report = kill_as(&owner, &expiring).expect("stop expired");
     assert!(expired_report.contains("cancelled"), "{expired_report}");
-    assert!(expired_report.contains("cancelled: cancellation was requested"), "{expired_report}");
+    assert!(
+        expired_report.contains("cancelled: cancellation was requested"),
+        "{expired_report}"
+    );
 
     // Terminal TTL removes the retained report; stopping then returns not found.
     let terminal_expired = unique_owner("terminal-ttl");
     let (cancel_t, _) = cancel_flag();
     let gone = reserve_agent_job(&terminal_expired, "explorer", cancel_t).expect("reserve ttl");
-    complete_agent_job(&terminal_expired, &gone, outcome(AgentOutcomeKind::Completed, "old"));
+    complete_agent_job(
+        &terminal_expired,
+        &gone,
+        outcome(AgentOutcomeKind::Completed, "old"),
+    );
     crate::agent_jobs::test_backdate_terminal(
         &terminal_expired,
         &gone,
         AGENT_TERMINAL_TTL + Duration::from_secs(1),
     );
     assert!(list_background_jobs_for(&terminal_expired).is_empty());
-    assert!(kill_as(&terminal_expired, &gone).unwrap_err().contains("no job"));
+    assert!(
+        kill_as(&terminal_expired, &gone)
+            .unwrap_err()
+            .contains("no job")
+    );
     clear_background_session(&terminal_expired);
 
     // Retention cap keeps the newest eight terminal results and evicts oldest first.
@@ -258,13 +308,25 @@ fn clearing_an_owner_cancels_hides_and_keeps_other_owners() {
             .contains("limit 2")
     );
     // A late terminal update cannot recreate a cleared entry or notify about it.
-    complete_agent_job(&owner, &a, outcome(AgentOutcomeKind::Completed, "late hidden"));
+    complete_agent_job(
+        &owner,
+        &a,
+        outcome(AgentOutcomeKind::Completed, "late hidden"),
+    );
     assert!(list_background_jobs_for(&owner).is_empty());
     assert!(messages.lock().unwrap().iter().all(|m| !m.contains(&a)));
-    complete_agent_job(&owner, &b, outcome(AgentOutcomeKind::Completed, "late hidden b"));
+    complete_agent_job(
+        &owner,
+        &b,
+        outcome(AgentOutcomeKind::Completed, "late hidden b"),
+    );
     assert!(list_background_jobs_for(&owner).is_empty());
     // The other owner still completes and notifies normally.
-    complete_agent_job(&other, &o, outcome(AgentOutcomeKind::Completed, "other done"));
+    complete_agent_job(
+        &other,
+        &o,
+        outcome(AgentOutcomeKind::Completed, "other done"),
+    );
     let final_other = kill_as(&other, &o).expect("other terminal");
     assert!(final_other.contains("other done"), "{final_other}");
     assert_eq!(messages.lock().unwrap().len(), 1);
@@ -285,16 +347,26 @@ fn shell_listing_carries_kind_and_stays_separate_from_agent_quotas() {
     let (cancel, _) = cancel_flag();
     let first = reserve_agent_job(&owner, "explorer", Arc::clone(&cancel)).expect("agent one");
     let second = reserve_agent_job(&owner, "explorer", Arc::clone(&cancel)).expect("agent two");
-    let _ = reserve_agent_job(&owner, "explorer", Arc::clone(&cancel))
-        .expect_err("owner agent cap");
+    let _ =
+        reserve_agent_job(&owner, "explorer", Arc::clone(&cancel)).expect_err("owner agent cap");
     let shell_id = hand_off_shell(&owner, "sleep 10", "").id;
     assert!(kill_as(&other, &shell_id).unwrap_err().contains("no job"));
     let rows = list_background_jobs_for(&owner);
-    assert!(rows.iter().any(|row| row.kind == "shell" && row.id == shell_id));
-    assert!(rows.iter().any(|row| row.kind == "agent" && row.id == first));
+    assert!(
+        rows.iter()
+            .any(|row| row.kind == "shell" && row.id == shell_id)
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.kind == "agent" && row.id == first)
+    );
     assert!(list_background_jobs_for(&other).is_empty());
     assert!(kill_as(&owner, &shell_id).unwrap().contains("killed"));
-    assert!(list_background_jobs_for(&owner).iter().any(|row| row.id == shell_id && row.status == "killed"));
+    assert!(
+        list_background_jobs_for(&owner)
+            .iter()
+            .any(|row| row.id == shell_id && row.status == "killed")
+    );
     complete_agent_job(&owner, &first, outcome(AgentOutcomeKind::Completed, "a"));
     complete_agent_job(&owner, &second, outcome(AgentOutcomeKind::Completed, "b"));
     clear_background_session(&owner);

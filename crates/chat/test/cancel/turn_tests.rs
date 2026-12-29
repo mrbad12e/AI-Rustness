@@ -191,6 +191,7 @@ async fn an_unoffered_tool_call_is_rejected_and_persisted() {
         &["list_dir".to_string()],
         &cancel,
         None,
+        None,
     )
     .await
     .expect("an unoffered tool is a tool error, not a turn error");

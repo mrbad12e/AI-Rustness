@@ -319,7 +319,8 @@ fn worker_run(
         // Fail closed: a background worker has no human to ask, so any permission rule
         // that would need approval is denied.
         let mut deny = permissions::DenyApprover;
-        let mut on_session = |session_id: &str| tools::mark_agent_started(owner, job_id, session_id);
+        let mut on_session =
+            |session_id: &str| tools::mark_agent_started(owner, job_id, session_id);
         let result = run_prepared(
             &client,
             prepared,

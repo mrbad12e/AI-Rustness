@@ -24,6 +24,10 @@ pub struct Agent {
     pub model: Option<String>,
     /// Preferred provider; `None` keeps the session's current provider.
     pub provider: Option<String>,
+    /// Ordered provider/model alternatives used after retryable request failures.
+    /// `None` inherits the process-wide fallback list; `Some([])` disables it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallbacks: Option<Vec<super::AgentFallback>>,
     /// Shown in `/agents`.
     pub description: String,
     /// Deny-by-default; agent files that predate the field get an empty list.
@@ -48,6 +52,7 @@ impl Agent {
             system_prompt: system_prompt.to_string(),
             model: None,
             provider: None,
+            fallbacks: None,
             description: description.to_string(),
             permissions: Vec::new(),
             thinking: None,

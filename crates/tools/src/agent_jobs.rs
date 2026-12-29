@@ -130,10 +130,7 @@ impl AgentJobs {
     }
 
     fn active_total(&self) -> usize {
-        self.jobs
-            .iter()
-            .filter(|job| job.state.is_active())
-            .count()
+        self.jobs.iter().filter(|job| job.state.is_active()).count()
     }
 
     fn find_mut(&mut self, owner: &str, id: &str) -> Option<&mut AgentJob> {
@@ -365,9 +362,9 @@ pub fn reserve_agent_job(owner: &str, label: &str, cancel: AgentCancel) -> Resul
 /// failed before the worker was released).
 pub fn release_agent_reservation(owner: &str, id: &str) {
     let mut agents = lock_agents();
-    agents.jobs.retain(|job| {
-        !(job.owner == owner && job.id == id && job.state == AgentState::Starting)
-    });
+    agents
+        .jobs
+        .retain(|job| !(job.owner == owner && job.id == id && job.state == AgentState::Starting));
 }
 
 /// Publishes the child session id once the worker has opened the database and
@@ -460,7 +457,9 @@ pub fn complete_agent_job(owner: &str, id: &str, outcome: AgentOutcome) {
         }
         // The mutable borrow of the entry above has ended before any sweep runs.
         if hidden {
-            agents.jobs.retain(|job| !(job.owner == owner && job.id == id));
+            agents
+                .jobs
+                .retain(|job| !(job.owner == owner && job.id == id));
         } else {
             agents.evict_terminals(now);
             messages = pending_messages(&mut agents);

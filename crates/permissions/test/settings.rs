@@ -143,7 +143,11 @@ fn record_allowance_preserves_existing_settings_and_dedupes() {
         1,
         "a repeated answer must not duplicate the entry: {written}"
     );
-    assert!(std::fs::read_to_string(path_for(&dir)).unwrap().contains("gradle"));
+    assert!(
+        std::fs::read_to_string(path_for(&dir))
+            .unwrap()
+            .contains("gradle")
+    );
 }
 
 #[test]
@@ -154,10 +158,7 @@ fn record_allowance_refuses_to_clobber_a_malformed_file() {
     let error = record_allowance(&dir, &ActionKind::RunCommand, "bun").unwrap_err();
     assert!(error.contains("json"), "{error}");
     // The user's file is untouched rather than overwritten.
-    assert_eq!(
-        std::fs::read_to_string(path_for(&dir)).unwrap(),
-        "{ broken"
-    );
+    assert_eq!(std::fs::read_to_string(path_for(&dir)).unwrap(), "{ broken");
 }
 
 #[test]
@@ -203,6 +204,4 @@ fn record_access_grant_round_trips_and_widens_by_path() {
         loaded.access[0].write,
         "the write answer must widen the read grant"
     );
-
-
 }

@@ -61,7 +61,10 @@ fn cache_action_is_bold_and_separate_from_its_disclosure() {
     });
     for width in [60, 80, 100] {
         let screen = draw_screen(&mut app, width, 24);
-        assert!(screen.contains("\x1b[1m[c] allow once + reuse Tectonic cache"), "{screen}");
+        assert!(
+            screen.contains("\x1b[1m[c] allow once + reuse Tectonic cache"),
+            "{screen}"
+        );
         assert!(row_of(&screen, "ALL projects:") > row_of(&screen, "[c] allow once"));
         assert!(row_of(&screen, "[n] deny") > row_of(&screen, "ALL projects:"));
     }

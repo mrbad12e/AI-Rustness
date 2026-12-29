@@ -39,7 +39,7 @@ pub use state::*;
 /// A resolved fallback target to switch to when the primary provider fails after
 /// exhausting its retries. Built by the caller from the config's `[[fallback]]`
 /// entries, so the turn loop need not know the credential format.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FallbackTarget {
     /// Provider name, for display and for persisting the switch on the session.
     pub provider: String,
@@ -133,6 +133,7 @@ pub async fn run_turn(
         // tool-call budget.
         None,
         false,
+        None,
     )
     .await
 }
@@ -186,6 +187,7 @@ pub async fn run_init_turn(
         &available,
         None,
         true,
+        None,
     )
     .await
 }
@@ -210,6 +212,7 @@ pub async fn run_turn_with<'a>(
     tool_names: &'a [String],
     cancel: &'a CancelToken,
     counter: Option<StepCounter>,
+    fallbacks: Option<&'a [FallbackTarget]>,
 ) -> Result<TurnReport> {
     Box::pin(run_turn_inner(
         client,
@@ -226,6 +229,7 @@ pub async fn run_turn_with<'a>(
         tool_names,
         counter,
         false,
+        fallbacks,
     ))
     .await
 }

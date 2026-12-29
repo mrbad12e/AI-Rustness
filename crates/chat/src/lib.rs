@@ -5,7 +5,6 @@
 //! not a per-request guess: a resumed session must speak the protocol it was
 //! created with.
 
-pub mod router;
 mod background;
 pub mod cache;
 mod cancel;
@@ -17,6 +16,7 @@ pub mod http;
 mod observer;
 mod responses;
 pub mod retry;
+pub mod router;
 mod stream;
 pub mod subagent;
 mod tool_guidance;
@@ -76,12 +76,12 @@ pub fn turn_mode() -> TurnMode {
 }
 
 pub use cancel::CancelToken;
-pub use dialect::anthropic::API_VERSION as ANTHROPIC_API_VERSION;
 pub use chat_protocol::{
     ChatMessage, ChatObserver, Dialect, FunctionCall, ResponseFormat, Role, SessionOptions,
     SubagentEvent, SubagentInfo, ThinkingKwargs, TokenUsage, ToolCall, UsageTotals,
 };
 pub use complete::complete;
+pub use dialect::anthropic::API_VERSION as ANTHROPIC_API_VERSION;
 pub use history::{
     PromptParts, compose_system_prompt, history_from_session, history_from_stored, initial_history,
     launch_dir, with_launch_dir,

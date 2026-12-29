@@ -4,7 +4,10 @@ use std::time::{Duration, Instant};
 fn wait_for_exit(id: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let job = list_background_jobs_for("").into_iter().find(|row| row.id == id).unwrap();
+        let job = list_background_jobs_for("")
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap();
         if job.status != "running" {
             assert_eq!(job.status, "exited 0");
             return;
@@ -22,7 +25,10 @@ fn wait_for_log(path: &str, expected: &str) -> String {
         if text.contains(expected) {
             return text;
         }
-        assert!(Instant::now() < deadline, "missing {expected:?} in {text:?}");
+        assert!(
+            Instant::now() < deadline,
+            "missing {expected:?} in {text:?}"
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -110,7 +116,11 @@ fn agent_background_tools_are_absent_and_stale_calls_are_refused() {
         serde_json::json!({"command":"true", "background":"true"}),
         serde_json::json!({"command":"true", "log":"/tmp/disabled.log"}),
     ] {
-        assert!(execute_tool("bash", &args).unwrap_err().contains("disabled"));
+        assert!(
+            execute_tool("bash", &args)
+                .unwrap_err()
+                .contains("disabled")
+        );
     }
 }
 
@@ -335,9 +345,12 @@ fn an_adopted_command_writes_the_log_its_report_names() {
     assert!(named.contains(&id), "{named}");
     wait_for_exit(&id);
     let written = wait_for_log(&named, "line-8");
-    assert_eq!(written.lines().collect::<Vec<_>>(), [
-        "line-1", "line-2", "line-3", "line-4", "line-5", "line-6", "line-7", "line-8",
-    ]);
+    assert_eq!(
+        written.lines().collect::<Vec<_>>(),
+        [
+            "line-1", "line-2", "line-3", "line-4", "line-5", "line-6", "line-7", "line-8",
+        ]
+    );
 
     clear_background_session("");
 }

@@ -160,7 +160,29 @@ fn loads_agents_saved_before_permissions_existed() -> Result<()> {
     let store = temp.store();
     let agent = store.get("legacy")?.expect("legacy agent should load");
     assert!(agent.permissions.is_empty());
+    assert!(agent.fallbacks.is_none());
     assert_eq!(store.list()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn agent_fallbacks_round_trip_in_order() -> Result<()> {
+    let temp = TempDir::new("fallbacks");
+    let store = temp.store();
+    let mut agent = Agent::new("explorer", "Explore.", "Explore code")?;
+    agent.fallbacks = Some(vec![
+        crate::AgentFallback {
+            provider: "one".into(),
+            model: "model-a".into(),
+        },
+        crate::AgentFallback {
+            provider: "two".into(),
+            model: "model-b".into(),
+        },
+    ]);
+    store.save(&agent)?;
+    let loaded = store.get("explorer")?.expect("agent should load");
+    assert_eq!(loaded.fallbacks, agent.fallbacks);
     Ok(())
 }
 
@@ -173,6 +195,7 @@ fn save_rejects_invalid_names() -> Result<()> {
         system_prompt: "Nope.".to_string(),
         model: None,
         provider: None,
+        fallbacks: None,
         description: String::new(),
         permissions: Vec::new(),
         thinking: None,
