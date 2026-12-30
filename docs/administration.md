@@ -17,10 +17,6 @@ design; the code is `crates/permissions/src/admin.rs` (types and the rules),
 | 2 — extended sandbox access | `request_access` | the user, stored as a session or project grant |
 | 3 — administrative requests | `request_admin` | the user, **not stored at all** |
 
-Approval at one level says nothing about another. In particular an unrestricted
-session (an empty permission list) still cannot obtain level 3: the check is
-separate from the policy and runs first.
-
 ## Privacy, in one paragraph
 
 Administration level 3 lets the model request a privileged *outcome*, never
