@@ -268,6 +268,8 @@ sandbox described below:
   model can override it per call with `timeout_secs`, clamped to 1–3600 s
   (`command_timeout`), so a long build does not need a harness change;
 - **stdin closed**, so a tool can never consume the harness's terminal input;
+- pressing Esc cancels a running command and kills its process tree; use Ctrl-B to
+  keep a long command running as a managed background job;
 - output clipped at 40k chars.
 
 Each `bash` call uses a fresh shell. `workdir` applies only to that call. A timeout

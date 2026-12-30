@@ -111,7 +111,7 @@ or collapse state must call `invalidate_layout()`; compare cached and uncached r
 in tests. A thinking-section collapse/expand choice is carried forward to later reasoning
 blocks in the same conversation, including blocks created after steering. Avoid enabling
 any-motion mouse tracking. Ctrl-] toggles the most recent collapsible transcript entry;
-Ctrl-O shows or hides tool output. Esc requests cancellation and Ctrl-B manages user background shells.
+Ctrl-O shows or hides tool output. Esc requests cancellation and kills an in-flight `bash` command; Ctrl-B manages user background shells and preserves a running command.
 A plain drag over the main transcript selects and copies on release through OSC 52
 (`app::selection`, `terminal::write_clipboard`); the TUI snapshots the drawn rows while
 the drag is active so streaming does not move the selection. Shift-drag stays the

@@ -1,4 +1,6 @@
 use super::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 fn wait_for_exit(id: &str) {
@@ -77,6 +79,33 @@ fn completion_listener_is_notified_once_after_job_exit() {
 }
 /// The `bash` timeout error reports both streams and names the recovery. It used
 /// to discard stdout entirely and give the model nothing to act on.
+#[test]
+fn bash_cancellation_kills_the_process_tree() {
+    let _guard = background_guard();
+    if !sandbox_available() {
+        return;
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let command = SandboxedCommand::new("bash", &["-c", "sleep 30"])
+        .expect("build command")
+        .with_timeout(Duration::from_secs(30));
+    let mut command = command;
+    let cancel_for_wait = Arc::clone(&cancel);
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        cancel_for_wait.store(true, Ordering::SeqCst);
+    });
+    let ended = command
+        .run_or_hand_off_with_cancel(
+            Instant::now() + Duration::from_secs(30),
+            || false,
+            || cancel.load(Ordering::SeqCst),
+        )
+        .expect("cancelled command");
+    trigger.join().expect("cancellation trigger");
+    assert!(matches!(ended, sandbox::Ended::Cancelled(_)));
+}
+
 #[test]
 fn bash_timeout_reports_stdout_and_the_recovery() {
     let command = SandboxedCommand::new(

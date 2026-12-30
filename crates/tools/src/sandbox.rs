@@ -251,6 +251,8 @@ fn poll_interval(waited: Duration) -> Duration {
 pub enum Ended {
     /// The command exited (successfully or not); the status is in the `Output`.
     Finished(Output),
+    /// The user cancelled the call. The process tree was killed and the output collected.
+    Cancelled(Output),
     /// Whoever was waiting walked away. **The child is still running** — this is the
     /// difference between a hand-off and a timeout, so nothing here kills it.
     ///
@@ -273,7 +275,7 @@ impl Ended {
     /// hand-off. Returns `None` when the command is still running.
     pub fn into_finished(self) -> Option<Output> {
         match self {
-            Self::Finished(output) => Some(output),
+            Self::Finished(output) | Self::Cancelled(output) => Some(output),
             Self::HandedOff { mut child, .. } => {
                 // The caller has nowhere to put a live child, and dropping it would
                 // leak a process group that references only the harness. Killing it
@@ -753,6 +755,7 @@ impl SandboxedCommand {
             // is the deadline — and a caller that cannot act on a live child must not
             // leak one. This is the old timeout path: kill the group, let the readers
             // hit EOF, then report both tails.
+            Ended::Cancelled(output) => Ok(output),
             Ended::HandedOff {
                 mut child,
                 stdout,
@@ -789,6 +792,16 @@ impl SandboxedCommand {
         deadline: Instant,
         hand_off: impl Fn() -> bool,
     ) -> io::Result<Ended> {
+        self.run_or_hand_off_with_cancel(deadline, hand_off, || false)
+    }
+
+    /// Runs a command while allowing the caller to cancel and kill it.
+    pub fn run_or_hand_off_with_cancel(
+        &mut self,
+        deadline: Instant,
+        hand_off: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<Ended> {
         let mut spawned = self.spawn_output()?;
         let (stdout, stderr, readers) = (
             spawned.stdout.clone(),
@@ -811,6 +824,18 @@ impl SandboxedCommand {
                     stderr: take_buffer(&stderr),
                 };
                 return Ok(Ended::Finished(output));
+            }
+            if cancelled() {
+                spawned.kill();
+                drain(&readers);
+                return Ok(Ended::Cancelled(Output {
+                    status: spawned
+                        .child
+                        .try_wait()?
+                        .expect("killed child must have exited"),
+                    stdout: take_buffer(&stdout),
+                    stderr: take_buffer(&stderr),
+                }));
             }
             if hand_off() || Instant::now() >= deadline {
                 return Ok(Ended::HandedOff {

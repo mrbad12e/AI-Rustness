@@ -631,12 +631,16 @@ pub fn run_bash_in(
         sandboxed.set_workdir(std::path::Path::new(&workdir));
     }
 
-    let ended = sandboxed.run_or_hand_off(deadline, || {
-        if hand_off_requested(epoch) {
-            return true;
-        }
-        escalate_after.is_some_and(|window| started.elapsed() >= window)
-    });
+    let ended = sandboxed.run_or_hand_off_with_cancel(
+        deadline,
+        || {
+            if hand_off_requested(epoch) {
+                return true;
+            }
+            escalate_after.is_some_and(|window| started.elapsed() >= window)
+        },
+        crate::context::cancellation_requested,
+    );
     // Whatever happened, this request is spent: leaving it recorded would hand the
     // *next* `bash` call to the background before it had started. Cleared before the
     // in-flight count drops, so there is no instant where a request looks
@@ -646,7 +650,7 @@ pub fn run_bash_in(
     drop(_in_flight);
 
     match ended {
-        Ok(sandbox::Ended::Finished(output)) => {
+        Ok(sandbox::Ended::Finished(output)) | Ok(sandbox::Ended::Cancelled(output)) => {
             let failed = !output.status.success();
             let report = finished_report(output);
             if failed {

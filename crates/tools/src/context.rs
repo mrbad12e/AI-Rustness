@@ -1,4 +1,6 @@
 use serde_json::Value;
+use std::cell::RefCell;
+use std::sync::Arc;
 
 use crate::background::with_background_owner;
 use crate::decisions::with_decision_owner;
@@ -7,12 +9,29 @@ use crate::knowledge::with_note_scope;
 use crate::sandbox::{GrantSnapshot, with_grant_scope};
 use crate::todos::with_todo_owner;
 
+pub type ToolCancel = Arc<dyn Fn() -> bool + Send + Sync>;
+
+thread_local! {
+    static TOOL_CANCEL: RefCell<Option<ToolCancel>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn cancellation_requested() -> bool {
+    TOOL_CANCEL.with(|cell| cell.borrow().as_ref().is_some_and(|cancel| cancel()))
+}
+
+fn with_cancellation<R>(cancel: Option<ToolCancel>, body: impl FnOnce() -> R) -> R {
+    let previous = TOOL_CANCEL.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), cancel));
+    let result = body();
+    TOOL_CANCEL.with(|cell| *cell.borrow_mut() = previous);
+    result
+}
+
 /// Explicit inputs for one tool call: the grants and the identity it runs under.
 ///
 /// Built by the caller for one turn from that turn's own session. `None` (or an
 /// empty grant list) means the call has no such identity; it never falls back to
 /// another turn's process-wide grants or owner.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct ToolContext {
     /// Directory grants in force for the call, plus the subset that outlives the turn.
     pub grants: GrantSnapshot,
@@ -22,6 +41,8 @@ pub struct ToolContext {
     pub label: Option<String>,
     /// Root session id that scopes shared notes. Not the job owner.
     pub note_run: Option<String>,
+    /// Cancellation predicate for interruptible tools.
+    pub cancel: Option<ToolCancel>,
 }
 
 impl ToolContext {
@@ -50,7 +71,9 @@ pub fn execute_tool_in(name: &str, args: &Value, context: &ToolContext) -> Resul
         with_background_owner(context.owner.as_deref(), || {
             with_decision_owner(context.owner.as_deref(), context.label.as_deref(), || {
                 with_todo_owner(context.owner.as_deref(), context.label.as_deref(), || {
-                    with_note_scope(context.note_run.as_deref(), || execute_tool(name, args))
+                    with_note_scope(context.note_run.as_deref(), || {
+                        with_cancellation(context.cancel.clone(), || execute_tool(name, args))
+                    })
                 })
             })
         })

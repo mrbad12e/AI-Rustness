@@ -1,4 +1,5 @@
 use chat_protocol::{Dialect, Role};
+use std::sync::Arc;
 
 use crate::dialect;
 use crate::stream::send_request;
@@ -948,6 +949,10 @@ pub(super) async fn run_turn_inner<'a>(
                     owner: Some(todo_owner.clone()),
                     label: Some(todo_label.clone()),
                     note_run: Some(note_run.clone()),
+                    cancel: Some(Arc::new({
+                        let cancel = cancel.clone();
+                        move || cancel.is_cancelled()
+                    })),
                 };
                 match tokio::task::spawn_blocking(move || {
                     let result = tools::execute_tool_in(&name, &args, &context);
