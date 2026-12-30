@@ -1,8 +1,27 @@
 # `/cost` and `.agents/config.toml`
 
-Two features that share one theme: the harness should be able to tell you what it
-has spent, and a repository should be able to say how it wants to be worked on
-without editing anyone's global state.
+**Status: implemented.** Two features that share one theme: the harness should be
+able to tell you what it has spent, and a repository should be able to say how
+it wants to be worked on without editing anyone's global state.
+
+## At a glance
+
+| You want to… | Use |
+| --- | --- |
+| See this session's spend | `/cost` |
+| See every request in this database | `/cost total` |
+| See the price table in effect | `/cost prices` |
+| Pin a model or price table | `.agents/config.toml` |
+
+## Privacy, in one paragraph
+
+`/cost` reports token usage recorded per request in `usage_events`. The money
+half is arithmetic over a price table **you supply** — there is no built-in
+price list, because a wrong price baked into the binary looks authoritative.
+Without a table the report still shows exact tokens and says which models it
+could not price. API keys stay in `~/.agents/credential/config.json`, never in
+this file.
+
 
 ## What `/cost` reports, and what it cannot
 
@@ -119,8 +138,7 @@ Sub-agents inherit the current thinking switch and level, even when changing
 models. The `subagent` tool can override both for one delegation, for example
 `{"task":"Summarize the tests", "effort":"low"}`.
 
-OpenAI-compatible chat requests use [model-specific reasoning adapters](providers.md#chat-completions-reasoning-adapters).
-Some templates support only an on/off switch. Unknown models keep the legacy
+OpenAI-compatible chat requests use model-specific reasoning adapters. Some templates support only an on/off switch. Unknown models keep the legacy
 request format. Anthropic and Gemini 2.5 use provider-specific thinking budgets;
 Gemini 3+ uses discrete thinking levels. These are not time limits. Models may
 ignore, clamp, or reject a level or require reasoning even when off. Use `default`

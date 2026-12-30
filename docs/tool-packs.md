@@ -1,6 +1,8 @@
 # Built-in command packs: `basic-cmd` and `system-cmd`
 
-A design plan for making routine shell commands less interruptive without weakening the command policy or sandbox.
+**Status: proposal.** A design plan for making routine shell commands less
+interruptive without weakening the command policy or sandbox. Nothing described
+here is guaranteed to ship; the contents are the current design thinking.
 
 ## Decision
 

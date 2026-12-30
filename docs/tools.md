@@ -1,10 +1,31 @@
 # Tools
 
-What the model can actually *do*: the tool registry, the built-in tools, the
-sandbox that confines them, and the process-wide knobs they read.
+**Status: implemented.** What the model can actually *do*: the tool registry,
+the built-in tools, the sandbox that confines them, and the process-wide knobs
+they read.
 
 Companion document: [`permissions.md`](permissions.md) — what the tools are
 *allowed* to do. This one is about the tools themselves.
+
+## At a glance
+
+| You want to… | Look at |
+| --- | --- |
+| See every tool the model may call | [The catalog](#the-catalog) |
+| Add a new tool | [Adding a tool](#adding-a-tool) |
+| Understand `bash` confinement | [The sandbox](#the-sandbox) |
+| Give a command access to another directory | [`request_access`](#request_access-and-directory-grants) |
+| Know why output was cut off | [Output clipping](#output-clipping) |
+| Know why a tool said "no database configured" | [The three process-wide knobs](#the-three-process-wide-knobs) |
+
+### Privacy and permissions, in one paragraph
+
+`crates/tools` enforces no permissions — it is told to run something and runs it.
+The gate is upstream in `chat::run_turn` (see [`permissions.md`](permissions.md)).
+A tool is only callable if it is in `tools()`, because that slice is copied
+verbatim into the model's API request. Directory grants (`request_access`) and
+permission rules are separate from what the tools themselves do.
+
 
 ## Tool selection and diagnostics
 

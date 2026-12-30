@@ -1,11 +1,34 @@
 # Administration requests
 
-The agent can ask the user to perform a system administration operation — install
-a missing development package, restart a service — and it never holds
-administrative authority itself. This page is the design; the code is
-`crates/permissions/src/admin.rs` (types and the rules), `crates/chat/src/turn/admin.rs`
-(the turn loop's handling), `crates/tools/src/admin.rs` (the process-wide
-settings) and `crates/app/src/admin.rs` (the config reader and `/admin`).
+**Status: implemented.** The agent can ask the user to perform a system
+administration operation — install a missing development package, restart a
+service — and it never holds administrative authority itself. This page is the
+design; the code is `crates/permissions/src/admin.rs` (types and the rules),
+`crates/chat/src/turn/admin.rs` (the turn loop's handling),
+`crates/tools/src/admin.rs` (the process-wide settings) and
+`crates/app/src/admin.rs` (the config reader and `/admin`).
+
+## At a glance
+
+| Level | Tools | Decided by |
+| --- | --- | --- |
+| 0 — ordinary tools | `read_file`, `grep`, `find_files`, knowledge tools | the permission policy |
+| 1 — sandboxed execution | `bash`, `background_exec` | the policy, enforced by bwrap/Landlock/sandbox-exec |
+| 2 — extended sandbox access | `request_access` | the user, stored as a session or project grant |
+| 3 — administrative requests | `request_admin` | the user, **not stored at all** |
+
+Approval at one level says nothing about another. In particular an unrestricted
+session (an empty permission list) still cannot obtain level 3: the check is
+separate from the policy and runs first.
+
+## Privacy, in one paragraph
+
+Administration level 3 lets the model request a privileged *outcome*, never
+privileged *execution*. There is no `sudo` passthrough and no field that could
+carry a shell line. The model names an operation and a target; in manual mode
+the user decides whether to act and does it in their own terminal. No password
+reaches the transcript or SQLite, and nothing is stored.
+
 
 ## The idea in one sentence
 

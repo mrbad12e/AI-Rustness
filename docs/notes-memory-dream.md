@@ -1,8 +1,40 @@
 # Notes, Memory, and `/dream`
 
-A practical guide to the three knowledge layers. Read this if you are unsure
-which one to use, what the commands actually do, or why an agent "forgot"
-something.
+**Status: implemented.** A practical guide to the three knowledge layers. Read
+this if you are unsure which one to use, what the commands actually do, or why
+an agent "forgot" something.
+
+## At a glance
+
+| You want to… | Use | Who triggers it |
+| --- | --- | --- |
+| A fact available in **every** future session, automatically | **memory** (`memory_add`, `/memory`, or edit the file) | you or the model |
+| Jot something down now and decide later whether it matters | **note** (`note_add`) | usually the model |
+| Turn a pile of notes into a few durable memories | **`/dream`** | you |
+| Shrink, merge, correct, or prune memory | **`/memorize <task>`** | you |
+| Reset context but leave a file behind for the next session | **`/clear`** | you |
+| Find what was said in a past conversation | `recall` | the model (or ask it) |
+| Shrink the current conversation to fit the context window | `/compact` | you |
+
+The one-sentence version:
+
+> **Notes are the inbox, memory is the permanent record, `/dream` is the sorting
+> pass that moves a few notes into the permanent record, and `recall` searches
+> the raw conversations.**
+
+A note is **not** shown to the model later unless it searches for it. Memory **is**
+shown to the model in every session, automatically.
+
+## Privacy, in one paragraph
+
+Notes live in the `notes` table of the harness SQLite database
+(`$MY_RUST_HARNESS_DB` > `$HOME/.agents/harness.db`) — per database, not per
+project. Memory is per-launch-directory project memory
+(`<launch-dir>/.agents/memory/*.md`) plus global memory
+(`$HOME/.agents/memory/*.md`), both plain Markdown files. System memory is
+installed by an administrator under `/etc/my-harness/memory/*.md` and is read
+only.
+
 
 ## TL;DR
 
