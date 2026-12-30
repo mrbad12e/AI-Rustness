@@ -686,3 +686,71 @@ fn a_landlock_backend_keeps_network_access_enabled() {
         "the network must not be blocked: {output}"
     );
 }
+
+/// Restores `HARNESS_SANDBOX_PREFIXES` when the test ends, even on a panic.
+#[cfg(target_os = "linux")]
+struct PrefixesEnvGuard(Option<std::ffi::OsString>);
+
+#[cfg(target_os = "linux")]
+impl Drop for PrefixesEnvGuard {
+    fn drop(&mut self) {
+        // Edition 2024 marks environment mutation unsafe; the sandbox tests
+        // serialize on `grant_guard`, so no other sandbox test observes this.
+        unsafe {
+            match &self.0 {
+                Some(value) => env::set_var(sandbox::EXTRA_PREFIXES_ENV, value),
+                None => env::remove_var(sandbox::EXTRA_PREFIXES_ENV),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn extra_prefixes_keep_existing_directories_and_refuse_root() {
+    let scratch = temp_dir("extra-prefixes");
+    let toolchain = scratch.join("toolchain");
+    fs::create_dir_all(&toolchain).expect("create prefix dir");
+    let missing = scratch.join("missing");
+    let value = env::join_paths([
+        PathBuf::from("/"),
+        toolchain.clone(),
+        missing,
+        PathBuf::from("relative/prefix"),
+    ])
+    .expect("join paths");
+    let parsed = sandbox::parse_extra_prefixes(&value);
+    assert_eq!(
+        parsed,
+        vec![toolchain.canonicalize().expect("canonical prefix")]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn harness_sandbox_prefixes_are_mounted_read_only() {
+    let _guard = grant_guard();
+    if !sandbox_available() || landlock_backend() {
+        // Landlock rules are a union, so a read-only prefix under `/tmp`
+        // (already read-write) cannot be narrowed; bwrap enforces the re-bind.
+        return;
+    }
+    let scratch = temp_dir("sandbox-prefix");
+    let prefix = scratch.join("toolchain");
+    fs::create_dir_all(&prefix).expect("create prefix dir");
+    let marker = prefix.join("marker");
+    fs::write(&marker, "hello").expect("write marker");
+
+    let previous = env::var_os(sandbox::EXTRA_PREFIXES_ENV);
+    let _restore = PrefixesEnvGuard(previous);
+    unsafe { env::set_var(sandbox::EXTRA_PREFIXES_ENV, &prefix) };
+
+    let script = format!("test -r '{0}' && cat '{0}'", marker.display());
+    let output = assert_allowed(&script, "a HARNESS_SANDBOX_PREFIXES path");
+    assert_eq!(output.trim(), "hello");
+
+    // Read-only: the same prefix cannot be overwritten from inside the sandbox.
+    let write = format!("printf x > '{}'", marker.display());
+    assert_denied(&write, "writing inside a HARNESS_SANDBOX_PREFIXES prefix");
+    assert_eq!(fs::read_to_string(&marker).expect("marker intact"), "hello");
+}

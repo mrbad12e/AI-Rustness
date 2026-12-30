@@ -156,6 +156,7 @@ order:
 | `/tmp` | the host `/tmp`, shared read-write so temp files behave like the host and are visible to the file tools and `Ctrl-B` |
 | the launch project | read-write |
 | `CARGO_HOME`, `RUSTUP_HOME` | read-only; a build cannot replace the toolchain it runs |
+| `HARNESS_SANDBOX_PREFIXES` | read-only; extra tool prefixes such as `bun` or PostgreSQL |
 | `~/.agents/skills` | read-only; a session is told where its skills are |
 | `request_access` grants | read-only or read-write, deepest last |
 
@@ -186,6 +187,15 @@ for a toolchain installed under a custom prefix, which reads
 `x --version` work and a subcommand fail. Programs that are *not* on the
 allow-list (a custom `git`, `bun`, `java`, `node`, `pip`) are not bound — grant their
 directory with `request_access` if a task needs them.
+
+To bind a whole toolchain prefix for every command without per-session grants,
+list it in `HARNESS_SANDBOX_PREFIXES` (colon-separated, like `PATH`), for example
+`HARNESS_SANDBOX_PREFIXES=/opt/bun:/opt/postgresql-18`. Each existing directory is
+mounted read-only the same way `CARGO_HOME` and `RUSTUP_HOME` are, after the home
+mask on bwrap and as a read rule on Landlock. `/` is ignored (binding it would undo
+the whitelist root) and missing entries are skipped, matching `bind_allowed_programs`.
+A toolchain whose shared libraries live under the prefix also needs its library
+path in `LD_LIBRARY_PATH`, which the sandbox environment allowlist passes through.
 
 ## Tectonic cache reuse (Linux Bubblewrap)
 
@@ -235,7 +245,8 @@ restrictions.
 
 The rules are the same shape as the bwrap mounts — the system tree read-only, the
 project and `/tmp` read-write, `~/.agents/skills`, `CARGO_HOME` and `RUSTUP_HOME`
-read-only, and every `request_access` directory grant (read or read-write) — imposed
+read-only, every `HARNESS_SANDBOX_PREFIXES` prefix read-only, and every
+`request_access` directory grant (read or read-write) — imposed
 in the child between `fork` and `exec`. Networking stays enabled.
 A ruleset that is not *fully enforced* aborts the exec, so the command never runs
 unconfined.
@@ -321,7 +332,7 @@ than claiming a ceiling the platform ignores.
 `apply_sandbox_env` calls `env_clear()` and re-adds only:
 
 `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `COLORTERM`, `LANG`,
-`LANGUAGE`, `TZ`, `CARGO_HOME`, `RUSTUP_HOME`, plus every `LC_*`.
+`LANGUAGE`, `TZ`, `CARGO_HOME`, `RUSTUP_HOME`, `LD_LIBRARY_PATH`, plus every `LC_*`.
 
 Windows needs a different list (`SANDBOX_ENV_WINDOWS` and
 `apply_sandbox_env_windows`): `SystemRoot`, `windir`, `SystemDrive`, `ComSpec`,
@@ -438,8 +449,9 @@ it can contact; networking is all-or-nothing at the sandbox boundary.
   built-in tool; `bash` works too once granted, but the built-in keeps the
   output compact and policy-checked.
 - Write outside the project → **`request_access` (write)**, then either.
-- A toolchain outside `/usr`/`CARGO_HOME`/`RUSTUP_HOME` → grant its directory
-  with `request_access`, or run it outside the sandbox.
+- A toolchain outside `/usr`/`CARGO_HOME`/`RUSTUP_HOME` → add its prefix to
+  `HARNESS_SANDBOX_PREFIXES`, grant its directory with `request_access`, or run it
+  outside the sandbox.
 - A command that must download dependencies → **`bash`**; networking is enabled,
   while commands such as `curl` and `wget` still ask first.
 
@@ -469,6 +481,7 @@ it can contact; networking is all-or-nothing at the sandbox boundary.
 | --- | --- |
 | root, mounts, flags | `crates/tools/src/sandbox.rs` — `SandboxedCommand::new`, `bind_system_roots` |
 | allow-listed program prefixes | `bind_allowed_programs`, `ALLOWED_PROGRAMS` |
+| extra tool prefixes | `bind_extra_prefixes`, `extra_prefixes`, `HARNESS_SANDBOX_PREFIXES` |
 | environment allowlist | `SANDBOX_ENV`, `apply_sandbox_env` |
 | home mask | `mask_home` |
 | runtime/X11 masks | `mask_runtime_sockets` |

@@ -629,6 +629,9 @@ impl SandboxedCommand {
                     // toolchain installed under `$HOME` (a `~/.local/bin/git`) is
                     // not hidden by the `--tmpfs`.
                     bind_allowed_programs(&mut cmd);
+                    // Extra tool prefixes named by `HARNESS_SANDBOX_PREFIXES`, also
+                    // after the home mask so a prefix under `$HOME` survives it.
+                    bind_extra_prefixes(&mut cmd);
                     // `/run` is absent from the whitelist root (which hides the
                     // ssh-agent and session bus); `/tmp` is bound, so the X11 socket
                     // directory needs an explicit mask.
@@ -1416,6 +1419,12 @@ fn landlock_ruleset(
             }
         }
     }
+    // Extra tool prefixes named by `HARNESS_SANDBOX_PREFIXES`, matching the
+    // bwrap `bind_extra_prefixes` re-binds. Independent of `$HOME` so a prefix
+    // in a custom location still works when the home directory is unset.
+    for prefix in extra_prefixes() {
+        ruleset = add_landlock_rule(ruleset, &prefix, read)?;
+    }
 
     // Session grants last. Landlock rules are a union, not a stack, so a read-only
     // grant *inside* the writable project cannot narrow it — a semantic difference
@@ -1621,6 +1630,58 @@ fn bind_allowed_programs(cmd: &mut Command) {
     }
 }
 
+/// Environment variable naming extra read-only host prefixes to mount into the
+/// sandbox, separated like `PATH` (`std::env::split_paths`).
+///
+/// This extends the `CARGO_HOME`/`RUSTUP_HOME` re-bind to toolchains installed
+/// under custom prefixes (`bun`, PostgreSQL, a JVM, ...). It is read from the
+/// harness's own environment like `PATH`, never from a file a sandboxed command
+/// could influence, and the prefix is mounted read-only so a build cannot
+/// replace the tool it runs.
+#[cfg(target_os = "linux")]
+pub(crate) const EXTRA_PREFIXES_ENV: &str = "HARNESS_SANDBOX_PREFIXES";
+
+/// Extra read-only prefixes from `HARNESS_SANDBOX_PREFIXES`, existing and
+/// canonicalized. `/` is refused because binding it would undo the whitelist
+/// root; a missing or non-directory entry is skipped rather than failing every
+/// command, matching `bind_allowed_programs`.
+#[cfg(target_os = "linux")]
+fn extra_prefixes() -> Vec<PathBuf> {
+    let Some(value) = std::env::var_os(EXTRA_PREFIXES_ENV) else {
+        return Vec::new();
+    };
+    parse_extra_prefixes(&value)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_extra_prefixes(value: &std::ffi::OsStr) -> Vec<PathBuf> {
+    let mut prefixes: Vec<PathBuf> = Vec::new();
+    for raw in std::env::split_paths(value) {
+        if raw.as_os_str().is_empty() || !raw.is_absolute() {
+            continue;
+        }
+        let Ok(real) = raw.canonicalize() else {
+            continue;
+        };
+        if real == Path::new("/") || !real.is_dir() {
+            continue;
+        }
+        if !prefixes.iter().any(|existing| existing == &real) {
+            prefixes.push(real);
+        }
+    }
+    prefixes
+}
+
+/// Mounts each `HARNESS_SANDBOX_PREFIXES` directory read-only into the sandbox
+/// root, the same way `mask_home` re-binds `CARGO_HOME` and `RUSTUP_HOME`.
+#[cfg(target_os = "linux")]
+fn bind_extra_prefixes(cmd: &mut Command) {
+    for prefix in extra_prefixes() {
+        cmd.arg("--ro-bind").arg(&prefix).arg(&prefix);
+    }
+}
+
 /// Whether `path` is already inside a mounted system tree.
 #[cfg(target_os = "linux")]
 fn is_system_path(path: &Path) -> bool {
@@ -1651,6 +1712,7 @@ pub(crate) const SANDBOX_ENV: &[&str] = &[
     "TZ",
     "CARGO_HOME",
     "RUSTUP_HOME",
+    "LD_LIBRARY_PATH",
 ];
 
 /// Replaces the child environment with [`SANDBOX_ENV`] plus `LC_*`.
