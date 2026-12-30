@@ -1,7 +1,7 @@
 # Semantic search
 
-An optional layer that finds a row by **meaning** instead of by the words it
-happens to contain. It sits beside `recall`, `note_search` and `memory_search`
+**Status: implemented.** An optional layer that finds a row by **meaning**
+instead of by the words it happens to contain. It sits beside `recall`, `note_search` and `memory_search`
 without replacing them, and with no `[embedding]` section in
 `.agents/config.toml` it does nothing at all.
 

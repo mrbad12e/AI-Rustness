@@ -1,11 +1,31 @@
 # MCP
 
-How the harness connects to external **Model Context Protocol** servers and
-offers their tools to the model — as an MCP *client*, over **stdio only**.
+**Status: implemented.** How the harness connects to external **Model Context
+Protocol** servers and offers their tools to the model — as an MCP *client*,
+over **stdio only**.
 
 Companion documents: [`tools.md`](tools.md) — the built-in tools and the sandbox.
 [`permissions.md`](permissions.md) — what a tool is allowed to do. This one is
 about tools the harness does not own.
+
+## At a glance
+
+| You want to… | Look at |
+| --- | --- |
+| Add a server | [Configuration](#configuration) |
+| Use a server in a prompt | [`@mcp:<name>`](#using-a-server-mcpname) |
+| Know why an `mcp__` tool asked | [Permissions](#permissions) |
+| Know why a tool name looks ugly | [Names and aliases](#names-and-aliases) |
+| Know why a server's tools appear mid-session | [Activation](#using-a-server-mcpname) |
+| Know why a sub-agent cannot see it | [Sub-agents are excluded](#sub-agents-are-excluded) |
+
+The one-sentence version:
+
+> **A connected MCP server is a second source of tool specs, reached by naming it
+> in a prompt as `@mcp:<name>` — which connects it, attaches what it listed, and
+> allows those tools for the rest of the session. Every call still goes through
+> the same permission gate as a built-in.**
+
 
 **Status: implemented** in `crates/mcp`. It is hand-rolled newline-delimited
 JSON-RPC over tokio stdio; it does **not** use `rmcp`, which is absent from the

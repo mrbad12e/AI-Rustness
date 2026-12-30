@@ -1,11 +1,40 @@
 # The bash sandbox
 
-What a `bash` tool call can touch once the permission policy has said yes, and
-why the answer is smaller than "the whole filesystem".
+**Status: implemented.** What a `bash` tool call can touch once the permission
+policy has said yes, and why the answer is smaller than "the whole filesystem".
 
 Companion documents: [`permissions.md`](permissions.md) — *may this call run?*;
 [`tools.md`](tools.md) — *what the tools do*. This one is about the second
 boundary: `crates/tools/src/sandbox.rs`.
+
+## At a glance
+
+| Path | `bash` can read | `bash` can write |
+| --- | --- | --- |
+| the launch project | yes | yes |
+| `/tmp` | yes | yes |
+| `/usr`, `/etc`, `/opt`, `/sys`, `/dev`, `/proc` | yes (read-only) | no |
+| `CARGO_HOME`, `RUSTUP_HOME` | yes (read-only) | no |
+| `~/.agents/skills` | yes (read-only) | no |
+| a `request_access` grant | yes | only if granted `write` |
+| `$HOME` (everything else) | **no** | no |
+| `/run` (ssh-agent, session bus) | **no** | no |
+| `/tmp/.X11-unix` | **no** | no |
+| another checkout / `/mnt` sibling | **no** | no |
+| the network | **yes** | n/a |
+
+A command can reach the internet, but cannot read the provider credentials or
+write outside the project, `/tmp`, and an explicit directory grant.
+
+### Privacy and permissions, in one paragraph
+
+A command can reach the internet, but cannot read `~/.agents/credential`
+(API keys) or write outside the project, `/tmp`, and an explicit directory
+grant. The sandbox is the real boundary: `allow_command("bash")` plus
+`allow_command("*")` still cannot write outside the launch directory and `/tmp`.
+Directory grants via `request_access` are stored on the session row (`a`) or in
+`<cwd>/.agents/settings.json` (`p`).
+
 
 ## TL;DR
 

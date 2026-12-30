@@ -1,8 +1,8 @@
 # Sub-agents
 
-Delegation: the model hands one self-contained task to a *sub-agent* that runs in
-its own session, with its own system prompt, its own tool loop, and its own
-context window — and gets back only the final report.
+**Status: implemented.** Delegation: the model hands one self-contained task to a
+*sub-agent* that runs in its own session, with its own system prompt, its own tool
+loop, and its own context window — and gets back only the final report.
 
 The motivating case: *"`@explorer find how permissions flow from the tool call to
 the store`"*. Done inline, that means one model reading fifteen files into **this**
@@ -11,6 +11,25 @@ what lands here is a paragraph.
 
 Companion documents: [`tools.md`](tools.md) (the `subagent` tool as a tool),
 [`permissions.md`](permissions.md) (what the child may do).
+
+## At a glance
+
+| You want to… | Look at |
+| --- | --- |
+| Delegate from a prompt | [`@<agent>` now means "delegate"](#the-user-facing-change-agent-means-delegate) |
+| Know what the child may do | [The rules a child runs under](#the-rules-a-child-runs-under) |
+| Choose provider/model/persona | [`agent` / `model` / `provider`](#choosing-provider-model-and-persona) |
+| Keep a web researcher out of the repository | [Lanes (`scope`)](#lanes-scope) |
+| Share findings between sub-agents | [The notes bus](#the-notes-bus) |
+| Find a sub-agent's transcript afterwards | [The child is a real session](#the-child-is-a-real-session) |
+| Know why it cannot delegate further | [Two guarantees that are code](#two-guarantees-that-are-code-not-prompt) |
+
+The one-sentence version:
+
+> **`chat::subagent::run_subagent` creates a child session, runs one nested tool
+> loop on it, and returns the child's last assistant message as the parent's tool
+> result.**
+
 
 ## TL;DR
 
@@ -461,8 +480,8 @@ The `background` property is advertised only when the turn's gate allows it, and
   recovery: jobs do not survive the process and need no schema migration.
 - **Limits.** V1 does not run parallel writers, child shell commands, web tools,
   retries with additional cost, dependent task graphs or scheduled/one-shot launches.
-  See the [assessment](background-subagents-assessment.md) for the comparison with
-  swarm and the unmeasured live-provider checks.
+  The comparison with swarm and the unmeasured live-provider checks remain
+  outside this guide.
 
 </details>
 

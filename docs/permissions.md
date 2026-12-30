@@ -1,11 +1,38 @@
 # Permissions
 
-How the harness decides whether the model may read a file, write one, run a
-command, reach the network, or call a tool at all — and what you can do when
-the answer is "no" or "ask first".
+**Status: implemented.** How the harness decides whether the model may read a
+file, write one, run a command, reach the network, or call a tool at all — and
+what you can do when the answer is "no" or "ask first".
 
 Companion document: [`tools.md`](tools.md) — what the tools *do*. This one is
 about what they are *allowed* to do.
+
+## At a glance
+
+| You want to… | Look at |
+| --- | --- |
+| Know why a call was refused | [Verdicts](#verdicts) and the denial message |
+| Approve a call once | answer `y` / `y` in the panel — [Approvals](#approvals) |
+| Stop being asked about something | answer `a` — that persists for the session |
+| Give `bash` access to another directory | the model's `request_access` tool — [Directory grants](#directory-grants) |
+| Change what a new session may do | [`default_session_rules(cwd)`](#the-default-profile) |
+| Restrict a persona | `/agents` permissions step — [Agents](#agents-and-their-rules) |
+
+### Privacy and permissions, in one paragraph
+
+**Every tool call is checked twice — may this tool run, and may it touch this
+target? — first matching rule wins, and a session with no stored rules has no
+restrictions at all.**
+
+That last clause is the sharp edge. A session with an empty permissions list is
+*unrestricted*, not deny-by-default. New interactive sessions get the default
+profile (reads of the project and `/tmp`, asks before writes and edits, many
+shell commands denied). Credentials live in `~/.agents/credential/config.json`
+and are masked from sandboxed commands; directory grants via `request_access`
+are stored on the session row (`a`) or in `<cwd>/.agents/settings.json` (`p`).
+The sandbox confines what a running process may touch; the policy decides what
+may run. See [The empty-policy trap](#the-empty-policy-trap).
+
 
 ## TL;DR
 

@@ -1,7 +1,8 @@
 # Response cache
 
-The cache is off by default. To reuse one-shot responses for an hour, set this
-at the top level of [`.agents/config.toml`](cost-config.md):
+**Status: implemented.** The cache is off by default. To reuse one-shot
+responses for an hour, set this at the top level of
+[`.agents/config.toml`](cost-config.md):
 
 ```toml
 cache_ttl_secs = 3600

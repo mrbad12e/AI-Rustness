@@ -1,8 +1,22 @@
 # Images: seeing them, making them
 
-Status: **implemented on `feat/images`.** This page is the design record and the
-map: what the wire and storage actually do, why they are shaped that way, and what
-is deliberately still missing.
+**Status: implemented on `feat/images` (feature branch).** This page is the
+design record and the map: what the wire and storage actually do, why they are
+shaped that way, and what is deliberately still missing.
+
+## At a glance
+
+| You want to… | Use |
+| --- | --- |
+| Attach an image to a message | `@shot.png` (any turn) |
+| Read an image file | `read_image` |
+| Generate an image | `generate_image` (writes a file; `ask_tool` by default) |
+
+A model can look at an image: `@shot.png` in a message, or `read_image` for a
+file it found or a command produced. A model can make one: `generate_image`
+writes a picture and returns its path; the model can then `read_image` its own
+output to check it. Pictures survive a resume and a `/export json` → `/import`
+round trip. A terminal still cannot draw them, and nothing pretends otherwise.
 
 - A model can look at an image: `@shot.png` in a message, or `read_image` for a file
   it found or a command produced.
